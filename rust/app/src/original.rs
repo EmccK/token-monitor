@@ -121,6 +121,7 @@ pub fn install(original: &Original) {
 }
 
 /// Proxy through the process-wide original, for routes the shell forwards itself.
+#[allow(dead_code)] // No route proxies any more; kept for the next unwired surface.
 pub async fn proxy_instance(req: Request) -> Response {
     let original = INSTANCE.get().expect("original installed").clone();
     proxy(State(original), req).await

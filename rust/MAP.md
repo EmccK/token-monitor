@@ -15,7 +15,7 @@
 | 2. app record 录制 + 原版 replay 100% | done (2026-11-26 初版 377;2026-11-27 v2 语料 387 含 fixed-range 正向链) |
 | 3. front-door 脚手架 + replay 100% | done (2026-11-26, fallback 99.7%) |
 | 4. 逐波移植 + wire | in progress (16/23 单元过 gate;hub 核心路由组与 fixed-ranges 已接线,HTTP replay fallback 0.0%) |
-| 5. SSE 对照验证(ADR-006) | open |
+| 5. SSE 对照验证(ADR-006) | done (2026-11-27,rust/verify-sse.mjs 9 场景全过) |
 | 6. lift + 三平台构建 | open |
 
 ## 单元(按依赖波次;行数为 JS 行数)
@@ -72,7 +72,7 @@
 | 部分 | 来源 | 状态 |
 | --- | --- | --- |
 | server shell:store、路由、auth、shutdown | src/hub/server.js | open |
-| SSE fanout/心跳/背压 | src/hub/server.js + hubProtocol.js | open |
+| SSE fanout/心跳/背压 | src/hub/server.js + hubProtocol.js | done (verify-sse.mjs 双 hub 对照) |
 | 持久化 writeJsonAtomic/queuePersist | src/hub/server.js + config.js | open |
 
 ## 路由 → 依赖单元(wire 顺序参考)
@@ -90,7 +90,6 @@
 
 ## 开放问题
 
-- SSE 录制缺口如何补强(见 ADR-006):候选方案为双 hub 事件序列对照脚本。
 - `--fresh` 能否注入带状态的 devices.json 以录制恢复路径(启动时 title 政策清理逻辑)。录制首轮后验证。
 
 ## 明确不做(out of scope)

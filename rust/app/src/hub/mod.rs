@@ -3,6 +3,7 @@
 
 pub mod json;
 pub mod shell;
+pub mod sse;
 pub mod store;
 pub mod timeutil;
 pub mod v8json;

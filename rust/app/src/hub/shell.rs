@@ -1,5 +1,5 @@
-//! The hub request shell: routing, auth and every endpoint except the SSE stream
-//! (`/api/stats/stream`), which still proxies to the original.
+//! The hub request shell: routing, auth and every endpoint. The SSE stream
+//! lives in `sse.rs`; the broadcast triggers of the write paths are wired here.
 //! Mirrors `handleRequest` in src/hub/server.js byte for byte.
 
 use axum::body::Body;
@@ -272,6 +272,7 @@ fn is_authorized(headers: &HeaderMap, secret: &str) -> bool {
 pub struct Shell {
     pub baselines: UploadBaselines,
     pub fixed_range_uploads: crate::hub::store::FixedRangeUploads,
+    pub sse: crate::hub::sse::SseState,
 }
 
 fn get_fixed_ranges(hub: &hub::Hub, device_id: &str) -> Option<Value> {
@@ -336,6 +337,7 @@ fn publish_fixed_ranges(
         }
         return Err(error);
     }
+    crate::hub::sse::queue_stats_broadcast(hub);
     Ok(())
 }
 
@@ -704,6 +706,9 @@ pub fn ingest_record(
     hub.store.devices.insert(record_key, record.clone());
     crate::hub::store::persist_now(&mut hub.store, &hub.config.data_file)
         .map_err(IngestError::BadRequest)?;
+    // server.js calls `notifyStatsListeners('ingest')` here when host-mode
+    // listeners exist; the set is always empty in the standalone hub (ADR-001).
+    crate::hub::sse::queue_stats_broadcast(hub);
     Ok(without_fixed_range_observation(&record))
 }
 
@@ -803,9 +808,8 @@ pub async fn handle(mut req: Request) -> Response {
         // like the pathname block in server.js.
     }
 
-    // The SSE stream still belongs to the original.
     if method == "GET" && path == "/api/stats/stream" {
-        return crate::original::proxy_instance(req).await;
+        return crate::hub::sse::handle_stream(&req_headers);
     }
 
     if method == "GET" && path == "/api/sync/content" {
@@ -1003,6 +1007,7 @@ fn delete_device(hub: &mut hub::Hub, device_id: &str) {
         hub.store.saved_at = previous_saved_at;
     } else {
         hub.shell.fixed_range_uploads.discard(device_id);
+        crate::hub::sse::broadcast_stats(hub, "delete");
     }
 }
 
@@ -1198,6 +1203,7 @@ fn set_sync_settings(
         hub.store.saved_at = previous_saved_at;
         return Err(SyncWriteError::BadRequest(String::from("persist failed")));
     }
+    crate::hub::sse::broadcast_stats(hub, "sync-settings");
     Ok(next)
 }
 
@@ -1288,6 +1294,7 @@ fn set_sync_title_policy(
         return Err(SyncWriteError::BadRequest(String::from("persist failed")));
     }
     hub.shell.fixed_range_uploads.discard(device_id);
+    crate::hub::sse::broadcast_stats(hub, "sync-titles");
     Ok(next)
 }
 
@@ -1372,6 +1379,7 @@ async fn handle_subscriptions_write(req: &mut Request, req_headers: &HeaderMap) 
             hub.store.saved_at = previous_saved_at;
             return Err(SubsError::Bad(String::from("persist failed")));
         }
+        crate::hub::sse::broadcast_stats(hub, "subscriptions");
         Ok(next)
     });
     match outcome {

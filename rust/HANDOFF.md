@@ -2,7 +2,7 @@
 
 ## 当前状态
 
-- 分支 `rust-port`,工作区干净时可继续。已完成:录制基线、front door、多个单元过 gate、hub 路由接线；`/api/fixed-ranges` 上传/读取链已 Rust 化。
+- 分支 `rust-port`,工作区干净时可继续。已完成:录制基线、front door、多个单元过 gate、hub 路由接线、`/api/fixed-ranges` 上传/读取链、SSE `/api/stats/stream`(ADR-006 对照验证 142 项全过,`node rust/verify-sse.mjs`)。
 - `app replay` 原版 387/387;`--build rust/app/target/release/server` 387/387,fallback 0.0%。
 - 单元状态:16/23 个单元过 gate,权威清单见 MAP.md。
 
@@ -22,7 +22,7 @@
 1. wave-0 剩余单元:hubDelta(statsPatch/applyStatsPatch 的 JSON.stringify 比较语义,见下)、config、limits/providers 的数据导出已随函数移植完毕。wave-1:clientHealth、history、hubProtocol、workbuddy/corePolicy、sessionLive、uploadDelta。
 2. usage.js(2480 行)是核心中的核心——ingest 规范化+聚合全在里面。建议用完整会话专攻。移植前必读 src/shared/usage.js 与 API.md ingest 段。
 3. 接线顺序:ingest/stats/devices/history 共享设备存储,必须作为一组接线;fixed-ranges 已完成,后续按 MAP 中仍未接线的面推进。
-4. SSE(ADR-006)与 gzip(响应体含噪声,无法静态录制)需专门验证方案,见"已知缺口"。
+4. gzip(响应体含噪声,无法静态录制)需专门验证方案,见"已知缺口";SSE 已由 rust/verify-sse.mjs 双 hub 对照覆盖。
 
 ## 已完成单元
 
@@ -81,7 +81,7 @@ cargo fmt --manifest-path rust/<name>-rs/Cargo.toml && rust-anything gate rust/<
 
 ## 已知缺口(录制覆盖不到,需专门验证)
 
-1. SSE /api/stats/stream:snapshot/delta/freshness 帧、心跳、背压。方案:双 hub 对照脚本(同一事件序列喂两个实现比对帧输出)。
+1. ~~SSE /api/stats/stream~~ 已补齐(2026-11-27):`node rust/verify-sse.mjs` 双 hub 对照,9 场景 142 项断言——三类客户端初始帧、ingest 防抖/freshness 协商/delta 链、delete/settings/titles/subscriptions 立即广播、fixed-ranges 发布广播、delta 中途入链、背压跳帧与 drain 重同步、心跳。已知未覆盖:blocked 客户端的心跳抑制(需 30s+ 阻塞窗口)、心跳与广播帧交错时序。
 2. gzip 压缩响应字节:验证 flate2 level 1 输出解压后与原文一致即可(压缩字节本身无需字节级一致——wire 契约是解压后内容)。
 3. delta upload 有效 patch 流程(baseline token 随机):靠 hubDelta 单元 record/diff 覆盖;409/400 路径已在 HTTP 录制。
 4. 启动恢复逻辑(titles 清理/persist 读取):录制从空状态开始,恢复路径未覆盖。可后续加 --fresh 种子文件专门录制一轮。

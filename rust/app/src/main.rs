@@ -30,6 +30,7 @@ async fn main() {
         shell: hub::shell::Shell {
             baselines: hub::store::UploadBaselines::new(),
             fixed_range_uploads: hub::store::FixedRangeUploads::new(),
+            sse: hub::sse::SseState::default(),
         },
         server_titles_enabled,
         store,
@@ -47,8 +48,14 @@ async fn main() {
     let listener = listener.tap_io(|tcp| {
         let _ = tcp.set_nodelay(true);
     });
+    let shutdown = async {
+        shutdown_signal().await;
+        // `stop()` ends every SSE stream (server.js:755-758) so open
+        // subscriptions cannot hold the process alive while it drains.
+        hub::with(hub::sse::close_all);
+    };
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown)
         .await
         .expect("serving");
     original.stop();

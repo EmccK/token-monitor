@@ -20,6 +20,8 @@ synccontent-rs = { path = "../synccontent-rs" }
 subscriptiondisplay-rs = { path = "../subscriptiondisplay-rs" }
 fixedrangesync-rs = { path = "../fixedrangesync-rs" }
 hubdelta-rs = { path = "../hubdelta-rs" }
+hubprotocol-rs = { path = "../hubprotocol-rs" }
+futures-core = "0.3"
 jssemantics = { path = "../jssemantics" }
 serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }
 serde = { version = "1.0.229", features = ["derive"] }
