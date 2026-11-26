@@ -1,0 +1,25 @@
+{
+  "unit": "rust/shims/hubDelta.js",
+  "files": 1,
+  "fingerprint": "9cb3e85bd597958e",
+  "cases": 218,
+  "cases_hash": "43ddea3284f9f3eb",
+  "coverage": {
+    "lines": 119,
+    "reached": 93,
+    "files": [
+      {
+        "file": "rust/shims/hubDelta.js",
+        "lines": 5,
+        "reached": 5,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/hubDelta.js",
+        "lines": 114,
+        "reached": 88,
+        "missed": "92-117"
+      }
+    ]
+  }
+}

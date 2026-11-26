@@ -265,3 +265,187 @@ pub fn string_to_number(raw: &str) -> f64 {
     }
     s.parse::<f64>().unwrap_or(f64::NAN)
 }
+
+// ---- JSON.stringify ------------------------------------------------------------
+
+/// `JSON.stringify(value)` byte for byte: insertion-order keys, ECMAScript
+/// number formatting, undefined object members skipped, undefined/NaN/Infinity
+/// in arrays become null.
+pub fn stringify(value: &Value) -> String {
+    let mut out = String::new();
+    write_json_value(&mut out, value, false);
+    out
+}
+
+fn write_json_value(out: &mut String, value: &Value, in_array: bool) {
+    // undefined: skipped in objects by the caller, null inside arrays; a bare
+    // undefined at the root returns undefined (not a string) in JS, but the wire
+    // never carries that shape into a stringify comparison.
+    if is_undefined(value) {
+        if in_array {
+            out.push_str("null");
+        }
+        return;
+    }
+    // $num markers: NaN and ±Infinity stringify as null; -0 as 0.
+    if let Value::Object(o) = value {
+        if o.len() == 1 && o.contains_key("$num") {
+            match as_number(value) {
+                Some(n) if n.is_finite() => {
+                    if n == 0.0 {
+                        out.push('0');
+                    } else if n.fract() == 0.0 && n.abs() < 1e21 {
+                        out.push_str(&(n as i64).to_string());
+                    } else {
+                        out.push_str(&number_to_string(n));
+                    }
+                }
+                _ => out.push_str("null"),
+            }
+            return;
+        }
+    }
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Number(n) => write_json_number(out, n),
+        Value::String(s) => write_json_string(out, s),
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_json_value(out, item, true);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            let mut first = true;
+            for (key, item) in map {
+                // JSON.stringify skips undefined object members entirely.
+                if is_undefined(item) {
+                    continue;
+                }
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                write_json_string(out, key);
+                out.push(':');
+                write_json_value(out, item, false);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn write_json_number(out: &mut String, n: &serde_json::Number) {
+    if let Some(i) = n.as_i64() {
+        out.push_str(&i.to_string());
+        return;
+    }
+    if let Some(u) = n.as_u64() {
+        out.push_str(&u.to_string());
+        return;
+    }
+    let f = n.as_f64().unwrap_or(0.0);
+    if !f.is_finite() {
+        out.push_str("null");
+    } else if f == 0.0 {
+        out.push('0');
+    } else if f.fract() == 0.0 && f.abs() < 1e21 {
+        out.push_str(&(f as i64).to_string());
+    } else {
+        out.push_str(&number_to_string(f));
+    }
+}
+
+fn write_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// `Object.keys` ordering: array-index keys (canonical integers below 2^32-1)
+/// ascending first, then string keys in insertion order. serde_json only keeps
+/// insertion order, so the integer group must be re-sorted for byte-exact
+/// enumeration.
+pub fn key_order(keys: impl Iterator<Item = String>) -> Vec<String> {
+    let mut ints: Vec<(u32, String)> = vec![];
+    let mut rest: Vec<String> = vec![];
+    for key in keys {
+        if let Some(n) = array_index_key(&key) {
+            ints.push((n, key));
+        } else {
+            rest.push(key);
+        }
+    }
+    ints.sort_by_key(|(n, _)| *n);
+    ints.into_iter().map(|(_, k)| k).chain(rest).collect()
+}
+
+/// A canonical array-index key: "0" or a non-zero-prefixed integer < 2^32-1.
+fn array_index_key(key: &str) -> Option<u32> {
+    if key.is_empty() || key.len() > 10 {
+        return None;
+    }
+    if key.len() > 1 && key.starts_with('0') {
+        return None;
+    }
+    if !key.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u64 = key.parse().ok()?;
+    if n < u64::from(u32::MAX) {
+        Some(n as u32)
+    } else {
+        None
+    }
+}
+
+/// Deep equality with JS `===` leaf semantics: NaN never equals, -0 equals +0.
+/// Objects and arrays compare structurally — for tree-shaped wire data this is
+/// what reference equality fast-paths to in the original's own walk.
+pub fn deep_equal(a: &Value, b: &Value) -> bool {
+    if is_undefined(a) || is_undefined(b) {
+        return is_undefined(a) && is_undefined(b);
+    }
+    let num_a = as_number(a);
+    let num_b = as_number(b);
+    if num_a.is_some() || num_b.is_some() {
+        return match (num_a, num_b) {
+            (Some(x), Some(y)) => x == y,
+            _ => false,
+        };
+    }
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(u, v)| deep_equal(u, v))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| deep_equal(v, w)))
+        }
+        _ => false,
+    }
+}
