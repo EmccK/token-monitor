@@ -12,6 +12,10 @@
 - **ADR-010**:Rust 二进制缺失 `--dataFile`/`TOKEN_MONITOR_DATA_FILE` 时启动即失败(fail-fast),不提供 cwd 兜底。接线完成后需移除 hub/mod.rs 脚手架遗留的 `devices.json` cwd 默认。
 
 ## 下一步(按优先级)
+## 已知保真缺口(2026-11-27 午后审计)
+
+- **persist 时序语义**:Rust shell 目前所有写入路径同步直写 devices.json;原版默认 persistIntervalMs=600000 防抖定时器(请求路径永不传播 persist 错误),仅 persistIntervalMs=0 才同步且错误传播给调用方。replay 不可见(原版 stop() 冲刷时收敛,且 effects 不比对文件),但崩溃/重启场景有真实分歧。正确实现:queuePersist 防抖 + intervalMs=0 同步分支 + stop() 冲刷。排入 SSE 之后的 shell 任务(同文件需串行)。
+
 
 1. wave-0 剩余单元:hubDelta(statsPatch/applyStatsPatch 的 JSON.stringify 比较语义,见下)、config、limits/providers 的数据导出已随函数移植完毕。wave-1:clientHealth、history、hubProtocol、workbuddy/corePolicy、sessionLive、uploadDelta。
 2. usage.js(2480 行)是核心中的核心——ingest 规范化+聚合全在里面。建议用完整会话专攻。移植前必读 src/shared/usage.js 与 API.md ingest 段。
