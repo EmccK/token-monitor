@@ -1,0 +1,19 @@
+{
+  "unit": "src/shared/limits/products.js",
+  "files": 1,
+  "fingerprint": "693d1aa67286ad70",
+  "cases": 12,
+  "cases_hash": "1204cdef25a43bd5",
+  "coverage": {
+    "lines": 11,
+    "reached": 11,
+    "files": [
+      {
+        "file": "src/shared/limits/products.js",
+        "lines": 11,
+        "reached": 11,
+        "missed": ""
+      }
+    ]
+  }
+}

@@ -1,0 +1,12 @@
+{"fn":"normalizeLimitProductId","args":[0],"ok":""}
+{"fn":"normalizeLimitProductId","args":[["a",1]],"ok":""}
+{"fn":"normalizeLimitProductId","args":[null],"ok":""}
+{"fn":"normalizeLimitProductId","args":["x"],"ok":"x"}
+{"fn":"normalizeLimitProductId","args":[true],"ok":""}
+{"fn":"normalizeLimitProductId","args":[[]],"ok":""}
+{"fn":"normalizeLimitProductId","args":[{"a":"b"}],"ok":""}
+{"fn":"normalizeLimitProductId","args":[{"a":{"b":"c"}}],"ok":""}
+{"fn":"normalizeLimitProductId","args":[{}],"ok":""}
+{"fn":"normalizeLimitProductId","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":""}
+{"fn":"normalizeLimitProductId","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":""}
+{"fn":"normalizeLimitProductId","args":[[3,1,2]],"ok":""}

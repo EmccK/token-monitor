@@ -1,0 +1,25 @@
+{
+  "unit": "rust/shims/projectKey.js",
+  "files": 1,
+  "fingerprint": "e0c92b15033217db",
+  "cases": 101,
+  "cases_hash": "d43042cbb2fa0831",
+  "coverage": {
+    "lines": 24,
+    "reached": 24,
+    "files": [
+      {
+        "file": "rust/shims/projectKey.js",
+        "lines": 5,
+        "reached": 5,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/projectKey.js",
+        "lines": 19,
+        "reached": 19,
+        "missed": ""
+      }
+    ]
+  }
+}

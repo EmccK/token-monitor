@@ -1,0 +1,60 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "/Users/kai/Code/GithubSpace/token-monitor",
+  "unit": "src/shared/syncUploadInterval.js",
+  "language": "ts",
+  "kind": "napi",
+  "crate_name": "syncuploadinterval-rs",
+  "exports": [
+    {
+      "name": "normalizeSyncUploadIntervalMs",
+      "file": "src/shared/syncUploadInterval.js",
+      "line": 12,
+      "params": [
+        {
+          "name": "value",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "fallback",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "staleAfterMsForSyncUpload",
+      "file": "src/shared/syncUploadInterval.js",
+      "line": 21,
+      "params": [
+        {
+          "name": "value",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "staleAfterMs",
+          "ts_type": "number",
+          "optional": true,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": []
+}

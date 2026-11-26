@@ -1,0 +1,25 @@
+{
+  "unit": "rust/shims/sessionActivityProviders.js",
+  "files": 1,
+  "fingerprint": "68278a73b320c8e4",
+  "cases": 12,
+  "cases_hash": "1ef16cc64a6cb3b5",
+  "coverage": {
+    "lines": 21,
+    "reached": 21,
+    "files": [
+      {
+        "file": "rust/shims/sessionActivityProviders.js",
+        "lines": 4,
+        "reached": 4,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/sessionActivityProviders.js",
+        "lines": 17,
+        "reached": 17,
+        "missed": ""
+      }
+    ]
+  }
+}

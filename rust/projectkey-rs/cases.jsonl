@@ -1,0 +1,101 @@
+{"fn":"canonicalProjectKey","args":["x"],"ok":"x"}
+{"fn":"canonicalProjectKey","args":[true],"ok":"true"}
+{"fn":"canonicalProjectKey","args":[[]],"ok":""}
+{"fn":"canonicalProjectKey","args":[["a",1]],"ok":"a,1"}
+{"fn":"canonicalProjectKey","args":[{"a":{"b":"c"}}],"ok":"[object object]"}
+{"fn":"canonicalProjectKey","args":[{}],"ok":"[object object]"}
+{"fn":"canonicalProjectKey","args":[{"a":"b"}],"ok":"[object object]"}
+{"fn":"canonicalProjectKey","args":[null],"ok":""}
+{"fn":"canonicalProjectKey","args":[0],"ok":""}
+{"fn":"canonicalProjectKey","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":"[object object]"}
+{"fn":"canonicalProjectKey","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":"[object object]"}
+{"fn":"canonicalProjectKey","args":[[3,1,2]],"ok":"3,1,2"}
+{"fn":"deterministicProjectLabel","args":[{"a":{"b":"c"}},true],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{"a":{"b":"c"}},null],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{"a":{"b":"c"}},{"a":"b"}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{"a":"b"},["a",1]],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[0,["a",1]],"ok":"a,1"}
+{"fn":"deterministicProjectLabel","args":[null,{}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[null,null],"ok":""}
+{"fn":"deterministicProjectLabel","args":[null,[]],"ok":""}
+{"fn":"deterministicProjectLabel","args":[[],["a",1]],"ok":"a,1"}
+{"fn":"deterministicProjectLabel","args":[{"a":"b"},0],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{},{"a":"b"}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{},"x"],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{"a":{"b":"c"}},{}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[null,{"a":"b"}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[["a",1],{"a":"b"}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{},true],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{"a":"b"},[]],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{"a":{"b":"c"}},"x"],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[[],{"a":{"b":"c"}}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[[],0],"ok":""}
+{"fn":"deterministicProjectLabel","args":[null,true],"ok":"true"}
+{"fn":"deterministicProjectLabel","args":[true,{}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":["x",["a",1]],"ok":"a,1"}
+{"fn":"deterministicProjectLabel","args":[{},0],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{"a":"b"},true],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[0,[]],"ok":""}
+{"fn":"deterministicProjectLabel","args":[null,["a",1]],"ok":"a,1"}
+{"fn":"deterministicProjectLabel","args":[null,"x"],"ok":"x"}
+{"fn":"deterministicProjectLabel","args":[[],"x"],"ok":"x"}
+{"fn":"deterministicProjectLabel","args":["x",{"a":"b"}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[["a",1],true],"ok":"a,1"}
+{"fn":"deterministicProjectLabel","args":[true,true],"ok":"true"}
+{"fn":"deterministicProjectLabel","args":[[],{"a":"b"}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{"a":"b"},null],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[["a",1],["a",1]],"ok":"a,1"}
+{"fn":"deterministicProjectLabel","args":[true,[]],"ok":"true"}
+{"fn":"deterministicProjectLabel","args":[{"a":"b"},{}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[0,"x"],"ok":"x"}
+{"fn":"deterministicProjectLabel","args":[true,["a",1]],"ok":"a,1"}
+{"fn":"deterministicProjectLabel","args":[["a",1],0],"ok":"a,1"}
+{"fn":"deterministicProjectLabel","args":[["a",1],[]],"ok":"a,1"}
+{"fn":"deterministicProjectLabel","args":[{},{}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[[],true],"ok":"true"}
+{"fn":"deterministicProjectLabel","args":[{"a":{"b":"c"}},{"a":{"b":"c"}}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{},["a",1]],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":["x",[]],"ok":"x"}
+{"fn":"deterministicProjectLabel","args":[true,0],"ok":"true"}
+{"fn":"deterministicProjectLabel","args":[[],{}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[["a",1],"x"],"ok":"a,1"}
+{"fn":"deterministicProjectLabel","args":[["a",1],null],"ok":"a,1"}
+{"fn":"deterministicProjectLabel","args":[0,{"a":"b"}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":["x",{}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":["x","x"],"ok":"x"}
+{"fn":"deterministicProjectLabel","args":[0,true],"ok":"true"}
+{"fn":"deterministicProjectLabel","args":[null,0],"ok":""}
+{"fn":"deterministicProjectLabel","args":[["a",1],{"a":{"b":"c"}}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{"a":{"b":"c"}},["a",1]],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[true,{"a":"b"}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":["x",true],"ok":"true"}
+{"fn":"deterministicProjectLabel","args":["x",0],"ok":"x"}
+{"fn":"deterministicProjectLabel","args":[[],null],"ok":""}
+{"fn":"deterministicProjectLabel","args":[0,0],"ok":""}
+{"fn":"deterministicProjectLabel","args":[0,null],"ok":""}
+{"fn":"deterministicProjectLabel","args":[true,null],"ok":"true"}
+{"fn":"deterministicProjectLabel","args":[0,{}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":["x",{"a":{"b":"c"}}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{"a":"b"},{"a":"b"}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[[],[]],"ok":""}
+{"fn":"deterministicProjectLabel","args":[true,{"a":{"b":"c"}}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[0,{"a":{"b":"c"}}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{"a":"b"},{"a":{"b":"c"}}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{"a":"b"},"x"],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{},null],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":["x",null],"ok":"x"}
+{"fn":"deterministicProjectLabel","args":[{"a":{"b":"c"}},0],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{"a":{"b":"c"}},[]],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{},[]],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[true,"x"],"ok":"true"}
+{"fn":"deterministicProjectLabel","args":[["a",1],{}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[null,{"a":{"b":"c"}}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{},{"a":{"b":"c"}}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":["X","x"],"ok":"X"}
+{"fn":"deterministicProjectLabel","args":["x","X"],"ok":"X"}
+{"fn":"deterministicProjectLabel","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6},true],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7},true],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[[3,1,2],true],"ok":"3,1,2"}
+{"fn":"deterministicProjectLabel","args":[{"a":{"b":"c"}},{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{"a":{"b":"c"}},{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":"[object Object]"}
+{"fn":"deterministicProjectLabel","args":[{"a":{"b":"c"}},[3,1,2]],"ok":"3,1,2"}

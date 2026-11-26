@@ -1,0 +1,12 @@
+{"fn":"isSessionActivityClient","args":[["a",1]],"ok":false}
+{"fn":"isSessionActivityClient","args":[[]],"ok":false}
+{"fn":"isSessionActivityClient","args":[{"a":{"b":"c"}}],"ok":false}
+{"fn":"isSessionActivityClient","args":["x"],"ok":false}
+{"fn":"isSessionActivityClient","args":[{"a":"b"}],"ok":false}
+{"fn":"isSessionActivityClient","args":[{}],"ok":false}
+{"fn":"isSessionActivityClient","args":[null],"ok":false}
+{"fn":"isSessionActivityClient","args":[0],"ok":false}
+{"fn":"isSessionActivityClient","args":[true],"ok":false}
+{"fn":"isSessionActivityClient","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":false}
+{"fn":"isSessionActivityClient","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":false}
+{"fn":"isSessionActivityClient","args":[[3,1,2]],"ok":false}

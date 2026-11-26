@@ -1,0 +1,19 @@
+{
+  "unit": "src/shared/syncUploadInterval.js",
+  "files": 1,
+  "fingerprint": "8a0a099d77545d7c",
+  "cases": 293,
+  "cases_hash": "e8e4222de6689a06",
+  "coverage": {
+    "lines": 33,
+    "reached": 33,
+    "files": [
+      {
+        "file": "src/shared/syncUploadInterval.js",
+        "lines": 33,
+        "reached": 33,
+        "missed": ""
+      }
+    ]
+  }
+}
