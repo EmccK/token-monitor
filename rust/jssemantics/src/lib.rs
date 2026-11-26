@@ -583,6 +583,16 @@ pub fn spread_entries(value: &Value) -> Vec<(String, Value)> {
 // ---- Lenient legacy date parsing (V8 `new Date(string)` fallback) ------------------
 
 fn local_midnight_ms(year: i64, month: u32, day: u32) -> Option<i64> {
+    // jiff constructs civil dates in -9999..=9999 and panics on input outside its
+    // calendar: lenient parses can produce any year (a bare number is a year as-is)
+    // and unchecked month/day pairs, so out-of-range input must be NaN, not a panic.
+    if !(-9999..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || day < 1
+        || day > days_in_month_civil(year, month)
+    {
+        return None;
+    }
     let date = jiff::civil::date(year as i16, month as i8, day as i8);
     let datetime = date.at(0, 0, 0, 0);
     let zoned = jiff::tz::TimeZone::system().to_zoned(datetime).ok()?;

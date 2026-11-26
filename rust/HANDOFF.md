@@ -226,3 +226,12 @@ js.rs 的 `number_to_string` 也是完整 ECMAScript Number::toString 实现（k
 `rust-anything app replay --build` 的命令行**不能包含 `--port {port}`**——前门会把自身 argv 透传给原版子进程（original.rs `.args(std::env::args_os().skip(1))`），node 的 parseArgs 后者覆盖前者，子进程转而抢占前门的端口，前门 bind 失败死掉，所有请求直接由 node 原版回答——replay 假通过且 fallback 显示 0.0%（日志从未写入）。正确调用：`--build "rust/app/target/release/server --secret fixture --dataFile devices.json"`（不含 port，harness 用 PORT env 分配）。正确状态下 fallback 99.7%（只 health 纯 Rust）。
 
 上游 rust-anything 隐患（未修）：front_door_http.rs:278 的透传顺序对任何 `--port` 类参数都会破坏子进程端口分配。front door 只是脚手架，lift 后无子进程，暂不修。
+
+### fixed-range-uploads 纯函数 done (gate passed, 1659/1659)
+
+- 只移植 5 个纯导出函数（createFixedRangeUploads 闭包状态机随接线验证）。shim rust/shims/fixedRangeUploads.js，variadic glue 补丁照旧。
+- **变异函数的 shim 观测模式**：rememberFixedRangeObservation 返回 undefined，唯一效果是就地修改 record——透传 shim 的验证形同虚设。shim 改为返回调用后的 `args[0]`，post-state 进 wire，diff 才能字节级验证变异。此类函数都应照此办理（usage.js 的变异函数碰巧都 return target，天然可观测）。
+- 无时钟依赖，不需要 --pin-clock。输入：tests/hub 全量捕获（capture-fru.cjs）+ gen-fru-inputs.cjs 定向覆盖 fixedRangeRequestPages 批次展开/拒绝路径。
+- 键序陷阱实证：`{...entry, page, revision, ...}` 中 spread 先按键序复制，后四键**原位覆盖或追加**（entry 已有 page 键时位置不变值更新）；输出对象永远带全部四键（undefined 值键也在）。serde indexmap insert 语义天然一致。
+- **jssemantics 修复（影响面注意）**：local_midnight_ms 对 lenient 解析产生的越界年份（`year as i16` 截断后）和非法 month/day 直接 jiff panic——已加前置校验返回 None。panic/环绕年份输出不可能存在于任何通过的语料（否则 diff 早就失败），故对依赖单元零回归（limitscore 765/765 复验）。lenient 玄学分歧（bare "0"→year2000、ISO 无时区 len-19、year-first 斜杠式、日溢出翻滚）仍在——fuzz-dates 探针 160/1492 分歧全在语料外，按既定 rabbit-hole 边界不深挖。
+- 数组 record 的变异：JS 数组接受字符串键但 JSON.stringify 只序列化索引——wire 上变异不可见，port 直接 no-op。

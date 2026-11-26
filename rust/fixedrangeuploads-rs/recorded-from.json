@@ -1,0 +1,205 @@
+{
+  "unit": "rust/shims/fixedRangeUploads.js",
+  "files": 1,
+  "fingerprint": "385df9bd75ff8b24",
+  "cases": 1659,
+  "cases_hash": "e866025afc0d790c",
+  "coverage": {
+    "lines": 6309,
+    "reached": 1435,
+    "files": [
+      {
+        "file": "rust/shims/fixedRangeUploads.js",
+        "lines": 10,
+        "reached": 10,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/clientHealth.js",
+        "lines": 497,
+        "reached": 261,
+        "missed": "80-84, 86-92, 94-98, 100-111, 116-118, 120-163, 299-301, 303-307, 309-312, 314-319, 324-329, 340-351, 358-361, 363-375, 382-389, 391-404, 413-456, 465-496, 499-507"
+      },
+      {
+        "file": "src/shared/deviceKind.js",
+        "lines": 12,
+        "reached": 9,
+        "missed": "9-11"
+      },
+      {
+        "file": "src/shared/fixedRangeSync.js",
+        "lines": 326,
+        "reached": 93,
+        "missed": "21-23, 26-28, 31-34, 37-41, 44-46, 49-51, 58-64, 71-75, 84-104, 111-122, 130-179, 189-207, 216-237, 240-242, 250-271, 277-294, 304-324, 330-341"
+      },
+      {
+        "file": "src/shared/fixedRangeUploads.js",
+        "lines": 219,
+        "reached": 85,
+        "missed": "54-61, 67-83, 117-119, 121-224, 226-227"
+      },
+      {
+        "file": "src/shared/history.js",
+        "lines": 626,
+        "reached": 75,
+        "missed": "25-29, 31-37, 42-64, 66-73, 75-77, 79-82, 84-92, 107-109, 111-116, 118-122, 124-135, 137-155, 159-272, 274-278, 283-297, 299-302, 309-314, 318-341, 343-358, 360-375, 377-386, 388-390, 395-407, 409-422, 426-434, 436-449, 454-460, 462-463, 465-474, 476-488, 490-514, 516-529, 531-537, 543-546, 548-559, 561-572, 574-584, 587-600, 603-611, 613-621, 626-636, 638-640, 646-666"
+      },
+      {
+        "file": "src/shared/hubDelta.js",
+        "lines": 114,
+        "reached": 13,
+        "missed": "10-38, 43-88, 92-117"
+      },
+      {
+        "file": "src/shared/limits/core.js",
+        "lines": 752,
+        "reached": 56,
+        "missed": "29-36, 38-40, 42-46, 48-51, 53-56, 58-61, 63-66, 68-71, 73-86, 88-101, 103-107, 109-116, 118-121, 123-128, 130-133, 135-138, 140-142, 144-153, 155-162, 164-167, 169-174, 176-211, 215-236, 238-329, 331-351, 353-383, 388-418, 420-425, 427-429, 431-434, 436-463, 465-473, 475-537, 539-542, 544-557, 559-564, 566-569, 571-580, 582-585, 587-590, 592-604, 606-609, 617-624, 626-635, 637-644, 648-650, 652-665, 667-693, 695-702, 704-750, 752-778, 785-793"
+      },
+      {
+        "file": "src/shared/limits/products.js",
+        "lines": 11,
+        "reached": 6,
+        "missed": "7-11"
+      },
+      {
+        "file": "src/shared/limits/providerPolicies.js",
+        "lines": 27,
+        "reached": 27,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/limits/providers.js",
+        "lines": 142,
+        "reached": 125,
+        "missed": "111-116, 126-136"
+      },
+      {
+        "file": "src/shared/projectKey.js",
+        "lines": 19,
+        "reached": 8,
+        "missed": "8-11, 13-19"
+      },
+      {
+        "file": "src/shared/providers/alibaba/corePolicy.js",
+        "lines": 6,
+        "reached": 5,
+        "missed": "5"
+      },
+      {
+        "file": "src/shared/providers/antigravity/corePolicy.js",
+        "lines": 41,
+        "reached": 17,
+        "missed": "8-11, 14-16, 19-31, 34-36, 38"
+      },
+      {
+        "file": "src/shared/providers/codex/corePolicy.js",
+        "lines": 127,
+        "reached": 35,
+        "missed": "13-19, 24-26, 31-33, 40-56, 62-74, 81-87, 89-104, 106-109, 111-128, 134-136, 138"
+      },
+      {
+        "file": "src/shared/providers/copilot/corePolicy.js",
+        "lines": 4,
+        "reached": 4,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/providers/cursor/corePolicy.js",
+        "lines": 12,
+        "reached": 5,
+        "missed": "5-11"
+      },
+      {
+        "file": "src/shared/providers/devin/paths.js",
+        "lines": 100,
+        "reached": 36,
+        "missed": "24-27, 29-44, 50-53, 55-62, 67-79, 81-83, 85-100"
+      },
+      {
+        "file": "src/shared/providers/dsh/paths.js",
+        "lines": 52,
+        "reached": 17,
+        "missed": "14-17, 19-30, 32-41, 43-48, 50-52"
+      },
+      {
+        "file": "src/shared/providers/minimax/corePolicy.js",
+        "lines": 19,
+        "reached": 7,
+        "missed": "4, 7-13, 15-18"
+      },
+      {
+        "file": "src/shared/providers/muse/corePolicy.js",
+        "lines": 12,
+        "reached": 6,
+        "missed": "4-7, 9, 11"
+      },
+      {
+        "file": "src/shared/providers/opencode/corePolicy.js",
+        "lines": 218,
+        "reached": 61,
+        "missed": "18-24, 47-51, 56-63, 68-89, 94-102, 108-120, 126-144, 149-162, 164-222, 228"
+      },
+      {
+        "file": "src/shared/providers/opendesign/corePolicy.js",
+        "lines": 10,
+        "reached": 5,
+        "missed": "4, 6-9"
+      },
+      {
+        "file": "src/shared/providers/qoder/corePolicy.js",
+        "lines": 40,
+        "reached": 10,
+        "missed": "8-11, 14-16, 19-21, 24-34, 37-45"
+      },
+      {
+        "file": "src/shared/providers/reasonix/paths.js",
+        "lines": 163,
+        "reached": 17,
+        "missed": "11-14, 16-25, 27-34, 36-50, 52-55, 57-72, 74-78, 80-99, 101-110, 112-118, 120-122, 124-131, 136-140, 142-143, 145-148, 150-155, 157-161, 163-164, 166-173, 175-178"
+      },
+      {
+        "file": "src/shared/providers/reasonix/sessionGuard.js",
+        "lines": 44,
+        "reached": 18,
+        "missed": "16-18, 20-30, 32-43"
+      },
+      {
+        "file": "src/shared/providers/workbuddy/corePolicy.js",
+        "lines": 11,
+        "reached": 7,
+        "missed": "7-9, 11"
+      },
+      {
+        "file": "src/shared/providers/workbuddy/identity.js",
+        "lines": 21,
+        "reached": 16,
+        "missed": "17-21"
+      },
+      {
+        "file": "src/shared/sessionActivityProviders.js",
+        "lines": 17,
+        "reached": 16,
+        "missed": "16"
+      },
+      {
+        "file": "src/shared/sessionLive.js",
+        "lines": 269,
+        "reached": 114,
+        "missed": "21-24, 26-29, 31-35, 44-46, 48-52, 54-58, 62-67, 72-78, 80-88, 92-94, 98-104, 106-111, 130-142, 148-158, 174-179, 181-185, 196-199, 201-212, 214-224, 228-240, 254-269"
+      },
+      {
+        "file": "src/shared/syncUploadInterval.js",
+        "lines": 33,
+        "reached": 16,
+        "missed": "12-19, 21-29"
+      },
+      {
+        "file": "src/shared/usage.js",
+        "lines": 2355,
+        "reached": 255,
+        "missed": "56-63, 65-74, 76-82, 84-93, 95-103, 109-114, 119-124, 126-128, 130-133, 135-138, 140-144, 146-148, 153-156, 159-170, 173-182, 184-193, 195-213, 218-235, 237-285, 287-349, 351-354, 356-359, 361-366, 368-371, 373-376, 378-381, 383-385, 387-394, 396-409, 413-416, 418-424, 426-464, 466-485, 487-492, 494-515, 517-530, 532-535, 539-547, 551-556, 558-561, 563-565, 567-569, 571-573, 581-601, 603-609, 611-613, 615-617, 619-623, 625-639, 645-666, 668-675, 678-686, 688-727, 733-860, 862-868, 870-902, 904-909, 911-983, 985-997, 999-1039, 1041-1219, 1223-1225, 1227-1250, 1256-1267, 1269-1327, 1329-1340, 1348-1366, 1368-1375, 1377-1385, 1387-1389, 1391-1393, 1395-1398, 1404-1422, 1426-1431, 1436-1490, 1492-1498, 1500-1526, 1528-1535, 1537-1548, 1550-1558, 1560-1628, 1630-1632, 1634-1648, 1650-1653, 1655-1676, 1678-1684, 1686-1744, 1749-1765, 1772-1779, 1787-1794, 1805-1808, 1858-1908, 1913-1986, 1990-1996, 2003-2016, 2020-2114, 2128-2144, 2146-2148, 2150-2154, 2156-2163, 2165-2176, 2178-2182, 2186-2216, 2218-2226, 2228-2242, 2244-2250, 2269-2279, 2285-2324, 2335-2348, 2350-2420, 2422-2449"
+      }
+    ]
+  }
+}

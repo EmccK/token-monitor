@@ -66,7 +66,7 @@
 | 单元 | JS 文件 | 行数 | 状态 |
 | --- | --- | ---: | --- |
 | fixed-range-sync | src/shared/fixedRangeSync.js | 349 | done (gate✓ 4304/4304) |
-| fixed-range-uploads | src/shared/fixedRangeUploads.js | 233 | open(状态机,部分 glue) |
+| fixed-range-uploads | src/shared/fixedRangeUploads.js | 233 | 纯函数 done (gate✓ 1659/1659);createFixedRangeUploads 状态机随 ingest/fixed-ranges 接线 |
 
 ### glue(不进单元循环,由 HTTP replay 证明)
 | 部分 | 来源 | 状态 |
