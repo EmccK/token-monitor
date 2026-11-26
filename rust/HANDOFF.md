@@ -198,3 +198,15 @@ port 内部的 args 数组解包逻辑可机械转换：函数头构造 `let arg
 - 覆盖率 68% gate 接受（分母含整个依赖闭包 history.js/limits-core 等）
 
 **剩余单元**：fixed-range-sync(349行,依赖usage已就位)、fixed-range-uploads(233行)、hub shell 接线（ingest/stats/devices/history 路由组）、SSE 对照、lift 纯二进制。
+
+### 字节级 JSON.stringify 陷阱（frs 分页测量关键）
+
+`encodeFixedRangeSnapshot` 用 `encoder.encode(JSON.stringify(row)).byteLength` 决定分页——Rust 侧必须按 JS 语义计算字节长度，**不能用 serde_json::to_string**。实证差异：
+- `123456789012345680000`（<1e21）：JSON.stringify 全展开十进制，serde_json 输出 `1.2345678901234568e+20`
+- `-0`：JSON.stringify 是 `0`，serde_json 是 `-0.0`
+- `1e-6` 边界：JSON.stringify `0.000001`，serde/ryu 倾向 `1e-6`
+- 指数形式两者都带 `e+`/`e-` 号（1e+21 一致）
+
+正确实现已在 rust/app/src/hub/json.rs（前门）：插入序键、ECMAScript 数字格式化用 **zmij_ecma crate**（Schubfach 算法 V8 忠实）、字符串转义只转 `"` `\` 和控制字符。frs-rs port 的字节测量应复制这套逻辑（zmij_ecma = "1.0.23" 加依赖）。若分页字节数错，page 边界漂移，diff 会出现 pageCount/pages 形状差异。
+
+js.rs 的 `number_to_string` 也是完整 ECMAScript Number::toString 实现（k/n/digits 算法），数字格式化可以信它；但整行 JSON 序列化（含字符串转义/键序）需要 json.rs 那种完整 write_value。
