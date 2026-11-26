@@ -158,10 +158,23 @@ pub fn load(path: &Path) -> Store {
     }
 }
 
-/// `writeJsonAtomic(dataFile, store, 0)` — compact JSON, tmp file + rename.
+/// `writeJsonAtomic(filePath, store, 0)`: compact JSON plus a single trailing
+/// newline, written to `<file>.tmp` (appended, not a replaced extension) and
+/// renamed over the target; the parent directory is created recursively.
 pub fn write_atomic(path: &Path, store: &Store) -> Result<(), String> {
-    let text = json::stringify(&store.serialize());
-    let tmp = path.with_extension("tmp");
+    let mut text = json::stringify(&store.serialize());
+    text.push('\n');
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_file_name(format!(
+        "{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("devices")
+    ));
     std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
     Ok(())
@@ -1101,22 +1114,12 @@ fn first_or(value: &Value, a: &str, b: &str) -> Value {
 }
 
 fn uuid_v4() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
     // crypto.randomUUID(): 122 bits of randomness in the RFC 4122 layout.
-    // /dev/urandom is the system entropy source on every supported platform.
+    // getrandom is the OS entropy source on every supported platform
+    // (getrandom/getentropy/BCryptGenRandom); it only fails when the OS has
+    // no entropy at all, which the original does not survive either.
     let mut bytes = [0u8; 16];
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = file.read_exact(&mut bytes);
-    } else {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        for (index, byte) in bytes.iter_mut().enumerate() {
-            *byte = ((nanos >> ((index % 16) * 8)) & 0xff) as u8;
-        }
-    }
+    getrandom::fill(&mut bytes).expect("OS entropy for randomUUID");
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -1145,10 +1148,12 @@ pub fn startup_cleanup(store: &mut Store, server_titles_enabled: bool) -> bool {
         .collect();
     for (id, policy) in policies {
         let enabled = matches!(get(&policy, "enabled"), Some(Value::Bool(true)));
-        if !server_titles_enabled
-            && enabled
-            && let Ok(next) = synccontent_rs::port::next_title_policy(policy, Value::Bool(false))
-        {
+        if !server_titles_enabled && enabled {
+            // The original applies the cleanup bare: a throw here is an
+            // uncaught exception at startup, so the Rust hub panics instead
+            // of silently skipping the record.
+            let next = synccontent_rs::port::next_title_policy(policy, Value::Bool(false))
+                .expect("startup cleanup nextTitlePolicy");
             store.sync_title_policies.insert(id, next);
         }
     }
@@ -1158,24 +1163,23 @@ pub fn startup_cleanup(store: &mut Store, server_titles_enabled: bool) -> bool {
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     for (id, record) in devices {
-        let preserve = server_titles_enabled
-            && truthy(&prop(
-                &synccontent_rs::port::normalize_title_policy(
-                    store
-                        .sync_title_policies
-                        .get(&id)
-                        .cloned()
-                        .unwrap_or_else(undefined),
-                )
-                .unwrap_or_else(|_| serde_json::json!({})),
-                "enabled",
-            ));
-        if let Ok(stripped) = usage_rs::port::strip_session_text_from_device_record(Some(vec![
+        // Original: `stripSessionTextFromDeviceRecord` is applied bare, so a
+        // throw crashes startup; the Rust hub panics instead of skipping.
+        let normalized = synccontent_rs::port::normalize_title_policy(
+            store
+                .sync_title_policies
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(undefined),
+        )
+        .expect("startup cleanup normalizeTitlePolicy");
+        let preserve = server_titles_enabled && truthy(&prop(&normalized, "enabled"));
+        let stripped = usage_rs::port::strip_session_text_from_device_record(Some(vec![
             record,
             serde_json::json!({ "preserveSessionTitles": preserve }),
-        ])) {
-            store.devices.insert(id, stripped);
-        }
+        ]))
+        .expect("startup cleanup stripSessionTextFromDeviceRecord");
+        store.devices.insert(id, stripped);
     }
     let ranges: Vec<(String, Value)> = store
         .fixed_ranges
@@ -1195,7 +1199,7 @@ pub fn startup_cleanup(store: &mut Store, server_titles_enabled: bool) -> bool {
                 generation,
             )
             .map(|v| truthy(&v))
-            .unwrap_or(false);
+            .expect("startup cleanup acceptsSessionTitles");
             if !accepted {
                 let day = store
                     .devices
@@ -1205,11 +1209,14 @@ pub fn startup_cleanup(store: &mut Store, server_titles_enabled: bool) -> bool {
                     .and_then(|t| get(t, "key"))
                     .cloned()
                     .unwrap_or_else(undefined);
+                // The falsy fallback is `redact(...) || retire(...)` in the
+                // original — a null return, not a throw. A throw (Err here)
+                // crashes startup, so the Rust hub panics.
                 let redacted = fixedrangesync_rs::port::redact_daily_range_snapshot(Some(vec![
                     snapshot.clone(),
                     day,
                 ]))
-                .unwrap_or(Value::Null);
+                .expect("startup cleanup redactDailyRangeSnapshot");
                 let replacement = if truthy(&redacted) && is_object(&redacted) {
                     redacted
                 } else {

@@ -273,6 +273,54 @@ pub struct Shell {
     pub baselines: UploadBaselines,
     pub fixed_range_uploads: crate::hub::store::FixedRangeUploads,
     pub sse: crate::hub::sse::SseState,
+    /// `persistPending`: a debounced write still owes the data file a flush.
+    pub persist_pending: bool,
+    /// The armed debounce timer's generation, if any (`persistTimer` non-null).
+    pub persist_timer_armed: Option<u64>,
+    pub persist_timer_generation: u64,
+    /// `stopping` gates new debounce timers during shutdown.
+    pub stopping: bool,
+}
+
+/// `persist()`: write the data file, and only then clear the debounce state —
+/// exactly the original's ordering, where a failed write keeps `persistPending`.
+pub fn persist(hub: &mut hub::Hub) -> Result<(), String> {
+    crate::hub::store::persist_now(&mut hub.store, &hub.config.data_file)?;
+    hub.shell.persist_timer_armed = None;
+    hub.shell.persist_pending = false;
+    Ok(())
+}
+
+/// `queuePersist()`: interval zero writes synchronously; otherwise the first
+/// deadline wins — continuous uploads must not postpone saving.
+pub fn queue_persist(hub: &mut hub::Hub) -> Result<(), String> {
+    if hub.config.persist_interval_ms == 0.0 {
+        return persist(hub);
+    }
+    hub.shell.persist_pending = true;
+    if hub.shell.stopping {
+        return Ok(());
+    }
+    if hub.shell.persist_timer_armed.is_some() {
+        return Ok(());
+    }
+    hub.shell.persist_timer_generation += 1;
+    let generation = hub.shell.persist_timer_generation;
+    hub.shell.persist_timer_armed = Some(generation);
+    let delay = std::time::Duration::from_secs_f64(hub.config.persist_interval_ms / 1000.0);
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        hub::with(|hub| {
+            if hub.shell.persist_timer_armed != Some(generation) {
+                return;
+            }
+            hub.shell.persist_timer_armed = None;
+            if let Err(error) = persist(hub) {
+                eprintln!("Hub failed to save pending device records: {error}");
+            }
+        });
+    });
+    Ok(())
 }
 
 fn get_fixed_ranges(hub: &hub::Hub, device_id: &str) -> Option<Value> {
@@ -324,7 +372,9 @@ fn publish_fixed_ranges(
     hub.store
         .fixed_ranges
         .insert(device_id.to_string(), snapshot);
-    if let Err(error) = crate::hub::store::persist_now(&mut hub.store, &hub.config.data_file) {
+    // queuePersist can only fail here when the interval is zero, so the
+    // rollback branch matches the original's reachability exactly.
+    if let Err(error) = queue_persist(hub) {
         match previous {
             Some(snapshot) => {
                 hub.store
@@ -704,8 +754,9 @@ pub fn ingest_record(
     }
     let record_key = js_string(&prop(&record, "deviceId"));
     hub.store.devices.insert(record_key, record.clone());
-    crate::hub::store::persist_now(&mut hub.store, &hub.config.data_file)
-        .map_err(IngestError::BadRequest)?;
+    // ingest is one of the two queuePersist callers; a synchronous persist
+    // failure surfaces to the caller without rolling the record back.
+    queue_persist(hub).map_err(IngestError::BadRequest)?;
     // server.js calls `notifyStatsListeners('ingest')` here when host-mode
     // listeners exist; the set is always empty in the standalone hub (ADR-001).
     crate::hub::sse::queue_stats_broadcast(hub);
@@ -888,12 +939,30 @@ pub async fn handle(mut req: Request) -> Response {
 
     if method == "DELETE" && path.starts_with("/api/devices/") {
         let encoded = &path["/api/devices/".len()..];
-        let device_id = decode_uri_component(encoded).unwrap_or_else(|_| encoded.to_string());
-        hub::with(|hub| {
-            let shell = &mut hub.shell;
-            shell.baselines.forget(&device_id);
+        // decodeURIComponent and deleteDevice both throw bare in the original;
+        // the server-level catch answers 500 internal_error with the message.
+        let internal_error = |message: String| {
+            hub::send_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &obj(vec![
+                    ("error", Value::String(String::from("internal_error"))),
+                    ("message", Value::String(message)),
+                ]),
+                &req_headers,
+                &[],
+            )
+        };
+        let device_id = match decode_uri_component(encoded) {
+            Ok(id) => id,
+            Err(message) => return internal_error(message),
+        };
+        let outcome = hub::with(|hub| {
+            hub.shell.baselines.forget(&device_id);
             delete_device(hub, &device_id)
         });
+        if let Err(message) = outcome {
+            return internal_error(message);
+        }
         let body = obj(vec![
             ("ok", Value::Bool(true)),
             ("deviceId", Value::String(device_id)),
@@ -972,7 +1041,7 @@ async fn handle_fixed_range_put(
     }
 }
 
-fn delete_device(hub: &mut hub::Hub, device_id: &str) {
+fn delete_device(hub: &mut hub::Hub, device_id: &str) -> Result<(), String> {
     let previous_policy = hub.store.sync_title_policies.get(device_id).cloned();
     let previous_device = hub.store.devices.get(device_id).cloned();
     let previous_ranges = hub.store.fixed_ranges.get(device_id).cloned();
@@ -987,7 +1056,7 @@ fn delete_device(hub: &mut hub::Hub, device_id: &str) {
         .insert(device_id.to_string(), tombstone);
     hub.store.devices.shift_remove(device_id);
     hub.store.fixed_ranges.shift_remove(device_id);
-    if crate::hub::store::persist_now(&mut hub.store, &hub.config.data_file).is_err() {
+    if let Err(error) = persist(hub) {
         match previous_policy {
             Some(policy) => {
                 hub.store
@@ -1005,10 +1074,13 @@ fn delete_device(hub: &mut hub::Hub, device_id: &str) {
             hub.store.fixed_ranges.insert(device_id.to_string(), ranges);
         }
         hub.store.saved_at = previous_saved_at;
-    } else {
-        hub.shell.fixed_range_uploads.discard(device_id);
-        crate::hub::sse::broadcast_stats(hub, "delete");
+        // The original rethrows after the rollback; the route's catch-all
+        // turns it into a 500 internal_error.
+        return Err(error);
     }
+    hub.shell.fixed_range_uploads.discard(device_id);
+    crate::hub::sse::broadcast_stats(hub, "delete");
+    Ok(())
 }
 
 // ---- sync settings / titles ---------------------------------------------------
@@ -1191,7 +1263,9 @@ fn set_sync_settings(
     hub.store
         .sync_settings
         .insert(kind.to_string(), next.clone());
-    if crate::hub::store::persist_now(&mut hub.store, &hub.config.data_file).is_err() {
+    // The original rethrows the persist failure itself after rolling back;
+    // the route answers 400 bad_request with that error's message.
+    if let Err(error) = persist(hub) {
         match previous {
             Some(doc) => {
                 hub.store.sync_settings.insert(kind.to_string(), doc);
@@ -1201,7 +1275,7 @@ fn set_sync_settings(
             }
         }
         hub.store.saved_at = previous_saved_at;
-        return Err(SyncWriteError::BadRequest(String::from("persist failed")));
+        return Err(SyncWriteError::BadRequest(error));
     }
     crate::hub::sse::broadcast_stats(hub, "sync-settings");
     Ok(next)
@@ -1273,7 +1347,7 @@ fn set_sync_title_policy(
                 .insert(device_id.to_string(), replacement);
         }
     }
-    if crate::hub::store::persist_now(&mut hub.store, &hub.config.data_file).is_err() {
+    if let Err(error) = persist(hub) {
         match &previous {
             Some(policy) => {
                 hub.store
@@ -1291,7 +1365,7 @@ fn set_sync_title_policy(
             hub.store.fixed_ranges.insert(device_id.to_string(), ranges);
         }
         hub.store.saved_at = previous_saved_at;
-        return Err(SyncWriteError::BadRequest(String::from("persist failed")));
+        return Err(SyncWriteError::BadRequest(error));
     }
     hub.shell.fixed_range_uploads.discard(device_id);
     crate::hub::sse::broadcast_stats(hub, "sync-titles");
@@ -1374,10 +1448,12 @@ async fn handle_subscriptions_write(req: &mut Request, req_headers: &HeaderMap) 
         let previous = hub.store.subscriptions.clone();
         let previous_saved_at = hub.store.saved_at.clone();
         hub.store.subscriptions = next.clone();
-        if crate::hub::store::persist_now(&mut hub.store, &hub.config.data_file).is_err() {
+        // The original rethrows the persist failure itself after rolling
+        // back; the route answers 400 bad_request with that error's message.
+        if let Err(error) = persist(hub) {
             hub.store.subscriptions = previous;
             hub.store.saved_at = previous_saved_at;
-            return Err(SubsError::Bad(String::from("persist failed")));
+            return Err(SubsError::Bad(error));
         }
         crate::hub::sse::broadcast_stats(hub, "subscriptions");
         Ok(next)

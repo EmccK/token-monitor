@@ -486,6 +486,9 @@ pub fn handle_stream(headers: &HeaderMap) -> Response {
 /// `stop()` ends every stream so the process can drain and exit: dropping the
 /// senders closes each channel, and the body streams end gracefully.
 pub fn close_all(hub: &mut hub::Hub) {
+    // stop() clears broadcastTimer alongside ending the streams; with the
+    // generation guard, disarming here turns a late timer fire into a no-op.
+    hub.shell.sse.timer_armed = None;
     let ids: Vec<u64> = hub
         .shell
         .sse

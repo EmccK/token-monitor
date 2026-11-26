@@ -126,13 +126,19 @@ pub fn config_from_argv(argv: &[String]) -> Config {
     )
     .parse::<f64>()
     .unwrap_or(0.0);
-    let default_data =
-        std::env::var("TOKEN_MONITOR_DATA_FILE").unwrap_or_else(|_| String::from("devices.json"));
+    // ADR-010: the original's projectRoot-anchored default is not portable,
+    // so the Rust binary fails fast instead of guessing at a cwd-relative one.
     let data_file = args
         .get("dataFile")
         .filter(|v| v.as_str() != "__flag__")
         .cloned()
-        .unwrap_or(default_data);
+        .or_else(|| std::env::var("TOKEN_MONITOR_DATA_FILE").ok());
+    let Some(data_file) = data_file else {
+        eprintln!(
+            "Hub failed to start: --dataFile or TOKEN_MONITOR_DATA_FILE must name the data file"
+        );
+        std::process::exit(1);
+    };
     let titles = args.contains_key("syncSessionTitles")
         || args.contains_key("sync-session-titles")
         || std::env::var("TOKEN_MONITOR_SYNC_SESSION_TITLES")
