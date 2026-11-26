@@ -1,0 +1,18 @@
+[request]
+method = "PUT"
+path = "/api/h%C3%A9llo%20w%C3%B6rld?deviceId=dev-g"
+body = '{"revision":"rev-x","observedAt":"2099-01-01T00:00:00.000Z","page":0,"rows":"not-an-array","ranges":{"last7":{"start":"2099-01-01","end":"2099-01-01","totals":{"capabilities":{"tokenComponents":false,"throughput":false},"totalTokens":30,"costUsd":0,"cacheReadTokens":0,"cacheWriteTokens":0,"outputTokens":0,"unclassifiedTokens":30,"timedTokens":0,"timedOutputTokens":0,"timedDurationMs":0,"clients":{"claude":30},"clientCosts":{},"clientCacheReads":{},"clientCacheWrites":{},"clientOutputs":{},"clientUnclassifiedTokens":{"claude":30},"models":{"first":29,"second":1},"modelCosts":{},"modelCacheReads":{},"modelCacheWrites":{},"modelOutputs":{},"modelUnclassifiedTokens":{"first":29,"second":1},"clientModels":{},"clientModelCosts":{}},"sessions":3,"projects":1,"firstPage":0,"pageCount":2}},"totalPages":1}'
+
+[request.headers]
+authorization = "Bearer fixture"
+content-type = "application/json"
+
+[response]
+status = 404
+
+[response.headers]
+access-control-allow-headers = "authorization,content-type,x-token-monitor-secret,x-token-monitor-response,x-token-monitor-stream,x-token-monitor-upload,x-token-monitor-fixed-ranges"
+access-control-allow-methods = "GET,POST,PUT,DELETE,OPTIONS"
+access-control-allow-origin = "*"
+cache-control = "no-store"
+content-type = "application/json; charset=utf-8"

@@ -1,0 +1,18 @@
+[request]
+method = "POST"
+path = "/api/%E6%97%A5%E6%9C%AC%E8%AA%9E"
+body = '{"deviceId":"dev-a","hostname":"macbook-air","platform":"darwin-arm64","osName":"macOS","osVersion":"26.0","agentVersion":"0.98.0","agentRuntime":"headless-agent","deviceKind":"laptop","updatedAt":"2099-01-01T00:00:00.000Z","periodWindows":{"timeZone":"Asia/Hong_Kong","today":{"key":"2099-01-01","endsAt":"2099-01-02T00:00:00.000Z"},"month":{"key":"2099-01","endsAt":"2099-02-01T00:00:00.000Z"}},"trackedClients":["claude","codex"],"projectsEnabled":true,"historyAvailable":true,"today":{"totalTokens":1234,"costUsd":0.01,"clients":{"claude":1234},"clientCosts":{"claude":0.01},"models":{"claude-opus-4-5":1234},"modelCosts":{"claude-opus-4-5":0.01}},"month":{"totalTokens":5000,"costUsd":0.05,"clients":{"claude":5000},"clientCosts":{"claude":0.05}},"allTime":{"totalTokens":42000,"costUsd":0.5,"clients":{"claude":42000},"clientCosts":{"claude":0.5}}}'
+
+[request.headers]
+authorization = "Bearer fixture"
+content-type = "application/json"
+
+[response]
+status = 404
+
+[response.headers]
+access-control-allow-headers = "authorization,content-type,x-token-monitor-secret,x-token-monitor-response,x-token-monitor-stream,x-token-monitor-upload,x-token-monitor-fixed-ranges"
+access-control-allow-methods = "GET,POST,PUT,DELETE,OPTIONS"
+access-control-allow-origin = "*"
+cache-control = "no-store"
+content-type = "application/json; charset=utf-8"

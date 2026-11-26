@@ -1,0 +1,5 @@
+{"name":"001-health","method":"GET","path":"/api/health"}
+{"name":"002-stats-unauth","method":"GET","path":"/api/stats"}
+{"name":"003-stats-empty","method":"GET","path":"/api/stats","headers":{"authorization":"Bearer fixture"}}
+{"name":"004-ingest-minimal","method":"POST","path":"/api/ingest","headers":{"authorization":"Bearer fixture","content-type":"application/json"},"body":"{\"deviceId\":\"dev-a\",\"updatedAt\":\"2099-01-01T00:00:00.000Z\",\"today\":{\"totalTokens\":5,\"costUsd\":0.1}}"}
+{"name":"005-stats-after-ingest","method":"GET","path":"/api/stats","headers":{"authorization":"Bearer fixture"}}

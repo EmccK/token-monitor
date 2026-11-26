@@ -1,0 +1,18 @@
+[request]
+method = "PUT"
+path = "/api/h%C3%A9llo%20w%C3%B6rld"
+body = '{"subscriptions":[{"id":"sub_test_1","provider":"codex","kind":"subscription","binding":{"profileName":"","accountKey":"sha256:abc","accountEmail":"user@example.com"},"planName":"Plus","amountMinor":9000,"currency":"HKD","interval":"month","intervalCount":1,"startDate":"2026-05-31","topUps":[{"id":"tu1","date":"2026-06-15","amountMinor":5000}],"autoRenew":true,"nextRenewalOverride":null,"endDate":null,"note":"团队订阅 💼"}],"baseUpdatedAt":""}'
+
+[request.headers]
+authorization = "Bearer fixture"
+content-type = "application/json"
+
+[response]
+status = 404
+
+[response.headers]
+access-control-allow-headers = "authorization,content-type,x-token-monitor-secret,x-token-monitor-response,x-token-monitor-stream,x-token-monitor-upload,x-token-monitor-fixed-ranges"
+access-control-allow-methods = "GET,POST,PUT,DELETE,OPTIONS"
+access-control-allow-origin = "*"
+cache-control = "no-store"
+content-type = "application/json; charset=utf-8"

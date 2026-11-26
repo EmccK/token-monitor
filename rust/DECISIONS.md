@@ -1,0 +1,57 @@
+# DECISIONS.md — token-monitor hub 移植决策记录
+
+每条 ADR 一节,编号后不再重排;变更用新 ADR  supersede 旧条。
+
+## ADR-001: 移植范围——仅 Node Hub,作为独立整体移植
+Status: accepted (2026-11-26)
+Context: token-monitor 含 Electron widget(桌面 UI)、headless agent(闭包 267 文件/6.5 万行,深度依赖文件监听与 tokscale 子进程)、Node hub(闭包 41 文件/约 1 万行,唯一 npm 依赖 dotenv)、Cloudflare Worker。widget 是 Electron UI,Rust 无对应迁移路径;agent 的 OS 集成面过大。
+Decision: 只移植 Node hub(`src/hub/server.js` 及其 `src/shared/` 闭包),产出独立 Rust 二进制。agent、widget、Worker 不移植,它们通过 HTTP wire 协议与 Rust hub 互操作。
+Consequences: wire 协议必须字节级兼容(见 ADR-002);`src/electron/` 内嵌 host 模式(in-process createHub)不在范围内。
+
+## ADR-002: 等价标准——字节级一致
+Status: accepted (2026-11-26)
+Context: AGENTS.md 明确 wire shape、Hub endpoints、env vars、CLI flags 都有外部用户,变更视为 breaking。用户确认字节级标准。
+Decision: HTTP 响应 body 字节级一致;时间戳等噪声用 `[..]` 通配符归一化;状态码、错误响应形状、JSON key 顺序(插入序)全部一致。数据文件 `devices.json` 格式兼容——Rust hub 能读写在用的文件。
+Consequences: serde_json 必须 preserve_order;数字格式化走 shortest-round-trip(与 V8 一致);排除任何"语义相同但字节不同"的简化。
+
+## ADR-003: 交付目标——可用的替代二进制
+Status: accepted (2026-11-26)
+Context: 用户确认目标是能真正替换 `npm run hub` 的生产二进制,非演示。
+Decision: 最终二进制支持原 hub 的全部 CLI 参数与 env vars(`--port/--host/--secret/--staleAfterMs/--persistIntervalMs/--dataFile/--syncSessionTitles`,`TOKEN_MONITOR_*`),同样的启动日志、SIGINT/SIGTERM 优雅关闭行为。
+Consequences: lift  checklist 包含三平台构建检查(macOS/Linux/Windows,ADR-004)。
+
+## ADR-004: 目标平台 macOS + Linux + Windows
+Status: accepted (2026-11-26)
+Context: 原 hub 三平台运行;用户确认一致。
+Decision: 只用跨平台纯 Rust 依赖;不引入平台特定代码路径。
+Consequences: 路径处理必须用 std::path 抽象;Windows 上 `\` 路径分隔符不影响 wire 行为(数据文件路径不出现在 wire 中)。
+
+## ADR-005: HTTP replay 是首要证明,单元 record/diff 服务于此
+Status: accepted (2026-11-26)
+Context: hub 的有状态逻辑(in-memory store、SSE fanout、持久化、upload baselines、fixed-range 上传状态机)无法通过 napi 桥接验证——工厂函数返回闭包,跨不了桥。纯函数模块(usage.js、history.js、subscriptionDisplay.js 等)适合逐单元 record/diff。
+Decision: 双层验证——(1) `app record --http` 录制端到端 HTTP 行为,每次 wire 后 replay 必须 100%;(2) 纯函数模块走 bridge/record/diff/gate 单元循环。状态性 glue(server.js 的 store/SSE/持久化)在 `rust/app` 手写,仅由 HTTP replay 证明。
+Consequences: 录制输入的覆盖面直接决定移植质量,inputs 必须覆盖 ingest 变体、聚合、分页、冲突、认证、gzip、错误路径。
+
+## ADR-006: SSE 端点不在 HTTP 录制内,单独验证
+Status: accepted (2026-11-26)
+Context: `/api/stats/stream` 是永不结束的流;`app record` 的请求/响应模型无法自然表达。心跳 30s、背压跳帧、delta/freshness frames 都是时序行为。
+Decision: SSE 不进 `rust/app-cases/http/`。移植时用 Rust 重写后,以原 hub 的 `tests/hub/server.test.js`、`sseBackpressure.test.js`、`deltaStream.test.js` 中描述的行为为规格,写专门的对照验证脚本(同时连两个 hub,比对事件序列)。
+Consequences: replay 覆盖率声明中 SSE 单独标注;lift 前必须完成 SSE 对照验证。
+
+## ADR-007: 单元粒度 = 闭包内的模块文件,按依赖波次移植
+Status: accepted (2026-11-26)
+Context: 闭包 41 文件,拓扑排序 8 个 wave(见 MAP.md)。`src/shared/usage.js`(2480 行)与 `server.js` 之外的模块多为纯函数集合。
+Decision: 每个 `.js` 模块一个移植单元,crate 名 `<name>-rs`;wave 0 先行;`providers/*/corePolicy.js` 等小文件按目录合并为一个单元 `providers-core-policies`(它们总共不到 800 行且形状相同)。`hubBuildRegistry.json` 作为数据嵌入,不算单元。
+Consequences: 大文件 usage.js 单独一个 wave;wire 按路由组进行,一个路由的所有依赖移植完才能 wire。
+
+## ADR-008: Rust 依赖选型
+Status: accepted (2026-11-26)
+Context: 原闭包只用 node 内置模块 + dotenv。需要:HTTP 服务器、JSON、gzip、sha256、timing-safe 比较、dotenv 解析、atomic 文件写入。
+Decision: axum(front-door 脚手架默认)/tokum 栈由 `app front-door` 生成;gzip 用 flate2(Z_BEST_SPEED 对应 level 1);sha256 用 sha2;dotenv 手写解析(原 dotenv 语义简单:KEY=VALUE 行);时间戳用 std::time + 手写 ISO8601 格式化或 time crate。不引入数据库层。
+Consequences: 依赖锁定在 Cargo.lock;新增依赖必须在 wire 前评估其格式化行为(尤其 JSON 数字)。
+
+## ADR-009: 工作方式——token-monitor 仓库 rust-port 分支,rust/ 目录承载一切
+Status: accepted (2026-11-26)
+Context: 仓库是用户 fork(EmccK/token-monitor),工作区干净。rust-anything 约定所有移植产物在 `<repo>/rust/`。
+Decision: 在 `rust-port` 分支工作;`rust/` 目录含 MAP/DECISIONS/GLOSSARY/HANDOFF/research/app-cases/单元 crate/app crate。不改动原 JS 代码(它是参照物,保持可运行)。
+Consequences: 原版始终是 ground truth;上游 sync 时按 `app drift` 流程处理。

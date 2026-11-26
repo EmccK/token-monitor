@@ -1,0 +1,100 @@
+# MAP.md — token-monitor hub Rust 移植地图
+
+**目标**: 独立 Rust 二进制,字节级替代 `node src/hub/server.js`(npm run hub),replay 100%,fallback 0,lift 后纯 Rust。
+决策索引见 [DECISIONS.md](DECISIONS.md)(ADR-001~009);术语见 [GLOSSARY.md](GLOSSARY.md)。
+
+## 状态图例
+
+`open` / `claimed by <session> <date>` / `done`(附 gate+diff 结果)/ `n/a`(不测单元的 glue)
+
+## 阶段
+
+| 阶段 | 状态 |
+| --- | --- |
+| 1. 脚手架 + ADR | done (2026-11-26) |
+| 2. app record 录制 + 原版 replay 100% | open |
+| 3. front-door 脚手架 + replay 100% | open |
+| 4. 逐波移植 + wire | open |
+| 5. SSE 对照验证(ADR-006) | open |
+| 6. lift + 三平台构建 | open |
+
+## 单元(按依赖波次;行数为 JS 行数)
+
+### wave 0 — 叶子模块
+| 单元 | JS 文件 | 行数 | 状态 |
+| --- | --- | ---: | --- |
+| config | src/shared/config.js | 158 | open |
+| currency | src/shared/currency.js | 104 | open |
+| device-kind | src/shared/deviceKind.js | 14 | open |
+| hub-build-identity | src/shared/hubBuildIdentity.js(+registry.json 数据) | 37 | open |
+| hub-delta | src/shared/hubDelta.js | 120 | open |
+| limits-products | src/shared/limits/products.js | 14 | open |
+| limits-providers | src/shared/limits/providers.js | 152 | open |
+| project-key | src/shared/projectKey.js | 23 | open |
+| providers-core-policies | src/shared/providers/*/corePolicy.js + paths/identity/sessionGuard(13 文件合并) | ~800 | open |
+| session-activity-providers | src/shared/sessionActivityProviders.js | 19 | open |
+| subscription-display | src/shared/subscriptionDisplay.js | 736 | open |
+| sync-upload-interval | src/shared/syncUploadInterval.js | 38 | open |
+
+### wave 1
+| 单元 | JS 文件 | 行数 | 状态 |
+| --- | --- | ---: | --- |
+| client-health | src/shared/clientHealth.js | 531 | open |
+| history | src/shared/history.js | 675 | open |
+| hub-protocol | src/shared/hubProtocol.js | 278 | open |
+| session-live | src/shared/sessionLive.js | 295 | open |
+| upload-delta | src/shared/uploadDelta.js | 61 | open |
+
+### wave 2
+| 单元 | JS 文件 | 行数 | 状态 |
+| --- | --- | ---: | --- |
+| http | src/shared/http.js | 99 | open |
+| limits-provider-policies | src/shared/limits/providerPolicies.js | 29 | open |
+
+### wave 3
+| 单元 | JS 文件 | 行数 | 状态 |
+| --- | --- | ---: | --- |
+| limits-core | src/shared/limits/core.js | 808 | open |
+
+### wave 4
+| 单元 | JS 文件 | 行数 | 状态 |
+| --- | --- | ---: | --- |
+| sync-content | src/shared/syncContent.js | 201 | open |
+| usage | src/shared/usage.js | 2480 | open |
+
+### wave 5/6
+| 单元 | JS 文件 | 行数 | 状态 |
+| --- | --- | ---: | --- |
+| fixed-range-sync | src/shared/fixedRangeSync.js | 349 | open |
+| fixed-range-uploads | src/shared/fixedRangeUploads.js | 233 | open(状态机,部分 glue) |
+
+### glue(不进单元循环,由 HTTP replay 证明)
+| 部分 | 来源 | 状态 |
+| --- | --- | --- |
+| server shell:store、路由、auth、shutdown | src/hub/server.js | open |
+| SSE fanout/心跳/背压 | src/hub/server.js + hubProtocol.js | open |
+| 持久化 writeJsonAtomic/queuePersist | src/hub/server.js + config.js | open |
+
+## 路由 → 依赖单元(wire 顺序参考)
+
+| 路由 | 依赖 |
+| --- | --- |
+| GET /api/health | hub-build-identity, config |
+| GET /api/stats, /api/devices, /api/history | usage, history, subscription-display, sync-content, client-health, session-live, fixed-range-sync |
+| POST /api/ingest* | usage, upload-delta, fixed-range-sync, fixed-range-uploads, hub-protocol |
+| PUT/GET /api/fixed-ranges | fixed-range-sync, fixed-range-uploads, usage |
+| GET/PUT /api/subscriptions | subscription-display, currency |
+| GET/PUT /api/sync/settings/*, /api/sync/titles/*, /api/sync/content | sync-content, usage |
+| GET /api/stats/stream | hub-protocol, hub-delta, usage (SSE glue) |
+| auth/413/gzip/404/OPTIONS | http(glue 层) |
+
+## 开放问题
+
+- SSE 录制缺口如何补强(见 ADR-006):候选方案为双 hub 事件序列对照脚本。
+- `--fresh` 能否注入带状态的 devices.json 以录制恢复路径(启动时 title 政策清理逻辑)。录制首轮后验证。
+
+## 明确不做(out of scope)
+
+- Electron widget、agent、macOS/Windows 原生组件、Cloudflare Worker、插件系统。
+- tokscale 扫描器及其缓存自同步。
+- host 模式 in-process createHub(widget 嵌入用法)。

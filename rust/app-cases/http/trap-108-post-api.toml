@@ -1,0 +1,18 @@
+[request]
+method = "POST"
+path = "/api/%F0%9F%91%8D%F0%9F%8F%BD%20thumbs"
+body = '{"deviceId":"dev-expired","hostname":"expired-box","updatedAt":"2020-06-01T00:00:00.000Z","periodWindows":{"timeZone":"UTC","today":{"key":"2020-06-01","endsAt":"2020-06-02T00:00:00.000Z"},"month":{"key":"2020-06","endsAt":"2020-07-01T00:00:00.000Z"}},"today":{"totalTokens":777},"month":{"totalTokens":777},"allTime":{"totalTokens":777}}'
+
+[request.headers]
+authorization = "Bearer fixture"
+content-type = "application/json"
+
+[response]
+status = 404
+
+[response.headers]
+access-control-allow-headers = "authorization,content-type,x-token-monitor-secret,x-token-monitor-response,x-token-monitor-stream,x-token-monitor-upload,x-token-monitor-fixed-ranges"
+access-control-allow-methods = "GET,POST,PUT,DELETE,OPTIONS"
+access-control-allow-origin = "*"
+cache-control = "no-store"
+content-type = "application/json; charset=utf-8"

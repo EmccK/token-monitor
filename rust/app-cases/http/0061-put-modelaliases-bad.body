@@ -1,0 +1,1 @@
+{"error":"bad_request","message":"modelAliases must be a map and modelAliasGrouping must be off, duplicates or prefix"}

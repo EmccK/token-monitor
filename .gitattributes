@@ -3,3 +3,7 @@
 # against source-file content — regexes with hardcoded \n — fail. text=auto
 # lets git keep detected binaries (icons, tokscale binaries) untouched.
 * text=auto eol=lf
+rust/fixedrangesync-rs/cases.jsonl filter=lfs diff=lfs merge=lfs -text
+rust/fixedrangesync-rs/inputs.jsonl filter=lfs diff=lfs merge=lfs -text
+rust/fixedrangeuploads-rs/cases.jsonl filter=lfs diff=lfs merge=lfs -text
+rust/fixedrangeuploads-rs/inputs.jsonl filter=lfs diff=lfs merge=lfs -text

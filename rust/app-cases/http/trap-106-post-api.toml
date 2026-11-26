@@ -1,0 +1,18 @@
+[request]
+method = "POST"
+path = "/api/%F0%9F%91%8D%F0%9F%8F%BD%20thumbs"
+body = '{"deviceId":"dev-b","hostname":"windows-工作站","platform":"win32-x64","osName":"Windows","osVersion":"11 24H2","agentVersion":"0.98.0","agentRuntime":"headless-agent","deviceKind":"workstation","updatedAt":"2099-01-01T00:00:00.000Z","periodWindows":{"timeZone":"Asia/Hong_Kong","today":{"key":"2099-01-01","endsAt":"2099-01-02T00:00:00.000Z"},"month":{"key":"2099-01","endsAt":"2099-02-01T00:00:00.000Z"}},"trackedClients":["codex","claude"],"projectsEnabled":true,"historyAvailable":true,"syncUploadIntervalMs":1200000,"clientStatus":{"codex":"active","claude":"waiting"},"today":{"capabilities":{"tokenComponents":true,"throughput":true},"totalTokens":8842,"costUsd":0.30000000000000004,"cacheReadTokens":5000,"cacheWriteTokens":200,"outputTokens":642,"timedTokens":8800,"timedOutputTokens":640,"timedDurationMs":4200,"clients":{"claude":842},"clientCosts":{"claude":0.1},"clientCacheReads":{"codex":5000},"clientCacheWrites":{"codex":200},"clientOutputs":{"codex":600,"claude":42},"models":{"gpt-5":8000,"claude-opus-4-5":842},"modelCosts":{"gpt-5":0.2,"claude-opus-4-5":0.1},"modelThroughput":{"gpt-5":{"timedTokens":7900,"timedOutputTokens":600,"timedDurationMs":4000}},"sessions":{"claude:emoji-会话-💡":{"client":"claude","sessionId":"emoji-会话-💡","totalTokens":842,"costUsd":0.1,"messageCount":7,"inputTokens":800,"outputTokens":42,"projectLabel":"another-project","models":{"claude-opus-4-5":842}}}},"month":{"totalTokens":30000,"costUsd":1.5,"clients":{"codex":25000,"claude":5000},"clientCosts":{"codex":1.2,"claude":0.3}},"allTime":{"totalTokens":100000,"costUsd":5,"clients":{"codex":90000,"claude":10000},"clientCosts":{"codex":4.5,"claude":0.5},"projects":{"token monitor":{"label":"Token Monitor","tokens":60000,"costUsd":3,"clients":{"codex":60000},"models":{"gpt-5":60000}}}},"limits":{"updatedAt":"2099-01-01T00:00:00.000Z","refreshMs":300000,"providers":[{"provider":"claude","accountKey":"sha256:deadbeef","status":"ok","updatedAt":"2099-01-01T00:00:00.000Z","windows":[{"kind":"session","usedPercent":42,"remainingPercent":58,"resetsAt":"2099-01-01T05:00:00.000Z"},{"kind":"weekly","usedPercent":20,"remainingPercent":80,"resetsAt":"2099-01-08T00:00:00.000Z"}]},{"provider":"codex","accountKey":"sha256:cafe","status":"ok","updatedAt":"2099-01-01T00:00:00.000Z","windows":[{"kind":"credits","metric":"credits","used":1200,"remaining":800,"total":2000,"resetsAt":"2099-01-02T00:00:00.000Z"}]}]},"history":{"version":1,"daily":[{"date":"2099-01-01","totalTokens":8842,"totalCost":0.3,"perClient":{"codex":{"totalTokens":8000,"cost":0.2}}}],"dailyTotals":{"2099-01-01":{"totalTokens":8842,"cost":0.3}},"dailyTotalsRevision":"rev-1","summary":{"totalTokens":100000,"totalCost":5,"activeDays":30}}}'
+
+[request.headers]
+authorization = "Bearer fixture"
+content-type = "application/json"
+
+[response]
+status = 404
+
+[response.headers]
+access-control-allow-headers = "authorization,content-type,x-token-monitor-secret,x-token-monitor-response,x-token-monitor-stream,x-token-monitor-upload,x-token-monitor-fixed-ranges"
+access-control-allow-methods = "GET,POST,PUT,DELETE,OPTIONS"
+access-control-allow-origin = "*"
+cache-control = "no-store"
+content-type = "application/json; charset=utf-8"
