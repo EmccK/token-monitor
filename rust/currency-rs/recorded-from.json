@@ -1,0 +1,25 @@
+{
+  "unit": "rust/shims/currency.js",
+  "files": 1,
+  "fingerprint": "e9675b7e482ce7bb",
+  "cases": 378,
+  "cases_hash": "9b5ec07970f3a890",
+  "coverage": {
+    "lines": 100,
+    "reached": 100,
+    "files": [
+      {
+        "file": "rust/shims/currency.js",
+        "lines": 9,
+        "reached": 9,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/currency.js",
+        "lines": 91,
+        "reached": 91,
+        "missed": ""
+      }
+    ]
+  }
+}

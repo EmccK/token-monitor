@@ -1,0 +1,25 @@
+{
+  "unit": "rust/shims/limitProviders.js",
+  "files": 1,
+  "fingerprint": "99bc4c16c40e1f29",
+  "cases": 44,
+  "cases_hash": "62b9b85432d359be",
+  "coverage": {
+    "lines": 148,
+    "reached": 148,
+    "files": [
+      {
+        "file": "rust/shims/limitProviders.js",
+        "lines": 6,
+        "reached": 6,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/limits/providers.js",
+        "lines": 142,
+        "reached": 142,
+        "missed": ""
+      }
+    ]
+  }
+}

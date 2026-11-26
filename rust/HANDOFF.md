@@ -8,10 +8,21 @@
 
 ## 下一步(按优先级)
 
-1. 批量移植 wave-0 小单元:sync-upload-interval、project-key、currency、limits-products、session-activity-providers、config(部分函数)。
+1. wave-0 剩余单元:hubDelta(statsPatch/applyStatsPatch 的 JSON.stringify 比较语义,见下)、config、limits/providers 的数据导出已随函数移植完毕。wave-1:clientHealth、history、hubProtocol、workbuddy/corePolicy、sessionLive、uploadDelta。
 2. usage.js(2480 行)是核心中的核心——ingest 规范化+聚合全在里面。建议用完整会话专攻。移植前必读 src/shared/usage.js 与 API.md ingest 段。
 3. 接线顺序:ingest/stats/devices/history 共享设备存储,必须作为一组接线;然后 fixed-ranges、subscriptions、sync-settings/titles。
 4. SSE(ADR-006)与 gzip(响应体含噪声,无法静态录制)需专门验证方案,见"已知缺口"。
+
+## 已完成单元(8 个过 gate)
+
+devicekind、hubbuildidentity(wired 到 GET /api/health)、products、projectkey、sessionactivityproviders、syncuploadinterval、currency、limitproviders。
+
+## jssemantics 共享 crate(重要)
+
+`rust/jssemantics/` —— ECMAScript 隐式转换语义:to_number(含 StringNumericLiteral 严格解析、hex/binary/octal、符号+radix 为 NaN)、string_convert、truthy、js_trim、nfc、utf16_cmp、number_to_string。所有需要 JS 转换语义的 port 都应依赖它(`jssemantics = { path = "../jssemantics" }`),不要在 port 里重写。注意:port.rs 里的辅助函数若不需要暴露给绑定,用 pub(crate),否则 refresh 会把它当成单元导出。
+
+- gate 的 size 检查(>3x 失败)是信号:要么该用 crate,要么该抽共享。currency 的 toFixed 用 Rust 精确十进制展开(format!("{:.1100}") 截断精确二进制值)实现 ECMAScript 半进位语义,已在 jssemantics 外、currency crate 内——若别的单元也需要,提升到 jssemantics。
+- clippy let-chains 可用(edition 2024)。gate 会跑 clippy -D warnings,写 port 时避免 collapsible if、match_single_binding。
 
 ## 关键机制知识(踩过的坑,别再踩)
 

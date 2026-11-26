@@ -54,13 +54,13 @@ fn truthy(value: &Value) -> bool {
         Value::Bool(b) => *b,
         Value::Number(_) => js::as_number(value).is_some_and(|n| n != 0.0 && !n.is_nan()),
         Value::String(s) => !s.is_empty(),
-        Value::Array(_) | Value::Object(_) => {
-            if let Value::Object(o) = value {
-                if o.len() == 1 && o.contains_key("$num") {
-                    return js::as_number(value).is_some_and(|n| n != 0.0 && !n.is_nan());
-                }
+        Value::Array(_) => true,
+        Value::Object(o) => {
+            if o.len() == 1 && o.contains_key("$num") {
+                js::as_number(value).is_some_and(|n| n != 0.0 && !n.is_nan())
+            } else {
+                true
             }
-            true
         }
     }
 }

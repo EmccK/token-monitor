@@ -1,0 +1,8 @@
+{"fn":"limitProvidersForDetectedClients","args":[{"clients":{"claude":{"source":{"state":"detected"}},"codex":{"source":{"state":"detected"}}}}]}
+{"fn":"limitProvidersForDetectedClients","args":[{"clients":{"droid":{"source":{"state":"detected"}},"unknown":{"source":{"state":"detected"}},"claude":{"source":{"state":"missing"}},"zai":{"source":{"state":"detected"}},"zcode":{"source":{"state":"detected"}}}}]}
+{"fn":"limitProvidersForDetectedClients","args":[{"clients":{}}]}
+{"fn":"limitProvidersForDetectedClients","args":[{"clients":{"CLAUDE":{"source":{"state":"detected"}},"thirdparty":{"source":{"state":"detected"}},"hark":{"source":{"state":"detected"}}}}]}
+{"fn":"limitProvidersForDetectedClients","args":[null]}
+{"fn":"limitProvidersForDetectedClients","args":[{}]}
+{"fn":"limitProvidersForDetectedClients","args":[{"clients":["claude"]}]}
+{"fn":"limitProvidersForDetectedClients","args":[{"clients":{"claude":{"source":{}},"codex":{"source":{"state":"detected"}}}}]}

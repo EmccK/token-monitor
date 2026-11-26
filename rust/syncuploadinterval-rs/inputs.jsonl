@@ -1,0 +1,7 @@
+{"fn":"normalizeSyncUploadIntervalMs","args":["+0x10"]}
+{"fn":"normalizeSyncUploadIntervalMs","args":["-0x10"]}
+{"fn":"normalizeSyncUploadIntervalMs","args":["0x10"]}
+{"fn":"normalizeSyncUploadIntervalMs","args":["0b111000100000000"]}
+{"fn":"normalizeSyncUploadIntervalMs","args":["600000"]}
+{"fn":"normalizeSyncUploadIntervalMs","args":[" 1200000 "]}
+{"fn":"staleAfterMsForSyncUpload","args":["1800000","300000"]}
