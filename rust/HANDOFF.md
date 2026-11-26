@@ -6,6 +6,11 @@
 - `app replay` 原版 377/377;`--build rust/app/target/release/server` 377/377,fallback 99.7%(仅 GET /api/health 纯 Rust)。
 - 单元状态:devicekind-rs ✅gate、hubbuildidentity-rs ✅gate+wired。其余 21 个单元 open(见 MAP.md)。
 
+## 上游补丁与 ADR 更新(2026-11-26 午)
+
+- `crypto.randomUUID` pinning 已提交上游 rust-anything main:`84cc23a`(pin.rs + fuzz.rs 端到端测试 + STATUS.md)。fixedRangeSync gate(4304/4304)依赖此补丁。上游 `library` 套件 `a_c_library_lifts` 在干净 main 上预先失败,与本次改动无关。
+- **ADR-010**:Rust 二进制缺失 `--dataFile`/`TOKEN_MONITOR_DATA_FILE` 时启动即失败(fail-fast),不提供 cwd 兜底。接线完成后需移除 hub/mod.rs 脚手架遗留的 `devices.json` cwd 默认。
+
 ## 下一步(按优先级)
 
 1. wave-0 剩余单元:hubDelta(statsPatch/applyStatsPatch 的 JSON.stringify 比较语义,见下)、config、limits/providers 的数据导出已随函数移植完毕。wave-1:clientHealth、history、hubProtocol、workbuddy/corePolicy、sessionLive、uploadDelta。
