@@ -1,0 +1,54 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "/Users/kai/Code/GithubSpace/token-monitor",
+  "unit": "rust/shims/reasonixSessionGuard.js",
+  "language": "ts",
+  "kind": "napi",
+  "crate_name": "reasonixsessionguard-rs",
+  "exports": [
+    {
+      "name": "isReasonixSyntheticSession",
+      "file": "rust/shims/reasonixSessionGuard.js",
+      "line": 3,
+      "params": [
+        {
+          "name": "session",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "key",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "filterReasonixSyntheticSessions",
+      "file": "rust/shims/reasonixSessionGuard.js",
+      "line": 4,
+      "params": [
+        {
+          "name": "sessions",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": []
+}
