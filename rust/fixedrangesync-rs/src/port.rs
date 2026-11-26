@@ -28,8 +28,7 @@ const ERR_FILTER_NOT_FUNCTION: &str = "existing.trackedClients.filter is not a f
 const ERR_TODAY_SLICE_NOT_FUNCTION: &str = "today.slice is not a function"; // recorded-literal: V8 error text
 const ERR_PAGES_SLICE_NOT_FUNCTION: &str = "pages.slice is not a function"; // recorded-literal: V8 error text
 const ERR_ROW_NOT_ITERABLE: &str = ".for is not iterable"; // recorded-literal: V8 error text
-const ERR_RETIRED_NOT_ITERABLE: &str =
-    "(snapshot.retiredRevisions || []) is not iterable"; // recorded-literal: V8 error text
+const ERR_RETIRED_NOT_ITERABLE: &str = "(snapshot.retiredRevisions || []) is not iterable"; // recorded-literal: V8 error text
 
 fn undefined() -> Value {
     crate::js::undefined()
@@ -148,7 +147,9 @@ fn object() -> Value {
 
 fn spread_entries(value: &Value) -> Vec<(String, Value)> {
     match value {
-        Value::Object(map) if !is_number_wire(value) && !is_undefined(value) && !is_utf16_wire(value) => {
+        Value::Object(map)
+            if !is_number_wire(value) && !is_undefined(value) && !is_utf16_wire(value) =>
+        {
             jssemantics::key_order(map.keys().cloned())
                 .into_iter()
                 .map(|key| {
@@ -255,9 +256,9 @@ fn prop(value: &Value, key: &str) -> Value {
 
 fn cannot_read(value: &Value, key: &str) -> String {
     if value.is_null() {
-        format!("Cannot read properties of null (reading '{key}')")
+        format!("Cannot read properties of null (reading '{key}')") // recorded-literal: V8 error text
     } else {
-        format!("Cannot read properties of undefined (reading '{key}')")
+        format!("Cannot read properties of undefined (reading '{key}')") // recorded-literal: V8 error text
     }
 }
 
@@ -289,8 +290,7 @@ fn object_has_own(value: &Value, key_value: &Value) -> Result<bool, String> {
     Ok(match value {
         Value::Object(map) => map.contains_key(&key),
         Value::Array(items) => {
-            key == "length"
-                || canonical_array_index(&key).is_some_and(|index| index < items.len())
+            key == "length" || canonical_array_index(&key).is_some_and(|index| index < items.len())
         }
         _ => false,
     })
@@ -298,10 +298,7 @@ fn object_has_own(value: &Value, key_value: &Value) -> Result<bool, String> {
 
 fn strict_eq(left: &Value, right: &Value) -> bool {
     if is_number_wire(left) || is_number_wire(right) {
-        return match (
-            jssemantics::as_number(left),
-            jssemantics::as_number(right),
-        ) {
+        return match (jssemantics::as_number(left), jssemantics::as_number(right)) {
             (Some(a), Some(b)) => a == b,
             _ => false,
         };
@@ -338,7 +335,9 @@ fn set_contains(set: &[Value], needle: &Value) -> bool {
 fn to_primitive_number_hint(value: &Value) -> Value {
     match value {
         Value::Array(_) => Value::String(string_lossy(value)),
-        Value::Object(_) if !is_number_wire(value) && !is_undefined(value) && !is_utf16_wire(value) => {
+        Value::Object(_)
+            if !is_number_wire(value) && !is_undefined(value) && !is_utf16_wire(value) =>
+        {
             Value::String(string_lossy(value))
         }
         _ => value.clone(),
@@ -356,10 +355,9 @@ fn relational_order(left: &Value, right: &Value) -> Option<Ordering> {
     let left = to_primitive_number_hint(left);
     let right = to_primitive_number_hint(right);
     if is_string_wire(&left) && is_string_wire(&right) {
-        return Some(jssemantics::utf16_cmp(
-            &string_lossy(&left),
-            &string_lossy(&right),
-        ));
+        let left_units = string_units(&left).unwrap_or_default();
+        let right_units = string_units(&right).unwrap_or_default();
+        return Some(left_units.cmp(&right_units));
     }
     let a = to_number_js(&left);
     let b = to_number_js(&right);
@@ -412,12 +410,160 @@ fn is_safe_integer_value(value: &Value) -> bool {
         .is_some_and(|n| n.is_finite() && n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0)
 }
 
-fn json_stringify(value: &Value) -> String {
-    jssemantics::stringify(value)
+fn push_json_text(out: &mut Vec<u16>, text: &str) {
+    out.extend(text.encode_utf16());
+}
+
+fn write_json_string_units(out: &mut Vec<u16>, units: &[u16]) {
+    out.push(u16::from(b'"'));
+    let mut index = 0;
+    while index < units.len() {
+        let unit = units[index];
+        match unit {
+            0x22 => push_json_text(out, "\\\""),
+            0x5c => push_json_text(out, "\\\\"),
+            0x08 => push_json_text(out, "\\b"),
+            0x0c => push_json_text(out, "\\f"),
+            0x0a => push_json_text(out, "\\n"),
+            0x0d => push_json_text(out, "\\r"),
+            0x09 => push_json_text(out, "\\t"),
+            0x00..=0x1f => push_json_text(out, &format!("\\u{:04x}", unit)),
+            0xD800..=0xDBFF
+                if index + 1 < units.len() && (0xDC00..=0xDFFF).contains(&units[index + 1]) =>
+            {
+                out.push(unit);
+                out.push(units[index + 1]);
+                index += 1;
+            }
+            0xD800..=0xDFFF => push_json_text(out, &format!("\\u{:04x}", unit)),
+            _ => out.push(unit),
+        }
+        index += 1;
+    }
+    out.push(u16::from(b'"'));
+}
+
+fn write_json_finite_number(out: &mut Vec<u16>, n: f64) {
+    if n == 0.0 {
+        out.push(u16::from(b'0'));
+    } else if n.fract() == 0.0 && n.abs() < 1e21 {
+        if n.abs() < 9_223_372_036_854_775_808.0 {
+            push_json_text(out, &(n as i64).to_string());
+        } else {
+            push_json_text(out, &format!("{}", n));
+        }
+    } else {
+        push_json_text(out, &jssemantics::number_to_string(n));
+    }
+}
+
+fn write_json_number(out: &mut Vec<u16>, n: &serde_json::Number) {
+    if let Some(i) = n.as_i64() {
+        push_json_text(out, &i.to_string());
+        return;
+    }
+    if let Some(u) = n.as_u64() {
+        push_json_text(out, &u.to_string());
+        return;
+    }
+    let f = n.as_f64().unwrap_or(0.0);
+    if f.is_finite() {
+        write_json_finite_number(out, f);
+    } else {
+        push_json_text(out, "null");
+    }
+}
+
+fn write_json_value_units(out: &mut Vec<u16>, value: &Value, in_array: bool) {
+    if is_undefined(value) {
+        if in_array {
+            push_json_text(out, "null");
+        }
+        return;
+    }
+    if is_number_wire(value) {
+        match jssemantics::as_number(value) {
+            Some(n) if n.is_finite() => write_json_finite_number(out, n),
+            _ => push_json_text(out, "null"),
+        }
+        return;
+    }
+    if is_utf16_wire(value) {
+        write_json_string_units(out, &string_units(value).unwrap_or_default());
+        return;
+    }
+    match value {
+        Value::Null => push_json_text(out, "null"),
+        Value::Bool(true) => push_json_text(out, "true"),
+        Value::Bool(false) => push_json_text(out, "false"),
+        Value::Number(n) => write_json_number(out, n),
+        Value::String(text) => {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            write_json_string_units(out, &units);
+        }
+        Value::Array(items) => {
+            out.push(u16::from(b'['));
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(u16::from(b','));
+                }
+                write_json_value_units(out, item, true);
+            }
+            out.push(u16::from(b']'));
+        }
+        Value::Object(map) => {
+            out.push(u16::from(b'{'));
+            let mut first = true;
+            for key in jssemantics::key_order(map.keys().cloned()) {
+                let item = map.get(&key).unwrap_or(&Value::Null);
+                if is_undefined(item) {
+                    continue;
+                }
+                if !first {
+                    out.push(u16::from(b','));
+                }
+                first = false;
+                let key_units: Vec<u16> = key.encode_utf16().collect();
+                write_json_string_units(out, &key_units);
+                out.push(u16::from(b':'));
+                write_json_value_units(out, item, false);
+            }
+            out.push(u16::from(b'}'));
+        }
+    }
+}
+
+fn json_stringify_units(value: &Value) -> Vec<u16> {
+    let mut out = vec![];
+    write_json_value_units(&mut out, value, false);
+    out
+}
+
+fn utf8_len_from_utf16(units: &[u16]) -> usize {
+    let mut len = 0;
+    let mut index = 0;
+    while index < units.len() {
+        let unit = units[index];
+        if unit <= 0x7f {
+            len += 1;
+        } else if unit <= 0x7ff {
+            len += 2;
+        } else if (0xD800..0xDC00).contains(&unit)
+            && index + 1 < units.len()
+            && (0xDC00..0xE000).contains(&units[index + 1])
+        {
+            len += 4;
+            index += 1;
+        } else {
+            len += 3;
+        }
+        index += 1;
+    }
+    len
 }
 
 fn json_utf8_len(value: &Value) -> usize {
-    json_stringify(value).as_bytes().len()
+    utf8_len_from_utf16(&json_stringify_units(value))
 }
 
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
@@ -556,21 +702,20 @@ fn iterable_values(value: &Value) -> Option<Vec<Value>> {
         Value::Object(map) if map.len() == 1 && map.contains_key("$set") => {
             map.get("$set").and_then(Value::as_array).cloned()
         }
-        Value::Object(map) if map.len() == 1 && map.contains_key("$map") => map
-            .get("$map")
-            .and_then(Value::as_array)
-            .map(|entries| {
+        Value::Object(map) if map.len() == 1 && map.contains_key("$map") => {
+            map.get("$map").and_then(Value::as_array).map(|entries| {
                 entries
                     .iter()
                     .filter_map(|entry| entry.as_array().map(|pair| Value::Array(pair.clone())))
                     .collect()
-            }),
+            })
+        }
         _ => None,
     }
 }
 
 fn iter_values_or_err(value: &Value, expression: &str) -> Result<Vec<Value>, String> {
-    iterable_values(value).ok_or_else(|| format!("{expression} is not iterable"))
+    iterable_values(value).ok_or_else(|| format!("{expression} is not iterable")) // recorded-literal: V8 error text
 }
 
 fn destructure_four(value: &Value) -> Result<[Value; 4], String> {
@@ -609,11 +754,18 @@ fn slice_bound(relative: f64, len: f64) -> f64 {
 fn slice_indices(len: usize, start: &Value, end: Option<&Value>) -> (usize, usize) {
     let len_f = len as f64;
     let from = slice_bound(to_integer_or_infinity(start), len_f);
-    let to = end.map_or(len_f, |value| slice_bound(to_integer_or_infinity(value), len_f));
+    let to = end.map_or(len_f, |value| {
+        slice_bound(to_integer_or_infinity(value), len_f)
+    });
     ((to - from).max(0.0) as usize, from as usize)
 }
 
-fn slice_method(value: &Value, start: &Value, end: &Value, expression: &str) -> Result<Value, String> {
+fn slice_method(
+    value: &Value,
+    start: &Value,
+    end: &Value,
+    expression: &str,
+) -> Result<Value, String> {
     if is_nullish(value) {
         return Err(cannot_read(value, "slice"));
     }
@@ -628,7 +780,12 @@ fn slice_method(value: &Value, start: &Value, end: &Value, expression: &str) -> 
             let units = string_units(value).unwrap_or_default();
             let (count, from) = slice_indices(units.len(), start, Some(end));
             Ok(crate::js::utf16_string(
-                &units.iter().skip(from).take(count).copied().collect::<Vec<_>>(),
+                &units
+                    .iter()
+                    .skip(from)
+                    .take(count)
+                    .copied()
+                    .collect::<Vec<_>>(),
             ))
         }
         _ => Err(if expression == "today" {
@@ -675,7 +832,7 @@ fn make_set(value: &Value) -> Result<Vec<Value>, String> {
             _ => String::from("object"),
         };
         return Err(format!(
-            "{description} is not iterable (cannot read property Symbol(Symbol.iterator))"
+            "{description} is not iterable (cannot read property Symbol(Symbol.iterator))" // recorded-literal: V8 error text
         ));
     };
     let mut out = vec![];
@@ -702,10 +859,7 @@ fn strip_session_text_call(period: Value, preserve_session_titles: Value) -> Res
         String::from("preserveSessionTitles"),
         preserve_session_titles,
     );
-    crate::usage_port::strip_session_text_from_period(Some(vec![
-        period,
-        Value::Object(options),
-    ]))
+    crate::usage_port::strip_session_text_from_period(Some(vec![period, Value::Object(options)]))
 }
 
 fn daily_range_keys_inner(window: &Value) -> Result<Vec<String>, String> {
@@ -771,7 +925,11 @@ fn removed_paged_clients_inner(existing: &Value, incoming: &Value) -> Result<Val
     ))
 }
 
-fn decode_fixed_range_period_inner(index: &Value, pages: &Value, name: &Value) -> Result<Value, String> {
+fn decode_fixed_range_period_inner(
+    index: &Value,
+    pages: &Value,
+    name: &Value,
+) -> Result<Value, String> {
     if !detail_range_name(name) {
         return Ok(Value::Null);
     }
@@ -800,7 +958,11 @@ fn decode_fixed_range_period_inner(index: &Value, pages: &Value, name: &Value) -
             if !in_sessions && !in_projects {
                 return Ok(Value::Null);
             }
-            let details = if in_sessions { &mut sessions } else { &mut projects };
+            let details = if in_sessions {
+                &mut sessions
+            } else {
+                &mut projects
+            };
             if map_has(details, &key) {
                 return Ok(Value::Null);
             }
@@ -813,16 +975,8 @@ fn decode_fixed_range_period_inner(index: &Value, pages: &Value, name: &Value) -
         return Ok(Value::Null);
     }
     let mut out = spread_object(&prop(&metadata, "totals"));
-    set_prop(
-        &mut out,
-        "sessions",
-        object_from_entries(sessions),
-    );
-    set_prop(
-        &mut out,
-        "projects",
-        object_from_entries(projects),
-    );
+    set_prop(&mut out, "sessions", object_from_entries(sessions));
+    set_prop(&mut out, "projects", object_from_entries(projects));
     Ok(out)
 }
 
@@ -830,7 +984,10 @@ fn object_keys_len(value: &Value) -> Result<f64, String> {
     Ok(object_keys_strict(value)?.len() as f64)
 }
 
-fn encode_fixed_range_snapshot_inner(record: &Value, options_input: &Value) -> Result<Value, String> {
+fn encode_fixed_range_snapshot_inner(
+    record: &Value,
+    options_input: &Value,
+) -> Result<Value, String> {
     if is_undefined(options_input) {
         return Err(String::from(ERR_DESTRUCTURE_MAX_UNDEFINED));
     }
@@ -895,7 +1052,10 @@ fn encode_fixed_range_snapshot_inner(record: &Value, options_input: &Value) -> R
         }
 
         let source = strip_session_text_call(period.clone(), preserve_session_titles.clone())?;
-        let projects_enabled = Value::Bool(!strict_eq(&prop(record, "projectsEnabled"), &Value::Bool(false)));
+        let projects_enabled = Value::Bool(!strict_eq(
+            &prop(record, "projectsEnabled"),
+            &Value::Bool(false),
+        ));
         let mut normalize_options = Map::new();
         insert_js(
             &mut normalize_options,
@@ -982,7 +1142,11 @@ fn encode_fixed_range_snapshot_inner(record: &Value, options_input: &Value) -> R
     Ok(Value::Object(out))
 }
 
-fn legacy_fixed_range_view_inner(index: &Value, pages: &Value, today: &Value) -> Result<Value, String> {
+fn legacy_fixed_range_view_inner(
+    index: &Value,
+    pages: &Value,
+    today: &Value,
+) -> Result<Value, String> {
     let yesterday = shift_day(today, -1.0)?;
     let today_iso_input = js_add(today, &Value::String(String::from("T00:00:00Z")));
     let weekday_ms = date_parse_ms(&today_iso_input);
@@ -999,11 +1163,7 @@ fn legacy_fixed_range_view_inner(index: &Value, pages: &Value, today: &Value) ->
         insert_js(&mut window, String::from("end"), end);
         insert_js(&mut windows, String::from(name), Value::Object(window));
     };
-    insert_window(
-        "yesterday",
-        yesterday.clone(),
-        Value::String(yesterday),
-    );
+    insert_window("yesterday", yesterday.clone(), Value::String(yesterday));
     insert_window("week", week_start, today.clone());
     insert_window("last7", last7_start, today.clone());
     insert_window("last30", last30_start, today.clone());
@@ -1016,7 +1176,8 @@ fn legacy_fixed_range_view_inner(index: &Value, pages: &Value, today: &Value) ->
         let page_count = prop_required(&range, "pageCount")?;
         let end = js_add(&first_page, &page_count);
         let selected = slice_method(pages, &first_page, &end, "pages")?;
-        let decoded = decode_fixed_range_period_inner(index, &selected, &Value::String(key.clone()))?;
+        let decoded =
+            decode_fixed_range_period_inner(index, &selected, &Value::String(key.clone()))?;
         decoded_entries.push((Value::String(key), decoded));
     }
     let decoded = object_from_entries(decoded_entries);
@@ -1025,9 +1186,7 @@ fn legacy_fixed_range_view_inner(index: &Value, pages: &Value, today: &Value) ->
     if let Value::Object(window_map) = &windows {
         for (name, window) in window_map {
             let days = daily_range_keys_inner(window)?;
-            if !days.is_empty()
-                && days.iter().all(|day| truthy(&prop(&decoded, day)))
-            {
+            if !days.is_empty() && days.iter().all(|day| truthy(&prop(&decoded, day))) {
                 let periods = days
                     .iter()
                     .map(|day| prop(&decoded, day))
@@ -1135,7 +1294,11 @@ fn admit_fixed_range_page_inner(value: &Value, options_input: &Value) -> Result<
         if !sessions_kind && !projects_kind {
             return Ok(Value::Null);
         }
-        let kind = if projects_kind { "projects" } else { "sessions" };
+        let kind = if projects_kind {
+            "projects"
+        } else {
+            "sessions"
+        };
         if projects_kind && !truthy(&projects_enabled) {
             return Ok(Value::Null);
         }
@@ -1154,10 +1317,7 @@ fn admit_fixed_range_page_inner(value: &Value, options_input: &Value) -> Result<
         let period = normalize_period_call(stripped, Value::Object(normalize_options))?;
         let normalized_entries = object_entries_strict(&prop(&period, kind))?;
         if normalized_entries.len() != 1
-            || !strict_eq(
-                &Value::String(normalized_entries[0].0.clone()),
-                key,
-            )
+            || !strict_eq(&Value::String(normalized_entries[0].0.clone()), key)
         {
             return Ok(Value::Null);
         }
@@ -1228,14 +1388,25 @@ fn valid_fixed_range_index(ranges: &Value, total_pages: &Value) -> Result<bool, 
         return Ok(false);
     }
     let mut names = object_keys_strict(ranges)?;
-    let daily = names.iter().all(|name| !date_key(&Value::String(name.clone())).is_empty());
+    let daily = names
+        .iter()
+        .all(|name| !date_key(&Value::String(name.clone())).is_empty());
     if names.is_empty()
-        || names.len() as f64 > if daily { DAILY_RANGE_DAYS as f64 } else { FIXED_RANGE_NAMES.len() as f64 }
+        || names.len() as f64
+            > if daily {
+                DAILY_RANGE_DAYS as f64
+            } else {
+                FIXED_RANGE_NAMES.len() as f64
+            }
         || !is_integer_value(total_pages)
         || js_less(total_pages, &number(0.0))
         || js_greater(
             total_pages,
-            &number(if daily { MAX_DAILY_RANGE_PAGES } else { MAX_FIXED_RANGE_PAGES }),
+            &number(if daily {
+                MAX_DAILY_RANGE_PAGES
+            } else {
+                MAX_FIXED_RANGE_PAGES
+            }),
         )
         || (!daily
             && names
@@ -1249,7 +1420,10 @@ fn valid_fixed_range_index(ranges: &Value, total_pages: &Value) -> Result<bool, 
         sort_strings_utf16(&mut names);
         names
     } else {
-        FIXED_RANGE_NAMES.iter().map(|name| String::from(*name)).collect()
+        FIXED_RANGE_NAMES
+            .iter()
+            .map(|name| String::from(*name))
+            .collect()
     };
     for name in iteration_names {
         if !object_has_own(ranges, &Value::String(name.clone()))? {
@@ -1340,11 +1514,11 @@ fn ranges_match_device_day_inner(ranges: &Value, today: &Value) -> Result<Value,
     }
     let today_ms = date_parse_ms(&Value::String(key.clone()));
     let names = object_keys_strict(ranges)?;
-    if names.iter().any(|name| !date_key(&Value::String(name.clone())).is_empty()) {
-        let start = shift_day(
-            &Value::String(key.clone()),
-            1.0 - DAILY_RANGE_DAYS as f64,
-        )?;
+    if names
+        .iter()
+        .any(|name| !date_key(&Value::String(name.clone())).is_empty())
+    {
+        let start = shift_day(&Value::String(key.clone()), 1.0 - DAILY_RANGE_DAYS as f64)?;
         let days = daily_range_keys_value(Value::String(start), Value::String(key))?;
         let matches = names.len() == days.len()
             && days.iter().all(|day| {
@@ -1376,7 +1550,7 @@ fn ranges_match_device_day_inner(ranges: &Value, today: &Value) -> Result<Value,
             return Ok(Value::Bool(false));
         }
         let valid = if name == "week" {
-            days >= 1.0 && days <= 7.0
+            (1.0..=7.0).contains(&days)
         } else {
             days == if name == "last7" { 7.0 } else { 30.0 }
         };
@@ -1437,7 +1611,8 @@ fn restore_paged_client_sessions_inner(
             let page_count = prop_required(&range, "pageCount")?;
             let end = js_add(&first_page, &page_count);
             let selected = slice_method(pages, &first_page, &end, "pages")?;
-            let period = decode_fixed_range_period_inner(index, &selected, &Value::String(key.clone()))?;
+            let period =
+                decode_fixed_range_period_inner(index, &selected, &Value::String(key.clone()))?;
             if truthy(&period) {
                 let mut filtered = vec![];
                 for (session_key, session) in object_entries_strict(&prop(&period, "sessions"))? {
@@ -1479,9 +1654,9 @@ fn fixed_range_row_key_inner(row: &Value) -> Result<Value, String> {
     let first = prop_required(row, "0")?;
     let second = prop_required(row, "1")?;
     let third = prop_required(row, "2")?;
-    Ok(Value::String(json_stringify(&Value::Array(vec![
-        first, second, third,
-    ]))))
+    Ok(crate::js::utf16_string(&json_stringify_units(
+        &Value::Array(vec![first, second, third]),
+    )))
 }
 
 fn compare_fixed_range_rows_inner(left: &Value, right: &Value) -> Result<Value, String> {

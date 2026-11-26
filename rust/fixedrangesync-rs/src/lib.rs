@@ -10,15 +10,6 @@ pub mod js;
 // second napi module registers. usage-rs's own port references the dependency
 // closure by these exact module names, so the whole transitive set is included.
 #[allow(dead_code)]
-#[path = "../../sessionactivityproviders-rs/src/port.rs"]
-pub mod sessionactivityproviders_port;
-#[allow(dead_code)]
-#[path = "../../sessionlive-rs/src/port.rs"]
-pub mod sessionlive_port;
-#[allow(dead_code)]
-#[path = "../../limitscore-rs/src/port.rs"]
-pub mod limitscore_port;
-#[allow(dead_code)]
 #[path = "../../clienthealth-rs/src/port.rs"]
 pub mod clienthealth_port;
 #[allow(dead_code)]
@@ -28,14 +19,23 @@ pub mod devicekind_port;
 #[path = "../../history-rs/src/port.rs"]
 pub mod history_port;
 #[allow(dead_code)]
+#[path = "../../limitscore-rs/src/port.rs"]
+pub mod limitscore_port;
+#[allow(dead_code)]
 #[path = "../../projectkey-rs/src/port.rs"]
 pub mod projectkey_port;
 #[allow(dead_code)]
-#[path = "../../syncuploadinterval-rs/src/port.rs"]
-pub mod syncuploadinterval_port;
-#[allow(dead_code)]
 #[path = "../../reasonixsessionguard-rs/src/port.rs"]
 pub mod reasonixsessionguard_port;
+#[allow(dead_code)]
+#[path = "../../sessionactivityproviders-rs/src/port.rs"]
+pub mod sessionactivityproviders_port;
+#[allow(dead_code)]
+#[path = "../../sessionlive-rs/src/port.rs"]
+pub mod sessionlive_port;
+#[allow(dead_code)]
+#[path = "../../syncuploadinterval-rs/src/port.rs"]
+pub mod syncuploadinterval_port;
 #[allow(dead_code)]
 #[path = "../../usage-rs/src/port.rs"]
 pub mod usage_port;
