@@ -55,3 +55,9 @@ Status: accepted (2026-11-26)
 Context: 仓库是用户 fork(EmccK/token-monitor),工作区干净。rust-anything 约定所有移植产物在 `<repo>/rust/`。
 Decision: 在 `rust-port` 分支工作;`rust/` 目录含 MAP/DECISIONS/GLOSSARY/HANDOFF/research/app-cases/单元 crate/app crate。不改动原 JS 代码(它是参照物,保持可运行)。
 Consequences: 原版始终是 ground truth;上游 sync 时按 `app drift` 流程处理。
+
+## ADR-010: dataFile 无默认值——显式传参或启动失败
+Status: accepted (2026-11-26)
+Context: Node 原版的 dataFile 默认值是 `path.join(projectRoot(), 'data', 'devices.json')`(server.js:67, 801),锚点 `projectRoot()` 是 config.js 文件位置的上两级——即 JS 仓库根。Rust 二进制没有等价锚点:可执行文件位置取决于安装布局(/usr/local/bin 等只读位置不能写),cwd 语义随启动目录漂移,两个候选都引入隐性错误行为。replay 验证链路始终显式传 `--dataFile`(original.rs),默认值不影响验证。
+Decision: Rust 二进制不提供默认值——`--dataFile` 或 `TOKEN_MONITOR_DATA_FILE` 必须显式给定,缺失时启动即失败并指明两个配置方式。这是对原版的**有意偏差**:原版的默认本身不可移植,fail-fast 比错误的隐式默认更符合部署安全。若未来确立二进制分发布局(如平台数据目录约定),可修订本 ADR。
+Consequences: HUBSPEC 13.14 的待决策项关闭;hub/mod.rs 中脚手架遗留的 `devices.json` cwd 兜底必须移除;文档与启动错误文案保持一致。
