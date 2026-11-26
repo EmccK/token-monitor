@@ -14,7 +14,7 @@
 | 1. 脚手架 + ADR | done (2026-11-26) |
 | 2. app record 录制 + 原版 replay 100% | done (2026-11-26, 377/377) |
 | 3. front-door 脚手架 + replay 100% | done (2026-11-26, fallback 99.7%) |
-| 4. 逐波移植 + wire | in progress (8/23 单元过 gate,1 路由 wired) |
+| 4. 逐波移植 + wire | in progress (10/23 单元过 gate,1 路由 wired) |
 | 5. SSE 对照验证(ADR-006) | open |
 | 6. lift + 三平台构建 | open |
 
@@ -27,7 +27,7 @@
 | currency | src/shared/currency.js | 104 | done (gate✓ 378/378) |
 | device-kind | src/shared/deviceKind.js | 14 | done (gate✓ 12/12) |
 | hub-build-identity | src/shared/hubBuildIdentity.js(+registry.json 数据) | 37 | done (gate✓ 35/35,wired GET /api/health) |
-| hub-delta | src/shared/hubDelta.js | 120 | open |
+| hub-delta | src/shared/hubDelta.js | 120 | done (gate✓ 218/218,78% cov——余行为故意排除的客户端接收器) |
 | limits-products | src/shared/limits/products.js | 14 | done (gate✓ 12/12) |
 | limits-providers | src/shared/limits/providers.js | 152 | done (gate✓ 44/44) |
 | project-key | src/shared/projectKey.js | 23 | done (gate✓ 101/101) |
@@ -41,9 +41,9 @@
 | --- | --- | ---: | --- |
 | client-health | src/shared/clientHealth.js | 531 | open |
 | history | src/shared/history.js | 675 | open |
-| hub-protocol | src/shared/hubProtocol.js | 278 | open |
+| hub-protocol | src/shared/hubProtocol.js | 278 | done (gate✓ 742/742) |
 | session-live | src/shared/sessionLive.js | 295 | open |
-| upload-delta | src/shared/uploadDelta.js | 61 | open |
+| upload-delta | src/shared/uploadDelta.js | 61 | hub-shell:工厂+随机 revision,随 ingest/delta 接线由 HTTP replay 验证 |
 
 ### wave 2
 | 单元 | JS 文件 | 行数 | 状态 |

@@ -15,14 +15,19 @@
 
 ## 已完成单元(8 个过 gate)
 
-devicekind、hubbuildidentity(wired 到 GET /api/health)、products、projectkey、sessionactivityproviders、syncuploadinterval、currency、limitproviders。
+devicekind、hubbuildidentity(wired)、products、projectkey、sessionactivityproviders、syncuploadinterval、currency、limitproviders、hubdelta、hubprotocol。
 
 ## jssemantics 共享 crate(重要)
 
 `rust/jssemantics/` —— ECMAScript 隐式转换语义:to_number(含 StringNumericLiteral 严格解析、hex/binary/octal、符号+radix 为 NaN)、string_convert、truthy、js_trim、nfc、utf16_cmp、number_to_string。所有需要 JS 转换语义的 port 都应依赖它(`jssemantics = { path = "../jssemantics" }`),不要在 port 里重写。注意:port.rs 里的辅助函数若不需要暴露给绑定,用 pub(crate),否则 refresh 会把它当成单元导出。
 
 - gate 的 size 检查(>3x 失败)是信号:要么该用 crate,要么该抽共享。currency 的 toFixed 用 Rust 精确十进制展开(format!("{:.1100}") 截断精确二进制值)实现 ECMAScript 半进位语义,已在 jssemantics 外、currency crate 内——若别的单元也需要,提升到 jssemantics。
-- clippy let-chains 可用(edition 2024)。gate 会跑 clippy -D warnings,写 port 时避免 collapsible if、match_single_binding。
+- clippy let-chains 可用(edition 2024)。gate 会跑 clippy -D warnings,写 port 时避免 collapsible if、match_single_binding。大量同类 lint 用 `cargo clippy --fix --allow-dirty --lib` 一把修。
+- **Option<Value> 参数分不清 null 和缺席**(serde 把 null 反序列化成 None)。null 与缺席语义不同(如 JS 默认参数只对 undefined 生效)时,必须用裸 Value 参数 + is_undefined 判断,index.cjs 永远补齐 undefined 标记。
+- **napi crate 之间不能互相依赖**(同一 cdylib 里两份 rustAnythingWireInit 冲突,buffer 注册错 crate)。单元间复用先 vendor 复制,等 lift 合一。hubprotocol-rs/src/delta.rs 是 hubdelta 的 vendored 副本,修复要双向同步。
+- 对象展开/剩余解构会枚举原始类型:字符串按 UTF-16 索引、数组按索引。用 jssemantics::spread_entries,不要只处理 object。
+- JS TypeError 消息按录制原文复制(如 "Cannot destructure property 'reason' of '(intermediate value)(intermediate value)(intermediate value)' as it is null.")——diff 字节级比对错误文本。
+- uploadDelta 不做独立单元:工厂闭包+randomUUID revision,不可静态录制,随 ingest/delta 接线由 HTTP replay 验证。
 
 ## 关键机制知识(踩过的坑,别再踩)
 
