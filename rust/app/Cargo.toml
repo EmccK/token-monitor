@@ -25,8 +25,6 @@ jssemantics = { path = "../jssemantics" }
 serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }
 serde = { version = "1.0.229", features = ["derive"] }
 zmij_ecma = "1.0.23"
-flate2 = "1.1.11"
-reqwest = { version = "0.12", default-features = false }
 
 getrandom = "0.4"
 
