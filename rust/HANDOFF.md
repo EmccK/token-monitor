@@ -152,3 +152,25 @@ lenient parse（在非 UTC 时区机器上验证，local time）：
 - **方案B：`#[path]` 源码包含**。dependent crate 里 `#[path = "../../limitscore-rs/src/port.rs"] mod limitscore_port;`。port.rs 内的 `crate::js` 解析到 dependent 自己的 js.rs（生成内容相同），`mod pinned;` 相对于文件位置解析到 limitscore-rs/src/port/pinned.rs（存在）。 hacky 但零上游改动。风险：port.rs 若有 crate 级属性或依赖差异会碎。
 
 评估状态：刚定位到 codegen_tswire.rs:628 是 lib.rs 生成入口，尚未读实现细节。
+
+### usage.js 开战状态（14/23 单元已过 gate 后）
+
+**已决策并验证：跨 crate 依赖用 `#[path]` 源码包含**（方案B，见上节的方案分析）。spike 验证通过：
+- dependent crate 里 `#[path = "../../limitscore-rs/src/port.rs"] pub mod limitscore_port;`
+- 被包含 port.rs 的 `crate::js` 解析到 dependent 自己的 js.rs（生成内容跨单元相同）
+- 需 `#[allow(dead_code)]`（大量函数用不到）
+- edition 必须 2024（let chains）；serde 依赖要齐
+- 零上游改动，已有单元完全不动
+
+**usage-rs 脚手架已就位**（已提交）：
+- shim: rust/shims/usage.js（25 个函数 variadic 形式，`fn(...args)` 桥接为 `Option<Vec<Value>>`）
+- crate: rust/usage-rs 已桥接，25 个 stub 签名是 variadic——args[0] 是第一实参
+- lib.rs 已挂 9 个依赖 port 模块：sessionactivityproviders/sessionlive/limitscore/clienthealth/devicekind/history/projectkey/syncuploadinterval/reasonixsessionguard
+- src/port/pinned.rs 已复制（usage.js 有 16 处 Date.now/new Date）——录制必须 --pin-clock
+- localDayKey（history.js 内部函数，未随 history 移植）需在 usage-rs 内联实现：本地日历字段拼 YYYY-MM-DD，参照 subscriptiondisplay 的 today_string 模式
+
+**usage.js 导出 25 函数**：addPeriodInto, isPeriodExpired, aggregateDevices, aggregateHistory, applyPeriodDelta, applyProjectRollups, canonicalProjectKey(re-export), carryDeviceHistory, restoreDeviceHistory, emptyPeriod, extractUsageBundleFromTokscale, extractUsageFromTokscale, mergeDeviceRecord, mergeNormalizedPeriods, mergeSyncDeviceRecord, mergePeriods, normalizeClientName, normalizeModelName, normalizeModelNameForClient, normalizeLatestModel, normalizeDeviceRecord, normalizePeriod, projectRollupFromSessions, stripSessionTextFromDeviceRecord, stripSessionTextFromPeriod
+
+**内部结构**（行号）：1-55 常量表（TOKEN_KEYS 等别名表）；56-350 小型规范化 helper；387-531 project 合并；558-640 日期/行收集；645-1000 session 合并状态机（mergeSession 733-861 是核心）；1041-1220 normalizePeriod 主函数；1221-1330 throughput/unattributed；1348-1430 tokscale 提取+设备历史；1436-2479 normalizeDeviceRecord/mergeDeviceRecord/aggregateDevices/mergePeriods 等大头。
+
+**子代理正在起草 port.rs**（background agent）——完成后需要：build 修正 → record --pin-clock → diff 迭代 → 补覆盖输入 → gate。diff 迭代会很长（参照 sessionlive 295 行都迭代了多轮），预留整个会话。

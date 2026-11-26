@@ -1,0 +1,462 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "/Users/kai/Code/GithubSpace/token-monitor",
+  "unit": "rust/shims/usage.js",
+  "language": "ts",
+  "kind": "napi",
+  "crate_name": "usage-rs",
+  "exports": [
+    {
+      "name": "addPeriodInto",
+      "file": "rust/shims/usage.js",
+      "line": 3,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "isPeriodExpired",
+      "file": "rust/shims/usage.js",
+      "line": 4,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "aggregateDevices",
+      "file": "rust/shims/usage.js",
+      "line": 5,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "aggregateHistory",
+      "file": "rust/shims/usage.js",
+      "line": 6,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "applyPeriodDelta",
+      "file": "rust/shims/usage.js",
+      "line": 7,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "applyProjectRollups",
+      "file": "rust/shims/usage.js",
+      "line": 8,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "canonicalProjectKey",
+      "file": "rust/shims/usage.js",
+      "line": 9,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "carryDeviceHistory",
+      "file": "rust/shims/usage.js",
+      "line": 10,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "restoreDeviceHistory",
+      "file": "rust/shims/usage.js",
+      "line": 11,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "emptyPeriod",
+      "file": "rust/shims/usage.js",
+      "line": 12,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "extractUsageBundleFromTokscale",
+      "file": "rust/shims/usage.js",
+      "line": 13,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "extractUsageFromTokscale",
+      "file": "rust/shims/usage.js",
+      "line": 14,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "mergeDeviceRecord",
+      "file": "rust/shims/usage.js",
+      "line": 15,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "mergeNormalizedPeriods",
+      "file": "rust/shims/usage.js",
+      "line": 16,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "mergeSyncDeviceRecord",
+      "file": "rust/shims/usage.js",
+      "line": 17,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "mergePeriods",
+      "file": "rust/shims/usage.js",
+      "line": 18,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "normalizeClientName",
+      "file": "rust/shims/usage.js",
+      "line": 19,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "normalizeModelName",
+      "file": "rust/shims/usage.js",
+      "line": 20,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "normalizeModelNameForClient",
+      "file": "rust/shims/usage.js",
+      "line": 21,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "normalizeLatestModel",
+      "file": "rust/shims/usage.js",
+      "line": 22,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "normalizeDeviceRecord",
+      "file": "rust/shims/usage.js",
+      "line": 23,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "normalizePeriod",
+      "file": "rust/shims/usage.js",
+      "line": 24,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "projectRollupFromSessions",
+      "file": "rust/shims/usage.js",
+      "line": 25,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "stripSessionTextFromDeviceRecord",
+      "file": "rust/shims/usage.js",
+      "line": 26,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "stripSessionTextFromPeriod",
+      "file": "rust/shims/usage.js",
+      "line": 27,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": []
+}
