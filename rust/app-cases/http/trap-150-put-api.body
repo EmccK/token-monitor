@@ -1,1 +1,1 @@
-{"error":"not_found"}
+{"error":"bad_request","message":"subscriptions must be an array"}

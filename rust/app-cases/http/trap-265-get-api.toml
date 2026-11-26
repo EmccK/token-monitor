@@ -1,12 +1,12 @@
 [request]
 method = "GET"
-path = "/api/fixed-ranges?deviceId=dev-g&page=0&revision=h%C3%A9llo%20w%C3%B6rld"
+path = "/api/stats?seq=%F0%9F%91%8D%F0%9F%8F%BD%20thumbs"
 
 [request.headers]
-authorization = "Bearer fixture"
+x-token-monitor-secret = "fixture"
 
 [response]
-status = 404
+status = 200
 
 [response.headers]
 access-control-allow-headers = "authorization,content-type,x-token-monitor-secret,x-token-monitor-response,x-token-monitor-stream,x-token-monitor-upload,x-token-monitor-fixed-ranges"

@@ -1,6 +1,6 @@
 [request]
 method = "GET"
-path = "/api/h%C3%A9llo%20w%C3%B6rld?deviceId=dev-g&page=99&revision=rev-fixed-0001"
+path = "/api/h%C3%A9llo%20w%C3%B6rld?deviceId=dev-g"
 
 [request.headers]
 authorization = "Bearer fixture"

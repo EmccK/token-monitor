@@ -1,6 +1,6 @@
 [request]
 method = "GET"
-path = "/api/h%C3%A9llo%20w%C3%B6rld/settings/modelAliases?seq=1"
+path = "/api/h%C3%A9llo%20w%C3%B6rld?deviceId=dev-g&after=1"
 
 [request.headers]
 authorization = "Bearer fixture"

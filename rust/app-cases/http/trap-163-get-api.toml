@@ -1,9 +1,9 @@
 [request]
 method = "GET"
-path = "/api/%F0%9F%91%8D%F0%9F%8F%BD%20thumbs?seq=alt"
+path = "/api/sync/h%C3%A9llo%20w%C3%B6rld/notAKind"
 
 [request.headers]
-x-token-monitor-secret = "fixture"
+authorization = "Bearer fixture"
 
 [response]
 status = 404

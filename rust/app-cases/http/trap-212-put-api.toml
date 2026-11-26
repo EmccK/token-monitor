@@ -1,14 +1,14 @@
 [request]
 method = "PUT"
-path = "/api/sync/settings/h%C3%A9llo%20w%C3%B6rld"
-body = '{"baseRevision":0,"value":[{"modelId":"gpt-5","inputPerM":1.25,"outputPerM":10,"cacheReadPerM":0.125}]}'
+path = "/api/fixed-ranges?deviceId=dev-g&p=-7&retry=1"
+body = '{"revision":"abcdef0123456789abcd","observedAt":"2099-01-01T00:00:00.000Z","page":0,"rows":[["last7","sessions","claude:s0",{"client":"claude","sessionId":"s0","totalTokens":10,"costUsd":0.01,"messageCount":0,"inputTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0,"reasoningTokens":0,"timedOutputTokens":0,"timedDurationMs":0,"startedAt":"","lastUsedAt":"","contextTokens":0,"contextWindow":0,"projectId":"","projectLabel":"Project","title":"","sessionKind":"","models":{},"modelCosts":{},"providers":{}}]],"ranges":{"last7":{"start":"2098-12-26","end":"2099-01-01","totals":{"capabilities":{"tokenComponents":false,"throughput":false},"totalTokens":30,"costUsd":0,"cacheReadTokens":0,"cacheWriteTokens":0,"outputTokens":0,"unclassifiedTokens":30,"timedTokens":0,"timedOutputTokens":0,"timedDurationMs":0,"clients":{"claude":30},"clientCosts":{},"clientCacheReads":{},"clientCacheWrites":{},"clientOutputs":{},"clientUnclassifiedTokens":{"claude":30},"models":{"first":29,"second":1},"modelCosts":{},"modelCacheReads":{},"modelCacheWrites":{},"modelOutputs":{},"modelUnclassifiedTokens":{"first":29,"second":1},"clientModels":{},"clientModelCosts":{}},"sessions":3,"projects":1,"firstPage":0,"pageCount":3}},"totalPages":3}'
 
 [request.headers]
 authorization = "Bearer fixture"
 content-type = "application/json"
 
 [response]
-status = 404
+status = 409
 
 [response.headers]
 access-control-allow-headers = "authorization,content-type,x-token-monitor-secret,x-token-monitor-response,x-token-monitor-stream,x-token-monitor-upload,x-token-monitor-fixed-ranges"

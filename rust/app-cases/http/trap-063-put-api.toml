@@ -1,7 +1,7 @@
 [request]
 method = "PUT"
-path = "/api/h%C3%A9llo%20w%C3%B6rld/settings/customPricing"
-body = '{"baseRevision":0,"value":[{"modelId":"gpt-5","inputPerM":1.25,"outputPerM":10,"cacheReadPerM":0.125}]}'
+path = "/api/h%C3%A9llo%20w%C3%B6rld"
+body = '{"subscriptions":[{"id":"sub_test_1","provider":"codex","kind":"subscription","binding":{"profileName":"","accountKey":"sha256:abc","accountEmail":"user@example.com"},"planName":"Plus","amountMinor":9000,"currency":"HKD","interval":"month","intervalCount":1,"startDate":"2026-05-31","topUps":[{"id":"tu1","date":"2026-06-15","amountMinor":5000}],"autoRenew":true,"nextRenewalOverride":null,"endDate":null,"note":"团队订阅 💼"}],"baseUpdatedAt":""}'
 
 [request.headers]
 authorization = "Bearer fixture"

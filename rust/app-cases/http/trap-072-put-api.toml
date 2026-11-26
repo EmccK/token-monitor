@@ -1,7 +1,7 @@
 [request]
 method = "PUT"
-path = "/api/h%C3%A9llo%20w%C3%B6rld/titles/dev-a"
-body = '{"enabled":true,"extra":true}'
+path = "/api/h%C3%A9llo%20w%C3%B6rld/settings/modelAliases"
+body = '{"baseRevision":1,"value":{"modelAliases":{},"modelAliasGrouping":"bogus"}}'
 
 [request.headers]
 authorization = "Bearer fixture"

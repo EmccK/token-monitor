@@ -1,6 +1,6 @@
 [request]
 method = "GET"
-path = "/api/stra%C3%9Fe"
+path = "/api/h%C3%A9llo%20w%C3%B6rld?seq=11"
 
 [request.headers]
 authorization = "Bearer fixture"

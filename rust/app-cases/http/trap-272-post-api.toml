@@ -1,12 +1,11 @@
 [request]
 method = "POST"
-path = "/api/%F0%9F%91%8D%F0%9F%8F%BD%20thumbs/compact"
-body = '{"deviceId":"dev-g","updatedAt":"2099-01-01T00:00:00.000Z","periodWindows":{"timeZone":"Asia/Hong_Kong","today":{"key":"2099-01-01","endsAt":"2099-01-02T00:00:00.000Z"},"month":{"key":"2099-01","endsAt":"2099-02-01T00:00:00.000Z"}},"today":{"totalTokens":31},"month":{"totalTokens":31},"allTime":{"totalTokens":31}}'
+path = "/api/"
+body = '{"deviceId":"dev-a","hostname":"macbook-air","platform":"darwin-arm64","updatedAt":"2099-01-01T00:00:00.000Z","periodWindows":{"timeZone":"Asia/Hong_Kong","today":{"key":"2099-01-01","endsAt":"2099-01-02T00:00:00.000Z"},"month":{"key":"2099-01","endsAt":"2099-02-01T00:00:00.000Z"}},"trackedClients":["claude","codex"],"today":{"totalTokens":9999,"costUsd":0.09,"clients":{"claude":9999},"clientCosts":{"claude":0.09}},"month":{"totalTokens":6000,"costUsd":0.06},"allTime":{"totalTokens":43000,"costUsd":0.51}}'
 
 [request.headers]
 authorization = "Bearer fixture"
 content-type = "application/json"
-x-token-monitor-fixed-ranges = "1"
 
 [response]
 status = 404

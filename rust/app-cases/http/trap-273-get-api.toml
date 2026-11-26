@@ -1,6 +1,6 @@
 [request]
 method = "GET"
-path = "/api/?seq=8"
+path = "/api/?seq=3"
 
 [request.headers]
 authorization = "Bearer fixture"

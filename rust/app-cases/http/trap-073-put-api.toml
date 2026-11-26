@@ -1,7 +1,7 @@
 [request]
 method = "PUT"
-path = "/api/h%C3%A9llo%20w%C3%B6rld/titles/dev-a"
-body = '{"enabled":"yes"}'
+path = "/api/h%C3%A9llo%20w%C3%B6rld/settings/customPricing"
+body = '{"baseRevision":0,"value":[{"modelId":"gpt-5","inputPerM":1.25,"outputPerM":10,"cacheReadPerM":0.125}]}'
 
 [request.headers]
 authorization = "Bearer fixture"

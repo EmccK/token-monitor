@@ -1,14 +1,14 @@
 [request]
 method = "PUT"
-path = "/api/sync/h%C3%A9llo%20w%C3%B6rld/dev-a"
-body = '{"enabled":"yes"}'
+path = "/api/subscriptions"
+body = '{"zebra":1,"apple":2,"10":3,"2":4,"é":5,"Apple":6}'
 
 [request.headers]
 authorization = "Bearer fixture"
 content-type = "application/json"
 
 [response]
-status = 404
+status = 400
 
 [response.headers]
 access-control-allow-headers = "authorization,content-type,x-token-monitor-secret,x-token-monitor-response,x-token-monitor-stream,x-token-monitor-upload,x-token-monitor-fixed-ranges"

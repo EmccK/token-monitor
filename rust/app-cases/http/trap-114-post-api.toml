@@ -1,7 +1,7 @@
 [request]
 method = "POST"
-path = "/api/ingest/h%C3%A9llo%20w%C3%B6rld"
-body = '{"deviceId":"dev-f"}'
+path = "/api/%F0%9F%91%8D%F0%9F%8F%BD%20thumbs"
+body = '{"deviceId":"dev-old","hostname":"ancient","updatedAt":"2020-01-01T00:00:00.000Z","today":{"totalTokens":100},"month":{"totalTokens":100},"allTime":{"totalTokens":100}}'
 
 [request.headers]
 authorization = "Bearer fixture"

@@ -1,6 +1,6 @@
 [request]
 method = "GET"
-path = "/api/%F0%9F%91%8D%F0%9F%8F%BD%20thumbs?seq=3"
+path = "/api/sync/h%C3%A9llo%20w%C3%B6rld"
 
 [request.headers]
 authorization = "Bearer fixture"

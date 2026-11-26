@@ -1,14 +1,14 @@
 [request]
 method = "POST"
-path = "/api/%F0%9F%91%8D%F0%9F%8F%BD%20thumbs/delta"
-body = '{"deviceId":"dev-f"}'
+path = "/api/ingest"
+body = '{"n":9007199254740993,"f":1e21,"t":0.1,"neg":-7}'
 
 [request.headers]
 authorization = "Bearer fixture"
 content-type = "application/json"
 
 [response]
-status = 404
+status = 400
 
 [response.headers]
 access-control-allow-headers = "authorization,content-type,x-token-monitor-secret,x-token-monitor-response,x-token-monitor-stream,x-token-monitor-upload,x-token-monitor-fixed-ranges"

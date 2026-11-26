@@ -1,7 +1,7 @@
 [request]
 method = "POST"
 path = "/api/%E6%97%A5%E6%9C%AC%E8%AA%9E"
-body = "null"
+body = '{"deviceId":"dev-a","hostname":"macbook-air","updatedAt":"2099-01-01T00:00:00.000Z","periodWindows":{"timeZone":"Asia/Hong_Kong","today":{"key":"2099-01-01","endsAt":"2099-01-02T00:00:00.000Z"},"month":{"key":"2099-01","endsAt":"2099-02-01T00:00:00.000Z"}},"sessionTitleSyncGeneration":1,"trackedClients":["claude"],"today":{"totalTokens":100,"clients":{"claude":100},"sessions":{"claude:titled":{"client":"claude","sessionId":"titled","totalTokens":100,"title":"同步的标题 你好","preview":"preview 永远不该出现","first_user_message":"私密 prompt"}}},"month":{"totalTokens":100},"allTime":{"totalTokens":100}}'
 
 [request.headers]
 authorization = "Bearer fixture"

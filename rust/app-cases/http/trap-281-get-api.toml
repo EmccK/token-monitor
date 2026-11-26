@@ -1,12 +1,12 @@
 [request]
 method = "GET"
-path = "/api/sync/settings/modelAliases?seq=-7"
+path = "/api/?seq=5"
 
 [request.headers]
 authorization = "Bearer fixture"
 
 [response]
-status = 200
+status = 404
 
 [response.headers]
 access-control-allow-headers = "authorization,content-type,x-token-monitor-secret,x-token-monitor-response,x-token-monitor-stream,x-token-monitor-upload,x-token-monitor-fixed-ranges"

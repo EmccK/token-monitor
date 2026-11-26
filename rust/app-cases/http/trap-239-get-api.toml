@@ -1,6 +1,6 @@
 [request]
 method = "GET"
-path = "/api/?seq=2"
+path = "/api/sync/settings/h%C3%A9llo%20w%C3%B6rld?seq=1"
 
 [request.headers]
 authorization = "Bearer fixture"

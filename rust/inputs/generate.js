@@ -252,14 +252,30 @@ const rangeRecord = {
   nativeRanges: {
     last7: { totalTokens: 30, clients: { claude: 30 }, models: { first: 29, second: 1 }, sessions: rangeSessions }
   },
-  nativeRangeWindows: { last7: { start: '2099-01-01', end: '2099-01-01' } }
+  nativeRangeWindows: { last7: { start: '2098-12-26', end: '2099-01-01' } }
 };
-const { ranges, pages } = encodeFixedRangeSnapshot(rangeRecord, { maxPageBytes: 1000, preserveSessionTitles: false });
-const rangeRevision = 'rev-fixed-0001';
+const { ranges, pages } = encodeFixedRangeSnapshot(rangeRecord, { maxPageBytes: 600, preserveSessionTitles: false });
+const rangeRevision = 'abcdef0123456789abcd';
+// out-of-order: page 1 before any stage exists -> 409. The `probe` query param
+// keeps the request distinct from the real page-1 PUT for the recorder's dedup
+// (the server ignores unknown query params).
+if (pages.length > 1) {
+  add('fixedrange-put-outoforder', 'PUT', '/api/fixed-ranges?deviceId=dev-g&probe=1', {
+    body: { revision: rangeRevision, observedAt: FUTURE, page: 1, rows: pages[1] }
+  });
+}
 pages.forEach((rows, page) => {
   const payload = { revision: rangeRevision, observedAt: FUTURE, page, rows };
   if (page === 0) Object.assign(payload, { ranges, totalPages: pages.length });
-  add(`fixedrange-put-page${page}`, 'PUT', '/api/fixed-ranges?deviceId=dev-g', { body: payload });
+  add(`fixedrange-put-page${page}`, 'PUT', `/api/fixed-ranges?deviceId=dev-g&p=${page}`, { body: payload });
+  // mid-sequence idempotent retry of page 0 -> 200 complete:false
+  if (page === 0 && pages.length > 1) {
+    add('fixedrange-put-page0-retry', 'PUT', '/api/fixed-ranges?deviceId=dev-g&p=0&retry=1', { body: { ...payload } });
+  }
+});
+// idempotent re-PUT of page 0 after completion -> 200 complete:true
+add('fixedrange-put-page0-after-complete', 'PUT', '/api/fixed-ranges?deviceId=dev-g&p=0&after=1', {
+  body: { revision: rangeRevision, observedAt: FUTURE, page: 0, rows: pages[0], ranges, totalPages: pages.length }
 });
 add('fixedrange-get-index', 'GET', '/api/fixed-ranges?deviceId=dev-g');
 add('fixedrange-get-page0', 'GET', `/api/fixed-ranges?deviceId=dev-g&page=0&revision=${encodeURIComponent(rangeRevision)}`);
@@ -268,13 +284,32 @@ add('fixedrange-missing-device', 'GET', '/api/fixed-ranges?deviceId=dev-ghost');
 add('fixedrange-missing-page', 'GET', `/api/fixed-ranges?deviceId=dev-g&page=99&revision=${encodeURIComponent(rangeRevision)}`);
 const conflictRows = JSON.parse(JSON.stringify(pages[0]));
 if (conflictRows[0] && conflictRows[0][3]) conflictRows[0][3].totalTokens = (conflictRows[0][3].totalTokens || 0) + 1;
-add('fixedrange-put-conflict', 'PUT', '/api/fixed-ranges?deviceId=dev-g', {
+add('fixedrange-put-conflict', 'PUT', '/api/fixed-ranges?deviceId=dev-g&conflict=1', {
   body: { revision: rangeRevision, observedAt: FUTURE, page: 0, rows: conflictRows, ranges, totalPages: pages.length }
 });
-add('fixedrange-put-bad-page', 'PUT', '/api/fixed-ranges?deviceId=dev-g', {
-  body: { revision: 'rev-x', observedAt: FUTURE, page: 0, rows: 'not-an-array', ranges, totalPages: 1 }
+add('fixedrange-put-bad-page', 'PUT', '/api/fixed-ranges?deviceId=dev-g&bad=1', {
+  body: { revision: 'abcdef0123456789abcf', observedAt: FUTURE, page: 0, rows: 'not-an-array', ranges, totalPages: 1 }
 });
 add('fixedrange-no-deviceid', 'PUT', '/api/fixed-ranges', { body: { revision: 'x', page: 0, rows: [] } });
+
+// replacement upload: a second valid snapshot with changed content retires rev1.
+const rev2Sessions = { ...rangeSessions, 'claude:s3': { client: 'claude', sessionId: 's3', totalTokens: 5, costUsd: 0.005, title: 'more', projectLabel: 'Project' } };
+const rev2Record = {
+  ...rangeRecord,
+  nativeRanges: { last7: { totalTokens: 35, clients: { claude: 35 }, models: { first: 29, second: 6 }, sessions: rev2Sessions } }
+};
+const rev2Encoded = encodeFixedRangeSnapshot(rev2Record, { maxPageBytes: 600, preserveSessionTitles: false });
+const rev2 = 'abcdef0123456789abce';
+rev2Encoded.pages.forEach((rows, page) => {
+  const payload = { revision: rev2, observedAt: FUTURE, page, rows };
+  if (page === 0) Object.assign(payload, { ranges: rev2Encoded.ranges, totalPages: rev2Encoded.pages.length });
+  add(`fixedrange-replace-page${page}`, 'PUT', `/api/fixed-ranges?deviceId=dev-g&r2=${page}`, { body: payload });
+});
+// the retired rev1 must now conflict even with byte-correct content
+add('fixedrange-retired-revision', 'PUT', '/api/fixed-ranges?deviceId=dev-g&retired=1', {
+  body: { revision: rangeRevision, observedAt: FUTURE, page: 0, rows: pages[0], ranges, totalPages: pages.length }
+});
+add('fixedrange-get-after-replace', 'GET', '/api/fixed-ranges?deviceId=dev-g&after=1');
 
 // compact ingest: only valid when published ranges match observedAt and day
 add('ingest-compact', 'POST', '/api/ingest/compact', {

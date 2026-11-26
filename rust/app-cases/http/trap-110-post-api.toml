@@ -1,7 +1,7 @@
 [request]
 method = "POST"
 path = "/api/%F0%9F%91%8D%F0%9F%8F%BD%20thumbs"
-body = '{"deviceId":"dev-float","updatedAt":"2099-01-01T00:00:00.000Z","periodWindows":{"timeZone":"Asia/Hong_Kong","today":{"key":"2099-01-01","endsAt":"2099-01-02T00:00:00.000Z"},"month":{"key":"2099-01","endsAt":"2099-02-01T00:00:00.000Z"}},"today":{"totalTokens":9007199254740991,"costUsd":0.30000000000000004,"clients":{"claude":9007199254740991},"clientCosts":{"claude":1e-7},"models":{"model-x":9007199254740991},"modelCosts":{"model-x":2.5e-8}},"month":{"totalTokens":0,"costUsd":0},"allTime":{"totalTokens":-5,"costUsd":-0.5}}'
+body = '{"today":{"totalTokens":1}}'
 
 [request.headers]
 authorization = "Bearer fixture"

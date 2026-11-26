@@ -1,1 +1,1 @@
-{"error":"bad_request","message":"subscriptions must be an array"}
+{"error":"fixed_range_revision_mismatch"}
