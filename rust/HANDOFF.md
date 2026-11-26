@@ -137,3 +137,18 @@ lenient parse（在非 UTC 时区机器上验证，local time）：
 - **literals 标注抗 fmt 模式**：rustfmt 会把长 `String::from("...")` 拆行导致 `// recorded-literal:` 与字面量分离。解法：顶层 `const ERR_X: &str = "..."; // recorded-literal: ...`（rustfmt 不拆字符串常量），使用处 `String::from(ERR_X)`。history-rs 的内联注释在括号内字面量同行也行。
 - base36 随机数切片：`Math.random().toString(36).slice(2,6)` 用精确整数算术展开 k/2^32 的前 4 位（pinned::random 是 mulberry32，与录制侧一致）。
 - todayString 用本地日历字段（jiff system tz），harness TZ=UTC 时与 UTC 一致；$date 标记反序列化为单键对象，注意 plain object 撞 key 会被 $object 包装区分。
+
+### 关键路径分析：napi 跨 crate 链接是唯一的剩余阻塞（必读）
+
+依赖链事实：
+- usage.js(2480行) 依赖 sessionLive/limits-core/clientHealth/history 四个已移植单元
+- fixedRangeSync.js(349行) 依赖 usage.js 的 mergePeriods/normalizePeriod/stripSessionTextFromPeriod
+- 其余纯函数单元已全部完成或 n/a（config/http 是 glue）。**剩余所有单元都被跨 crate 链接阻塞**
+
+冲突机制（已实证）：两个 napi 单元 crate 链接进同一 .node 时，双方的 `rustAnythingWireInit`/`rustAnythingWireFlush` 都注册进 napi 导出表，后注册者覆盖。init 存进**自己 crate 的 thread-local WIRE**，被覆盖方的 wire_io 永远读空 → 所有 wire 调用报 "wire buffers are not registered"。flush 返回 0 不代表依赖方已注册（它读的是赢家 crate 的 WIRE）。
+
+两个候选方案（未决策）：
+- **方案A：上游 codegen 补丁**。rust-anything 的 codegen_tswire.rs:628 生成 lib.rs。给所有 #[napi] 导出和 wire 机制加 `#[cfg(feature = "binding")]`，Cargo.toml 模板加 `[features] default = ["binding"]`。单元作为依赖时 `default-features = false` 关闭注册，只暴露纯 rust port fns。 rust-anything build/gate/refresh 用默认 features 不受影响。需要同步修改生成模板+测试现有单元不回归（refresh 会重生成 lib.rs——补丁在生成器层面做则天然兼容）。
+- **方案B：`#[path]` 源码包含**。dependent crate 里 `#[path = "../../limitscore-rs/src/port.rs"] mod limitscore_port;`。port.rs 内的 `crate::js` 解析到 dependent 自己的 js.rs（生成内容相同），`mod pinned;` 相对于文件位置解析到 limitscore-rs/src/port/pinned.rs（存在）。 hacky 但零上游改动。风险：port.rs 若有 crate 级属性或依赖差异会碎。
+
+评估状态：刚定位到 codegen_tswire.rs:628 是 lib.rs 生成入口，尚未读实现细节。
