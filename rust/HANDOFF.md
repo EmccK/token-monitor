@@ -210,3 +210,9 @@ port 内部的 args 数组解包逻辑可机械转换：函数头构造 `let arg
 正确实现已在 rust/app/src/hub/json.rs（前门）：插入序键、ECMAScript 数字格式化用 **zmij_ecma crate**（Schubfach 算法 V8 忠实）、字符串转义只转 `"` `\` 和控制字符。frs-rs port 的字节测量应复制这套逻辑（zmij_ecma = "1.0.23" 加依赖）。若分页字节数错，page 边界漂移，diff 会出现 pageCount/pages 形状差异。
 
 js.rs 的 `number_to_string` 也是完整 ECMAScript Number::toString 实现（k/n/digits 算法），数字格式化可以信它；但整行 JSON 序列化（含字符串转义/键序）需要 json.rs 那种完整 write_value。
+
+### 前门 replay 调用陷阱（差点误判验证体系失效）
+
+`rust-anything app replay --build` 的命令行**不能包含 `--port {port}`**——前门会把自身 argv 透传给原版子进程（original.rs `.args(std::env::args_os().skip(1))`），node 的 parseArgs 后者覆盖前者，子进程转而抢占前门的端口，前门 bind 失败死掉，所有请求直接由 node 原版回答——replay 假通过且 fallback 显示 0.0%（日志从未写入）。正确调用：`--build "rust/app/target/release/server --secret fixture --dataFile devices.json"`（不含 port，harness 用 PORT env 分配）。正确状态下 fallback 99.7%（只 health 纯 Rust）。
+
+上游 rust-anything 隐患（未修）：front_door_http.rs:278 的透传顺序对任何 `--port` 类参数都会破坏子进程端口分配。front door 只是脚手架，lift 后无子进程，暂不修。

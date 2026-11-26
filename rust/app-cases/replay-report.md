@@ -1,6 +1,6 @@
 # App replay
 
-Build: `rust/app/target/release/server`
+Build: `rust/app/target/release/server --secret fixture --dataFile devices.json`
 
 Passed: 377/377
 
