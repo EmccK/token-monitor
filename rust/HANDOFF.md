@@ -129,3 +129,11 @@ lenient parse（在非 UTC 时区机器上验证，local time）：
 - **重大根因记录：napi 单元 crate 不能互相链接**。synccontent 曾依赖 limitscore-rs，导致两个 crate 的 `rustAnythingWireInit` 都注册进同一个 .node——napi 导出冲突，init 存进 limitscore 的 thread-local，synccontent 自己的 wire_io 永远读空，所有用例报 "wire buffers are not registered"。修法：不依赖 napi 单元 crate，把需要的纯逻辑（normalizeAccountLabel ~50 行）内联。
 - **usage.js 预警**：usage 依赖 sessionLive/limits-core/clientHealth/history 四个单元，内联不现实。必须先给 rust-anything codegen 打上游补丁——生成的 lib.rs 用 feature gate（如 `binding`）包住所有 #[napi] 导出，作为依赖时 `default-features = false` 关闭注册。这是 usage.js 开工前的前置任务。
 - **--pin-clock 机制**：`record --pin-clock` 冻结 Date.now/new Date/Math.random，port 端用 `src/port/pinned.rs` 的 `pinned::now_ms()` 替代真实时钟。墙钟用例（nextSharedSyncDocument 的 updatedAt）靠它字节级稳定。mod 声明 `mod pinned;` 放 port.rs，文件在 src/port/pinned.rs（record 自动生成）。
+
+### subscription-display done (gate passed)
+
+- 2886/2886 cases match，99% 覆盖（未覆盖 5 行是 currencyApi 活注入路径——corpus 无法注入函数，integration 层覆盖）。
+- 关键语义坑：(1) `(subscriptions || []).filter is not a function`——truthy 非数组在 filter 抛错，同 flatMap 模式；(2) 解构字段 missing 是 undefined(NaN) 不是 null(0)——`unwrap_or(Value::Null)` 是错的，要 `unwrap_or(undefined)`；(3) `todayString` 非 Date 输入调用 `now.getFullYear()` 抛 "not a function"，不是产生 undefined；(4) null anchor 抛 reading 'year'；(5) `options = {}` 默认只对 undefined 生效，null 穿透抛错；(6) JS `%` 是 remainder 不是 euclid。
+- **literals 标注抗 fmt 模式**：rustfmt 会把长 `String::from("...")` 拆行导致 `// recorded-literal:` 与字面量分离。解法：顶层 `const ERR_X: &str = "..."; // recorded-literal: ...`（rustfmt 不拆字符串常量），使用处 `String::from(ERR_X)`。history-rs 的内联注释在括号内字面量同行也行。
+- base36 随机数切片：`Math.random().toString(36).slice(2,6)` 用精确整数算术展开 k/2^32 的前 4 位（pinned::random 是 mulberry32，与录制侧一致）。
+- todayString 用本地日历字段（jiff system tz），harness TZ=UTC 时与 UTC 一致；$date 标记反序列化为单键对象，注意 plain object 撞 key 会被 $object 包装区分。

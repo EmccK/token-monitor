@@ -1,0 +1,25 @@
+{
+  "unit": "rust/shims/subscriptionDisplay.js",
+  "files": 1,
+  "fingerprint": "9278fc10fb78e7cc",
+  "cases": 2886,
+  "cases_hash": "16728ff75b19fdcd",
+  "coverage": {
+    "lines": 700,
+    "reached": 693,
+    "files": [
+      {
+        "file": "rust/shims/subscriptionDisplay.js",
+        "lines": 41,
+        "reached": 41,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/subscriptionDisplay.js",
+        "lines": 659,
+        "reached": 652,
+        "missed": "149-150, 320-322, 421, 434"
+      }
+    ]
+  }
+}

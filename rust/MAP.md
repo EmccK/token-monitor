@@ -14,7 +14,7 @@
 | 1. 脚手架 + ADR | done (2026-11-26) |
 | 2. app record 录制 + 原版 replay 100% | done (2026-11-26, 377/377) |
 | 3. front-door 脚手架 + replay 100% | done (2026-11-26, fallback 99.7%) |
-| 4. 逐波移植 + wire | in progress (12/23 单元过 gate,1 路由 wired) |
+| 4. 逐波移植 + wire | in progress (13/23 单元过 gate,1 路由 wired) |
 | 5. SSE 对照验证(ADR-006) | open |
 | 6. lift + 三平台构建 | open |
 
@@ -33,7 +33,7 @@
 | project-key | src/shared/projectKey.js | 23 | done (gate✓ 101/101) |
 | providers-core-policies | src/shared/providers/*/corePolicy.js + paths/identity/sessionGuard(13 文件合并) | ~800 | open |
 | session-activity-providers | src/shared/sessionActivityProviders.js | 19 | done (gate✓ 12/12) |
-| subscription-display | src/shared/subscriptionDisplay.js | 736 | open |
+| subscription-display | src/shared/subscriptionDisplay.js | 736 | done (gate✓ 2886/2886, cov 99%) |
 | sync-upload-interval | src/shared/syncUploadInterval.js | 38 | done (gate✓ 300/300) |
 
 ### wave 1
