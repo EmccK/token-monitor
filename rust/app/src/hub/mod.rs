@@ -125,7 +125,15 @@ pub fn config_from_argv(argv: &[String]) -> Config {
         "0",
     )
     .parse::<f64>()
-    .unwrap_or(0.0);
+    .unwrap_or(f64::NAN);
+    // createHub throws a RangeError before touching the store; NaN parses
+    // fine in Rust but is exactly what Number.isFinite rejects in the original.
+    if !(0.0..=2147483647.0).contains(&persist_interval_ms) {
+        eprintln!(
+            "persistIntervalMs must be a finite number between 0 and 2147483647 milliseconds"
+        );
+        std::process::exit(1);
+    }
     // ADR-010: the original's projectRoot-anchored default is not portable,
     // so the Rust binary fails fast instead of guessing at a cwd-relative one.
     let data_file = args
