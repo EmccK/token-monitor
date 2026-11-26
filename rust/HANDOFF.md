@@ -14,6 +14,7 @@
 ## 下一步(按优先级)
 ## 已知保真缺口(2026-11-27 午后审计)
 
+- **shell 小型保真缺口(接线子代理报告,待硬化)**:DELETE devices persist 失败回滚正确但未外抛 500 internal_error;startup_cleanup 的 strip_session_text/redact 单元失败时静默跳过(语料无播种场景);V8 token 错误中控制字符消息按推测文案未实证;UUIDv4 用 /dev/urandom(Unix-only,Windows 需降级路径——lift 三平台前处理)。统一排入 post-SSE shell 硬化任务。
 - **gzip 字节级发散(已实测,待修)**:当前 shell 用 flate2 默认 miniz_oxide 后端,与 node zlib 输出完全不同(长度+头部均异)。实证:flate2 `zlib` 后端(链接系统 zlib)deflate 流与 node 逐字节一致,**仅 gzip 头第 9 字节(OS)node 写 0x13、flate2 写 0xff**——压缩后补丁该字节即可全等。`zlib-rs` 后端输出完全不同不可用。语料当前无任何 accept-encoding:gzip 用例——修复时需同步在 generate.js 补大响应端点的 gzip 用例重录验证。跨平台注意:vendored zlib 与 node 内置版本的 deflate 一致性需按平台实证(语料是裁决)。与 SSE 串行(同 shell 文件)。
 - **persist 时序语义**:Rust shell 目前所有写入路径同步直写 devices.json;原版默认 persistIntervalMs=600000 防抖定时器(请求路径永不传播 persist 错误),仅 persistIntervalMs=0 才同步且错误传播给调用方。replay 不可见(原版 stop() 冲刷时收敛,且 effects 不比对文件),但崩溃/重启场景有真实分歧。正确实现:queuePersist 防抖 + intervalMs=0 同步分支 + stop() 冲刷。排入 SSE 之后的 shell 任务(同文件需串行)。
 
