@@ -187,3 +187,14 @@ shim 用 `function fn(...args)` variadic 形式，桥接生成 `args: Option<Vec
 `function normalizePeriod(a, b) { return original.normalizePeriod(a, b); }`，
 refresh 桥接后签名变为固定参数（与其他单元一致，proven pattern）。
 port 内部的 args 数组解包逻辑可机械转换：函数头构造 `let args = vec![input, options]` 适配。
+
+### usage.js done —— 核心巨兽攻克（gate passed, 1268/1268）
+
+**架构事实（重要）**：
+- 跨 crate 依赖用 `#[path]` 源码包含，9 个依赖 port 模块挂在 usage-rs/src/lib.rs（refresh 会重生成 lib.rs 摧毁它们——重挂脚本就在 git 历史里）
+- **index.cjs 有人工补丁**：variadic shim 的 glue 收拢逻辑（`(...a) => out(call(encode(a)))`）。`rust-anything build` 不重新生成 index.cjs，补丁在 build/diff/gate 流程中存活；但 **`refresh` 会摧毁补丁且摧毁 lib.rs 的 depmods——本单元永远不要 refresh**，除非重做固定 arity 迁移
+- 录制用 --pin-clock（pinned.json 已提交）；1268 例输入来自自制捕获 harness（rust/capture-usage.cjs）对原测试套件捕获
+- WeakSet 对象身份无法穿过 wire——port 用 `\0usage-rs-hidden:*` 隐藏键模拟单次调用内身份传播，导出时递归清除。跨调用的身份保留在 wire 层本质不可表达（已验证不影响语料）
+- 覆盖率 68% gate 接受（分母含整个依赖闭包 history.js/limits-core 等）
+
+**剩余单元**：fixed-range-sync(349行,依赖usage已就位)、fixed-range-uploads(233行)、hub shell 接线（ingest/stats/devices/history 路由组）、SSE 对照、lift 纯二进制。

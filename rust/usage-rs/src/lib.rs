@@ -11,15 +11,6 @@ pub mod js;
 // runtime exports). Every included port.rs resolves `crate::js` to this
 // crate's own generated js module, identical across units.
 #[allow(dead_code)]
-#[path = "../../sessionactivityproviders-rs/src/port.rs"]
-pub mod sessionactivityproviders_port;
-#[allow(dead_code)]
-#[path = "../../sessionlive-rs/src/port.rs"]
-pub mod sessionlive_port;
-#[allow(dead_code)]
-#[path = "../../limitscore-rs/src/port.rs"]
-pub mod limitscore_port;
-#[allow(dead_code)]
 #[path = "../../clienthealth-rs/src/port.rs"]
 pub mod clienthealth_port;
 #[allow(dead_code)]
@@ -29,14 +20,23 @@ pub mod devicekind_port;
 #[path = "../../history-rs/src/port.rs"]
 pub mod history_port;
 #[allow(dead_code)]
+#[path = "../../limitscore-rs/src/port.rs"]
+pub mod limitscore_port;
+#[allow(dead_code)]
 #[path = "../../projectkey-rs/src/port.rs"]
 pub mod projectkey_port;
 #[allow(dead_code)]
-#[path = "../../syncuploadinterval-rs/src/port.rs"]
-pub mod syncuploadinterval_port;
-#[allow(dead_code)]
 #[path = "../../reasonixsessionguard-rs/src/port.rs"]
 pub mod reasonixsessionguard_port;
+#[allow(dead_code)]
+#[path = "../../sessionactivityproviders-rs/src/port.rs"]
+pub mod sessionactivityproviders_port;
+#[allow(dead_code)]
+#[path = "../../sessionlive-rs/src/port.rs"]
+pub mod sessionlive_port;
+#[allow(dead_code)]
+#[path = "../../syncuploadinterval-rs/src/port.rs"]
+pub mod syncuploadinterval_port;
 
 pub mod port;
 

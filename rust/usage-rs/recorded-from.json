@@ -1,0 +1,187 @@
+{
+  "unit": "rust/shims/usage.js",
+  "files": 1,
+  "fingerprint": "e41f2a3b0a7da277",
+  "cases": 1268,
+  "cases_hash": "83cbabdc9df5a8f5",
+  "coverage": {
+    "lines": 5668,
+    "reached": 3863,
+    "files": [
+      {
+        "file": "rust/shims/usage.js",
+        "lines": 28,
+        "reached": 21,
+        "missed": "9, 11, 16, 20-22, 27"
+      },
+      {
+        "file": "src/shared/clientHealth.js",
+        "lines": 497,
+        "reached": 261,
+        "missed": "80-84, 86-92, 94-98, 100-111, 116-118, 120-163, 299-301, 303-307, 309-312, 314-319, 324-329, 340-351, 358-361, 363-375, 382-389, 391-404, 413-456, 465-496, 499-507"
+      },
+      {
+        "file": "src/shared/deviceKind.js",
+        "lines": 12,
+        "reached": 9,
+        "missed": "9-11"
+      },
+      {
+        "file": "src/shared/history.js",
+        "lines": 626,
+        "reached": 312,
+        "missed": "42-64, 69-71, 84-92, 111-116, 118-122, 124-135, 137-155, 159-272, 362-374, 380-384, 409-422, 440-441, 446-447, 454-460, 462-463, 465-474, 476-488, 597-598, 603-611, 613-621, 626-636, 638-640, 646-666"
+      },
+      {
+        "file": "src/shared/limits/core.js",
+        "lines": 752,
+        "reached": 515,
+        "missed": "32-34, 92-93, 95-99, 115, 148, 155-162, 173, 215-236, 243-247, 267, 277-300, 302-308, 331-351, 355-360, 364-368, 377, 388-418, 431-434, 441-442, 445-446, 482, 501-508, 517, 559-564, 606-609, 617-624, 628, 633, 637-644, 686-688, 700-702, 743-747, 752-778, 785-793"
+      },
+      {
+        "file": "src/shared/limits/products.js",
+        "lines": 11,
+        "reached": 10,
+        "missed": "9"
+      },
+      {
+        "file": "src/shared/limits/providerPolicies.js",
+        "lines": 27,
+        "reached": 27,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/limits/providers.js",
+        "lines": 142,
+        "reached": 125,
+        "missed": "111-116, 126-136"
+      },
+      {
+        "file": "src/shared/projectKey.js",
+        "lines": 19,
+        "reached": 19,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/providers/alibaba/corePolicy.js",
+        "lines": 6,
+        "reached": 5,
+        "missed": "5"
+      },
+      {
+        "file": "src/shared/providers/antigravity/corePolicy.js",
+        "lines": 41,
+        "reached": 17,
+        "missed": "8-11, 14-16, 19-31, 34-36, 38"
+      },
+      {
+        "file": "src/shared/providers/codex/corePolicy.js",
+        "lines": 127,
+        "reached": 38,
+        "missed": "13-19, 24-26, 31-33, 40-56, 62-74, 81-87, 89-104, 106-109, 111-128, 138"
+      },
+      {
+        "file": "src/shared/providers/copilot/corePolicy.js",
+        "lines": 4,
+        "reached": 4,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/providers/cursor/corePolicy.js",
+        "lines": 12,
+        "reached": 5,
+        "missed": "5-11"
+      },
+      {
+        "file": "src/shared/providers/devin/paths.js",
+        "lines": 100,
+        "reached": 36,
+        "missed": "24-27, 29-44, 50-53, 55-62, 67-79, 81-83, 85-100"
+      },
+      {
+        "file": "src/shared/providers/dsh/paths.js",
+        "lines": 52,
+        "reached": 17,
+        "missed": "14-17, 19-30, 32-41, 43-48, 50-52"
+      },
+      {
+        "file": "src/shared/providers/minimax/corePolicy.js",
+        "lines": 19,
+        "reached": 7,
+        "missed": "4, 7-13, 15-18"
+      },
+      {
+        "file": "src/shared/providers/muse/corePolicy.js",
+        "lines": 12,
+        "reached": 6,
+        "missed": "4-7, 9, 11"
+      },
+      {
+        "file": "src/shared/providers/opencode/corePolicy.js",
+        "lines": 218,
+        "reached": 67,
+        "missed": "18-24, 47-51, 56-63, 72-87, 94-102, 108-120, 126-144, 149-162, 164-222, 228"
+      },
+      {
+        "file": "src/shared/providers/opendesign/corePolicy.js",
+        "lines": 10,
+        "reached": 5,
+        "missed": "4, 6-9"
+      },
+      {
+        "file": "src/shared/providers/qoder/corePolicy.js",
+        "lines": 40,
+        "reached": 10,
+        "missed": "8-11, 14-16, 19-21, 24-34, 37-45"
+      },
+      {
+        "file": "src/shared/providers/reasonix/paths.js",
+        "lines": 163,
+        "reached": 17,
+        "missed": "11-14, 16-25, 27-34, 36-50, 52-55, 57-72, 74-78, 80-99, 101-110, 112-118, 120-122, 124-131, 136-140, 142-143, 145-148, 150-155, 157-161, 163-164, 166-173, 175-178"
+      },
+      {
+        "file": "src/shared/providers/reasonix/sessionGuard.js",
+        "lines": 44,
+        "reached": 44,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/providers/workbuddy/corePolicy.js",
+        "lines": 11,
+        "reached": 7,
+        "missed": "7-9, 11"
+      },
+      {
+        "file": "src/shared/providers/workbuddy/identity.js",
+        "lines": 21,
+        "reached": 16,
+        "missed": "17-21"
+      },
+      {
+        "file": "src/shared/sessionActivityProviders.js",
+        "lines": 17,
+        "reached": 17,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/sessionLive.js",
+        "lines": 269,
+        "reached": 130,
+        "missed": "21-24, 26-29, 31-35, 48-52, 56, 62-67, 77, 80-88, 98-104, 106-111, 130-142, 148-158, 174-179, 181-185, 196-199, 201-212, 214-224, 228-240, 254-269"
+      },
+      {
+        "file": "src/shared/syncUploadInterval.js",
+        "lines": 33,
+        "reached": 33,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/usage.js",
+        "lines": 2355,
+        "reached": 2083,
+        "missed": "163, 167-169, 175, 179-181, 202-204, 364, 368-371, 527-528, 539-547, 551-556, 754-755, 759-760, 762-764, 816-820, 826-827, 837-839, 904-909, 943-944, 957-959, 1285-1290, 1426-1431, 1457-1462, 1546, 1557, 1645-1646, 1688-1689, 1728-1730, 1732-1738, 1753-1763, 1805-1808, 1900-1901, 1968-1981, 2015, 2146-2148, 2150-2154, 2156-2163, 2165-2176, 2178-2182, 2186-2216, 2218-2226, 2235-2240, 2244-2250, 2269-2279, 2285-2324, 2382-2383, 2389, 2419, 2429-2430, 2438-2439"
+      }
+    ]
+  }
+}

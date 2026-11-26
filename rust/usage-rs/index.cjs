@@ -87,6 +87,16 @@ for (const [name, [structured, result, isAsync]] of Object.entries(specs)) {
     ? async (...a) => out(await call(...prepare(a, structured)))
     : (...a) => out(call(...prepare(a, structured)))
 }
+// Every export in this unit is a variadic shim whose single Rust parameter is the whole
+// argument vector. The generic writer above encodes only parameter zero, so rebind these
+// wrappers to pack the variadic list itself as that one structured parameter.
+for (const [name, [, result, isAsync]] of Object.entries(specs)) {
+  const call = native[name]
+  const out = convert(result)
+  module.exports[name] = isAsync
+    ? async (...a) => out(await call(encode(a)))
+    : (...a) => out(call(encode(a)))
+}
 // Classes: a JS class around the native one, converting arguments and results.
 const INNER = Symbol('native')
 for (const [name, [ctor, methods]] of Object.entries(classes)) {

@@ -14,7 +14,7 @@
 | 1. 脚手架 + ADR | done (2026-11-26) |
 | 2. app record 录制 + 原版 replay 100% | done (2026-11-26, 377/377) |
 | 3. front-door 脚手架 + replay 100% | done (2026-11-26, fallback 99.7%) |
-| 4. 逐波移植 + wire | in progress (14/23 单元过 gate,1 路由 wired) |
+| 4. 逐波移植 + wire | in progress (15/23 单元过 gate,1 路由 wired) |
 | 5. SSE 对照验证(ADR-006) | open |
 | 6. lift + 三平台构建 | open |
 
@@ -60,7 +60,7 @@
 | 单元 | JS 文件 | 行数 | 状态 |
 | --- | --- | ---: | --- |
 | sync-content | src/shared/syncContent.js | 201 | done (gate✓ 678/678) |
-| usage | src/shared/usage.js | 2480 | open |
+| usage | src/shared/usage.js | 2479 | done (gate✓ 1268/1268) |
 
 ### wave 5/6
 | 单元 | JS 文件 | 行数 | 状态 |
