@@ -35,6 +35,11 @@ devicekind、hubbuildidentity(wired)、products、projectkey、sessionactivitypr
 - uploadDelta 不做独立单元:工厂闭包+randomUUID revision,不可静态录制,随 ingest/delta 接线由 HTTP replay 验证。
 
 ## 关键机制知识(踩过的坑,别再踩)
+- **app 录制按 req_key 去重**(method+path+headers+body 全同则丢弃):状态机序列测试需要重复相同请求(幂等重试)时,必须用多余 query 参数消歧(`&retry=1`)——服务器忽略未知参数但 recorder 视为不同请求。否则重试用例静默消失且序列断裂(后续页 409 级联)。
+- **分裂脑**:部分路由 Rust、部分代理原版时,状态不共享。正向多请求状态链(ingest→fixed-ranges 上传)必须整链 Rust 化才能验证——代理只能掩盖纯负向用例。
+- **录制语料的静默无效化**:fixed-range 用例曾全部 400/404 却因"录制通过"被当作有效覆盖——revision 不符 `[a-f0-9-]{16,64}` 正则 + last7 窗口需足 7 天。教训:构造正向用例后必须核对录制出的实际状态码符合预期。
+- compact/delta 正向链不可静态录制:upload baseline revision 是 randomUUID,两次 run 不同导致用例不稳定被丢弃。靠 hubdelta 单元验证覆盖(已在 HANDOFF 记录,此处确认仍成立)。
+
 
 - **UMD/间接导出必须写 shim**:模块用 `(function expose(root, factory)…)` 或 `module.exports = api`(变量)的,bridge 分析不出来。shim 模式:`const original = require('../../src/shared/x.js'); function f(...){ return original.f(...); } module.exports = { f };`——必须本地 function 声明+对象字面量导出。shim 在 rust/shims/。
 - **record 覆盖不足时用 --inputs**:生成用例很难随机命中有效枚举值(如 'node-hub')。`record <crate> --inputs <crate>/inputs.jsonl`,格式 `{"fn":"name","args":[...]}`。
