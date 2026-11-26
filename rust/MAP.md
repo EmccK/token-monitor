@@ -23,7 +23,7 @@
 ### wave 0 — 叶子模块
 | 单元 | JS 文件 | 行数 | 状态 |
 | --- | --- | ---: | --- |
-| config | src/shared/config.js | 158 | open |
+| config | src/shared/config.js | 158 | n/a (hub-shell 纯 IO/env 解析，前门 hub::config_from_argv 已覆盖，app replay 验证) |
 | currency | src/shared/currency.js | 104 | done (gate✓ 378/378) |
 | device-kind | src/shared/deviceKind.js | 14 | done (gate✓ 12/12) |
 | hub-build-identity | src/shared/hubBuildIdentity.js(+registry.json 数据) | 37 | done (gate✓ 35/35,wired GET /api/health) |
@@ -31,7 +31,7 @@
 | limits-products | src/shared/limits/products.js | 14 | done (gate✓ 12/12) |
 | limits-providers | src/shared/limits/providers.js | 152 | done (gate✓ 44/44) |
 | project-key | src/shared/projectKey.js | 23 | done (gate✓ 101/101) |
-| providers-core-policies | src/shared/providers/*/corePolicy.js + paths/identity/sessionGuard(13 文件合并) | ~800 | open |
+| providers-core-policies | src/shared/providers/*/corePolicy.js + paths/identity/sessionGuard(13 文件合并) | ~800 | n/a (核心已吸收进 limits-core dispatch；reasonix/sessionGuard 单独过 gate) |
 | session-activity-providers | src/shared/sessionActivityProviders.js | 19 | done (gate✓ 12/12) |
 | subscription-display | src/shared/subscriptionDisplay.js | 736 | done (gate✓ 2886/2886, cov 99%) |
 | sync-upload-interval | src/shared/syncUploadInterval.js | 38 | done (gate✓ 300/300) |
