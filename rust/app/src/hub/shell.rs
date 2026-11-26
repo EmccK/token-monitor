@@ -775,6 +775,17 @@ pub async fn handle(mut req: Request) -> Response {
     let query = req.uri().query().unwrap_or("").to_string();
     let req_headers = req.headers().clone();
 
+    // Existing sockets can finish their headers after the stop has begun. In
+    // particular, do not admit a new SSE stream after ending the old streams.
+    if hub::with(|hub| hub.shell.stopping) {
+        return hub::send_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &obj(vec![("error", Value::String(String::from("hub_stopping")))]),
+            &req_headers,
+            &[("connection", "close")],
+        );
+    }
+
     if method == "OPTIONS" {
         return hub::send_text(StatusCode::NO_CONTENT, "");
     }

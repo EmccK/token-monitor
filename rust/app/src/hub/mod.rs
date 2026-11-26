@@ -57,8 +57,15 @@ pub fn with<R>(f: impl FnOnce(&mut Hub) -> R) -> R {
     f(&mut lock)
 }
 
+/// A parseArgs value: `--k=v` / `--k v` produce strings, a bare `--flag` the
+/// boolean true — mirroring `parseArgs` in config.js.
+pub enum ArgValue {
+    Flag,
+    Text(String),
+}
+
 /// `--name value` / `--name=value` / `--flag` parsing, mirroring `parseArgs` in config.js.
-pub fn parse_args(argv: &[String]) -> HashMap<String, String> {
+pub fn parse_args(argv: &[String]) -> HashMap<String, ArgValue> {
     let mut args = HashMap::new();
     let mut index = 0;
     while index < argv.len() {
@@ -73,18 +80,21 @@ pub fn parse_args(argv: &[String]) -> HashMap<String, String> {
             continue;
         }
         if let Some(eq) = stripped.find('=') {
-            args.insert(stripped[..eq].to_string(), stripped[eq + 1..].to_string());
+            args.insert(
+                stripped[..eq].to_string(),
+                ArgValue::Text(stripped[eq + 1..].to_string()),
+            );
             index += 1;
             continue;
         }
         let next = argv.get(index + 1);
         match next {
             Some(value) if !value.starts_with("--") => {
-                args.insert(stripped.to_string(), value.clone());
+                args.insert(stripped.to_string(), ArgValue::Text(value.clone()));
                 index += 2;
             }
             _ => {
-                args.insert(stripped.to_string(), String::from("__flag__"));
+                args.insert(stripped.to_string(), ArgValue::Flag);
                 index += 1;
             }
         }
@@ -92,65 +102,180 @@ pub fn parse_args(argv: &[String]) -> HashMap<String, String> {
     args
 }
 
-fn env_or(args: &HashMap<String, String>, key: &str, env: &str, default: &str) -> String {
-    if let Some(value) = args.get(key)
-        && value != "__flag__"
-    {
-        return value.clone();
+/// The JavaScript value space the startup resolution coerces through:
+/// parseArgs strings and bare-flag booleans, plus the number/string literals
+/// the chains use as defaults.
+enum JsVal {
+    Bool(bool),
+    Num(f64),
+    Str(String),
+}
+
+fn js_truthy(value: &JsVal) -> bool {
+    match value {
+        JsVal::Bool(b) => *b,
+        JsVal::Num(n) => *n != 0.0 && !n.is_nan(),
+        JsVal::Str(s) => !s.is_empty(),
     }
-    std::env::var(env).unwrap_or_else(|_| default.to_string())
+}
+
+/// `Number(x)` coercion: strings go through StringNumericLiteral parsing,
+/// booleans become 0/1.
+fn js_number(value: &JsVal) -> f64 {
+    match value {
+        JsVal::Bool(b) => f64::from(u8::from(*b)),
+        JsVal::Num(n) => *n,
+        JsVal::Str(s) => jssemantics::string_to_number(s),
+    }
+}
+
+/// `String(x)` coercion for the scalar cases argv/env resolution produces.
+fn js_string_of(value: &JsVal) -> String {
+    match value {
+        JsVal::Bool(b) => String::from(if *b { "true" } else { "false" }),
+        JsVal::Num(n) => jssemantics::number_to_string(*n),
+        JsVal::Str(s) => s.clone(),
+    }
+}
+
+fn arg_value(args: &HashMap<String, ArgValue>, key: &str) -> Option<JsVal> {
+    args.get(key).map(|value| match value {
+        ArgValue::Flag => JsVal::Bool(true),
+        ArgValue::Text(text) => JsVal::Str(text.clone()),
+    })
+}
+
+fn env_value(name: &str) -> Option<JsVal> {
+    std::env::var(name).ok().map(JsVal::Str)
+}
+
+/// `a || b || default`: the first truthy candidate wins; when every candidate
+/// is falsy the chain yields its final operand — the default literal here.
+/// Absent candidates (missing key, unset env) are undefined — falsy — so they
+/// never win and drop out before the chain is even evaluated.
+fn js_or_chain(candidates: Vec<JsVal>, default: JsVal) -> JsVal {
+    candidates.into_iter().find(js_truthy).unwrap_or(default)
+}
+
+/// `a ?? b ?? default`: the first *present* candidate wins — empty strings and
+/// bare flags included; only absence (undefined) skips.
+fn js_nullish_chain(candidates: Vec<Option<JsVal>>, default: JsVal) -> JsVal {
+    candidates.into_iter().flatten().next().unwrap_or(default)
 }
 
 pub fn config_from_argv(argv: &[String]) -> Config {
     let args = parse_args(argv);
-    let port = env_or(&args, "port", "TOKEN_MONITOR_PORT", "17321")
-        .parse::<f64>()
-        .unwrap_or(17321.0) as u16;
-    let host = env_or(&args, "host", "TOKEN_MONITOR_HOST", "0.0.0.0");
-    let secret = env_or(&args, "secret", "TOKEN_MONITOR_SECRET", "")
-        .trim()
-        .to_string();
-    let stale_after_ms = env_or(
-        &args,
-        "staleAfterMs",
-        "TOKEN_MONITOR_STALE_AFTER_MS",
-        "600000",
-    )
-    .parse::<f64>()
-    .unwrap_or(600000.0);
-    let persist_interval_ms = env_or(
-        &args,
-        "persistIntervalMs",
-        "TOKEN_MONITOR_PERSIST_INTERVAL_MS",
-        "0",
-    )
-    .parse::<f64>()
-    .unwrap_or(f64::NAN);
-    // createHub throws a RangeError before touching the store; NaN parses
-    // fine in Rust but is exactly what Number.isFinite rejects in the original.
+    // server.js validates the shape of --persistIntervalMs before resolving
+    // anything else: a bare flag or a blank string is fatal even when the
+    // environment has a valid value (CLI wins and is checked first).
+    if let Some(value) = args.get("persistIntervalMs") {
+        let blank = match value {
+            ArgValue::Flag => true,
+            ArgValue::Text(text) => jssemantics::js_trim(text).is_empty(),
+        };
+        if blank {
+            eprintln!("Hub failed to start: --persistIntervalMs requires a numeric value");
+            std::process::exit(1);
+        }
+    }
+    let port = js_number(&js_or_chain(
+        [arg_value(&args, "port"), env_value("TOKEN_MONITOR_PORT")]
+            .into_iter()
+            .flatten()
+            .collect(),
+        JsVal::Num(17321.0),
+    ));
+    let host = js_string_of(&js_or_chain(
+        [arg_value(&args, "host"), env_value("TOKEN_MONITOR_HOST")]
+            .into_iter()
+            .flatten()
+            .collect(),
+        JsVal::Str(String::from("0.0.0.0")),
+    ));
+    let secret = jssemantics::js_trim(&js_string_of(&js_or_chain(
+        [
+            arg_value(&args, "secret"),
+            env_value("TOKEN_MONITOR_SECRET"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+        JsVal::Str(String::new()),
+    )))
+    .to_string();
+    let stale_after_ms = js_number(&js_or_chain(
+        [
+            arg_value(&args, "staleAfterMs"),
+            env_value("TOKEN_MONITOR_STALE_AFTER_MS"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+        JsVal::Num(600000.0),
+    ));
+    let persist_interval_ms = js_number(&js_nullish_chain(
+        vec![
+            arg_value(&args, "persistIntervalMs"),
+            env_value("TOKEN_MONITOR_PERSIST_INTERVAL_MS"),
+        ],
+        JsVal::Num(0.0),
+    ));
+    // createHub throws a RangeError before touching the store; the standalone
+    // entry point never catches it, so the process dies with the message on
+    // stderr. The original prints a stack trace — the message line is the
+    // stable part (HUBSPEC 13.14).
     if !(0.0..=2147483647.0).contains(&persist_interval_ms) {
         eprintln!(
             "persistIntervalMs must be a finite number between 0 and 2147483647 milliseconds"
         );
         std::process::exit(1);
     }
+    // listen() validates the port synchronously: integer within [0, 65535],
+    // everything else dies with ERR_SOCKET_BAD_PORT's message.
+    if !(port.fract() == 0.0 && (0.0..=65535.0).contains(&port)) {
+        eprintln!(
+            "Hub failed to start: options.port should be >= 0 and < 65536. Received type number ({}).",
+            jssemantics::number_to_string(port)
+        );
+        std::process::exit(1);
+    }
+    let port = port as u16;
     // ADR-010: the original's projectRoot-anchored default is not portable,
     // so the Rust binary fails fast instead of guessing at a cwd-relative one.
-    let data_file = args
-        .get("dataFile")
-        .filter(|v| v.as_str() != "__flag__")
-        .cloned()
-        .or_else(|| std::env::var("TOKEN_MONITOR_DATA_FILE").ok());
-    let Some(data_file) = data_file else {
+    let data_file = js_or_chain(
+        [
+            arg_value(&args, "dataFile"),
+            env_value("TOKEN_MONITOR_DATA_FILE"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+        JsVal::Str(String::new()),
+    );
+    let data_file = js_string_of(&data_file);
+    if data_file.is_empty() {
         eprintln!(
             "Hub failed to start: --dataFile or TOKEN_MONITOR_DATA_FILE must name the data file"
         );
         std::process::exit(1);
+    }
+    // `args.syncSessionTitles ?? args['sync-session-titles'] ?? env` — first
+    // present wins, then the unit-verified enabled predicate decides.
+    let titles_value = js_nullish_chain(
+        vec![
+            arg_value(&args, "syncSessionTitles"),
+            arg_value(&args, "sync-session-titles"),
+            env_value("TOKEN_MONITOR_SYNC_SESSION_TITLES"),
+        ],
+        JsVal::Bool(false),
+    );
+    let titles_wire = match &titles_value {
+        JsVal::Bool(b) => Value::Bool(*b),
+        other => Value::String(js_string_of(other)),
     };
-    let titles = args.contains_key("syncSessionTitles")
-        || args.contains_key("sync-session-titles")
-        || std::env::var("TOKEN_MONITOR_SYNC_SESSION_TITLES")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let titles = synccontent_rs::port::sync_session_titles_enabled(titles_wire)
+        .map(|v| jssemantics::truthy(&v))
+        .unwrap_or(false);
     // Without a secret the hub binds loopback only (resolveBindHost).
     let host = if secret.is_empty() {
         let lower = host.trim().to_lowercase();

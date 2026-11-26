@@ -165,9 +165,7 @@ function startHub(kind, directory) {
       stdio: ['ignore', 'pipe', 'pipe']
     });
   } else {
-    // 前门把 argv 透传给原版子进程,--port 会被子进程抢占(HANDOFF 陷阱),端口只能走 PORT env。
-    process_ = spawn(RUST_BIN, ['--secret', SECRET, '--dataFile', dataFile], {
-      env: { ...process.env, PORT: String(port) },
+    process_ = spawn(RUST_BIN, ['--port', String(port), '--secret', SECRET, '--dataFile', dataFile], {
       stdio: ['ignore', 'pipe', 'pipe']
     });
   }
