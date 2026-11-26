@@ -14,7 +14,7 @@
 | 1. 脚手架 + ADR | done (2026-11-26) |
 | 2. app record 录制 + 原版 replay 100% | done (2026-11-26, 377/377) |
 | 3. front-door 脚手架 + replay 100% | done (2026-11-26, fallback 99.7%) |
-| 4. 逐波移植 + wire | in progress (10/23 单元过 gate,1 路由 wired) |
+| 4. 逐波移植 + wire | in progress (11/23 单元过 gate,1 路由 wired) |
 | 5. SSE 对照验证(ADR-006) | open |
 | 6. lift + 三平台构建 | open |
 
@@ -49,12 +49,12 @@
 | 单元 | JS 文件 | 行数 | 状态 |
 | --- | --- | ---: | --- |
 | http | src/shared/http.js | 99 | open |
-| limits-provider-policies | src/shared/limits/providerPolicies.js | 29 | open |
+| limits-provider-policies | src/shared/limits/providerPolicies.js | 29 | n/a (absorbed into limits-core dispatch) |
 
 ### wave 3
 | 单元 | JS 文件 | 行数 | 状态 |
 | --- | --- | ---: | --- |
-| limits-core | src/shared/limits/core.js | 808 | open |
+| limits-core | src/shared/limits/core.js | 808 | done (gate✓ 765/765, cov 86%) |
 
 ### wave 4
 | 单元 | JS 文件 | 行数 | 状态 |

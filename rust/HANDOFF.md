@@ -105,3 +105,11 @@ lenient parse（在非 UTC 时区机器上验证，local time）：
 - 当前 diff：659/730，剩余三类差异：(1) `new Date(x)` 非数值输入的 lenient parse（数组/字符串垃圾）；(2) isProviderStale 的 provider null/undefined 应 throw "Cannot read properties of null (reading 'updatedAt')"（源代码无 optional chaining），primitive 不 throw；(3) updatedAt 细节
 - normalizeIsoTimestamp 注意：数字 < 20e9 当秒处理；`timestampMs` 用 Date.parse
 - 未提交的改动都在 rust/limitscore-rs/
+
+### limits-core done (gate passed)
+
+- 765/765 cases match, coverage 86%, size 2.5x。literals/clippy/fmt 全过。
+- 关键坑：(1) `String(value || '')` — falsy 变空串而不是 "null"，string_convert 不能直接用于 `||` 链；(2) serde_json preserve_order 下对 object 做 remove/insert 会打乱 key 序——publicLimits 剥离必须迭代重建而非原地删除；(3) `new Date(x)` 单参数语义：null→0ms，bool→0/1，number→截断 ms，array/object→ToPrimitive string→lenient parse；(4) lenient date parse 规则已记录在本文件上方；(5) isProviderStale 的 `provider.updatedAt || summary.updatedAt` 两侧 null/undefined 都抛 TypeError。
+- jssemantics 新增：`parse_lenient_date_ms`、`date_constructor_ms`、ISO 纯日期形式(UTC)/无时区 datetime(local)。依赖 jiff 做本地时区。
+- limits-provider-policies 标记 n/a（无其他模块引用，已吸收进 limitscore-rs 的 dispatch）。
+- 下一步候选：http.js（99 行，gzip/auth/sendJson）、usage.js（2480 行巨兽，依赖 limits-core 已完成）、subscriptionDisplay。
