@@ -288,22 +288,23 @@ fn write_json_value(out: &mut String, value: &Value, in_array: bool) {
         return;
     }
     // $num markers: NaN and ±Infinity stringify as null; -0 as 0.
-    if let Value::Object(o) = value {
-        if o.len() == 1 && o.contains_key("$num") {
-            match as_number(value) {
-                Some(n) if n.is_finite() => {
-                    if n == 0.0 {
-                        out.push('0');
-                    } else if n.fract() == 0.0 && n.abs() < 1e21 {
-                        out.push_str(&(n as i64).to_string());
-                    } else {
-                        out.push_str(&number_to_string(n));
-                    }
+    if let Value::Object(o) = value
+        && o.len() == 1
+        && o.contains_key("$num")
+    {
+        match as_number(value) {
+            Some(n) if n.is_finite() => {
+                if n == 0.0 {
+                    out.push('0');
+                } else if n.fract() == 0.0 && n.abs() < 1e21 {
+                    out.push_str(&format!("{n}"));
+                } else {
+                    out.push_str(&number_to_string(n));
                 }
-                _ => out.push_str("null"),
             }
-            return;
+            _ => out.push_str("null"),
         }
+        return;
     }
     match value {
         Value::Null => out.push_str("null"),
@@ -444,7 +445,8 @@ pub fn deep_equal(a: &Value, b: &Value) -> bool {
         }
         (Value::Object(x), Value::Object(y)) => {
             x.len() == y.len()
-                && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| deep_equal(v, w)))
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| deep_equal(v, w)))
         }
         _ => false,
     }
@@ -481,9 +483,7 @@ pub fn parse_iso_ms(text: &str) -> Option<i64> {
     if bytes.len() < 20 {
         return None;
     }
-    let num = |from: usize, len: usize| -> Option<i64> {
-        text.get(from..from + len)?.parse().ok()
-    };
+    let num = |from: usize, len: usize| -> Option<i64> { text.get(from..from + len)?.parse().ok() };
     if bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
         return None;
     }
@@ -529,9 +529,8 @@ pub fn parse_iso_ms(text: &str) -> Option<i64> {
         }
         _ => {
             // No offset: datetime forms are interpreted as local time.
-            return local_midnight_ms(year, month as u32, day as u32).map(|base| {
-                base + hour * 3_600_000 + minute * 60_000 + second * 1_000 + millis
-            });
+            return local_midnight_ms(year, month as u32, day as u32)
+                .map(|base| base + hour * 3_600_000 + minute * 60_000 + second * 1_000 + millis);
         }
     };
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
@@ -612,8 +611,18 @@ fn pivot_year(n: i64) -> i64 {
 fn month_index(word: &str) -> Option<u32> {
     let lowered = word.to_lowercase();
     let names = [
-        "january", "february", "march", "april", "may", "june", "july", "august", "september",
-        "october", "november", "december",
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
     ];
     let short = [
         "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
@@ -695,10 +704,8 @@ pub fn parse_lenient_date_ms(text: &str) -> Option<i64> {
             seen_date_part = true;
         } else if matches!(token.as_str(), "/" | "," | "-" | " " | "." | ":" | "\t") {
             // separators are inert
-        } else if token.chars().any(|c| c.is_alphanumeric()) {
-            if seen_date_part {
-                garbage_after = true;
-            }
+        } else if token.chars().any(|c| c.is_alphanumeric()) && seen_date_part {
+            garbage_after = true;
         }
     }
     if garbage_after {
