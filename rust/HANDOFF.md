@@ -174,3 +174,16 @@ lenient parse（在非 UTC 时区机器上验证，local time）：
 **内部结构**（行号）：1-55 常量表（TOKEN_KEYS 等别名表）；56-350 小型规范化 helper；387-531 project 合并；558-640 日期/行收集；645-1000 session 合并状态机（mergeSession 733-861 是核心）；1041-1220 normalizePeriod 主函数；1221-1330 throughput/unattributed；1348-1430 tokscale 提取+设备历史；1436-2479 normalizeDeviceRecord/mergeDeviceRecord/aggregateDevices/mergePeriods 等大头。
 
 **子代理正在起草 port.rs**（background agent）——完成后需要：build 修正 → record --pin-clock → diff 迭代 → 补覆盖输入 → gate。diff 迭代会很长（参照 sessionlive 295 行都迭代了多轮），预留整个会话。
+
+### usage-rs variadic glue 疑点（必须先验证再 diff）
+
+shim 用 `function fn(...args)` variadic 形式，桥接生成 `args: Option<Vec<Value>>` 签名。
+风险：index.cjs 的 glue `prepare(a, [1])` 不会把 N 个展开参数收拢成数组——`fn(x,y)`
+调用时 native 收到的是 encode(x) 而非 encode([x,y])。驱动 `fn(...c.args.map(dec))`
+两侧一致 spread，若 glue 不收拢则全数 mismatch。
+**验证法**：build 后 node probe `m.emptyPeriod()`/`m.normalizePeriod('x',{k:1})`——
+若报 unimplemented panic 说明 glue 通（参数到达了 port），若报参数类型/数量错则 glue 坏。
+**修复预案**：重写 shim 为显式 arity（`node -e "console.log(require('./src/shared/usage.js').normalizePeriod.length)"` 取各函数 length），
+`function normalizePeriod(a, b) { return original.normalizePeriod(a, b); }`，
+refresh 桥接后签名变为固定参数（与其他单元一致，proven pattern）。
+port 内部的 args 数组解包逻辑可机械转换：函数头构造 `let args = vec![input, options]` 适配。
