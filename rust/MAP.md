@@ -12,9 +12,9 @@
 | 阶段 | 状态 |
 | --- | --- |
 | 1. 脚手架 + ADR | done (2026-11-26) |
-| 2. app record 录制 + 原版 replay 100% | open |
-| 3. front-door 脚手架 + replay 100% | open |
-| 4. 逐波移植 + wire | open |
+| 2. app record 录制 + 原版 replay 100% | done (2026-11-26, 377/377) |
+| 3. front-door 脚手架 + replay 100% | done (2026-11-26, fallback 99.7%) |
+| 4. 逐波移植 + wire | in progress (8/23 单元过 gate,1 路由 wired) |
 | 5. SSE 对照验证(ADR-006) | open |
 | 6. lift + 三平台构建 | open |
 
@@ -24,17 +24,17 @@
 | 单元 | JS 文件 | 行数 | 状态 |
 | --- | --- | ---: | --- |
 | config | src/shared/config.js | 158 | open |
-| currency | src/shared/currency.js | 104 | open |
-| device-kind | src/shared/deviceKind.js | 14 | open |
-| hub-build-identity | src/shared/hubBuildIdentity.js(+registry.json 数据) | 37 | open |
+| currency | src/shared/currency.js | 104 | done (gate✓ 378/378) |
+| device-kind | src/shared/deviceKind.js | 14 | done (gate✓ 12/12) |
+| hub-build-identity | src/shared/hubBuildIdentity.js(+registry.json 数据) | 37 | done (gate✓ 35/35,wired GET /api/health) |
 | hub-delta | src/shared/hubDelta.js | 120 | open |
-| limits-products | src/shared/limits/products.js | 14 | open |
-| limits-providers | src/shared/limits/providers.js | 152 | open |
-| project-key | src/shared/projectKey.js | 23 | open |
+| limits-products | src/shared/limits/products.js | 14 | done (gate✓ 12/12) |
+| limits-providers | src/shared/limits/providers.js | 152 | done (gate✓ 44/44) |
+| project-key | src/shared/projectKey.js | 23 | done (gate✓ 101/101) |
 | providers-core-policies | src/shared/providers/*/corePolicy.js + paths/identity/sessionGuard(13 文件合并) | ~800 | open |
-| session-activity-providers | src/shared/sessionActivityProviders.js | 19 | open |
+| session-activity-providers | src/shared/sessionActivityProviders.js | 19 | done (gate✓ 12/12) |
 | subscription-display | src/shared/subscriptionDisplay.js | 736 | open |
-| sync-upload-interval | src/shared/syncUploadInterval.js | 38 | open |
+| sync-upload-interval | src/shared/syncUploadInterval.js | 38 | done (gate✓ 300/300) |
 
 ### wave 1
 | 单元 | JS 文件 | 行数 | 状态 |
