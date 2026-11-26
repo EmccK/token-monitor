@@ -1,0 +1,62 @@
+# HANDOFF.md — 移植交接(2026-11-26)
+
+## 当前状态
+
+- 分支 `rust-port`,工作区干净时可继续。已完成:录制基线(377 用例)、front door、2 个单元过 gate、首个路由接线。
+- `app replay` 原版 377/377;`--build rust/app/target/release/server` 377/377,fallback 99.7%(仅 GET /api/health 纯 Rust)。
+- 单元状态:devicekind-rs ✅gate、hubbuildidentity-rs ✅gate+wired。其余 21 个单元 open(见 MAP.md)。
+
+## 下一步(按优先级)
+
+1. 批量移植 wave-0 小单元:sync-upload-interval、project-key、currency、limits-products、session-activity-providers、config(部分函数)。
+2. usage.js(2480 行)是核心中的核心——ingest 规范化+聚合全在里面。建议用完整会话专攻。移植前必读 src/shared/usage.js 与 API.md ingest 段。
+3. 接线顺序:ingest/stats/devices/history 共享设备存储,必须作为一组接线;然后 fixed-ranges、subscriptions、sync-settings/titles。
+4. SSE(ADR-006)与 gzip(响应体含噪声,无法静态录制)需专门验证方案,见"已知缺口"。
+
+## 关键机制知识(踩过的坑,别再踩)
+
+- **UMD/间接导出必须写 shim**:模块用 `(function expose(root, factory)…)` 或 `module.exports = api`(变量)的,bridge 分析不出来。shim 模式:`const original = require('../../src/shared/x.js'); function f(...){ return original.f(...); } module.exports = { f };`——必须本地 function 声明+对象字面量导出。shim 在 rust/shims/。
+- **record 覆盖不足时用 --inputs**:生成用例很难随机命中有效枚举值(如 'node-hub')。`record <crate> --inputs <crate>/inputs.jsonl`,格式 `{"fn":"name","args":[...]}`。
+- **相同 method+path+headers 的请求会被去重**:序列中多次轮询同端点要加区分 query(`?seq=N`),服务器忽略多余 query,不影响响应。
+- **录制状态泄漏**:hub 的 `--dataFile devices.json` 相对路径会写到 repo 根并跨 run 残留,污染录制。已用 `--db-reset 'node -e "require(\"fs\").rmSync(\"devices.json\",{force:true})"'` 解决(每次启动前删文件)。devices.json 已加 .gitignore。
+- **replay 不给 build 传 run 命令的 argv**:必须用 `--arg`(存进 rust-anything.json 的 http.args)传 `--secret fixture --dataFile devices.json`。端口走 PORT env(front door main.rs 已处理:argv --port 优先,PORT env 兜底)。
+- **gzip 用例不可录制**:响应内含时间戳噪声,压缩后无法通配,直接不稳定。录制输入里不要带 accept-encoding: gzip。gzip 正确性后续手工验证(flate2 level 1 = Z_BEST_SPEED)。
+- **噪声 normalizer**(已存):`ageMs="ageMs":-?[0-9]+`(墙钟派生);`srvnow=202[6-9]-...T...\.\d{3}Z`(服务器 now/receivedAt/updatedAt 时间戳,客户端时间戳用 2099/2020 年区分)。upload baseline revision 是 randomUUID,双 run 自动通配,所以有效 delta patch 流程无法用静态输入录制——靠 hubDelta 单元验证覆盖。
+- **compile 坑**:OnceLock<Mutex<Hub>> 的 set().expect 需要 Debug;HeaderMap insert 非静态 str 要转 HeaderName。
+- **gate 前记得 `cargo fmt --manifest-path <crate>/Cargo.toml`**。
+
+## 单元移植节奏(每个单元)
+
+```
+# UMD 模块先写 rust/shims/<name>.js
+rust-anything bridge . rust/shims/<name>.js    # 或 src/shared/<plain>.js
+# 写 rust/<name>-rs/src/port.rs(读透原 JS,注意 JS 语义陷阱)
+rust-anything record rust/<name>-rs --inputs rust/<name>-rs/inputs.jsonl  # inputs 按需
+rust-anything build rust/<name>-rs && rust-anything diff rust/<name>-rs
+cargo fmt --manifest-path rust/<name>-rs/Cargo.toml && rust-anything gate rust/<name>-rs
+```
+
+## JS 语义陷阱清单(移植每个函数时对照)
+
+- 数字全是 f64:整数打印无 `.0`;`1e-7` 等用指数记法(zmij_ecma);-0 打印 `0`;JSON.stringify(NaN/Infinity) → `null`。
+- `String(x)` 转换:undefined→"undefined",null→"null",数组 join(",") 且 null/undefined 元素变空串,对象→"[object Object]"。
+- undefined 经 marker `{"$undefined":true}` 传递;NaN/±Infinity/-0 经 `{"$num":...}`;孤立代理对经 `{"$utf16":[...]}`。crate 的 src/js.rs 有 is_undefined 等 helper。
+- 真值判断:undefined/null/false/0/NaN/'' 为 falsy,数组对象(含空)为 truthy。
+- 对象 key 顺序:整数型 key 升序在前,其余按插入序(serde_json preserve_order 只保插入序——整数 key 要手工排序!未验证,遇到再研究)。
+- 字符串比较 `<` 是 UTF-16 码元序(BMP 外字符与 UTF-8 字节序不同!);toLowerCase 是 Unicode 感知;normalize('NFC') 需要 unicode-normalization crate。
+- toFixed/toPrecision 有浮点精度陷阱;parseFloat/parseInt 的容错解析与 Rust 完全不同。
+- 数组 holes、Object.assign 顺序、hasOwn 检查、typeof/null 区分。
+
+## 已知缺口(录制覆盖不到,需专门验证)
+
+1. SSE /api/stats/stream:snapshot/delta/freshness 帧、心跳、背压。方案:双 hub 对照脚本(同一事件序列喂两个实现比对帧输出)。
+2. gzip 压缩响应字节:验证 flate2 level 1 输出解压后与原文一致即可(压缩字节本身无需字节级一致——wire 契约是解压后内容)。
+3. delta upload 有效 patch 流程(baseline token 随机):靠 hubDelta 单元 record/diff 覆盖;409/400 路径已在 HTTP 录制。
+4. 启动恢复逻辑(titles 清理/persist 读取):录制从空状态开始,恢复路径未覆盖。可后续加 --fresh 种子文件专门录制一轮。
+5. 关闭行为(503 hub_stopping、drain):时序行为,手工验证。
+
+## 工作流备忘
+
+- rust-anything 二进制:`/Users/kai/Code/GithubSpace/rust-anything/target/release/rust-anything`(已从源码构建,勿依赖 PATH)。
+- 原版 hub 运行依赖:node_modules/dotenv 已手动复制(零依赖单包),`npm install` 不必跑。
+- 提交规范:`<type>(<scope>): <subject>` 中文 subject,不必加 body 除非 why 不明显。
