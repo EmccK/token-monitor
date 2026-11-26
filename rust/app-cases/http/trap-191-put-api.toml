@@ -1,0 +1,18 @@
+[request]
+method = "PUT"
+path = "/api/fixed-ranges?deviceId=h%C3%A9llo%20w%C3%B6rld&p=3"
+body = '{"revision":"c0ffee0123456789abcd","observedAt":"2099-01-01T00:00:00.000Z","page":3,"rows":[["last7","sessions","claude:gz9",{"client":"claude","sessionId":"gz9","totalTokens":109,"costUsd":0.01,"messageCount":0,"inputTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0,"reasoningTokens":0,"timedOutputTokens":0,"timedDurationMs":0,"startedAt":"","lastUsedAt":"","contextTokens":0,"contextWindow":0,"projectId":"","projectLabel":"Project-9","title":"","sessionKind":"","models":{},"modelCosts":{},"providers":{}}],["last7","projects","project-0",{"label":"Project-0","tokens":100,"costUsd":0.01,"clients":{"claude":100}}],["last7","projects","project-1",{"label":"Project-1","tokens":101,"costUsd":0.01,"clients":{"claude":101}}],["last7","projects","project-10",{"label":"Project-10","tokens":110,"costUsd":0.01,"clients":{"claude":110}}],["last7","projects","project-11",{"label":"Project-11","tokens":111,"costUsd":0.01,"clients":{"claude":111}}],["last7","projects","project-12",{"label":"Project-12","tokens":112,"costUsd":0.01,"clients":{"claude":112}}],["last7","projects","project-13",{"label":"Project-13","tokens":113,"costUsd":0.01,"clients":{"claude":113}}],["last7","projects","project-14",{"label":"Project-14","tokens":114,"costUsd":0.01,"clients":{"claude":114}}],["last7","projects","project-15",{"label":"Project-15","tokens":115,"costUsd":0.01,"clients":{"claude":115}}],["last7","projects","project-2",{"label":"Project-2","tokens":102,"costUsd":0.01,"clients":{"claude":102}}],["last7","projects","project-3",{"label":"Project-3","tokens":103,"costUsd":0.01,"clients":{"claude":103}}],["last7","projects","project-4",{"label":"Project-4","tokens":104,"costUsd":0.01,"clients":{"claude":104}}],["last7","projects","project-5",{"label":"Project-5","tokens":105,"costUsd":0.01,"clients":{"claude":105}}],["last7","projects","project-6",{"label":"Project-6","tokens":106,"costUsd":0.01,"clients":{"claude":106}}],["last7","projects","project-7",{"label":"Project-7","tokens":107,"costUsd":0.01,"clients":{"claude":107}}],["last7","projects","project-8",{"label":"Project-8","tokens":108,"costUsd":0.01,"clients":{"claude":108}}],["last7","projects","project-9",{"label":"Project-9","tokens":109,"costUsd":0.01,"clients":{"claude":109}}]]}'
+
+[request.headers]
+authorization = "Bearer fixture"
+content-type = "application/json"
+
+[response]
+status = 409
+
+[response.headers]
+access-control-allow-headers = "authorization,content-type,x-token-monitor-secret,x-token-monitor-response,x-token-monitor-stream,x-token-monitor-upload,x-token-monitor-fixed-ranges"
+access-control-allow-methods = "GET,POST,PUT,DELETE,OPTIONS"
+access-control-allow-origin = "*"
+cache-control = "no-store"
+content-type = "application/json; charset=utf-8"

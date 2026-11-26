@@ -25,8 +25,6 @@ pub struct Config {
     pub host: String,
     pub secret: String,
     pub stale_after_ms: f64,
-    // Parsed for CLI compatibility; the asynchronous persist debounce is not wired yet.
-    #[allow(dead_code)]
     pub persist_interval_ms: f64,
     pub data_file: PathBuf,
     pub sync_session_titles: bool,
@@ -208,6 +206,32 @@ pub fn accepts_gzip(headers: &HeaderMap) -> bool {
     wildcard_quality == Some(true)
 }
 
+// The vendored Chromium zlib's one-shot gzip, byte-exact with the node hub's
+// `zlib.gzipSync(body, { level: Z_BEST_SPEED })` — see zlib/gzshim.c.
+unsafe extern "C" {
+    fn token_monitor_gzip_bound(input_len: std::ffi::c_ulong) -> std::ffi::c_ulong;
+    fn token_monitor_gzip(
+        input: *const std::ffi::c_uchar,
+        input_len: std::ffi::c_ulong,
+        output: *mut std::ffi::c_uchar,
+        output_cap: std::ffi::c_ulong,
+    ) -> std::ffi::c_long;
+}
+
+/// gzip at level 1 (Z_BEST_SPEED) in one shot. Compression of an in-memory
+/// buffer cannot fail short of allocation failure, which the original does
+/// not survive either.
+pub fn gzip_best_speed(input: &[u8]) -> Vec<u8> {
+    unsafe {
+        let cap = token_monitor_gzip_bound(input.len() as _);
+        let mut out = Vec::with_capacity(cap as usize);
+        let len = token_monitor_gzip(input.as_ptr(), input.len() as _, out.as_mut_ptr(), cap);
+        assert!(len >= 0, "gzip compression of an in-memory buffer failed");
+        out.set_len(len as usize);
+        out
+    }
+}
+
 /// `sendJson`: JSON body with exact headers; gzip at Z_BEST_SPEED over 1024 bytes.
 pub fn send_json(
     status: StatusCode,
@@ -219,15 +243,7 @@ pub fn send_json(
     let mut bytes = text.into_bytes();
     let compressed = accepts_gzip(req_headers) && bytes.len() >= JSON_COMPRESSION_MIN_BYTES;
     if compressed {
-        use flate2::Compression;
-        use flate2::write::GzEncoder;
-        use std::io::Write;
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::new(1));
-        if encoder.write_all(&bytes).is_ok()
-            && let Ok(done) = encoder.finish()
-        {
-            bytes = done;
-        }
+        bytes = gzip_best_speed(&bytes);
     }
     let mut map = HeaderMap::new();
     cors(&mut map);

@@ -1,8 +1,9 @@
 [request]
 method = "GET"
-path = "/api/%C4%B1l%C4%B1k%20%C4%B1rmak"
+path = "/api/h%C3%A9llo%20w%C3%B6rld?deviceId=dev-gz&page=0&revision=c0ffee0123456789abcd&gz=q0"
 
 [request.headers]
+accept-encoding = "gzip;q=0"
 authorization = "Bearer fixture"
 
 [response]

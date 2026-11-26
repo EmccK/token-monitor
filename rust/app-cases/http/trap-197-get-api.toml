@@ -1,8 +1,9 @@
 [request]
 method = "GET"
-path = "/api/%E6%97%A5%E6%9C%AC%E8%AA%9E?seq=4"
+path = "/api/sync/h%C3%A9llo%20w%C3%B6rld?gz=1"
 
 [request.headers]
+accept-encoding = "gzip"
 authorization = "Bearer fixture"
 
 [response]

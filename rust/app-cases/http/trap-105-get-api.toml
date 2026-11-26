@@ -1,6 +1,6 @@
 [request]
 method = "GET"
-path = "/api/%F0%9F%91%8D%F0%9F%8F%BD%20thumbs?seq=2"
+path = "/api/%C4%B0stanbul"
 
 [request.headers]
 authorization = "Bearer fixture"

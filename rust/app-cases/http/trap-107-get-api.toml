@@ -1,12 +1,12 @@
 [request]
 method = "GET"
-path = "/api/history?seq=0"
+path = "/api/%C4%B1l%C4%B1k%20%C4%B1rmak"
 
 [request.headers]
 authorization = "Bearer fixture"
 
 [response]
-status = 200
+status = 404
 
 [response.headers]
 access-control-allow-headers = "authorization,content-type,x-token-monitor-secret,x-token-monitor-response,x-token-monitor-stream,x-token-monitor-upload,x-token-monitor-fixed-ranges"

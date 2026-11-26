@@ -1,8 +1,9 @@
 [request]
 method = "GET"
-path = "/api/?seq=7"
+path = "/api/fixed-ranges?deviceId=dev-gz&page=-7&revision=c0ffee0123456789abcd&gz=1"
 
 [request.headers]
+accept-encoding = "gzip"
 authorization = "Bearer fixture"
 
 [response]

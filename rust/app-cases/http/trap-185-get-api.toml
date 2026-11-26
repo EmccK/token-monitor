@@ -1,6 +1,6 @@
 [request]
 method = "GET"
-path = "/api/stats?seq=0"
+path = "/api/devices?seq=h%C3%A9llo%20w%C3%B6rld"
 
 [request.headers]
 authorization = "Bearer fixture"

@@ -1,12 +1,14 @@
 [request]
 method = "POST"
 path = "/api/ingest"
-body = '{"zebra":1,"apple":2,"10":3,"2":4,"é":5,"Apple":6}'
+body = """
+naïve café 👍🏽
+second line
+"""
 
 [request.headers]
 authorization = "Bearer fixture"
 content-type = "application/json"
-x-token-monitor-upload = "1"
 
 [response]
 status = 400

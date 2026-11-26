@@ -1,12 +1,12 @@
 [request]
 method = "GET"
-path = "/api/sync/settings/h%C3%A9llo%20w%C3%B6rld?seq=1"
+path = "/api/fixed-ranges?deviceId=dev-g&page=-7&revision=abcdef0123456789abcd"
 
 [request.headers]
 authorization = "Bearer fixture"
 
 [response]
-status = 404
+status = 409
 
 [response.headers]
 access-control-allow-headers = "authorization,content-type,x-token-monitor-secret,x-token-monitor-response,x-token-monitor-stream,x-token-monitor-upload,x-token-monitor-fixed-ranges"

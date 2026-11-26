@@ -394,6 +394,64 @@ add('delete-unknown', 'DELETE', '/api/devices/dev-ghost');
 add('devices-final', 'GET', '/api/devices?seq=final');
 add('unicode-path-device', 'DELETE', `/api/devices/${encodeURIComponent('dev-不存在')}`);
 
+// ---------- Phase H: gzip content-encoding ----------
+// Compressed bodies replay as byte-exact binaries, so only noise-free
+// endpoints can carry gzip cases: fixed-range pages are frozen client data,
+// unlike stats/devices/history with their wall-clock receivedAt/ageMs fields.
+// dev-gz publishes pages large enough to cross the 1024-byte threshold.
+const devGz = {
+  deviceId: 'dev-gz', hostname: 'gz-box', updatedAt: FUTURE, periodWindows: FUTURE_WINDOWS,
+  trackedClients: ['claude'],
+  today: { totalTokens: 1600 }, month: { totalTokens: 1600 }, allTime: { totalTokens: 1600 }
+};
+add('ingest-dev-gz', 'POST', '/api/ingest', {
+  headers: { 'x-token-monitor-fixed-ranges': '1' },
+  body: devGz
+});
+const gzSessions = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`claude:gz${i}`, {
+  client: 'claude', sessionId: `gz${i}`, totalTokens: 100 + i, costUsd: 0.01,
+  title: `a reasonably long session title number ${i} with padding text for size`,
+  projectLabel: `Project-${i}`
+}]));
+const gzRecord = {
+  ...devGz,
+  nativeRanges: {
+    last7: { totalTokens: 1600, clients: { claude: 1600 }, models: { first: 1500, second: 100 }, sessions: gzSessions }
+  },
+  nativeRangeWindows: { last7: { start: '2098-12-26', end: '2099-01-01' } }
+};
+const gzEncoded = encodeFixedRangeSnapshot(gzRecord, { maxPageBytes: 2400, preserveSessionTitles: false });
+const gzRevision = 'c0ffee0123456789abcd';
+gzEncoded.pages.forEach((rows, page) => {
+  const payload = { revision: gzRevision, observedAt: FUTURE, page, rows };
+  if (page === 0) Object.assign(payload, { ranges: gzEncoded.ranges, totalPages: gzEncoded.pages.length });
+  add(`gzip-put-page${page}`, 'PUT', `/api/fixed-ranges?deviceId=dev-gz&p=${page}`, { body: payload });
+});
+// Each page body exceeds 1024 bytes, so these GETs compress; the byte-exact
+// replay pins the deflate stream itself against zlib level 1.
+add('gzip-page0', 'GET', `/api/fixed-ranges?deviceId=dev-gz&page=0&revision=${gzRevision}&gz=1`, {
+  headers: { 'accept-encoding': 'gzip' }
+});
+add('gzip-page1-multi-encoding', 'GET', `/api/fixed-ranges?deviceId=dev-gz&page=1&revision=${gzRevision}&gz=1`, {
+  headers: { 'accept-encoding': 'br, gzip' }
+});
+// Same large pages, but encodings that do not accept gzip stay uncompressed:
+// q=0 rejects, and the wildcard alone does accept (hubProtocol acceptsEncoding).
+add('gzip-page0-qzero', 'GET', `/api/fixed-ranges?deviceId=dev-gz&page=0&revision=${gzRevision}&gz=q0`, {
+  headers: { 'accept-encoding': 'gzip;q=0' }
+});
+add('gzip-page0-wildcard', 'GET', `/api/fixed-ranges?deviceId=dev-gz&page=0&revision=${gzRevision}&gz=star`, {
+  headers: { 'accept-encoding': '*' }
+});
+// Controls: responses under 1024 bytes never compress even when gzip is
+// offered — dev-g's current revision is rev2 after the replacement upload.
+add('gzip-small-page-control', 'GET', `/api/fixed-ranges?deviceId=dev-g&page=0&revision=abcdef0123456789abce&gz=1`, {
+  headers: { 'accept-encoding': 'gzip' }
+});
+add('gzip-small-sync-content', 'GET', '/api/sync/content?gz=1', {
+  headers: { 'accept-encoding': 'gzip' }
+});
+
 // ---------- write ----------
 const out = cases.map((entry) => JSON.stringify(entry)).join('\n') + '\n';
 fs.writeFileSync(path.join(__dirname, 'http.jsonl'), out);

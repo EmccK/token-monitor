@@ -1,0 +1,17 @@
+[request]
+method = "GET"
+path = "/api/fixed-ranges?deviceId=dev-gz&page=-7&revision=c0ffee0123456789abcd&gz=q0"
+
+[request.headers]
+accept-encoding = "gzip;q=0"
+authorization = "Bearer fixture"
+
+[response]
+status = 404
+
+[response.headers]
+access-control-allow-headers = "authorization,content-type,x-token-monitor-secret,x-token-monitor-response,x-token-monitor-stream,x-token-monitor-upload,x-token-monitor-fixed-ranges"
+access-control-allow-methods = "GET,POST,PUT,DELETE,OPTIONS"
+access-control-allow-origin = "*"
+cache-control = "no-store"
+content-type = "application/json; charset=utf-8"

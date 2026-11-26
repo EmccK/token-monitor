@@ -1,12 +1,12 @@
 [request]
 method = "GET"
-path = "/api/devices?seq=-1"
+path = "/api/%E6%97%A5%E6%9C%AC%E8%AA%9E?seq=9"
 
 [request.headers]
 authorization = "Bearer fixture"
 
 [response]
-status = 200
+status = 404
 
 [response.headers]
 access-control-allow-headers = "authorization,content-type,x-token-monitor-secret,x-token-monitor-response,x-token-monitor-stream,x-token-monitor-upload,x-token-monitor-fixed-ranges"

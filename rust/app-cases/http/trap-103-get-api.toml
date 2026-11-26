@@ -1,12 +1,9 @@
 [request]
 method = "GET"
-path = "/api/stats?seq=-7"
-
-[request.headers]
-authorization = "Bearer fixture"
+path = "/api/stats?secret=h%C3%A9llo%20w%C3%B6rld"
 
 [response]
-status = 200
+status = 401
 
 [response.headers]
 access-control-allow-headers = "authorization,content-type,x-token-monitor-secret,x-token-monitor-response,x-token-monitor-stream,x-token-monitor-upload,x-token-monitor-fixed-ranges"

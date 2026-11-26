@@ -1,7 +1,7 @@
 [request]
 method = "PUT"
-path = "/api/sync/h%C3%A9llo%20w%C3%B6rld/dev-a"
-body = '{"enabled":false}'
+path = "/api/sync/h%C3%A9llo%20w%C3%B6rld/modelAliases"
+body = '{"baseRevision":0,"value":{"modelAliases":{"gpt-5-turbo":"gpt-5","claude-4.5":"claude-opus-4-5"},"modelAliasGrouping":"duplicates"}}'
 
 [request.headers]
 authorization = "Bearer fixture"

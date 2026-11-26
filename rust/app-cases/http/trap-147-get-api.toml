@@ -1,6 +1,6 @@
 [request]
 method = "GET"
-path = "/api/fixed-ranges?deviceId=h%C3%A9llo%20w%C3%B6rld&after=1"
+path = "/api/fixed-ranges?deviceId=h%C3%A9llo%20w%C3%B6rld&page=0&revision=wrong"
 
 [request.headers]
 authorization = "Bearer fixture"

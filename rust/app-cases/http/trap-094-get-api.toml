@@ -1,8 +1,9 @@
 [request]
 method = "GET"
-path = "/api/%C4%B0stanbul"
+path = "/api/h%C3%A9llo%20w%C3%B6rld?deviceId=dev-gz&page=0&revision=c0ffee0123456789abcd&gz=1"
 
 [request.headers]
+accept-encoding = "gzip"
 authorization = "Bearer fixture"
 
 [response]
