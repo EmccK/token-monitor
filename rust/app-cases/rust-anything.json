@@ -16,7 +16,17 @@
     "srvnow": "202[6-9]-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z"
   },
   "timeout_secs": 30,
-  "http": {},
+  "http": {
+    "args": [
+      "--secret",
+      "fixture",
+      "--dataFile",
+      "devices.json"
+    ]
+  },
+  "effects": {
+    "db_reset": "node -e \"require(\\\"fs\\\").rmSync(\\\"devices.json\\\",{force:true})\""
+  },
   "recorded": [
     "0001-health",
     "0002-stats-no-auth",

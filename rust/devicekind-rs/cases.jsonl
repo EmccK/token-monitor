@@ -1,0 +1,12 @@
+{"fn":"normalizeDeviceKind","args":[[]],"ok":"computer"}
+{"fn":"normalizeDeviceKind","args":[{"a":{"b":"c"}}],"ok":"computer"}
+{"fn":"normalizeDeviceKind","args":["x"],"ok":"computer"}
+{"fn":"normalizeDeviceKind","args":[["a",1]],"ok":"computer"}
+{"fn":"normalizeDeviceKind","args":[0],"ok":"computer"}
+{"fn":"normalizeDeviceKind","args":[true],"ok":"computer"}
+{"fn":"normalizeDeviceKind","args":[{}],"ok":"computer"}
+{"fn":"normalizeDeviceKind","args":[null],"ok":"computer"}
+{"fn":"normalizeDeviceKind","args":[{"a":"b"}],"ok":"computer"}
+{"fn":"normalizeDeviceKind","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":"computer"}
+{"fn":"normalizeDeviceKind","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":"computer"}
+{"fn":"normalizeDeviceKind","args":[[3,1,2]],"ok":"computer"}

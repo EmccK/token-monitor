@@ -1,0 +1,25 @@
+{
+  "unit": "rust/shims/hubBuildIdentity.js",
+  "files": 1,
+  "fingerprint": "c1abbf859c8751d9",
+  "cases": 35,
+  "cases_hash": "c85f492acdbd7848",
+  "coverage": {
+    "lines": 34,
+    "reached": 34,
+    "files": [
+      {
+        "file": "rust/shims/hubBuildIdentity.js",
+        "lines": 5,
+        "reached": 5,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/hubBuildIdentity.js",
+        "lines": 29,
+        "reached": 29,
+        "missed": ""
+      }
+    ]
+  }
+}

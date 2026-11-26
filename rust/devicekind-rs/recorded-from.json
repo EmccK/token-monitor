@@ -1,0 +1,25 @@
+{
+  "unit": "rust/shims/deviceKind.js",
+  "files": 1,
+  "fingerprint": "4ac9980ec0c18693",
+  "cases": 12,
+  "cases_hash": "414f238e4926dfb5",
+  "coverage": {
+    "lines": 16,
+    "reached": 16,
+    "files": [
+      {
+        "file": "rust/shims/deviceKind.js",
+        "lines": 4,
+        "reached": 4,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/deviceKind.js",
+        "lines": 12,
+        "reached": 12,
+        "missed": ""
+      }
+    ]
+  }
+}

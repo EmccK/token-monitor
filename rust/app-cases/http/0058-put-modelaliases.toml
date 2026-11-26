@@ -8,7 +8,7 @@ authorization = "Bearer fixture"
 content-type = "application/json"
 
 [response]
-status = 409
+status = 200
 
 [response.headers]
 access-control-allow-headers = "authorization,content-type,x-token-monitor-secret,x-token-monitor-response,x-token-monitor-stream,x-token-monitor-upload,x-token-monitor-fixed-ranges"

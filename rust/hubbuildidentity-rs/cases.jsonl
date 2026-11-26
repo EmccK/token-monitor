@@ -1,0 +1,35 @@
+{"fn":"currentHubBuild","args":[{"a":"b"}],"ok":null}
+{"fn":"currentHubBuild","args":[[]],"ok":null}
+{"fn":"currentHubBuild","args":["x"],"ok":null}
+{"fn":"currentHubBuild","args":[["a",1]],"ok":null}
+{"fn":"currentHubBuild","args":[{"a":{"b":"c"}}],"ok":null}
+{"fn":"currentHubBuild","args":[0],"ok":null}
+{"fn":"currentHubBuild","args":[null],"ok":null}
+{"fn":"currentHubBuild","args":[{}],"ok":null}
+{"fn":"currentHubBuild","args":[true],"ok":null}
+{"fn":"currentHubBuild","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":null}
+{"fn":"currentHubBuild","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":null}
+{"fn":"currentHubBuild","args":[[3,1,2]],"ok":null}
+{"fn":"normalizeRuntime","args":[[]],"ok":""}
+{"fn":"normalizeRuntime","args":["x"],"ok":""}
+{"fn":"normalizeRuntime","args":[null],"ok":""}
+{"fn":"normalizeRuntime","args":[{}],"ok":""}
+{"fn":"normalizeRuntime","args":[{"a":{"b":"c"}}],"ok":""}
+{"fn":"normalizeRuntime","args":[{"a":"b"}],"ok":""}
+{"fn":"normalizeRuntime","args":[0],"ok":""}
+{"fn":"normalizeRuntime","args":[true],"ok":""}
+{"fn":"normalizeRuntime","args":[["a",1]],"ok":""}
+{"fn":"normalizeRuntime","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":""}
+{"fn":"normalizeRuntime","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":""}
+{"fn":"normalizeRuntime","args":[[3,1,2]],"ok":""}
+{"fn":"currentHubBuild","args":["node-hub"],"ok":{"schemaVersion":1,"runtime":"node-hub","coreRevision":147,"coreBuildId":"sha256:39d3a5602d2eb119748fba343ee0d391119bc6efda44a1c7b7d672f89bb3ba4f","runtimeRevision":17,"runtimeBuildId":"sha256:92bd3fac76f51b371dcf96d56ef5643ee1bf251912de0a9f19ebe6342a8b8701"}}
+{"fn":"currentHubBuild","args":["worker"],"ok":{"schemaVersion":1,"runtime":"cloudflare-worker","coreRevision":147,"coreBuildId":"sha256:39d3a5602d2eb119748fba343ee0d391119bc6efda44a1c7b7d672f89bb3ba4f","runtimeRevision":19,"runtimeBuildId":"sha256:117a024e400ed8d14d4e549f40574256c786b389ac5482309221f20e58305714"}}
+{"fn":"currentHubBuild","args":["node"],"ok":{"schemaVersion":1,"runtime":"node-hub","coreRevision":147,"coreBuildId":"sha256:39d3a5602d2eb119748fba343ee0d391119bc6efda44a1c7b7d672f89bb3ba4f","runtimeRevision":17,"runtimeBuildId":"sha256:92bd3fac76f51b371dcf96d56ef5643ee1bf251912de0a9f19ebe6342a8b8701"}}
+{"fn":"currentHubBuild","args":["hub"],"ok":{"schemaVersion":1,"runtime":"node-hub","coreRevision":147,"coreBuildId":"sha256:39d3a5602d2eb119748fba343ee0d391119bc6efda44a1c7b7d672f89bb3ba4f","runtimeRevision":17,"runtimeBuildId":"sha256:92bd3fac76f51b371dcf96d56ef5643ee1bf251912de0a9f19ebe6342a8b8701"}}
+{"fn":"currentHubBuild","args":["cloudflare-worker"],"ok":{"schemaVersion":1,"runtime":"cloudflare-worker","coreRevision":147,"coreBuildId":"sha256:39d3a5602d2eb119748fba343ee0d391119bc6efda44a1c7b7d672f89bb3ba4f","runtimeRevision":19,"runtimeBuildId":"sha256:117a024e400ed8d14d4e549f40574256c786b389ac5482309221f20e58305714"}}
+{"fn":"currentHubBuild","args":[" Node-Hub "],"ok":{"schemaVersion":1,"runtime":"node-hub","coreRevision":147,"coreBuildId":"sha256:39d3a5602d2eb119748fba343ee0d391119bc6efda44a1c7b7d672f89bb3ba4f","runtimeRevision":17,"runtimeBuildId":"sha256:92bd3fac76f51b371dcf96d56ef5643ee1bf251912de0a9f19ebe6342a8b8701"}}
+{"fn":"currentHubBuild","args":["nope"],"ok":null}
+{"fn":"currentHubBuild","args":[""],"ok":null}
+{"fn":"normalizeRuntime","args":["node-hub"],"ok":"node-hub"}
+{"fn":"normalizeRuntime","args":["WORKER"],"ok":"cloudflare-worker"}
+{"fn":"normalizeRuntime","args":[" node "],"ok":"node-hub"}

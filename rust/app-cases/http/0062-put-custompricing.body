@@ -1,1 +1,1 @@
-{"error":"stale_write","version":1,"revision":1,"updatedAt":"[..]","value":[{"modelId":"gpt-5","inputPerM":1.25,"outputPerM":10,"cacheReadPerM":0.125}]}
+{"ok":true,"version":1,"revision":1,"updatedAt":"[..]","value":[{"modelId":"gpt-5","inputPerM":1.25,"outputPerM":10,"cacheReadPerM":0.125}]}

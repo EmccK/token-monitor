@@ -1,0 +1,11 @@
+{"fn":"currentHubBuild","args":["node-hub"]}
+{"fn":"currentHubBuild","args":["worker"]}
+{"fn":"currentHubBuild","args":["node"]}
+{"fn":"currentHubBuild","args":["hub"]}
+{"fn":"currentHubBuild","args":["cloudflare-worker"]}
+{"fn":"currentHubBuild","args":[" Node-Hub "]}
+{"fn":"currentHubBuild","args":["nope"]}
+{"fn":"currentHubBuild","args":[""]}
+{"fn":"normalizeRuntime","args":["node-hub"]}
+{"fn":"normalizeRuntime","args":["WORKER"]}
+{"fn":"normalizeRuntime","args":[" node "]}
