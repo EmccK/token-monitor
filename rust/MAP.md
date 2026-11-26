@@ -39,10 +39,10 @@
 ### wave 1
 | 单元 | JS 文件 | 行数 | 状态 |
 | --- | --- | ---: | --- |
-| client-health | src/shared/clientHealth.js | 531 | open |
-| history | src/shared/history.js | 675 | open |
+| client-health | src/shared/clientHealth.js | 531 | done |
+| history | src/shared/history.js | 675 | done |
 | hub-protocol | src/shared/hubProtocol.js | 278 | done (gate✓ 742/742) |
-| session-live | src/shared/sessionLive.js | 295 | open |
+| session-live | src/shared/sessionLive.js | 295 | done |
 | upload-delta | src/shared/uploadDelta.js | 61 | hub-shell:工厂+随机 revision,随 ingest/delta 接线由 HTTP replay 验证 |
 
 ### wave 2

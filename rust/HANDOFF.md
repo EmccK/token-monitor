@@ -76,3 +76,32 @@ cargo fmt --manifest-path rust/<name>-rs/Cargo.toml && rust-anything gate rust/<
 - rust-anything 二进制:`/Users/kai/Code/GithubSpace/rust-anything/target/release/rust-anything`(已从源码构建,勿依赖 PATH)。
 - 原版 hub 运行依赖:node_modules/dotenv 已手动复制(零依赖单包),`npm install` 不必跑。
 - 提交规范:`<type>(<scope>): <subject>` 中文 subject,不必加 body 除非 why 不明显。
+
+### Rust `Iterator::sum::<f64>()` 空迭代器产生 -0.0（重大陷阱）
+
+Rust std 对浮点求和用 -0.0 作为单位元（为保留 `[-0.0]` 求和符号），空迭代器 `.sum()` 得到 **-0.0**；
+JS `reduce((s,x)=>s+x, 0)` 初始值是 +0。凡是移植 reduce 求和，必须写 `.fold(0.0f64, |a, b| a + b)`。
+history 单元曾因此产生 158 个 `{"$num":"-0"}` vs `0` 的 totalTokens/totalCost mismatch。
+
+### V8 lenient date parser（`new Date(string)` 非 ISO 输入）实证规则
+
+`new Date(x)` 的类型转换：null→0ms，true→1ms，false→0ms，number→直接 ms（截断小数），array/object→ToPrimitive 字符串后走 lenient parse，string→parse。空串/无数字串→NaN。
+
+lenient parse（在非 UTC 时区机器上验证，local time）：
+- 裸数字 1-12 → 月份，年默认 2001，日默认 1，local midnight："5"→May 1 2001 local
+- 裸数字 13-31 → NaN；32-49 → year 20xx Jan1 local；50-99 → 19xx；>=100 → year 原样
+- 4 位数字年单独出现时（"2024"）按 UTC 午夜解析（ISO 语义），不是 local！
+- "M/D"、"M,D"、"M-D" 分隔 → month/day，year 默认 2001 local；三段第 3 个为年（pivot 规则同上）："1,2,3"→Jan 2 2003
+- "1/2"→Jan 2 2001 local；"12/25/2024"→Dec 25 2024 local
+- 月份名 Jan..Dec 识别（"Jan 5 2024"）
+- 前导垃圾容忍（"x 2024"→Jan 1 2024 local），尾部垃圾使整个无效（"2024 x"→NaN）
+- 时间部分 "h:m:s" 与 timezone 后缀未完全探测
+
+应用点：limits/core `new Date(nowMs).toISOString()`（aggregateLimits）、`normalizeIsoTimestamp` 的 `new Date(String(value))`、clientHealth/history 的 `Date.parse`。乱码输入全 replication 是 rabbit hole，按 corpus 迭代即可。
+
+### limits-core 进行中状态（checkpoint）
+
+- 已桥接 rust/limitscore-rs，port.rs 约 2400 行已写完所有导出函数
+- 当前 diff：659/730，剩余三类差异：(1) `new Date(x)` 非数值输入的 lenient parse（数组/字符串垃圾）；(2) isProviderStale 的 provider null/undefined 应 throw "Cannot read properties of null (reading 'updatedAt')"（源代码无 optional chaining），primitive 不 throw；(3) updatedAt 细节
+- normalizeIsoTimestamp 注意：数字 < 20e9 当秒处理；`timestampMs` 用 Date.parse
+- 未提交的改动都在 rust/limitscore-rs/
