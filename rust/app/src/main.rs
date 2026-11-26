@@ -21,17 +21,19 @@ async fn main() {
             .unwrap_or(config.port)
     };
     let bind_host = config.host.clone();
+    let mut store = hub::store::load(&config.data_file);
+    let server_titles_enabled = config.sync_session_titles;
+    if hub::store::startup_cleanup(&mut store, server_titles_enabled) {
+        let _ = hub::store::persist_now(&mut store, &config.data_file);
+    }
     hub::init(hub::Hub {
+        shell: hub::shell::Shell { baselines: hub::store::UploadBaselines::new() },
+        server_titles_enabled,
+        store,
         config,
-        version: 1,
-        devices: std::collections::HashMap::new(),
-        subscriptions: serde_json::Value::Null,
-        sync_settings: std::collections::HashMap::new(),
-        sync_title_policies: std::collections::HashMap::new(),
-        fixed_ranges: std::collections::HashMap::new(),
-        saved_at: None,
     });
     let original = original::Original::start().await;
+    original::install(&original);
     let app = units::router().with_state(original.clone());
     let addr: SocketAddr = format!("{bind_host}:{port}")
         .parse()

@@ -2,7 +2,10 @@
 //! Mirrors `src/hub/server.js` + `src/shared/http.js` byte for byte.
 
 pub mod json;
+pub mod shell;
+pub mod store;
 pub mod timeutil;
+pub mod v8json;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -27,17 +30,13 @@ pub struct Config {
     pub deployment: Option<String>,
 }
 
-/// The live hub store. Node keeps one object per process; the mutex is the same
+/// The live hub. Node keeps one object per process; the mutex is the same
 /// single writer, one request at a time.
 pub struct Hub {
     pub config: Config,
-    pub version: u64,
-    pub devices: HashMap<String, Value>,
-    pub subscriptions: Value,
-    pub sync_settings: HashMap<String, Value>,
-    pub sync_title_policies: HashMap<String, Value>,
-    pub fixed_ranges: HashMap<String, Value>,
-    pub saved_at: Option<String>,
+    pub store: store::Store,
+    pub shell: shell::Shell,
+    pub server_titles_enabled: bool,
 }
 
 static HUB: OnceLock<Mutex<Hub>> = OnceLock::new();

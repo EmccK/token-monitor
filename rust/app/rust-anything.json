@@ -4,14 +4,14 @@
   "commands": [],
   "units": [
     {
-      "name": "hubbuildidentity",
-      "crate": "hubbuildidentity-rs",
-      "path": "../hubbuildidentity-rs",
+      "name": "usage",
+      "crate": "usage-rs",
+      "path": "../usage-rs",
       "commands": [],
       "routes": [
-        "GET /api/health"
+        "*"
       ],
-      "switch": "RUST_ANYTHING_UNIT_HUBBUILDIDENTITY"
+      "switch": "RUST_ANYTHING_UNIT_USAGE"
     }
   ],
   "kind": "http",

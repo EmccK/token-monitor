@@ -1,16 +1,60 @@
-//! `JSON.stringify` byte for byte: insertion-order keys, ECMAScript number
-//! formatting (integers without `.0`, exponent notation for tiny/huge values).
+//! `JSON.stringify` byte for byte: V8 key order (integer keys numerically
+//! first), ECMAScript number formatting, and the wire markers the unit crates
+//! use for values plain JSON cannot carry (`$undefined`, `$num`, `$utf16`).
 
 use serde_json::Value;
 
-/// Serialize like `JSON.stringify(value)` for wire values (no undefined/functions).
+/// Serialize like `JSON.stringify(value)`. Object members whose value is the
+/// undefined marker are skipped; undefined/NaN/Infinity inside arrays are null.
 pub fn stringify(value: &Value) -> String {
     let mut out = String::new();
-    write_value(&mut out, value);
+    write_value(&mut out, value, false);
     out
 }
 
-fn write_value(out: &mut String, value: &Value) {
+pub fn is_undefined(value: &Value) -> bool {
+    jssemantics::is_undefined(value)
+}
+
+/// The undefined marker as the unit crates transport it.
+pub fn undefined() -> Value {
+    serde_json::json!({ "$undefined": true })
+}
+
+fn num_marker(value: &Value) -> Option<f64> {
+    jssemantics::as_number(value).filter(|_| {
+        value.as_object().is_some_and(|o| o.len() == 1 && o.contains_key("$num"))
+    })
+}
+
+fn write_value(out: &mut String, value: &Value, in_array: bool) {
+    if is_undefined(value) {
+        // In objects the caller skips the member; here it is a bare value or
+        // an array element, where JSON.stringify writes null.
+        if in_array {
+            out.push_str("null");
+        }
+        return;
+    }
+    if let Some(n) = num_marker(value) {
+        write_f64(out, n);
+        return;
+    }
+    if let Value::Object(map) = value
+        && map.len() == 1
+        && let Some(units) = map.get("$utf16").and_then(Value::as_array)
+    {
+        // Lone-surrogate strings cannot be represented in Rust strings; the
+        // wire never carries them in practice, so write the replacement
+        // character per unit, which is what a UTF-8 encoder would produce.
+        let text: String = units
+            .iter()
+            .filter_map(|u| u.as_u64())
+            .map(|u| char::from_u32(u as u32).unwrap_or('\u{FFFD}'))
+            .collect();
+        write_string(out, &text);
+        return;
+    }
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(true) => out.push_str("true"),
@@ -23,19 +67,25 @@ fn write_value(out: &mut String, value: &Value) {
                 if index > 0 {
                     out.push(',');
                 }
-                write_value(out, item);
+                write_value(out, item, true);
             }
             out.push(']');
         }
         Value::Object(map) => {
             out.push('{');
-            for (index, (key, item)) in map.iter().enumerate() {
-                if index > 0 {
+            let mut first = true;
+            for key in jssemantics::key_order(map.keys().cloned()) {
+                let item = &map[&key];
+                if is_undefined(item) {
+                    continue;
+                }
+                if !first {
                     out.push(',');
                 }
-                write_string(out, key);
+                first = false;
+                write_string(out, &key);
                 out.push(':');
-                write_value(out, item);
+                write_value(out, item, false);
             }
             out.push('}');
         }

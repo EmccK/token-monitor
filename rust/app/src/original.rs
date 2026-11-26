@@ -114,6 +114,18 @@ impl Original {
     }
 }
 
+static INSTANCE: std::sync::OnceLock<Original> = std::sync::OnceLock::new();
+
+pub fn install(original: &Original) {
+    let _ = INSTANCE.set(original.clone());
+}
+
+/// Proxy through the process-wide original, for routes the shell forwards itself.
+pub async fn proxy_instance(req: Request) -> Response {
+    let original = INSTANCE.get().expect("original installed").clone();
+    proxy(State(original), req).await
+}
+
 /// Sends the request to the original and passes its answer through. Each call is one fallback.
 pub async fn proxy(State(original): State<Original>, req: Request) -> Response {
     let (parts, body) = req.into_parts();

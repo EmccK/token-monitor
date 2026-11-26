@@ -5,11 +5,10 @@ use std::collections::HashMap;
 use axum::Router;
 use axum::extract::{Request, State};
 use axum::response::Response;
-use axum::routing::get;
 
 use crate::original::{self, Original};
 
-mod hubbuildidentity;
+mod usage;
 
 /// `RUST_ANYTHING_UNIT_<NAME>=original` sends that unit back to the original.
 fn sent_to_original(unit: &str) -> bool {
@@ -17,14 +16,12 @@ fn sent_to_original(unit: &str) -> bool {
 }
 
 pub fn router() -> Router<Original> {
-    Router::new()
-        .route("/api/health", get(route_0).fallback(original::proxy))
-        .fallback(original::proxy)
+    Router::new().fallback(fallback)
 }
 
-async fn route_0(State(original): State<Original>, req: Request) -> Response {
-    if sent_to_original("HUBBUILDIDENTITY") {
+async fn fallback(State(original): State<Original>, req: Request) -> Response {
+    if sent_to_original("USAGE") {
         return original::proxy(State(original), req).await;
     }
-    hubbuildidentity::handle("GET /api/health", HashMap::new(), req).await
+    usage::handle("*", HashMap::new(), req).await
 }
