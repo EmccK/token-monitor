@@ -1,0 +1,638 @@
+{"fn":"sharedSyncKinds","args":[],"ok":["modelAliases","customPricing","limitAccountPresentation"]}
+{"fn":"normalizeSharedSyncValue","args":[0,[]],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{},{"a":{"b":"c"}}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[null,{}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":["x",0],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[null,{"a":{"b":"c"}}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[null,0],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{},"x"],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{"a":"b"},[]],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{"a":"b"},null],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[["a",1],0],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{"a":"b"},{}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{},[]],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[[],[]],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[[],["a",1]],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[0,null],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[null,["a",1]],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[null,"x"],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":["x",null],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{"a":{"b":"c"}},["a",1]],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[0,0],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[true,{"a":"b"}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{"a":"b"},true],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[["a",1],{"a":{"b":"c"}}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":["x",[]],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{"a":{"b":"c"}},{"a":{"b":"c"}}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[[],{}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{"a":"b"},"x"],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[[],{"a":"b"}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[true,null],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[true,[]],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{"a":"b"},{"a":"b"}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":["x",{}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{"a":"b"},{"a":{"b":"c"}}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[0,true],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[["a",1],{"a":"b"}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[[],"x"],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[["a",1],"x"],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{},{}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":["x",{"a":{"b":"c"}}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[0,{"a":"b"}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[0,"x"],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":["x",{"a":"b"}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{"a":{"b":"c"}},{}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{"a":{"b":"c"}},0],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{},0],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[0,{}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":["x","x"],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[[],0],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{},null],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{"a":"b"},["a",1]],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[true,true],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{},["a",1]],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[[],{"a":{"b":"c"}}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[true,{"a":{"b":"c"}}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[null,true],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[true,"x"],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[0,["a",1]],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[0,{"a":{"b":"c"}}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{},true],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[["a",1],true],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[null,[]],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{"a":{"b":"c"}},"x"],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[["a",1],["a",1]],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{"a":{"b":"c"}},null],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[null,{"a":"b"}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[true,["a",1]],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{},{"a":"b"}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[[],null],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[null,null],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[["a",1],null],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{"a":{"b":"c"}},true],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{"a":{"b":"c"}},[]],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[true,0],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[["a",1],{}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[[],true],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":["x",["a",1]],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":["x",true],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[true,{}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{"a":"b"},0],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[["a",1],[]],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{"a":{"b":"c"}},{"a":"b"}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":["x","X"],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":["X","x"],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6},[]],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7},[]],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[[3,1,2],[]],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[0,{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[0,{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"error":"unknown shared settings kind"}
+{"fn":"normalizeSharedSyncValue","args":[0,[3,1,2]],"error":"unknown shared settings kind"}
+{"fn":"emptySharedSyncDocument","args":[],"ok":{"version":1,"revision":0,"updatedAt":"","value":null}}
+{"fn":"nextSharedSyncDocument","args":[["a",1],[],true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],null,null],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":{"b":"c"}},{},["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":"b"},["a",1],{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,null,"x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[true,[],{"a":"b"}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[[],0,[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":{"b":"c"}},0,{"a":"b"}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},{},null],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",{"a":{"b":"c"}},["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,{},[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[0,[],{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[0,{"a":{"b":"c"}},0],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[0,["a",1],{}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextSharedSyncDocument","args":[true,["a",1],"x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},{},"x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":{"b":"c"}},["a",1],true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":{"b":"c"}},"x","x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[[],{"a":{"b":"c"}},{"a":"b"}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,{"a":{"b":"c"}},[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[0,{},null],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[0,{"a":"b"},["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,0,{}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextSharedSyncDocument","args":[0,{},{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[[],{"a":{"b":"c"}},"x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},true,true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",{"a":{"b":"c"}},{"a":"b"}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},0,{}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextSharedSyncDocument","args":[{"a":{"b":"c"}},{},"x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,true,"x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],0,null],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},true,"x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,null,0],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},[],[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":{"b":"c"}},null,null],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",{"a":{"b":"c"}},0],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x","x",null],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,0,{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":"b"},0,["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",[],[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},{"a":"b"},null],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",{"a":{"b":"c"}},null],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",{"a":{"b":"c"}},true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},{"a":"b"},{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":{"b":"c"}},{"a":"b"},null],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},null,[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[0,{"a":{"b":"c"}},null],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[true,"x",null],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":{"b":"c"}},{"a":{"b":"c"}},{"a":"b"}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],["a",1],{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[0,[],{"a":"b"}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",{"a":"b"},null],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,["a",1],[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},"x",0],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[[],[],"x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,"x",[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],{},["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[[],{"a":"b"},"x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":"b"},{"a":{"b":"c"}},[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":"b"},{"a":{"b":"c"}},true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",0,["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x","x",{"a":"b"}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},{"a":{"b":"c"}},{}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextSharedSyncDocument","args":[{"a":"b"},[],{}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextSharedSyncDocument","args":[{},"x",[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[0,{},[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",["a",1],0],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[[],{"a":"b"},0],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[0,0,["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":"b"},"x",{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,0,0],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":{"b":"c"}},null,{"a":"b"}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":{"b":"c"}},{},{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",[],true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],null,[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[0,[],0],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",true,{"a":"b"}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[0,0,[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,null,{"a":"b"}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],[],{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[true,["a",1],0],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[[],null,[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":{"b":"c"}},true,{}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextSharedSyncDocument","args":["x",[],"x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],true,null],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":{"b":"c"}},true,{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[true,null,{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",{"a":"b"},{}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextSharedSyncDocument","args":[{"a":{"b":"c"}},"x",{}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],null,{}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],0,{"a":"b"}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[[],null,{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,["a",1],"x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":{"b":"c"}},0,[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[[],["a",1],{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[0,[],{}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextSharedSyncDocument","args":[0,{"a":"b"},{"a":"b"}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,"x",{}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextSharedSyncDocument","args":[[],true,{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[true,{"a":"b"},["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",["a",1],{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[true,{"a":"b"},true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],{"a":{"b":"c"}},"x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,0,{"a":"b"}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,{"a":"b"},true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":"b"},{"a":"b"},{}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextSharedSyncDocument","args":[{"a":"b"},null,true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":{"b":"c"}},{"a":{"b":"c"}},0],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],"x",["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],[],"x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},"x",{"a":"b"}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[true,["a",1],[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[[],0,null],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",["a",1],[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,{"a":{"b":"c"}},{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],{"a":{"b":"c"}},["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[[],[],{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":{"b":"c"}},["a",1],{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[true,null,true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":{"b":"c"}},{"a":{"b":"c"}},true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},[],true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":{"b":"c"}},{},true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",{"a":"b"},{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[[],{"a":{"b":"c"}},{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",{"a":{"b":"c"}},{}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],[],0],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[true,true,"x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,{"a":{"b":"c"}},true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],{},[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":"b"},"x",[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[true,0,0],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[0,[],"x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[true,["a",1],{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",true,["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",["a",1],["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":{"b":"c"}},{},null],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],{},null],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",{},"x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[true,{},{}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextSharedSyncDocument","args":[[],"x",[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":{"b":"c"}},null,{}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextSharedSyncDocument","args":[0,{},["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,true,{"a":"b"}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[0,0,true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,{},true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},["a",1],true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[[],0,"x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],0,{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[true,{"a":{"b":"c"}},[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[0,{},{}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextSharedSyncDocument","args":["x",0,0],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],{},{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},null,null],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[true,[],["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[[],{},[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,null,{}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextSharedSyncDocument","args":[{"a":"b"},0,"x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[[],"x",{}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextSharedSyncDocument","args":[[],{"a":"b"},{"a":"b"}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":"b"},{"a":{"b":"c"}},["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":{"b":"c"}},["a",1],0],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},null,["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},"x",["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,[],["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":"b"},{"a":"b"},0],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],null,0],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[0,["a",1],{"a":"b"}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",{},[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",{},true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],"x","x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],["a",1],"x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[[],{"a":"b"},{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",{"a":"b"},0],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x","x",[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":"b"},["a",1],0],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[0,true,true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[true,"x",true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,{"a":"b"},[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[0,["a",1],["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},["a",1],["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[0,true,{"a":"b"}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},{"a":"b"},{}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextSharedSyncDocument","args":[null,[],0],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[true,{},{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],{"a":"b"},{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},0,[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},{"a":"b"},[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[true,"x",{}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextSharedSyncDocument","args":["x",null,null],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":["x",true,true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},[],{"a":{"b":"c"}}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},"X","x"],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":"b"},null,[]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[[],[],{"a":"b"}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},[],{"a":"b"}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"a":"b"},null,["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[true,[],true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[null,{"a":"b"},0],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[true,["a",1],null],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{},{"a":{"b":"c"}},["a",1]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6},[],true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7},[],true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[[3,1,2],[],true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6},true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7},true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],[3,1,2],true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],{},true],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],[],{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],[],{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],[],[3,1,2]],"error":"expected an object containing only baseRevision, value"}
+{"fn":"nextSharedSyncDocument","args":[["a",1],[],{}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"syncContentCapability","args":[null],"ok":{"ok":true,"version":1,"sessionTitles":{"enabled":false},"sharedSettings":true}}
+{"fn":"syncContentCapability","args":[{}],"ok":{"ok":true,"version":1,"sessionTitles":{"enabled":false},"sharedSettings":true}}
+{"fn":"syncContentCapability","args":[true],"ok":{"ok":true,"version":1,"sessionTitles":{"enabled":true},"sharedSettings":true}}
+{"fn":"syncContentCapability","args":[[]],"ok":{"ok":true,"version":1,"sessionTitles":{"enabled":false},"sharedSettings":true}}
+{"fn":"syncContentCapability","args":[["a",1]],"ok":{"ok":true,"version":1,"sessionTitles":{"enabled":false},"sharedSettings":true}}
+{"fn":"syncContentCapability","args":[{"a":{"b":"c"}}],"ok":{"ok":true,"version":1,"sessionTitles":{"enabled":false},"sharedSettings":true}}
+{"fn":"syncContentCapability","args":["x"],"ok":{"ok":true,"version":1,"sessionTitles":{"enabled":false},"sharedSettings":true}}
+{"fn":"syncContentCapability","args":[0],"ok":{"ok":true,"version":1,"sessionTitles":{"enabled":false},"sharedSettings":true}}
+{"fn":"syncContentCapability","args":[{"a":"b"}],"ok":{"ok":true,"version":1,"sessionTitles":{"enabled":false},"sharedSettings":true}}
+{"fn":"syncContentCapability","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":{"ok":true,"version":1,"sessionTitles":{"enabled":false},"sharedSettings":true}}
+{"fn":"syncContentCapability","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":{"ok":true,"version":1,"sessionTitles":{"enabled":false},"sharedSettings":true}}
+{"fn":"syncContentCapability","args":[[3,1,2]],"ok":{"ok":true,"version":1,"sessionTitles":{"enabled":false},"sharedSettings":true}}
+{"fn":"syncSessionTitlesEnabled","args":[["a",1]],"ok":false}
+{"fn":"syncSessionTitlesEnabled","args":["x"],"ok":false}
+{"fn":"syncSessionTitlesEnabled","args":[{}],"ok":false}
+{"fn":"syncSessionTitlesEnabled","args":[{"a":{"b":"c"}}],"ok":false}
+{"fn":"syncSessionTitlesEnabled","args":[[]],"ok":false}
+{"fn":"syncSessionTitlesEnabled","args":[0],"ok":false}
+{"fn":"syncSessionTitlesEnabled","args":[null],"ok":false}
+{"fn":"syncSessionTitlesEnabled","args":[true],"ok":true}
+{"fn":"syncSessionTitlesEnabled","args":[{"a":"b"}],"ok":false}
+{"fn":"syncSessionTitlesEnabled","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":false}
+{"fn":"syncSessionTitlesEnabled","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":false}
+{"fn":"syncSessionTitlesEnabled","args":[[3,1,2]],"ok":false}
+{"fn":"normalizeTitlePolicy","args":[0],"ok":{"enabled":false,"generation":0}}
+{"fn":"normalizeTitlePolicy","args":[null],"ok":{"enabled":false,"generation":0}}
+{"fn":"normalizeTitlePolicy","args":[true],"ok":{"enabled":false,"generation":0}}
+{"fn":"normalizeTitlePolicy","args":[{}],"ok":{"enabled":false,"generation":0}}
+{"fn":"normalizeTitlePolicy","args":[{"a":"b"}],"ok":{"enabled":false,"generation":0}}
+{"fn":"normalizeTitlePolicy","args":[{"a":{"b":"c"}}],"ok":{"enabled":false,"generation":0}}
+{"fn":"normalizeTitlePolicy","args":[[]],"ok":{"enabled":false,"generation":0}}
+{"fn":"normalizeTitlePolicy","args":["x"],"ok":{"enabled":false,"generation":0}}
+{"fn":"normalizeTitlePolicy","args":[["a",1]],"ok":{"enabled":false,"generation":0}}
+{"fn":"normalizeTitlePolicy","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":{"enabled":false,"generation":0}}
+{"fn":"normalizeTitlePolicy","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":{"enabled":false,"generation":0}}
+{"fn":"normalizeTitlePolicy","args":[[3,1,2]],"ok":{"enabled":false,"generation":0}}
+{"fn":"nextTitlePolicy","args":["x",true],"ok":{"enabled":true,"generation":1}}
+{"fn":"nextTitlePolicy","args":["x",0],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[[],{}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[0,{"a":"b"}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{"a":{"b":"c"}},{"a":"b"}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{},"x"],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[0,null],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[[],"x"],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{"a":{"b":"c"}},null],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[null,null],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[["a",1],{}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":["x",[]],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[[],true],"ok":{"enabled":true,"generation":1}}
+{"fn":"nextTitlePolicy","args":[null,[]],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{"a":{"b":"c"}},{}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{"a":{"b":"c"}},"x"],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{},{}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[["a",1],{"a":{"b":"c"}}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[null,["a",1]],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[0,"x"],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[true,0],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[["a",1],"x"],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[["a",1],0],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[true,{"a":"b"}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{"a":"b"},{"a":{"b":"c"}}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[true,{"a":{"b":"c"}}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[0,true],"ok":{"enabled":true,"generation":1}}
+{"fn":"nextTitlePolicy","args":[[],0],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":["x",{"a":{"b":"c"}}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[null,"x"],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[["a",1],null],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{"a":"b"},null],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{},[]],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{"a":{"b":"c"}},["a",1]],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[true,["a",1]],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":["x",{}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[[],[]],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{"a":"b"},{}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[true,"x"],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":["x",null],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[null,{}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[true,true],"ok":{"enabled":true,"generation":1}}
+{"fn":"nextTitlePolicy","args":[true,[]],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[null,{"a":"b"}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{"a":"b"},{"a":"b"}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{},["a",1]],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[["a",1],true],"ok":{"enabled":true,"generation":1}}
+{"fn":"nextTitlePolicy","args":[[],{"a":{"b":"c"}}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[0,0],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":["x","x"],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[["a",1],[]],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[true,{}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{"a":"b"},[]],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{},{"a":{"b":"c"}}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[0,{"a":{"b":"c"}}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[[],null],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{"a":"b"},0],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{"a":{"b":"c"}},[]],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[null,{"a":{"b":"c"}}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{"a":"b"},"x"],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[["a",1],{"a":"b"}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[null,true],"ok":{"enabled":true,"generation":1}}
+{"fn":"nextTitlePolicy","args":[{},{"a":"b"}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{"a":{"b":"c"}},{"a":{"b":"c"}}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{"a":"b"},true],"ok":{"enabled":true,"generation":1}}
+{"fn":"nextTitlePolicy","args":[0,["a",1]],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[0,[]],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{},true],"ok":{"enabled":true,"generation":1}}
+{"fn":"nextTitlePolicy","args":[[],["a",1]],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[[],{"a":"b"}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{"a":{"b":"c"}},0],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[0,{}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":["x",{"a":"b"}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[true,null],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[null,0],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{"a":"b"},["a",1]],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{},0],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":["x",["a",1]],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[["a",1],["a",1]],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{"a":{"b":"c"}},true],"ok":{"enabled":true,"generation":1}}
+{"fn":"nextTitlePolicy","args":[{},null],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":["x","X"],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6},true],"ok":{"enabled":true,"generation":1}}
+{"fn":"nextTitlePolicy","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7},true],"ok":{"enabled":true,"generation":1}}
+{"fn":"nextTitlePolicy","args":[[3,1,2],true],"ok":{"enabled":true,"generation":1}}
+{"fn":"nextTitlePolicy","args":["x",{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":["x",{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"error":"enabled must be a boolean"}
+{"fn":"nextTitlePolicy","args":["x",[3,1,2]],"error":"enabled must be a boolean"}
+{"fn":"acceptsSessionTitles","args":[null,0,{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},["a",1],0],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x",{"a":{"b":"c"}},{"a":"b"}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},{"a":"b"},"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},[],true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[["a",1],null,true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,[],["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},{"a":{"b":"c"}},["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},0,0],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{},{"a":"b"},0],"ok":false}
+{"fn":"acceptsSessionTitles","args":[[],null,[]],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x","x",null],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},[],{"a":"b"}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,{"a":{"b":"c"}},["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[0,0,["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":"b"},{"a":{"b":"c"}},0],"ok":false}
+{"fn":"acceptsSessionTitles","args":[["a",1],{"a":{"b":"c"}},"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[["a",1],0,null],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{},0,"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,{},[]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,true,"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[["a",1],true,true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},0,{"a":"b"}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,[],true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[["a",1],true,"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":"b"},0,null],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x",[],null],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":"b"},{"a":{"b":"c"}},["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[[],true,{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":"b"},["a",1],{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":"b"},"x",[]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[[],{"a":{"b":"c"}},["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[0,[],null],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":"b"},["a",1],true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,null,[]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},true,"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x",{},"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[0,"x",0],"ok":false}
+{"fn":"acceptsSessionTitles","args":[["a",1],[],0],"ok":false}
+{"fn":"acceptsSessionTitles","args":[0,{},["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[[],"x",0],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},null,[]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[[],[],["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x","x",{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":"b"},{"a":{"b":"c"}},{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[[],true,true],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x",null,"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[["a",1],0,true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[0,"x",["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,"x",{"a":"b"}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,[],{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x",{"a":{"b":"c"}},["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{},true,null],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x",0,null],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,[],{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,"x",0],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},{"a":"b"},{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},"x",[]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,{},[]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[[],{},true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,["a",1],"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,{"a":{"b":"c"}},[]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":"b"},[],["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},["a",1],"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,null,[]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[["a",1],null,{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,[],0],"ok":false}
+{"fn":"acceptsSessionTitles","args":[0,0,{"a":"b"}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[[],"x",{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{},null,"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},null,{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,{},{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{},0,null],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{},[],{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[[],"x","x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,0,"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,true,true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,["a",1],true],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x",["a",1],{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,{"a":{"b":"c"}},true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[0,{"a":{"b":"c"}},"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x",0,0],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{},null,{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},[],"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[[],0,"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},true,["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{},null,null],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,{"a":{"b":"c"}},[]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,"x",true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[[],["a",1],0],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":"b"},null,{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,[],null],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,0,["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":"b"},[],0],"ok":false}
+{"fn":"acceptsSessionTitles","args":[["a",1],0,["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":"b"},[],true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},{"a":{"b":"c"}},{"a":"b"}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[[],true,[]],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x","x",[]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{},["a",1],["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[["a",1],{"a":{"b":"c"}},{"a":"b"}],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x",null,null],"ok":false}
+{"fn":"acceptsSessionTitles","args":[["a",1],null,["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[0,0,true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},true,{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},{"a":{"b":"c"}},{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,{},["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{},{"a":"b"},["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},{},[]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,{"a":"b"},{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,{"a":{"b":"c"}},"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":"b"},true,[]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},true,{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[[],{"a":"b"},{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{},true,{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[0,{"a":"b"},{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},"x",{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[[],{"a":{"b":"c"}},"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,true,true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,"x",null],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":"b"},true,["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[["a",1],{"a":"b"},{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,"x",{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x",[],{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":"b"},null,0],"ok":false}
+{"fn":"acceptsSessionTitles","args":[["a",1],["a",1],true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":"b"},"x",null],"ok":false}
+{"fn":"acceptsSessionTitles","args":[0,{},true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[[],{},"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,{},{"a":"b"}],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x",["a",1],null],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,{"a":"b"},{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},0,{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[["a",1],{"a":"b"},{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[0,{},{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{},{"a":{"b":"c"}},{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},{"a":"b"},true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":"b"},null,null],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},{"a":"b"},{"a":"b"}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,null,null],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,{"a":"b"},"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[0,"x",{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[0,["a",1],0],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x",true,{"a":"b"}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,"x","x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[["a",1],[],true],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x",[],true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,{"a":{"b":"c"}},null],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},{},["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x",{},["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{},null,0],"ok":false}
+{"fn":"acceptsSessionTitles","args":[["a",1],{},{"a":"b"}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,[],{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[[],true,"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,"x",[]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[[],{"a":"b"},["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x",true,null],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},{"a":"b"},["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x",{},true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[0,{},{"a":"b"}],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x","x",0],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,{},true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[["a",1],null,"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},{},0],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":"b"},0,{"a":"b"}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{},[],true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[[],"x",{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":"b"},[],"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,[],true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},{"a":{"b":"c"}},0],"ok":false}
+{"fn":"acceptsSessionTitles","args":[["a",1],"x","x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,{"a":"b"},[]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},{},{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[["a",1],0,{"a":"b"}],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x",[],{"a":"b"}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,["a",1],true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,true,null],"ok":false}
+{"fn":"acceptsSessionTitles","args":["x",true,true],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,null,{"a":"b"}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":"b"},{},"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,"x",{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[[],["a",1],[]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,{},"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[[],null,null],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},[],null],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{},{},{"a":"b"}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":"b"},{"a":"b"},{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},[],["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{},[],{"a":"b"}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},{"a":{"b":"c"}},null],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{},{"a":"b"},{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"a":{"b":"c"}},["a",1],{}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,{"a":{"b":"c"}},null],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,{"a":"b"},["a",1]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,["a",1],[]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{},{"a":"b"},"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,true,[]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,0,{"a":"b"}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[0,{"a":"b"},0],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{},{"a":{"b":"c"}},"x"],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6},0,{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7},0,{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[[3,1,2],0,{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[{},0,{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6},{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7},{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,[3,1,2],{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,{},{"a":{"b":"c"}}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,0,{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,0,{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,0,[3,1,2]],"ok":false}
+{"fn":"acceptsSessionTitles","args":[null,0,{}],"ok":false}

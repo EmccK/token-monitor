@@ -411,3 +411,5 @@ pub fn sync_limits_wire() -> napi::Result<f64> {
         Ok(())
     })
 }
+
+pub use crate::port::normalize_account_label;

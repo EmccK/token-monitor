@@ -248,7 +248,7 @@ fn collapse_spaces(value: &str) -> String {
         .to_string()
 }
 
-fn normalize_account_label(value: &Value) -> String {
+pub fn normalize_account_label(value: &Value) -> String {
     let raw = jssemantics::js_trim(&string_or_empty(value)).to_string();
     if raw.is_empty() || utf16_len(&raw) > 256 || contains_sensitive_account_text(&raw) {
         return String::new();

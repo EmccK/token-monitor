@@ -113,3 +113,12 @@ lenient parse（在非 UTC 时区机器上验证，local time）：
 - jssemantics 新增：`parse_lenient_date_ms`、`date_constructor_ms`、ISO 纯日期形式(UTC)/无时区 datetime(local)。依赖 jiff 做本地时区。
 - limits-provider-policies 标记 n/a（无其他模块引用，已吸收进 limitscore-rs 的 dispatch）。
 - 下一步候选：http.js（99 行，gzip/auth/sendJson）、usage.js（2480 行巨兽，依赖 limits-core 已完成）、subscriptionDisplay。
+
+### synccontent WIP（未完成——下会话继续）
+
+- 已桥接 rust/synccontent-rs，port.rs 357 行写完，编译通过。
+- 当前 diff: 376/638。系统性差异：acceptsSessionTitles(212)/syncContentCapability(12)/syncSessionTitlesEnabled(12) "return vs throw"——JS 原版 throw 而我的 port return。尚未诊断：疑似原始版本的 throw 路径（optional chaining 不抛错，需查 corpus 实际输入与 expected error 文案）。
+- 跨 crate 复用模式突破：limitscore-rs 的 `normalize_account_label` 已改 pub 并在 lib.rs re-export（`pub use crate::port::normalize_account_label;`），synccontent 直接调用。napi 包装的 pub fn 不能跨 crate 调（签名被宏改写），只有纯 rust fn 可以。
+- LIMIT_PROVIDER_IDS 以 recorded-literal 内联（35 个，catalog 顺序）。
+- nextSharedSyncDocument 的 updatedAt 是墙钟，不稳定用例会被双 run 自动丢弃。
+- 覆盖率 38%，limitAccountPresentation/customPricing 路径需补定向输入。

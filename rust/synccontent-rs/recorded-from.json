@@ -1,0 +1,25 @@
+{
+  "unit": "rust/shims/syncContent.js",
+  "files": 1,
+  "fingerprint": "0d7f493e2c402ed3",
+  "cases": 638,
+  "cases_hash": "9571d193700ac183",
+  "coverage": {
+    "lines": 196,
+    "reached": 76,
+    "files": [
+      {
+        "file": "rust/shims/syncContent.js",
+        "lines": 12,
+        "reached": 12,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/syncContent.js",
+        "lines": 184,
+        "reached": 64,
+        "missed": "24-29, 31-33, 39-56, 58-74, 76-96, 107-115, 149-194"
+      }
+    ]
+  }
+}
