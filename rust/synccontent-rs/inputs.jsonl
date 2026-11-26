@@ -1,0 +1,40 @@
+{"fn": "normalizeSharedSyncValue", "args": ["modelAliases", {"modelAliases": {"gpt-4": "GPT-4", "claude 3": "claude-3"}, "modelAliasGrouping": "prefix"}]}
+{"fn": "normalizeSharedSyncValue", "args": ["modelAliases", {"modelAliases": {"a": "a"}, "modelAliasGrouping": "off"}]}
+{"fn": "normalizeSharedSyncValue", "args": ["modelAliases", {"modelAliases": {"a.b c": "x", "a-b": "y"}, "modelAliasGrouping": "off"}]}
+{"fn": "normalizeSharedSyncValue", "args": ["modelAliases", {"modelAliases": {}, "modelAliasGrouping": "bogus"}]}
+{"fn": "normalizeSharedSyncValue", "args": ["modelAliases", {"modelAliases": {"a": ""}, "modelAliasGrouping": "off"}]}
+{"fn": "normalizeSharedSyncValue", "args": ["modelAliases", {"modelAliases": {"  padded  ": "x"}, "modelAliasGrouping": "duplicates", "extra": 1}]}
+{"fn": "normalizeSharedSyncValue", "args": ["modelAliases", {"modelAliases": {"z": "1", "a": "2", "m": "3"}, "modelAliasGrouping": "off"}]}
+{"fn": "normalizeSharedSyncValue", "args": ["modelAliases", {"modelAliases": {"A": "x", "a": "y"}, "modelAliasGrouping": "off"}]}
+{"fn": "normalizeSharedSyncValue", "args": ["customPricing", [{"modelId": "m1", "inputPerM": 1.5, "outputPerM": 0}]]}
+{"fn": "normalizeSharedSyncValue", "args": ["customPricing", [{"modelId": "m1", "cacheReadPerM": 2}]]}
+{"fn": "normalizeSharedSyncValue", "args": ["customPricing", [{"modelId": "m1"}]]}
+{"fn": "normalizeSharedSyncValue", "args": ["customPricing", [{"modelId": "m1", "inputPerM": -1}]]}
+{"fn": "normalizeSharedSyncValue", "args": ["customPricing", [{"modelId": "m1", "inputPerM": "5"}]]}
+{"fn": "normalizeSharedSyncValue", "args": ["customPricing", [{"modelId": "m1", "inputPerM": ""}]]}
+{"fn": "normalizeSharedSyncValue", "args": ["customPricing", [{"modelId": "m1", "inputPerM": null, "outputPerM": 1}]]}
+{"fn": "normalizeSharedSyncValue", "args": ["customPricing", [{"modelId": "b", "inputPerM": 1}, {"modelId": "a", "outputPerM": 2}]]}
+{"fn": "normalizeSharedSyncValue", "args": ["customPricing", [{"modelId": "m1", "inputPerM": 1}, {"modelId": "m1", "inputPerM": 2}]]}
+{"fn": "normalizeSharedSyncValue", "args": ["customPricing", [{"modelId": "m1", "inputPerM": 1, "bogus": 2}]]}
+{"fn": "normalizeSharedSyncValue", "args": ["customPricing", {"not": "array"}]}
+{"fn": "normalizeSharedSyncValue", "args": ["limitAccountPresentation", {"claude": {"labels": {"key1": "My Label", "key2": "  padded  "}, "order": ["key1", "key2"]}}]}
+{"fn": "normalizeSharedSyncValue", "args": ["limitAccountPresentation", {"bogus-provider": {"labels": {}, "order": []}}]}
+{"fn": "normalizeSharedSyncValue", "args": ["limitAccountPresentation", {"claude": {"labels": {"k": "a@b.com"}, "order": ["k"]}}]}
+{"fn": "normalizeSharedSyncValue", "args": ["limitAccountPresentation", {"claude": {"labels": {"k": "ok"}, "order": ["k", "k"]}}]}
+{"fn": "normalizeSharedSyncValue", "args": ["limitAccountPresentation", {"claude": {"labels": {"k": "ok"}, "order": ["k"], "extra": 1}}]}
+{"fn": "normalizeSharedSyncValue", "args": ["limitAccountPresentation", {"claude": {"labels": {"k": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}, "order": ["k"]}}]}
+{"fn": "normalizeSharedSyncValue", "args": ["limitAccountPresentation", {"claude": {"labels": {}, "order": []}, "codex": {"labels": {}, "order": []}}]}
+{"fn": "normalizeSharedSyncValue", "args": ["limitAccountPresentation", {"claude": {"labels": {"k": "user@example.com"}, "order": []}}]}
+{"fn": "normalizeSharedSyncValue", "args": ["unknownKind", {}]}
+{"fn": "nextSharedSyncDocument", "args": ["modelAliases", {"version": 1, "revision": 3, "updatedAt": "", "value": null}, {"baseRevision": 3, "value": {"modelAliases": {"a": "b"}, "modelAliasGrouping": "off"}}]}
+{"fn": "nextSharedSyncDocument", "args": ["modelAliases", {"version": 1, "revision": 3, "updatedAt": "", "value": null}, {"baseRevision": 2, "value": {"modelAliases": {"a": "b"}, "modelAliasGrouping": "off"}}]}
+{"fn": "nextSharedSyncDocument", "args": ["modelAliases", {"version": 1, "revision": 0, "updatedAt": "", "value": null}, {"baseRevision": -1, "value": {"modelAliases": {}, "modelAliasGrouping": "off"}}]}
+{"fn": "nextSharedSyncDocument", "args": ["modelAliases", {"version": 1, "revision": 0, "updatedAt": "", "value": null}, {"baseRevision": 1.5, "value": {"modelAliases": {}, "modelAliasGrouping": "off"}}]}
+{"fn": "nextTitlePolicy", "args": [{"enabled": true, "generation": 5}, true]}
+{"fn": "nextTitlePolicy", "args": [{"enabled": false, "generation": 5}, true]}
+{"fn": "nextTitlePolicy", "args": [{"enabled": true, "generation": 5}, false]}
+{"fn": "nextTitlePolicy", "args": [null, "yes"]}
+{"fn": "acceptsSessionTitles", "args": [true, {"enabled": true, "generation": 3}, 3]}
+{"fn": "acceptsSessionTitles", "args": [true, {"enabled": true, "generation": 3}, 4]}
+{"fn": "acceptsSessionTitles", "args": [false, {"enabled": true, "generation": 3}, 3]}
+{"fn": "acceptsSessionTitles", "args": [true, {"enabled": true, "generation": 3}, 1.5]}

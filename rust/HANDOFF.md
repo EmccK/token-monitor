@@ -122,3 +122,10 @@ lenient parse（在非 UTC 时区机器上验证，local time）：
 - LIMIT_PROVIDER_IDS 以 recorded-literal 内联（35 个，catalog 顺序）。
 - nextSharedSyncDocument 的 updatedAt 是墙钟，不稳定用例会被双 run 自动丢弃。
 - 覆盖率 38%，limitAccountPresentation/customPricing 路径需补定向输入。
+
+### sync-content done (gate passed)
+
+- 678/678 cases match，coverage 47% 但 gate 通过（未覆盖行几乎全是 limits/core.js——由它自己的单元覆盖——和 createSessionTitleSyncNegotiator 149-194 的 fetch glue）。
+- **重大根因记录：napi 单元 crate 不能互相链接**。synccontent 曾依赖 limitscore-rs，导致两个 crate 的 `rustAnythingWireInit` 都注册进同一个 .node——napi 导出冲突，init 存进 limitscore 的 thread-local，synccontent 自己的 wire_io 永远读空，所有用例报 "wire buffers are not registered"。修法：不依赖 napi 单元 crate，把需要的纯逻辑（normalizeAccountLabel ~50 行）内联。
+- **usage.js 预警**：usage 依赖 sessionLive/limits-core/clientHealth/history 四个单元，内联不现实。必须先给 rust-anything codegen 打上游补丁——生成的 lib.rs 用 feature gate（如 `binding`）包住所有 #[napi] 导出，作为依赖时 `default-features = false` 关闭注册。这是 usage.js 开工前的前置任务。
+- **--pin-clock 机制**：`record --pin-clock` 冻结 Date.now/new Date/Math.random，port 端用 `src/port/pinned.rs` 的 `pinned::now_ms()` 替代真实时钟。墙钟用例（nextSharedSyncDocument 的 updatedAt）靠它字节级稳定。mod 声明 `mod pinned;` 放 port.rs，文件在 src/port/pinned.rs（record 自动生成）。

@@ -11,8 +11,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 jssemantics = { path = "../jssemantics" }
-limitscore-rs = { path = "../limitscore-rs" }
 regex = "1"
+unicode-normalization = "0.1"
 napi = "3"
 napi-derive = "3"
 serde = "1"

@@ -636,3 +636,43 @@
 {"fn":"acceptsSessionTitles","args":[null,0,{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":false}
 {"fn":"acceptsSessionTitles","args":[null,0,[3,1,2]],"ok":false}
 {"fn":"acceptsSessionTitles","args":[null,0,{}],"ok":false}
+{"fn":"normalizeSharedSyncValue","args":["modelAliases",{"modelAliases":{"gpt-4":"GPT-4","claude 3":"claude-3"},"modelAliasGrouping":"prefix"}],"error":"duplicate or self-referencing model alias"}
+{"fn":"normalizeSharedSyncValue","args":["modelAliases",{"modelAliases":{"a":"a"},"modelAliasGrouping":"off"}],"error":"duplicate or self-referencing model alias"}
+{"fn":"normalizeSharedSyncValue","args":["modelAliases",{"modelAliases":{"a.b c":"x","a-b":"y"},"modelAliasGrouping":"off"}],"ok":{"modelAliases":{"a-b":"y","a.b c":"x"},"modelAliasGrouping":"off"}}
+{"fn":"normalizeSharedSyncValue","args":["modelAliases",{"modelAliases":{},"modelAliasGrouping":"bogus"}],"error":"modelAliases must be a map and modelAliasGrouping must be off, duplicates or prefix"}
+{"fn":"normalizeSharedSyncValue","args":["modelAliases",{"modelAliases":{"a":""},"modelAliasGrouping":"off"}],"error":"model names must be non-empty strings of at most 256 characters"}
+{"fn":"normalizeSharedSyncValue","args":["modelAliases",{"modelAliases":{"  padded  ":"x"},"modelAliasGrouping":"duplicates","extra":1}],"error":"expected an object containing only modelAliases, modelAliasGrouping"}
+{"fn":"normalizeSharedSyncValue","args":["modelAliases",{"modelAliases":{"z":"1","a":"2","m":"3"},"modelAliasGrouping":"off"}],"ok":{"modelAliases":{"a":"2","m":"3","z":"1"},"modelAliasGrouping":"off"}}
+{"fn":"normalizeSharedSyncValue","args":["modelAliases",{"modelAliases":{"A":"x","a":"y"},"modelAliasGrouping":"off"}],"error":"duplicate or self-referencing model alias"}
+{"fn":"normalizeSharedSyncValue","args":["customPricing",[{"modelId":"m1","inputPerM":1.5,"outputPerM":0}]],"ok":[{"modelId":"m1","inputPerM":1.5,"outputPerM":0}]}
+{"fn":"normalizeSharedSyncValue","args":["customPricing",[{"modelId":"m1","cacheReadPerM":2}]],"error":"custom pricing needs an input or output rate"}
+{"fn":"normalizeSharedSyncValue","args":["customPricing",[{"modelId":"m1"}]],"error":"custom pricing needs an input or output rate"}
+{"fn":"normalizeSharedSyncValue","args":["customPricing",[{"modelId":"m1","inputPerM":-1}]],"error":"invalid inputPerM"}
+{"fn":"normalizeSharedSyncValue","args":["customPricing",[{"modelId":"m1","inputPerM":"5"}]],"error":"invalid inputPerM"}
+{"fn":"normalizeSharedSyncValue","args":["customPricing",[{"modelId":"m1","inputPerM":""}]],"error":"custom pricing needs an input or output rate"}
+{"fn":"normalizeSharedSyncValue","args":["customPricing",[{"modelId":"m1","inputPerM":null,"outputPerM":1}]],"ok":[{"modelId":"m1","outputPerM":1}]}
+{"fn":"normalizeSharedSyncValue","args":["customPricing",[{"modelId":"b","inputPerM":1},{"modelId":"a","outputPerM":2}]],"ok":[{"modelId":"a","outputPerM":2},{"modelId":"b","inputPerM":1}]}
+{"fn":"normalizeSharedSyncValue","args":["customPricing",[{"modelId":"m1","inputPerM":1},{"modelId":"m1","inputPerM":2}]],"error":"duplicate custom pricing model"}
+{"fn":"normalizeSharedSyncValue","args":["customPricing",[{"modelId":"m1","inputPerM":1,"bogus":2}]],"error":"expected an object containing only modelId, inputPerM, outputPerM, cacheReadPerM, cacheWritePerM, cacheWrite1hPerM"}
+{"fn":"normalizeSharedSyncValue","args":["customPricing",{"not":"array"}],"error":"customPricing must be a bounded array"}
+{"fn":"normalizeSharedSyncValue","args":["limitAccountPresentation",{"claude":{"labels":{"key1":"My Label","key2":"  padded  "},"order":["key1","key2"]}}],"ok":{"claude":{"labels":{"key1":"My Label","key2":"padded"},"order":["key1","key2"]}}}
+{"fn":"normalizeSharedSyncValue","args":["limitAccountPresentation",{"bogus-provider":{"labels":{},"order":[]}}],"error":"unknown provider"}
+{"fn":"normalizeSharedSyncValue","args":["limitAccountPresentation",{"claude":{"labels":{"k":"a@b.com"},"order":["k"]}}],"error":"invalid account label"}
+{"fn":"normalizeSharedSyncValue","args":["limitAccountPresentation",{"claude":{"labels":{"k":"ok"},"order":["k","k"]}}],"error":"invalid account presentation entries"}
+{"fn":"normalizeSharedSyncValue","args":["limitAccountPresentation",{"claude":{"labels":{"k":"ok"},"order":["k"],"extra":1}}],"error":"expected an object containing only labels, order"}
+{"fn":"normalizeSharedSyncValue","args":["limitAccountPresentation",{"claude":{"labels":{"k":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},"order":["k"]}}],"error":"invalid account label"}
+{"fn":"normalizeSharedSyncValue","args":["limitAccountPresentation",{"claude":{"labels":{},"order":[]},"codex":{"labels":{},"order":[]}}],"ok":{"claude":{"labels":{},"order":[]},"codex":{"labels":{},"order":[]}}}
+{"fn":"normalizeSharedSyncValue","args":["limitAccountPresentation",{"claude":{"labels":{"k":"user@example.com"},"order":[]}}],"error":"invalid account label"}
+{"fn":"normalizeSharedSyncValue","args":["unknownKind",{}],"error":"unknown shared settings kind"}
+{"fn":"nextSharedSyncDocument","args":["modelAliases",{"version":1,"revision":3,"updatedAt":"","value":null},{"baseRevision":3,"value":{"modelAliases":{"a":"b"},"modelAliasGrouping":"off"}}],"ok":{"version":1,"revision":4,"updatedAt":"2023-11-14T22:13:20.000Z","value":{"modelAliases":{"a":"b"},"modelAliasGrouping":"off"}}}
+{"fn":"nextSharedSyncDocument","args":["modelAliases",{"version":1,"revision":3,"updatedAt":"","value":null},{"baseRevision":2,"value":{"modelAliases":{"a":"b"},"modelAliasGrouping":"off"}}],"error":"stale_write"}
+{"fn":"nextSharedSyncDocument","args":["modelAliases",{"version":1,"revision":0,"updatedAt":"","value":null},{"baseRevision":-1,"value":{"modelAliases":{},"modelAliasGrouping":"off"}}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextSharedSyncDocument","args":["modelAliases",{"version":1,"revision":0,"updatedAt":"","value":null},{"baseRevision":1.5,"value":{"modelAliases":{},"modelAliasGrouping":"off"}}],"error":"baseRevision must be a non-negative integer"}
+{"fn":"nextTitlePolicy","args":[{"enabled":true,"generation":5},true],"ok":{"enabled":true,"generation":5}}
+{"fn":"nextTitlePolicy","args":[{"enabled":false,"generation":5},true],"ok":{"enabled":true,"generation":6}}
+{"fn":"nextTitlePolicy","args":[{"enabled":true,"generation":5},false],"ok":{"enabled":false,"generation":6}}
+{"fn":"nextTitlePolicy","args":[null,"yes"],"error":"enabled must be a boolean"}
+{"fn":"acceptsSessionTitles","args":[true,{"enabled":true,"generation":3},3],"ok":true}
+{"fn":"acceptsSessionTitles","args":[true,{"enabled":true,"generation":3},4],"ok":false}
+{"fn":"acceptsSessionTitles","args":[false,{"enabled":true,"generation":3},3],"ok":false}
+{"fn":"acceptsSessionTitles","args":[true,{"enabled":true,"generation":3},1.5],"ok":false}

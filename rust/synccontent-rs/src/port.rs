@@ -1,4 +1,6 @@
 use serde_json::{Map, Value};
+
+mod pinned;
 use jssemantics::{truthy, utf16_cmp};
 
 fn is_object(value: &Value) -> bool {
@@ -6,17 +8,79 @@ fn is_object(value: &Value) -> bool {
 }
 
 const LIMIT_PROVIDER_IDS: [&str; 35] = [
-    "claude", "codex", "opencode", "cursor", "antigravity", "cline", "factory", "kimi", "grok",
-    "copilot", "zed", "commandcode", "mimo", "muse", "zai", "zaiteam", "kiro", "workbuddy", "qoder",
-    "deepseek", "devin", "minimax", "mistral", "typesafe", "openrouter", "volcengine", "ollama",
-    "trae", "alibaba", "stepfun", "notion", "manus", "hark", "opendesign", "thirdparty",
+    "claude",
+    "codex",
+    "opencode",
+    "cursor",
+    "antigravity",
+    "cline",
+    "factory",
+    "kimi",
+    "grok",
+    "copilot",
+    "zed",
+    "commandcode",
+    "mimo",
+    "muse",
+    "zai",
+    "zaiteam",
+    "kiro",
+    "workbuddy",
+    "qoder",
+    "deepseek",
+    "devin",
+    "minimax",
+    "mistral",
+    "typesafe",
+    "openrouter",
+    "volcengine",
+    "ollama",
+    "trae",
+    "alibaba",
+    "stepfun",
+    "notion",
+    "manus",
+    "hark",
+    "opendesign",
+    "thirdparty",
 ]; // recorded-literal: catalog order exported by limits/providers.js
 
+fn utf16_len_local(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+fn contains_sensitive_account_text(value: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+    let normalized: String = value.nfkc().collect();
+    normalized.contains('@')
+        || regex::Regex::new("https?://")
+            .expect("static")
+            .is_match(&normalized.to_lowercase())
+}
+
+/// `normalizeAccountLabel` from limits/core.js, inlined: linking the limitscore
+/// unit crate would double-register the napi wire init and break both modules.
+fn normalize_account_label_text(value: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let raw = jssemantics::js_trim(value).to_string();
+    if raw.is_empty() || utf16_len_local(&raw) > 256 || contains_sensitive_account_text(&raw) {
+        return String::new();
+    }
+    let nfc: String = raw.nfc().collect();
+    let strip = regex::Regex::new(r"[^\p{L}\p{M}\p{N} +._-]").expect("static");
+    let stripped = strip.replace_all(&nfc, "").to_string();
+    let collapse = regex::Regex::new(r"\s+").expect("static");
+    let collapsed = collapse.replace_all(&stripped, " ").to_string();
+    let clean = jssemantics::js_trim(&collapsed).to_string();
+    if !clean.is_empty() && clean.chars().count() <= 32 {
+        clean
+    } else {
+        String::new()
+    }
+}
+
 fn iso_now() -> String {
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
+    let ms = pinned::now_ms() as i64;
     let days = ms.div_euclid(86_400_000);
     let rem = ms.rem_euclid(86_400_000);
     let z = days + 719_468;
@@ -41,7 +105,13 @@ fn iso_now() -> String {
 
 const MAX_ENTRIES: usize = 4096;
 const MAX_MODEL_LENGTH: usize = 256;
-const RATE_KEYS: [&str; 5] = ["inputPerM", "outputPerM", "cacheReadPerM", "cacheWritePerM", "cacheWrite1hPerM"];
+const RATE_KEYS: [&str; 5] = [
+    "inputPerM",
+    "outputPerM",
+    "cacheReadPerM",
+    "cacheWritePerM",
+    "cacheWrite1hPerM",
+];
 
 fn get<'v>(value: &'v Value, key: &str) -> Option<&'v Value> {
     if let Value::Object(map) = value {
@@ -80,7 +150,7 @@ fn model_text(value: &Value) -> Result<String, String> {
             return Err(bad_request(&format!(
                 "model names must be non-empty strings of at most {} characters",
                 MAX_MODEL_LENGTH
-            )))
+            )));
         }
     };
     let trimmed = jssemantics::js_trim(&text).to_string();
@@ -102,20 +172,26 @@ fn alias_key(value: &str) -> String {
     step2.trim_matches('-').to_string()
 }
 
-fn sort_keys_utf16(entries: &mut Vec<(String, Value)>) {
+fn sort_keys_utf16(entries: &mut [(String, Value)]) {
     entries.sort_by(|a, b| utf16_cmp(&a.0, &b.0));
 }
 
 fn normalize_model_aliases(value: &Value) -> Result<Value, String> {
     only_keys(value, &["modelAliases", "modelAliasGrouping"])?;
     let aliases_raw = get(value, "modelAliases").cloned().unwrap_or(Value::Null);
-    let grouping = get(value, "modelAliasGrouping").cloned().unwrap_or(Value::Null);
+    let grouping = get(value, "modelAliasGrouping")
+        .cloned()
+        .unwrap_or(Value::Null);
     let grouping_str = match &grouping {
         Value::String(s) => s.clone(),
         _ => String::new(),
     };
-    if !matches!(aliases_raw, Value::Object(_)) || !["off", "duplicates", "prefix"].contains(&grouping_str.as_str()) {
-        return Err(bad_request("modelAliases must be a map and modelAliasGrouping must be off, duplicates or prefix"));
+    if !matches!(aliases_raw, Value::Object(_))
+        || !["off", "duplicates", "prefix"].contains(&grouping_str.as_str())
+    {
+        return Err(bad_request(
+            "modelAliases must be a map and modelAliasGrouping must be off, duplicates or prefix",
+        ));
     }
     let entries: Vec<(String, Value)> = match &aliases_raw {
         Value::Object(map) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
@@ -143,7 +219,10 @@ fn normalize_model_aliases(value: &Value) -> Result<Value, String> {
     }
     let mut out = Map::new();
     out.insert(String::from("modelAliases"), Value::Object(alias_map));
-    out.insert(String::from("modelAliasGrouping"), Value::String(grouping_str));
+    out.insert(
+        String::from("modelAliasGrouping"),
+        Value::String(grouping_str),
+    );
     Ok(Value::Object(out))
 }
 
@@ -192,7 +271,9 @@ fn normalize_custom_pricing(value: &Value) -> Result<Value, String> {
         let kb = b.get("modelId").and_then(Value::as_str).unwrap_or("");
         utf16_cmp(ka, kb)
     });
-    Ok(Value::Array(entries.into_iter().map(Value::Object).collect()))
+    Ok(Value::Array(
+        entries.into_iter().map(Value::Object).collect(),
+    ))
 }
 
 fn valid_presentation_key(key: &str) -> bool {
@@ -229,7 +310,9 @@ fn normalize_limit_account_presentation(value: &Value) -> Result<Value, String> 
         };
         let order_valid = matches!(&order_raw, Value::Array(_))
             && order_list.len() <= 200
-            && order_list.iter().all(|x| x.as_str().is_some_and(valid_presentation_key))
+            && order_list
+                .iter()
+                .all(|x| x.as_str().is_some_and(valid_presentation_key))
             && {
                 let mut unique: Vec<&str> = order_list.iter().filter_map(Value::as_str).collect();
                 unique.sort();
@@ -248,8 +331,11 @@ fn normalize_limit_account_presentation(value: &Value) -> Result<Value, String> 
                 }
                 let mut probe = Map::new();
                 probe.insert(String::from("provider"), Value::String(id.clone()));
-                probe.insert(String::from("accountLabel"), Value::String(String::from(label_str)));
-                let clean = limitscore_rs::normalize_account_label(&Value::String(String::from(label_str)));
+                probe.insert(
+                    String::from("accountLabel"),
+                    Value::String(String::from(label_str)),
+                );
+                let clean = normalize_account_label_text(label_str);
                 if !jssemantics::js_trim(label_str).is_empty() && clean.is_empty() {
                     return Err(bad_request("invalid account label"));
                 }
@@ -291,16 +377,26 @@ pub fn empty_shared_sync_document() -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
-pub fn next_shared_sync_document(kind: Value, stored: Value, payload: Value) -> Result<Value, String> {
+pub fn next_shared_sync_document(
+    kind: Value,
+    stored: Value,
+    payload: Value,
+) -> Result<Value, String> {
     only_keys(&payload, &["baseRevision", "value"])?;
-    let base = get(&payload, "baseRevision").cloned().unwrap_or(Value::Null);
+    let base = get(&payload, "baseRevision")
+        .cloned()
+        .unwrap_or(Value::Null);
     let base_num = jssemantics::to_number(&base);
-    let safe_integer = matches!(&base, Value::Number(_)) && base_num.fract() == 0.0 && base_num.abs() <= 9_007_199_254_740_991.0;
+    let safe_integer = matches!(&base, Value::Number(_))
+        && base_num.fract() == 0.0
+        && base_num.abs() <= 9_007_199_254_740_991.0;
     if !safe_integer || base_num < 0.0 {
         return Err(bad_request("baseRevision must be a non-negative integer"));
     }
-    let value = normalize_shared_sync_value(kind, get(&payload, "value").cloned().unwrap_or(Value::Null))?;
-    let revision = jssemantics::to_number(&get(&stored, "revision").cloned().unwrap_or(Value::Null));
+    let value =
+        normalize_shared_sync_value(kind, get(&payload, "value").cloned().unwrap_or(Value::Null))?;
+    let revision =
+        jssemantics::to_number(&get(&stored, "revision").cloned().unwrap_or(Value::Null));
     if base_num != revision {
         return Err(String::from("stale_write"));
     }
@@ -317,7 +413,10 @@ pub fn next_shared_sync_document(kind: Value, stored: Value, payload: Value) -> 
 
 pub fn sync_content_capability(enabled: Value) -> Result<Value, String> {
     let mut titles = Map::new();
-    titles.insert(String::from("enabled"), Value::Bool(matches!(&enabled, Value::Bool(true))));
+    titles.insert(
+        String::from("enabled"),
+        Value::Bool(matches!(&enabled, Value::Bool(true))),
+    );
     let mut out = Map::new();
     out.insert(String::from("ok"), Value::Bool(true));
     out.insert(String::from("version"), crate::js::number(1.0));
@@ -331,12 +430,15 @@ pub fn sync_session_titles_enabled(value: Value) -> Result<Value, String> {
         return Ok(Value::Bool(true));
     }
     let text = jssemantics::string_convert(&value).trim().to_lowercase();
-    Ok(Value::Bool(["1", "true", "yes", "on"].contains(&text.as_str())))
+    Ok(Value::Bool(
+        ["1", "true", "yes", "on"].contains(&text.as_str()),
+    ))
 }
 
 pub fn normalize_title_policy(policy: Value) -> Result<Value, String> {
     let enabled = matches!(get(&policy, "enabled"), Some(Value::Bool(true)));
-    let generation_raw = jssemantics::to_number(&get(&policy, "generation").cloned().unwrap_or(Value::Null));
+    let generation_raw =
+        jssemantics::to_number(&get(&policy, "generation").cloned().unwrap_or(Value::Null));
     let generation = if matches!(get(&policy, "generation"), Some(Value::Number(_)))
         && generation_raw.fract() == 0.0
         && generation_raw >= 0.0
@@ -359,7 +461,8 @@ pub fn next_title_policy(policy: Value, enabled: Value) -> Result<Value, String>
     let enabled_bool = matches!(&enabled, Value::Bool(true));
     let previous = normalize_title_policy(policy)?;
     let prev_enabled = matches!(get(&previous, "enabled"), Some(Value::Bool(true)));
-    let prev_generation = jssemantics::to_number(&get(&previous, "generation").cloned().unwrap_or(Value::Null));
+    let prev_generation =
+        jssemantics::to_number(&get(&previous, "generation").cloned().unwrap_or(Value::Null));
     if enabled_bool && prev_enabled {
         return Ok(previous);
     }
@@ -368,16 +471,26 @@ pub fn next_title_policy(policy: Value, enabled: Value) -> Result<Value, String>
     }
     let mut out = Map::new();
     out.insert(String::from("enabled"), Value::Bool(enabled_bool));
-    out.insert(String::from("generation"), crate::js::number(prev_generation + 1.0));
+    out.insert(
+        String::from("generation"),
+        crate::js::number(prev_generation + 1.0),
+    );
     Ok(Value::Object(out))
 }
 
-pub fn accepts_session_titles(server_enabled: Value, policy: Value, generation: Value) -> Result<Value, String> {
+pub fn accepts_session_titles(
+    server_enabled: Value,
+    policy: Value,
+    generation: Value,
+) -> Result<Value, String> {
     let current = normalize_title_policy(policy)?;
     let current_enabled = matches!(get(&current, "enabled"), Some(Value::Bool(true)));
-    let current_generation = jssemantics::to_number(&get(&current, "generation").cloned().unwrap_or(Value::Null));
+    let current_generation =
+        jssemantics::to_number(&get(&current, "generation").cloned().unwrap_or(Value::Null));
     let gen_num = jssemantics::to_number(&generation);
-    let gen_safe = matches!(&generation, Value::Number(_)) && gen_num.fract() == 0.0 && gen_num.abs() <= 9_007_199_254_740_991.0;
+    let gen_safe = matches!(&generation, Value::Number(_))
+        && gen_num.fract() == 0.0
+        && gen_num.abs() <= 9_007_199_254_740_991.0;
     let accept = matches!(&server_enabled, Value::Bool(true))
         && current_enabled
         && gen_safe
