@@ -1,0 +1,934 @@
+{"fn":"hasDisjointReasoning","args":[[]],"ok":false}
+{"fn":"hasDisjointReasoning","args":[null],"ok":false}
+{"fn":"hasDisjointReasoning","args":[true],"ok":false}
+{"fn":"hasDisjointReasoning","args":[{"a":{"b":"c"}}],"ok":false}
+{"fn":"hasDisjointReasoning","args":[{"a":"b"}],"ok":false}
+{"fn":"hasDisjointReasoning","args":[["a",1]],"ok":false}
+{"fn":"hasDisjointReasoning","args":["x"],"ok":false}
+{"fn":"hasDisjointReasoning","args":[{}],"ok":false}
+{"fn":"hasDisjointReasoning","args":[0],"ok":false}
+{"fn":"hasDisjointReasoning","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":false}
+{"fn":"hasDisjointReasoning","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":false}
+{"fn":"hasDisjointReasoning","args":[[3,1,2]],"ok":false}
+{"fn":"num","args":[0],"ok":0}
+{"fn":"num","args":[{"a":"b"}],"ok":0}
+{"fn":"num","args":[{}],"ok":0}
+{"fn":"num","args":[null],"ok":0}
+{"fn":"num","args":["x"],"ok":0}
+{"fn":"num","args":[["a",1]],"ok":0}
+{"fn":"num","args":[[]],"ok":0}
+{"fn":"num","args":[true],"ok":0}
+{"fn":"num","args":[{"a":{"b":"c"}}],"ok":0}
+{"fn":"num","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":0}
+{"fn":"num","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":0}
+{"fn":"num","args":[[3,1,2]],"ok":0}
+{"fn":"normalizeTokscaleClientName","args":[{"a":{"b":"c"}}],"ok":"[object object]"}
+{"fn":"normalizeTokscaleClientName","args":[["a",1]],"ok":"a,1"}
+{"fn":"normalizeTokscaleClientName","args":[{"a":"b"}],"ok":"[object object]"}
+{"fn":"normalizeTokscaleClientName","args":["x"],"ok":"x"}
+{"fn":"normalizeTokscaleClientName","args":[null],"ok":null}
+{"fn":"normalizeTokscaleClientName","args":[[]],"ok":null}
+{"fn":"normalizeTokscaleClientName","args":[{}],"ok":"[object object]"}
+{"fn":"normalizeTokscaleClientName","args":[true],"ok":"true"}
+{"fn":"normalizeTokscaleClientName","args":[0],"ok":null}
+{"fn":"normalizeTokscaleClientName","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":"[object object]"}
+{"fn":"normalizeTokscaleClientName","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":"[object object]"}
+{"fn":"normalizeTokscaleClientName","args":[[3,1,2]],"ok":"3,1,2"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[0,{}],"ok":"0"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{"a":"b"},true],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{},"x"],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[["a",1],[]],"ok":"a,1"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{"a":{"b":"c"}},{"a":{"b":"c"}}],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[0,{"a":{"b":"c"}}],"ok":"0"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[null,"x"],"ok":""}
+{"fn":"normalizeTokscaleModelNameForClient","args":[["a",1],null],"ok":"a,1"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{"a":"b"},0],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[true,0],"ok":"true"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{},{}],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[true,{"a":{"b":"c"}}],"ok":"true"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[true,[]],"ok":"true"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[null,{"a":{"b":"c"}}],"ok":""}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{"a":{"b":"c"}},0],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{},["a",1]],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":["x",true],"ok":"x"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{"a":{"b":"c"}},["a",1]],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[null,["a",1]],"ok":""}
+{"fn":"normalizeTokscaleModelNameForClient","args":[["a",1],"x"],"ok":"a,1"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[true,["a",1]],"ok":"true"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[0,null],"ok":"0"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[null,{}],"ok":""}
+{"fn":"normalizeTokscaleModelNameForClient","args":[["a",1],["a",1]],"ok":"a,1"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[["a",1],{"a":{"b":"c"}}],"ok":"a,1"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[["a",1],{"a":"b"}],"ok":"a,1"}
+{"fn":"normalizeTokscaleModelNameForClient","args":["x",["a",1]],"ok":"x"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{"a":"b"},[]],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{"a":"b"},{"a":"b"}],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{},null],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[["a",1],true],"ok":"a,1"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[true,{"a":"b"}],"ok":"true"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{"a":{"b":"c"}},true],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[[],{"a":{"b":"c"}}],"ok":""}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{},0],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[true,{}],"ok":"true"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{"a":"b"},["a",1]],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{"a":"b"},{}],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[[],true],"ok":""}
+{"fn":"normalizeTokscaleModelNameForClient","args":[null,[]],"ok":""}
+{"fn":"normalizeTokscaleModelNameForClient","args":[null,{"a":"b"}],"ok":""}
+{"fn":"normalizeTokscaleModelNameForClient","args":[0,{"a":"b"}],"ok":"0"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[[],[]],"ok":""}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{"a":{"b":"c"}},[]],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[["a",1],0],"ok":"a,1"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[[],{}],"ok":""}
+{"fn":"normalizeTokscaleModelNameForClient","args":[null,0],"ok":""}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{"a":"b"},null],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[0,["a",1]],"ok":"0"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{},[]],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{"a":"b"},{"a":{"b":"c"}}],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":["x",null],"ok":"x"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[0,[]],"ok":"0"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[null,true],"ok":""}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{"a":{"b":"c"}},{"a":"b"}],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{"a":{"b":"c"}},"x"],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{},{"a":"b"}],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[0,true],"ok":"0"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[[],{"a":"b"}],"ok":""}
+{"fn":"normalizeTokscaleModelNameForClient","args":[null,null],"ok":""}
+{"fn":"normalizeTokscaleModelNameForClient","args":[true,null],"ok":"true"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[[],"x"],"ok":""}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{},{"a":{"b":"c"}}],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[true,"x"],"ok":"true"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{},true],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{"a":{"b":"c"}},{}],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":["x","x"],"ok":"x"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[0,0],"ok":"0"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[[],["a",1]],"ok":""}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{"a":{"b":"c"}},null],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[[],0],"ok":""}
+{"fn":"normalizeTokscaleModelNameForClient","args":["x",[]],"ok":"x"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[true,true],"ok":"true"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[0,"x"],"ok":"0"}
+{"fn":"normalizeTokscaleModelNameForClient","args":["x",{}],"ok":"x"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[[],null],"ok":""}
+{"fn":"normalizeTokscaleModelNameForClient","args":["x",{"a":{"b":"c"}}],"ok":"x"}
+{"fn":"normalizeTokscaleModelNameForClient","args":["x",{"a":"b"}],"ok":"x"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[["a",1],{}],"ok":"a,1"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{"a":"b"},"x"],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":["x",0],"ok":"x"}
+{"fn":"normalizeTokscaleModelNameForClient","args":["x","X"],"ok":"x"}
+{"fn":"normalizeTokscaleModelNameForClient","args":["X","x"],"ok":"X"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6},{}],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7},{}],"ok":"[object Object]"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[[3,1,2],{}],"ok":"3,1,2"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[0,{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":"0"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[0,{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":"0"}
+{"fn":"normalizeTokscaleModelNameForClient","args":[0,[3,1,2]],"ok":"0"}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[null,[]],"ok":null}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[null,0],"ok":null}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"a":"b"},[]],"ok":{"a":"b"}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":["x",{"a":{"b":"c"}}],"ok":"x"}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[["a",1],null],"ok":["a",1]}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"a":{"b":"c"}},0],"ok":{"a":{"b":"c"}}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"a":{"b":"c"}},{"a":{"b":"c"}}],"ok":{"a":{"b":"c"}}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{},{}],"ok":{}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[null,null],"ok":null}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[0,{"a":{"b":"c"}}],"ok":0}
+{"fn":"normalizeTokscaleModelComponentSummary","args":["x",null],"ok":"x"}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"a":"b"},0],"ok":{"a":"b"}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[["a",1],true],"ok":["a",1]}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[0,["a",1]],"ok":0}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[0,{}],"ok":0}
+{"fn":"normalizeTokscaleModelComponentSummary","args":["x",{}],"ok":"x"}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[null,{"a":{"b":"c"}}],"ok":null}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[["a",1],[]],"ok":["a",1]}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[null,{}],"ok":null}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[null,{"a":"b"}],"ok":null}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[0,0],"ok":0}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[[],true],"ok":[]}
+{"fn":"normalizeTokscaleModelComponentSummary","args":["x",0],"ok":"x"}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[["a",1],{"a":{"b":"c"}}],"ok":["a",1]}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"a":"b"},["a",1]],"ok":{"a":"b"}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[["a",1],{"a":"b"}],"ok":["a",1]}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[[],["a",1]],"ok":[]}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[null,["a",1]],"ok":null}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"a":{"b":"c"}},true],"ok":{"a":{"b":"c"}}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"a":{"b":"c"}},"x"],"ok":{"a":{"b":"c"}}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[true,0],"ok":true}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{},["a",1]],"ok":{}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[0,{"a":"b"}],"ok":0}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{},0],"ok":{}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[0,[]],"ok":0}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[[],"x"],"ok":[]}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[null,true],"ok":null}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[true,"x"],"ok":true}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[[],{"a":{"b":"c"}}],"ok":[]}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[null,"x"],"ok":null}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[["a",1],"x"],"ok":["a",1]}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"a":{"b":"c"}},null],"ok":{"a":{"b":"c"}}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{},{"a":"b"}],"ok":{}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[true,null],"ok":true}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{},[]],"ok":{}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[["a",1],["a",1]],"ok":["a",1]}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"a":"b"},null],"ok":{"a":"b"}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[[],null],"ok":[]}
+{"fn":"normalizeTokscaleModelComponentSummary","args":["x",{"a":"b"}],"ok":"x"}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{},{"a":{"b":"c"}}],"ok":{}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[[],0],"ok":[]}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[["a",1],{}],"ok":["a",1]}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[true,{"a":{"b":"c"}}],"ok":true}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"a":{"b":"c"}},{}],"ok":{"a":{"b":"c"}}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"a":"b"},true],"ok":{"a":"b"}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":["x","x"],"ok":"x"}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[[],[]],"ok":[]}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[true,[]],"ok":true}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{},"x"],"ok":{}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[0,null],"ok":0}
+{"fn":"normalizeTokscaleModelComponentSummary","args":["x",["a",1]],"ok":"x"}
+{"fn":"normalizeTokscaleModelComponentSummary","args":["x",[]],"ok":"x"}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{},true],"ok":{}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[true,true],"ok":true}
+{"fn":"normalizeTokscaleModelComponentSummary","args":["x",true],"ok":"x"}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[["a",1],0],"ok":["a",1]}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"a":"b"},{"a":"b"}],"ok":{"a":"b"}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[0,"x"],"ok":0}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"a":{"b":"c"}},{"a":"b"}],"ok":{"a":{"b":"c"}}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"a":{"b":"c"}},["a",1]],"ok":{"a":{"b":"c"}}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[true,{"a":"b"}],"ok":true}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"a":"b"},{"a":{"b":"c"}}],"ok":{"a":"b"}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"a":"b"},"x"],"ok":{"a":"b"}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"a":"b"},{}],"ok":{"a":"b"}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[true,["a",1]],"ok":true}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"a":{"b":"c"}},[]],"ok":{"a":{"b":"c"}}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[true,{}],"ok":true}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{},null],"ok":{}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[[],{"a":"b"}],"ok":[]}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[0,true],"ok":0}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[[],{}],"ok":[]}
+{"fn":"normalizeTokscaleModelComponentSummary","args":["x","X"],"ok":"x"}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6},[]],"ok":{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7},[]],"ok":{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[[3,1,2],[]],"ok":[3,1,2]}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[null,{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":null}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[null,{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":null}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[null,[3,1,2]],"ok":null}
+{"fn":"sumOutputTokens","args":["x",["a",1]],"ok":0}
+{"fn":"sumOutputTokens","args":[{"a":{"b":"c"}},true],"ok":0}
+{"fn":"sumOutputTokens","args":[null,{}],"ok":0}
+{"fn":"sumOutputTokens","args":[{},0],"ok":0}
+{"fn":"sumOutputTokens","args":[["a",1],["a",1]],"ok":0}
+{"fn":"sumOutputTokens","args":[{"a":{"b":"c"}},0],"ok":0}
+{"fn":"sumOutputTokens","args":[{"a":{"b":"c"}},{"a":{"b":"c"}}],"ok":0}
+{"fn":"sumOutputTokens","args":["x",0],"ok":0}
+{"fn":"sumOutputTokens","args":[0,{"a":"b"}],"ok":0}
+{"fn":"sumOutputTokens","args":[0,0],"ok":0}
+{"fn":"sumOutputTokens","args":[{},{}],"ok":0}
+{"fn":"sumOutputTokens","args":[true,{"a":"b"}],"ok":0}
+{"fn":"sumOutputTokens","args":[0,null],"ok":0}
+{"fn":"sumOutputTokens","args":[["a",1],{"a":{"b":"c"}}],"ok":0}
+{"fn":"sumOutputTokens","args":[{},[]],"ok":0}
+{"fn":"sumOutputTokens","args":[{"a":"b"},0],"ok":0}
+{"fn":"sumOutputTokens","args":[["a",1],true],"ok":0}
+{"fn":"sumOutputTokens","args":[true,{}],"ok":0}
+{"fn":"sumOutputTokens","args":[0,["a",1]],"ok":0}
+{"fn":"sumOutputTokens","args":[{},{"a":"b"}],"ok":0}
+{"fn":"sumOutputTokens","args":[0,{}],"ok":0}
+{"fn":"sumOutputTokens","args":[{"a":{"b":"c"}},{"a":"b"}],"ok":0}
+{"fn":"sumOutputTokens","args":[true,null],"ok":0}
+{"fn":"sumOutputTokens","args":[["a",1],{}],"ok":0}
+{"fn":"sumOutputTokens","args":[[],null],"ok":0}
+{"fn":"sumOutputTokens","args":[null,["a",1]],"ok":0}
+{"fn":"sumOutputTokens","args":[null,0],"ok":0}
+{"fn":"sumOutputTokens","args":[null,[]],"ok":0}
+{"fn":"sumOutputTokens","args":[true,0],"ok":0}
+{"fn":"sumOutputTokens","args":["x",null],"ok":0}
+{"fn":"sumOutputTokens","args":[[],{"a":{"b":"c"}}],"ok":0}
+{"fn":"sumOutputTokens","args":[0,true],"ok":0}
+{"fn":"sumOutputTokens","args":[true,true],"ok":0}
+{"fn":"sumOutputTokens","args":[{"a":"b"},{}],"ok":0}
+{"fn":"sumOutputTokens","args":[null,true],"ok":0}
+{"fn":"sumOutputTokens","args":[0,"x"],"ok":0}
+{"fn":"sumOutputTokens","args":[true,["a",1]],"ok":0}
+{"fn":"sumOutputTokens","args":[{"a":"b"},[]],"ok":0}
+{"fn":"sumOutputTokens","args":[{"a":{"b":"c"}},"x"],"ok":0}
+{"fn":"sumOutputTokens","args":[[],0],"ok":0}
+{"fn":"sumOutputTokens","args":[{},{"a":{"b":"c"}}],"ok":0}
+{"fn":"sumOutputTokens","args":[0,{"a":{"b":"c"}}],"ok":0}
+{"fn":"sumOutputTokens","args":[[],{"a":"b"}],"ok":0}
+{"fn":"sumOutputTokens","args":[["a",1],null],"ok":0}
+{"fn":"sumOutputTokens","args":["x",{"a":{"b":"c"}}],"ok":0}
+{"fn":"sumOutputTokens","args":[null,{"a":"b"}],"ok":0}
+{"fn":"sumOutputTokens","args":[{"a":{"b":"c"}},["a",1]],"ok":0}
+{"fn":"sumOutputTokens","args":[[],["a",1]],"ok":0}
+{"fn":"sumOutputTokens","args":[true,"x"],"ok":0}
+{"fn":"sumOutputTokens","args":[{},true],"ok":0}
+{"fn":"sumOutputTokens","args":[{},null],"ok":0}
+{"fn":"sumOutputTokens","args":["x",true],"ok":0}
+{"fn":"sumOutputTokens","args":[{"a":{"b":"c"}},{}],"ok":0}
+{"fn":"sumOutputTokens","args":[["a",1],{"a":"b"}],"ok":0}
+{"fn":"sumOutputTokens","args":["x",{}],"ok":0}
+{"fn":"sumOutputTokens","args":[null,"x"],"ok":0}
+{"fn":"sumOutputTokens","args":[{},"x"],"ok":0}
+{"fn":"sumOutputTokens","args":[["a",1],[]],"ok":0}
+{"fn":"sumOutputTokens","args":["x",[]],"ok":0}
+{"fn":"sumOutputTokens","args":[0,[]],"ok":0}
+{"fn":"sumOutputTokens","args":[[],[]],"ok":0}
+{"fn":"sumOutputTokens","args":[{"a":"b"},true],"ok":0}
+{"fn":"sumOutputTokens","args":[{"a":"b"},"x"],"ok":0}
+{"fn":"sumOutputTokens","args":["x",{"a":"b"}],"ok":0}
+{"fn":"sumOutputTokens","args":[{"a":"b"},["a",1]],"ok":0}
+{"fn":"sumOutputTokens","args":[true,[]],"ok":0}
+{"fn":"sumOutputTokens","args":["x","x"],"ok":0}
+{"fn":"sumOutputTokens","args":[{"a":"b"},{"a":{"b":"c"}}],"ok":0}
+{"fn":"sumOutputTokens","args":[[],{}],"ok":0}
+{"fn":"sumOutputTokens","args":[["a",1],0],"ok":0}
+{"fn":"sumOutputTokens","args":[true,{"a":{"b":"c"}}],"ok":0}
+{"fn":"sumOutputTokens","args":[null,null],"ok":0}
+{"fn":"sumOutputTokens","args":[{"a":{"b":"c"}},[]],"ok":0}
+{"fn":"sumOutputTokens","args":[[],true],"ok":0}
+{"fn":"sumOutputTokens","args":[["a",1],"x"],"ok":0}
+{"fn":"sumOutputTokens","args":[{"a":"b"},null],"ok":0}
+{"fn":"sumOutputTokens","args":[null,{"a":{"b":"c"}}],"ok":0}
+{"fn":"sumOutputTokens","args":[{"a":"b"},{"a":"b"}],"ok":0}
+{"fn":"sumOutputTokens","args":[{},["a",1]],"ok":0}
+{"fn":"sumOutputTokens","args":[{"a":{"b":"c"}},null],"ok":0}
+{"fn":"sumOutputTokens","args":[[],"x"],"ok":0}
+{"fn":"sumOutputTokens","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6},["a",1]],"ok":0}
+{"fn":"sumOutputTokens","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7},["a",1]],"ok":0}
+{"fn":"sumOutputTokens","args":[[3,1,2],["a",1]],"ok":0}
+{"fn":"sumOutputTokens","args":["x",{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":0}
+{"fn":"sumOutputTokens","args":["x",{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":0}
+{"fn":"sumOutputTokens","args":["x",[3,1,2]],"ok":0}
+{"fn":"sumTokens","args":[null,[]],"ok":0}
+{"fn":"sumTokens","args":[{"a":{"b":"c"}},{"a":{"b":"c"}}],"ok":0}
+{"fn":"sumTokens","args":[true,["a",1]],"ok":0}
+{"fn":"sumTokens","args":[{},{}],"ok":0}
+{"fn":"sumTokens","args":[["a",1],null],"ok":0}
+{"fn":"sumTokens","args":[{},{"a":"b"}],"ok":0}
+{"fn":"sumTokens","args":[{},["a",1]],"ok":0}
+{"fn":"sumTokens","args":[null,{"a":{"b":"c"}}],"ok":0}
+{"fn":"sumTokens","args":[0,["a",1]],"ok":0}
+{"fn":"sumTokens","args":[{"a":{"b":"c"}},["a",1]],"ok":0}
+{"fn":"sumTokens","args":[["a",1],{"a":"b"}],"ok":0}
+{"fn":"sumTokens","args":[[],0],"ok":0}
+{"fn":"sumTokens","args":[null,{}],"ok":0}
+{"fn":"sumTokens","args":["x",null],"ok":0}
+{"fn":"sumTokens","args":[null,null],"ok":0}
+{"fn":"sumTokens","args":[["a",1],[]],"ok":0}
+{"fn":"sumTokens","args":[["a",1],["a",1]],"ok":0}
+{"fn":"sumTokens","args":[{"a":{"b":"c"}},0],"ok":0}
+{"fn":"sumTokens","args":[null,"x"],"ok":0}
+{"fn":"sumTokens","args":[true,{"a":"b"}],"ok":0}
+{"fn":"sumTokens","args":[true,"x"],"ok":0}
+{"fn":"sumTokens","args":[{"a":{"b":"c"}},{"a":"b"}],"ok":0}
+{"fn":"sumTokens","args":[0,null],"ok":0}
+{"fn":"sumTokens","args":[0,true],"ok":0}
+{"fn":"sumTokens","args":[[],{"a":"b"}],"ok":0}
+{"fn":"sumTokens","args":[["a",1],true],"ok":0}
+{"fn":"sumTokens","args":[{"a":{"b":"c"}},[]],"ok":0}
+{"fn":"sumTokens","args":[{"a":"b"},["a",1]],"ok":0}
+{"fn":"sumTokens","args":[null,["a",1]],"ok":0}
+{"fn":"sumTokens","args":[{"a":{"b":"c"}},{}],"ok":0}
+{"fn":"sumTokens","args":[[],{}],"ok":0}
+{"fn":"sumTokens","args":[0,0],"ok":0}
+{"fn":"sumTokens","args":["x",{}],"ok":0}
+{"fn":"sumTokens","args":[{"a":"b"},{}],"ok":0}
+{"fn":"sumTokens","args":[[],"x"],"ok":0}
+{"fn":"sumTokens","args":["x","x"],"ok":0}
+{"fn":"sumTokens","args":[{},{"a":{"b":"c"}}],"ok":0}
+{"fn":"sumTokens","args":[{"a":{"b":"c"}},null],"ok":0}
+{"fn":"sumTokens","args":[0,{"a":{"b":"c"}}],"ok":0}
+{"fn":"sumTokens","args":["x",0],"ok":0}
+{"fn":"sumTokens","args":[{"a":{"b":"c"}},true],"ok":0}
+{"fn":"sumTokens","args":[0,[]],"ok":0}
+{"fn":"sumTokens","args":[{},null],"ok":0}
+{"fn":"sumTokens","args":[true,{}],"ok":0}
+{"fn":"sumTokens","args":[[],null],"ok":0}
+{"fn":"sumTokens","args":[["a",1],{"a":{"b":"c"}}],"ok":0}
+{"fn":"sumTokens","args":["x",{"a":{"b":"c"}}],"ok":0}
+{"fn":"sumTokens","args":[[],{"a":{"b":"c"}}],"ok":0}
+{"fn":"sumTokens","args":[[],true],"ok":0}
+{"fn":"sumTokens","args":["x",true],"ok":0}
+{"fn":"sumTokens","args":[true,[]],"ok":0}
+{"fn":"sumTokens","args":["x",{"a":"b"}],"ok":0}
+{"fn":"sumTokens","args":[{"a":"b"},{"a":{"b":"c"}}],"ok":0}
+{"fn":"sumTokens","args":[null,0],"ok":0}
+{"fn":"sumTokens","args":[{},[]],"ok":0}
+{"fn":"sumTokens","args":[null,true],"ok":0}
+{"fn":"sumTokens","args":[{"a":"b"},[]],"ok":0}
+{"fn":"sumTokens","args":[0,"x"],"ok":0}
+{"fn":"sumTokens","args":[{"a":"b"},true],"ok":0}
+{"fn":"sumTokens","args":[null,{"a":"b"}],"ok":0}
+{"fn":"sumTokens","args":[["a",1],"x"],"ok":0}
+{"fn":"sumTokens","args":[0,{}],"ok":0}
+{"fn":"sumTokens","args":[true,0],"ok":0}
+{"fn":"sumTokens","args":[{"a":"b"},null],"ok":0}
+{"fn":"sumTokens","args":[{"a":{"b":"c"}},"x"],"ok":0}
+{"fn":"sumTokens","args":[true,true],"ok":0}
+{"fn":"sumTokens","args":[{},"x"],"ok":0}
+{"fn":"sumTokens","args":["x",[]],"ok":0}
+{"fn":"sumTokens","args":[["a",1],{}],"ok":0}
+{"fn":"sumTokens","args":[true,null],"ok":0}
+{"fn":"sumTokens","args":[0,{"a":"b"}],"ok":0}
+{"fn":"sumTokens","args":[{"a":"b"},{"a":"b"}],"ok":0}
+{"fn":"sumTokens","args":["x",["a",1]],"ok":0}
+{"fn":"sumTokens","args":[{"a":"b"},"x"],"ok":0}
+{"fn":"sumTokens","args":[{},0],"ok":0}
+{"fn":"sumTokens","args":[{"a":"b"},0],"ok":0}
+{"fn":"sumTokens","args":[[],["a",1]],"ok":0}
+{"fn":"sumTokens","args":[["a",1],0],"ok":0}
+{"fn":"sumTokens","args":["X","x"],"ok":0}
+{"fn":"sumTokens","args":[true,{"a":{"b":"c"}}],"ok":0}
+{"fn":"sumTokens","args":[[],[]],"ok":0}
+{"fn":"sumTokens","args":[{},true],"ok":0}
+{"fn":"sumTokens","args":["x","X"],"ok":0}
+{"fn":"sumTokens","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6},[]],"ok":0}
+{"fn":"sumTokens","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7},[]],"ok":0}
+{"fn":"sumTokens","args":[[3,1,2],[]],"ok":0}
+{"fn":"sumTokens","args":[null,{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":0}
+{"fn":"sumTokens","args":[null,{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":0}
+{"fn":"sumTokens","args":[null,[3,1,2]],"ok":0}
+{"fn":"parseGraphResult","args":[null],"ok":{"contributions":[]}}
+{"fn":"parseGraphResult","args":[0],"ok":{"contributions":[]}}
+{"fn":"parseGraphResult","args":[{"a":"b"}],"ok":{"contributions":[]}}
+{"fn":"parseGraphResult","args":[{"a":{"b":"c"}}],"ok":{"contributions":[]}}
+{"fn":"parseGraphResult","args":[true],"ok":{"contributions":[]}}
+{"fn":"parseGraphResult","args":[[]],"ok":{"contributions":[]}}
+{"fn":"parseGraphResult","args":[{}],"ok":{"contributions":[]}}
+{"fn":"parseGraphResult","args":["x"],"ok":{"contributions":[]}}
+{"fn":"parseGraphResult","args":[["a",1]],"ok":{"contributions":[]}}
+{"fn":"parseGraphResult","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":{"contributions":[]}}
+{"fn":"parseGraphResult","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":{"contributions":[]}}
+{"fn":"parseGraphResult","args":[[3,1,2]],"ok":{"contributions":[]}}
+{"fn":"computeIntensities","args":[{"a":"b"}],"ok":[]}
+{"fn":"computeIntensities","args":[0],"ok":[]}
+{"fn":"computeIntensities","args":[["a",1]],"error":"Cannot create property 'tokenIntensity' on string 'a'"}
+{"fn":"computeIntensities","args":["x"],"ok":[]}
+{"fn":"computeIntensities","args":[true],"ok":[]}
+{"fn":"computeIntensities","args":[[]],"ok":[]}
+{"fn":"computeIntensities","args":[{}],"ok":[]}
+{"fn":"computeIntensities","args":[null],"ok":[]}
+{"fn":"computeIntensities","args":[{"a":{"b":"c"}}],"ok":[]}
+{"fn":"computeIntensities","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":[]}
+{"fn":"computeIntensities","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":[]}
+{"fn":"computeIntensities","args":[[3,1,2]],"error":"Cannot create property 'tokenIntensity' on number '3'"}
+{"fn":"dayKeyAddDays","args":["x",{"a":{"b":"c"}}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{},["a",1]],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{"a":{"b":"c"}},[]],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[true,[]],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":["x","x"],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[null,{"a":{"b":"c"}}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{"a":"b"},"x"],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{"a":{"b":"c"}},true],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[["a",1],{}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{},true],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{"a":{"b":"c"}},null],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{"a":"b"},["a",1]],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[null,0],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{"a":"b"},true],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":["x",[]],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{"a":"b"},null],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[0,0],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[true,0],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{"a":{"b":"c"}},"x"],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[true,"x"],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":["x",["a",1]],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[true,{"a":{"b":"c"}}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[["a",1],"x"],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[["a",1],[]],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[["a",1],true],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[0,{}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{},null],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[true,{}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[true,["a",1]],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[["a",1],["a",1]],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[[],{"a":"b"}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[[],0],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[null,"x"],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[[],{"a":{"b":"c"}}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[["a",1],{"a":"b"}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":["x",true],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{},{}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":["x",0],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[true,true],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[["a",1],{"a":{"b":"c"}}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[0,"x"],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[true,{"a":"b"}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{"a":"b"},{}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":["x",{}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[null,[]],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{"a":"b"},0],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[0,true],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{"a":"b"},{"a":{"b":"c"}}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{"a":{"b":"c"}},{}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[null,true],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{"a":{"b":"c"}},{"a":"b"}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[0,null],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[null,{}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[0,{"a":{"b":"c"}}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[[],["a",1]],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{"a":"b"},[]],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{},{"a":{"b":"c"}}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[[],"x"],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[["a",1],0],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[[],[]],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[null,null],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[null,{"a":"b"}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{},{"a":"b"}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{"a":{"b":"c"}},["a",1]],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[0,["a",1]],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[[],{}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{"a":{"b":"c"}},0],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[0,[]],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{},"x"],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[0,{"a":"b"}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[[],null],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[null,["a",1]],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{"a":"b"},{"a":"b"}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[[],true],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{},[]],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":["x",{"a":"b"}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{},0],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[true,null],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[["a",1],null],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":["x",null],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{"a":{"b":"c"}},{"a":{"b":"c"}}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":["X","x"],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":["x","X"],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6},{"a":{"b":"c"}}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7},{"a":{"b":"c"}}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":[[3,1,2],{"a":{"b":"c"}}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":["x",{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":["x",{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"error":"Invalid time value"}
+{"fn":"dayKeyAddDays","args":["x",[3,1,2]],"error":"Invalid time value"}
+{"fn":"computeStreaks","args":[null,{}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[[],{"a":"b"}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{},{"a":{"b":"c"}}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":["x",0],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[null,[]],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[[],[]],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{"a":"b"},"x"],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[null,null],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{"a":"b"},{}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{"a":{"b":"c"}},{"a":"b"}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{},{}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[null,{"a":"b"}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[["a",1],{}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[0,"x"],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[["a",1],0],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":["x",{}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[["a",1],[]],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[true,{"a":"b"}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[["a",1],["a",1]],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[null,0],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":["x",{"a":{"b":"c"}}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[0,[]],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[true,true],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[[],0],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[null,{"a":{"b":"c"}}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":["x",null],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{"a":{"b":"c"}},0],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[["a",1],"x"],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{"a":{"b":"c"}},true],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":["x","x"],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{},"x"],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{"a":"b"},0],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[true,[]],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[true,"x"],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{},null],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":["x",["a",1]],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[["a",1],{"a":{"b":"c"}}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[["a",1],{"a":"b"}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[0,["a",1]],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{"a":"b"},{"a":"b"}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[0,{}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":["x",[]],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[0,{"a":"b"}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{},{"a":"b"}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{"a":"b"},true],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[null,true],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{"a":{"b":"c"}},null],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{"a":"b"},{"a":{"b":"c"}}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":["x",{"a":"b"}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[null,["a",1]],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[true,{}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[[],["a",1]],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{"a":{"b":"c"}},["a",1]],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[[],"x"],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[true,0],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{"a":"b"},null],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{"a":"b"},["a",1]],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[true,{"a":{"b":"c"}}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[["a",1],true],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[null,"x"],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{"a":{"b":"c"}},{}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[0,true],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[0,null],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[true,null],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{},[]],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{},0],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":["x",true],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{},["a",1]],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[["a",1],null],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{},true],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[[],null],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[0,{"a":{"b":"c"}}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{"a":"b"},[]],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":["X","x"],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[true,["a",1]],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[[],{"a":{"b":"c"}}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[0,0],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[[],true],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[[],{}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{"a":{"b":"c"}},[]],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{"a":{"b":"c"}},{"a":{"b":"c"}}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{"a":{"b":"c"}},"x"],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":["x","X"],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6},{}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7},{}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[[3,1,2],{}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[null,{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[null,{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"computeStreaks","args":[null,[3,1,2]],"ok":{"currentStreak":0,"longestStreak":0}}
+{"fn":"monthlyRollup","args":[["a",1]],"ok":[{"month":"undefin","tokens":0,"cost":0,"activeTimeMs":0,"perClient":{},"perModel":{}}]}
+{"fn":"monthlyRollup","args":["x"],"ok":[]}
+{"fn":"monthlyRollup","args":[[]],"ok":[]}
+{"fn":"monthlyRollup","args":[true],"ok":[]}
+{"fn":"monthlyRollup","args":[0],"ok":[]}
+{"fn":"monthlyRollup","args":[{}],"ok":[]}
+{"fn":"monthlyRollup","args":[null],"ok":[]}
+{"fn":"monthlyRollup","args":[{"a":"b"}],"ok":[]}
+{"fn":"monthlyRollup","args":[{"a":{"b":"c"}}],"ok":[]}
+{"fn":"monthlyRollup","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":[]}
+{"fn":"monthlyRollup","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":[]}
+{"fn":"monthlyRollup","args":[[3,1,2]],"ok":[{"month":"undefin","tokens":0,"cost":0,"activeTimeMs":0,"perClient":{},"perModel":{}}]}
+{"fn":"normalizeHistory","args":[0,[]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[["a",1],{"a":"b"}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[[],{}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{},{"a":{"b":"c"}}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[true,null],"error":"Cannot read properties of null (reading 'capDays')"}
+{"fn":"normalizeHistory","args":[[],[]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":["x",["a",1]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[null,[]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":["x",true],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[["a",1],{"a":{"b":"c"}}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{},{}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[[],["a",1]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[0,["a",1]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[["a",1],0],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[["a",1],null],"error":"Cannot read properties of null (reading 'capDays')"}
+{"fn":"normalizeHistory","args":[{},null],"error":"Cannot read properties of null (reading 'capDays')"}
+{"fn":"normalizeHistory","args":[{"a":{"b":"c"}},{"a":{"b":"c"}}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{"a":"b"},{"a":"b"}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[null,["a",1]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[0,"x"],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{"a":"b"},{}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":["x",null],"error":"Cannot read properties of null (reading 'capDays')"}
+{"fn":"normalizeHistory","args":[true,{"a":"b"}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":["x",{"a":{"b":"c"}}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[0,0],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":["x",{"a":"b"}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{"a":{"b":"c"}},true],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[true,{"a":{"b":"c"}}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{"a":"b"},0],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{},["a",1]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[true,[]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{"a":"b"},{"a":{"b":"c"}}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{},"x"],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[true,0],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{},{"a":"b"}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[[],{"a":"b"}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{"a":{"b":"c"}},"x"],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[["a",1],true],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[true,"x"],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[null,{}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[null,{"a":{"b":"c"}}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[[],0],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[[],null],"error":"Cannot read properties of null (reading 'capDays')"}
+{"fn":"normalizeHistory","args":[{"a":{"b":"c"}},[]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{"a":{"b":"c"}},0],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{},0],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{"a":"b"},[]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{},true],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[0,{"a":"b"}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[true,true],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":["x","x"],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[[],true],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[null,true],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[["a",1],{}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[0,{"a":{"b":"c"}}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{"a":"b"},["a",1]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[null,{"a":"b"}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[["a",1],"x"],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{"a":"b"},null],"error":"Cannot read properties of null (reading 'capDays')"}
+{"fn":"normalizeHistory","args":[["a",1],[]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{"a":"b"},"x"],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[true,{}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[[],"x"],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":["x",[]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[["a",1],["a",1]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[0,true],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[true,["a",1]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[[],{"a":{"b":"c"}}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[null,0],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{"a":{"b":"c"}},{"a":"b"}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":["x",0],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{},[]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[0,null],"error":"Cannot read properties of null (reading 'capDays')"}
+{"fn":"normalizeHistory","args":[{"a":{"b":"c"}},{}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{"a":{"b":"c"}},["a",1]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[null,null],"error":"Cannot read properties of null (reading 'capDays')"}
+{"fn":"normalizeHistory","args":["x",{}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[null,"x"],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{"a":"b"},true],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[0,{}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{"a":{"b":"c"}},null],"error":"Cannot read properties of null (reading 'capDays')"}
+{"fn":"normalizeHistory","args":["X","x"],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6},[]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7},[]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[[3,1,2],[]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[0,{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[0,{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"normalizeHistory","args":[0,[3,1,2]],"ok":{"daily":[],"dailyTotals":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[null,0],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[true,{}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[[],["a",1]],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{"a":"b"},{"a":"b"}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{},null],"error":"Cannot read properties of null (reading 'todayKey')"}
+{"fn":"mergeHistories","args":[null,{}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{"a":{"b":"c"}},true],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[0,{}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[["a",1],{"a":{"b":"c"}}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{},{}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[true,{"a":"b"}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{},{"a":{"b":"c"}}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[0,["a",1]],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[true,[]],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[null,[]],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[0,{"a":"b"}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":["x",{"a":"b"}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{},{"a":"b"}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[null,true],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[true,null],"error":"Cannot read properties of null (reading 'todayKey')"}
+{"fn":"mergeHistories","args":[[],[]],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{"a":{"b":"c"}},{"a":{"b":"c"}}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[0,0],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[[],null],"error":"Cannot read properties of null (reading 'todayKey')"}
+{"fn":"mergeHistories","args":[[],{"a":"b"}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":["x",null],"error":"Cannot read properties of null (reading 'todayKey')"}
+{"fn":"mergeHistories","args":[{},["a",1]],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[null,"x"],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":["x",0],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{},[]],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[null,["a",1]],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[[],"x"],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{},"x"],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{"a":"b"},{"a":{"b":"c"}}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[["a",1],true],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[["a",1],{"a":"b"}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{"a":"b"},["a",1]],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[true,0],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":["x",["a",1]],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[true,["a",1]],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{"a":{"b":"c"}},0],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":["x","x"],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[true,"x"],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{"a":{"b":"c"}},{"a":"b"}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[["a",1],"x"],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":["x",true],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[null,null],"error":"Cannot read properties of null (reading 'todayKey')"}
+{"fn":"mergeHistories","args":[{"a":"b"},{}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{"a":"b"},null],"error":"Cannot read properties of null (reading 'todayKey')"}
+{"fn":"mergeHistories","args":[{"a":"b"},true],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{},0],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[[],{}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[["a",1],[]],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{"a":"b"},[]],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[["a",1],0],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{"a":{"b":"c"}},["a",1]],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[["a",1],{}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[[],true],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{"a":"b"},0],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{"a":{"b":"c"}},null],"error":"Cannot read properties of null (reading 'todayKey')"}
+{"fn":"mergeHistories","args":[true,{"a":{"b":"c"}}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[["a",1],["a",1]],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":["x",{}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[true,true],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":["x",{"a":{"b":"c"}}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[0,null],"error":"Cannot read properties of null (reading 'todayKey')"}
+{"fn":"mergeHistories","args":[[],{"a":{"b":"c"}}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[null,{"a":"b"}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{},true],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[["a",1],null],"error":"Cannot read properties of null (reading 'todayKey')"}
+{"fn":"mergeHistories","args":[{"a":{"b":"c"}},[]],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[0,true],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[0,{"a":{"b":"c"}}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[0,"x"],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{"a":{"b":"c"}},{}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{"a":{"b":"c"}},"x"],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[0,[]],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{"a":"b"},"x"],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[[],0],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[null,{"a":{"b":"c"}}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":["x",[]],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":["X","x"],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6},0],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7},0],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[[3,1,2],0],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[null,{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[null,{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[null,[3,1,2]],"ok":{"daily":[],"monthly":[],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":false,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeDailyMaps","args":[null],"error":"histories is not iterable"}
+{"fn":"mergeDailyMaps","args":[{"a":"b"}],"error":"histories is not iterable"}
+{"fn":"mergeDailyMaps","args":["x"],"ok":[]}
+{"fn":"mergeDailyMaps","args":[0],"error":"histories is not iterable"}
+{"fn":"mergeDailyMaps","args":[true],"error":"histories is not iterable"}
+{"fn":"mergeDailyMaps","args":[[]],"ok":[]}
+{"fn":"mergeDailyMaps","args":[{"a":{"b":"c"}}],"error":"histories is not iterable"}
+{"fn":"mergeDailyMaps","args":[{}],"error":"histories is not iterable"}
+{"fn":"mergeDailyMaps","args":[["a",1]],"ok":[]}
+{"fn":"mergeDailyMaps","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"error":"histories is not iterable"}
+{"fn":"mergeDailyMaps","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"error":"histories is not iterable"}
+{"fn":"mergeDailyMaps","args":[[3,1,2]],"ok":[]}
+{"fn":"coerceHistory","args":[true],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"coerceHistory","args":[{}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"coerceHistory","args":[{"a":{"b":"c"}}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"coerceHistory","args":[["a",1]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"coerceHistory","args":[{"a":"b"}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"coerceHistory","args":[[]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"coerceHistory","args":["x"],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"coerceHistory","args":[null],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"coerceHistory","args":[0],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"coerceHistory","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"coerceHistory","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"coerceHistory","args":[[3,1,2]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[["a",1],"x"],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{"a":{"b":"c"}},0],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[[],{"a":"b"}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[true,["a",1]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{"a":{"b":"c"}},{"a":{"b":"c"}}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{"a":{"b":"c"}},null],"error":"Cannot read properties of null (reading 'dailyDays')"}
+{"fn":"historyPreview","args":[{},0],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[true,true],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{},["a",1]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[[],null],"error":"Cannot read properties of null (reading 'dailyDays')"}
+{"fn":"historyPreview","args":[0,["a",1]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{"a":"b"},{"a":{"b":"c"}}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{"a":"b"},null],"error":"Cannot read properties of null (reading 'dailyDays')"}
+{"fn":"historyPreview","args":[{"a":"b"},[]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[[],0],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{},null],"error":"Cannot read properties of null (reading 'dailyDays')"}
+{"fn":"historyPreview","args":[null,{"a":{"b":"c"}}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[0,{"a":{"b":"c"}}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[[],"x"],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{"a":{"b":"c"}},["a",1]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[["a",1],true],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[0,{}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[true,{}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[null,0],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[["a",1],0],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[null,"x"],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{"a":"b"},{"a":"b"}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{"a":{"b":"c"}},[]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[null,{"a":"b"}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[["a",1],["a",1]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{"a":"b"},{}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{},"x"],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[["a",1],{"a":"b"}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{},true],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":["x",{"a":{"b":"c"}}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[0,{"a":"b"}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[true,0],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{"a":{"b":"c"}},true],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{"a":{"b":"c"}},"x"],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{"a":"b"},["a",1]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[true,"x"],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[[],["a",1]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[0,"x"],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[["a",1],[]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[null,["a",1]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":["x",0],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":["x",["a",1]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[true,{"a":"b"}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":["x",{}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":["x",{"a":"b"}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[0,null],"error":"Cannot read properties of null (reading 'dailyDays')"}
+{"fn":"historyPreview","args":["x","x"],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{},[]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[null,{}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[[],{"a":{"b":"c"}}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{},{"a":{"b":"c"}}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{"a":"b"},0],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":["x",true],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{},{"a":"b"}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":["x",null],"error":"Cannot read properties of null (reading 'dailyDays')"}
+{"fn":"historyPreview","args":[["a",1],null],"error":"Cannot read properties of null (reading 'dailyDays')"}
+{"fn":"historyPreview","args":[0,[]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":["x",[]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[true,{"a":{"b":"c"}}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[true,[]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[null,[]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[0,true],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[true,null],"error":"Cannot read properties of null (reading 'dailyDays')"}
+{"fn":"historyPreview","args":[["a",1],{"a":{"b":"c"}}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{"a":"b"},"x"],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[0,0],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[["a",1],{}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[null,true],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{},{}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[null,null],"error":"Cannot read properties of null (reading 'dailyDays')"}
+{"fn":"historyPreview","args":[{"a":{"b":"c"}},{"a":"b"}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[[],{}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[[],true],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[[],[]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{"a":{"b":"c"}},{}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{"a":"b"},true],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":["X","x"],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6},"x"],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7},"x"],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[[3,1,2],"x"],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[["a",1],{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[["a",1],{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyPreview","args":[["a",1],[3,1,2]],"ok":{"daily":[],"monthly":[],"summary":{}}}
+{"fn":"historyRevision","args":[{}],"ok":"ea6329d96008e115"}
+{"fn":"historyRevision","args":[[]],"ok":"ea6329d96008e115"}
+{"fn":"historyRevision","args":[{"a":"b"}],"ok":"ea6329d96008e115"}
+{"fn":"historyRevision","args":[null],"ok":"ea6329d96008e115"}
+{"fn":"historyRevision","args":["x"],"ok":"ea6329d96008e115"}
+{"fn":"historyRevision","args":[["a",1]],"ok":"ea6329d96008e115"}
+{"fn":"historyRevision","args":[0],"ok":"ea6329d96008e115"}
+{"fn":"historyRevision","args":[true],"ok":"ea6329d96008e115"}
+{"fn":"historyRevision","args":[{"a":{"b":"c"}}],"ok":"ea6329d96008e115"}
+{"fn":"historyRevision","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":"ea6329d96008e115"}
+{"fn":"historyRevision","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":"ea6329d96008e115"}
+{"fn":"historyRevision","args":[[3,1,2]],"ok":"ea6329d96008e115"}
+{"fn":"deviceHistoryRevision","args":[["a",1]],"ok":"741638a568efd6f9"}
+{"fn":"deviceHistoryRevision","args":[[]],"ok":"741638a568efd6f9"}
+{"fn":"deviceHistoryRevision","args":[null],"ok":"741638a568efd6f9"}
+{"fn":"deviceHistoryRevision","args":[true],"ok":"741638a568efd6f9"}
+{"fn":"deviceHistoryRevision","args":[0],"ok":"741638a568efd6f9"}
+{"fn":"deviceHistoryRevision","args":[{"a":{"b":"c"}}],"ok":"741638a568efd6f9"}
+{"fn":"deviceHistoryRevision","args":[{}],"ok":"741638a568efd6f9"}
+{"fn":"deviceHistoryRevision","args":["x"],"ok":"741638a568efd6f9"}
+{"fn":"deviceHistoryRevision","args":[{"a":"b"}],"ok":"741638a568efd6f9"}
+{"fn":"deviceHistoryRevision","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":"741638a568efd6f9"}
+{"fn":"deviceHistoryRevision","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":"741638a568efd6f9"}
+{"fn":"deviceHistoryRevision","args":[[3,1,2]],"ok":"741638a568efd6f9"}
+{"fn":"parseGraphResult","args":[{"contributions":[{"date":"2024-01-15","clients":[{"client":"claude","modelId":"opus","tokens":{"input":100,"output":50,"cacheRead":20,"cacheWrite":10,"reasoning":5},"cost":0.5,"messages":3,"unpricedTokens":30},{"client":"codex","modelId":"gpt-5","tokens":{"input":40,"output":30,"reasoning":10},"cost":0.5,"messages":3,"cacheRead":0},{"client":"micode","modelId":"mimo-v2","tokens":{"input":5,"output":5},"cost":0.5,"messages":3},{"client":"cursor","modelId":"auto","tokens":{"input":8,"output":2},"cost":0.5,"messages":3}],"activeTimeMs":60000,"tokenComponentSummary":{"tokenComponentsAvailable":true,"cacheReadTokens":20,"cacheWriteTokens":10,"outputTokens":87,"unclassifiedTokens":0,"perClient":{"claude":{"cacheReadTokens":20,"cacheWriteTokens":10,"outputTokens":55,"unclassifiedTokens":0}},"perModel":{"opus":{"cacheReadTokens":20,"cacheWriteTokens":10,"outputTokens":55,"unclassifiedTokens":0}}}},{"date":"2024-01-16","clients":[{"client":"reasonix","modelId":"rx","tokens":{"input":10,"output":5},"cost":0.5,"messages":99}]},{"date":"2024-01-17","clients":[{"client":"antigravity-cli","modelId":"a3","tokens":{"input":1,"output":1},"cost":0.5,"messages":3,"unpricedTokens":2}],"active_time_ms":3000}],"timeMetrics":{"totalActiveTimeMs":63000,"longestContinuousMs":40000,"maxConcurrentSessions":2,"sessionCount":5}}],"ok":{"contributions":[{"date":"2024-01-15","tokens":280,"cost":2,"unpricedTokens":30,"messages":12,"cacheReadTokens":20,"cacheWriteTokens":10,"outputTokens":87,"unclassifiedTokens":0,"tokenComponentsAvailable":true,"activeTimeMs":60000,"perClient":{"claude":{"tokens":180,"cost":0.5,"messages":3,"unclassifiedTokens":0,"unpricedTokens":30,"cacheReadTokens":20,"cacheWriteTokens":10,"outputTokens":55},"codex":{"tokens":80,"cost":0.5,"messages":3,"unclassifiedTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0},"mimo":{"tokens":10,"cost":0.5,"messages":3,"unclassifiedTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0},"cursor":{"tokens":10,"cost":0.5,"messages":3,"unclassifiedTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0}},"perModel":{"opus":{"tokens":180,"cost":0.5,"unclassifiedTokens":0,"unpricedTokens":30,"cacheReadTokens":20,"cacheWriteTokens":10,"outputTokens":55},"gpt-5":{"tokens":80,"cost":0.5,"unclassifiedTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0},"mimo-v2":{"tokens":10,"cost":0.5,"unclassifiedTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0},"cursor-auto":{"tokens":10,"cost":0.5,"unclassifiedTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0}}},{"date":"2024-01-16","tokens":15,"cost":0.5,"messages":0,"cacheReadTokens":0,"cacheWriteTokens":0,"outputTokens":5,"unclassifiedTokens":0,"tokenComponentsAvailable":true,"activeTimeMs":0,"perClient":{"reasonix":{"tokens":15,"cost":0.5,"messages":0,"unclassifiedTokens":0,"outputTokens":5}},"perModel":{"rx":{"tokens":15,"cost":0.5,"unclassifiedTokens":0,"outputTokens":5}}},{"date":"2024-01-17","tokens":2,"cost":0.5,"unpricedTokens":2,"messages":3,"cacheReadTokens":0,"cacheWriteTokens":0,"outputTokens":1,"unclassifiedTokens":0,"tokenComponentsAvailable":true,"activeTimeMs":3000,"perClient":{"antigravity":{"tokens":2,"cost":0.5,"messages":3,"unclassifiedTokens":0,"unpricedTokens":2,"outputTokens":1}},"perModel":{"a3":{"tokens":2,"cost":0.5,"unclassifiedTokens":0,"unpricedTokens":2,"outputTokens":1}}}],"timeMetrics":{"totalActiveTimeMs":63000,"longestContinuousMs":40000,"maxConcurrentSessions":2,"sessionCount":5}}}
+{"fn":"parseGraphResult","args":[{"contributions":[{"date":"2024-02-01","clients":[{"client":"cursor","modelId":"default","tokens":{"input":3,"output":1},"cost":0.5,"messages":3}],"tokenComponentSummary":{"tokenComponentsAvailable":false,"perModel":{"cursor-auto":{"cacheReadTokens":0}}}}],"time_metrics":{"total_active_time_ms":100}}],"ok":{"contributions":[{"date":"2024-02-01","tokens":4,"cost":0.5,"messages":3,"cacheReadTokens":0,"cacheWriteTokens":0,"outputTokens":0,"unclassifiedTokens":4,"tokenComponentsAvailable":false,"activeTimeMs":0,"perClient":{"cursor":{"tokens":4,"cost":0.5,"messages":3,"unclassifiedTokens":4,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0}},"perModel":{"cursor-auto":{"tokens":4,"cost":0.5,"unclassifiedTokens":4,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0}}}],"timeMetrics":{"totalActiveTimeMs":100,"longestContinuousMs":0,"maxConcurrentSessions":0,"sessionCount":0}}}
+{"fn":"parseGraphResult","args":[{"contributions":[{"date":"2024-03-01","clients":[{"client":"claude","model":"sonnet","model_id":"ignored","tokens":{"input":1},"unclassifiedTokens":5,"tokenComponentsAvailable":false},{"client":"unknown-client","tokens":{"output":7,"cache_read":2,"cache_write":3},"unclassified_tokens":1}]}]}],"ok":{"contributions":[{"date":"2024-03-01","tokens":8,"cost":0,"messages":0,"cacheReadTokens":2,"cacheWriteTokens":3,"outputTokens":7,"unclassifiedTokens":2,"tokenComponentsAvailable":false,"activeTimeMs":0,"perClient":{"claude":{"tokens":1,"cost":0,"messages":0,"unclassifiedTokens":1},"unknown-client":{"tokens":7,"cost":0,"messages":0,"unclassifiedTokens":1,"cacheReadTokens":2,"cacheWriteTokens":3,"outputTokens":7}},"perModel":{"sonnet":{"tokens":1,"cost":0,"unclassifiedTokens":1},"unknown":{"tokens":7,"cost":0,"unclassifiedTokens":1,"cacheReadTokens":2,"cacheWriteTokens":3,"outputTokens":7}}}]}}
+{"fn":"normalizeHistory","args":[{"contributions":[{"date":"2024-01-15","clients":[{"client":"claude","modelId":"opus","tokens":{"input":100,"output":50,"cacheRead":20,"cacheWrite":10,"reasoning":5},"cost":0.5,"messages":3,"unpricedTokens":30},{"client":"codex","modelId":"gpt-5","tokens":{"input":40,"output":30,"reasoning":10},"cost":0.5,"messages":3,"cacheRead":0},{"client":"micode","modelId":"mimo-v2","tokens":{"input":5,"output":5},"cost":0.5,"messages":3},{"client":"cursor","modelId":"auto","tokens":{"input":8,"output":2},"cost":0.5,"messages":3}],"activeTimeMs":60000,"tokenComponentSummary":{"tokenComponentsAvailable":true,"cacheReadTokens":20,"cacheWriteTokens":10,"outputTokens":87,"unclassifiedTokens":0,"perClient":{"claude":{"cacheReadTokens":20,"cacheWriteTokens":10,"outputTokens":55,"unclassifiedTokens":0}},"perModel":{"opus":{"cacheReadTokens":20,"cacheWriteTokens":10,"outputTokens":55,"unclassifiedTokens":0}}}},{"date":"2024-01-16","clients":[{"client":"reasonix","modelId":"rx","tokens":{"input":10,"output":5},"cost":0.5,"messages":99}]},{"date":"2024-01-17","clients":[{"client":"antigravity-cli","modelId":"a3","tokens":{"input":1,"output":1},"cost":0.5,"messages":3,"unpricedTokens":2}],"active_time_ms":3000}],"timeMetrics":{"totalActiveTimeMs":63000,"longestContinuousMs":40000,"maxConcurrentSessions":2,"sessionCount":5}},{"todayKey":"2024-01-17"}],"ok":{"daily":[{"date":"2024-01-15","clients":[{"client":"claude","modelId":"opus","tokens":{"input":100,"output":50,"cacheRead":20,"cacheWrite":10,"reasoning":5},"cost":0.5,"messages":3,"unpricedTokens":30},{"client":"codex","modelId":"gpt-5","tokens":{"input":40,"output":30,"reasoning":10},"cost":0.5,"messages":3,"cacheRead":0},{"client":"micode","modelId":"mimo-v2","tokens":{"input":5,"output":5},"cost":0.5,"messages":3},{"client":"cursor","modelId":"auto","tokens":{"input":8,"output":2},"cost":0.5,"messages":3}],"activeTimeMs":60000,"tokenComponentSummary":{"tokenComponentsAvailable":true,"cacheReadTokens":20,"cacheWriteTokens":10,"outputTokens":87,"unclassifiedTokens":0,"perClient":{"claude":{"cacheReadTokens":20,"cacheWriteTokens":10,"outputTokens":55,"unclassifiedTokens":0}},"perModel":{"opus":{"cacheReadTokens":20,"cacheWriteTokens":10,"outputTokens":55,"unclassifiedTokens":0}}},"tokenIntensity":0,"costIntensity":0,"intensity":0},{"date":"2024-01-16","clients":[{"client":"reasonix","modelId":"rx","tokens":{"input":10,"output":5},"cost":0.5,"messages":99}],"tokenIntensity":0,"costIntensity":0,"intensity":0},{"date":"2024-01-17","clients":[{"client":"antigravity-cli","modelId":"a3","tokens":{"input":1,"output":1},"cost":0.5,"messages":3,"unpricedTokens":2}],"active_time_ms":3000,"tokenIntensity":0,"costIntensity":0,"intensity":0}],"dailyTotals":[{"date":"2024-01-15","tokens":0,"cost":0,"activeTimeMs":60000},{"date":"2024-01-16","tokens":0,"cost":0,"activeTimeMs":0},{"date":"2024-01-17","tokens":0,"cost":0,"activeTimeMs":0}],"monthly":[{"month":"2024-01","tokens":0,"cost":0,"activeTimeMs":60000,"perClient":{},"perModel":{}}],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":63000,"timeMetrics":{"totalActiveTimeMs":63000,"longestContinuousMs":40000,"maxConcurrentSessions":2,"sessionCount":5}}}}
+{"fn":"normalizeHistory","args":[{"contributions":[{"date":"2024-01-15","clients":[{"client":"claude","modelId":"opus","tokens":{"input":100,"output":50,"cacheRead":20,"cacheWrite":10,"reasoning":5},"cost":0.5,"messages":3,"unpricedTokens":30},{"client":"codex","modelId":"gpt-5","tokens":{"input":40,"output":30,"reasoning":10},"cost":0.5,"messages":3,"cacheRead":0},{"client":"micode","modelId":"mimo-v2","tokens":{"input":5,"output":5},"cost":0.5,"messages":3},{"client":"cursor","modelId":"auto","tokens":{"input":8,"output":2},"cost":0.5,"messages":3}],"activeTimeMs":60000,"tokenComponentSummary":{"tokenComponentsAvailable":true,"cacheReadTokens":20,"cacheWriteTokens":10,"outputTokens":87,"unclassifiedTokens":0,"perClient":{"claude":{"cacheReadTokens":20,"cacheWriteTokens":10,"outputTokens":55,"unclassifiedTokens":0}},"perModel":{"opus":{"cacheReadTokens":20,"cacheWriteTokens":10,"outputTokens":55,"unclassifiedTokens":0}}}},{"date":"2024-01-16","clients":[{"client":"reasonix","modelId":"rx","tokens":{"input":10,"output":5},"cost":0.5,"messages":99}]},{"date":"2024-01-17","clients":[{"client":"antigravity-cli","modelId":"a3","tokens":{"input":1,"output":1},"cost":0.5,"messages":3,"unpricedTokens":2}],"active_time_ms":3000}],"timeMetrics":{"totalActiveTimeMs":63000,"longestContinuousMs":40000,"maxConcurrentSessions":2,"sessionCount":5}},{"todayKey":"2024-01-17","capDays":2}],"ok":{"daily":[{"date":"2024-01-16","clients":[{"client":"reasonix","modelId":"rx","tokens":{"input":10,"output":5},"cost":0.5,"messages":99}],"tokenIntensity":0,"costIntensity":0,"intensity":0},{"date":"2024-01-17","clients":[{"client":"antigravity-cli","modelId":"a3","tokens":{"input":1,"output":1},"cost":0.5,"messages":3,"unpricedTokens":2}],"active_time_ms":3000,"tokenIntensity":0,"costIntensity":0,"intensity":0}],"dailyTotals":[{"date":"2024-01-15","tokens":0,"cost":0,"activeTimeMs":60000},{"date":"2024-01-16","tokens":0,"cost":0,"activeTimeMs":0},{"date":"2024-01-17","tokens":0,"cost":0,"activeTimeMs":0}],"monthly":[{"month":"2024-01","tokens":0,"cost":0,"activeTimeMs":60000,"perClient":{},"perModel":{}}],"summary":{"totalTokens":0,"totalCost":0,"activeDays":0,"activeDaysComplete":true,"currentStreak":0,"longestStreak":0,"peakDayTokens":0,"favoriteModel":"","messages":0,"activeTimeMs":63000,"timeMetrics":{"totalActiveTimeMs":63000,"longestContinuousMs":40000,"maxConcurrentSessions":2,"sessionCount":5}}}}
+{"fn":"normalizeHistory","args":[{"contributions":[{"date":"2024-01-15","tokens":10,"cost":1},{"date":"2024-01-16","tokens":5,"cost":0.5},{"date":"2024-01-17","tokens":8,"cost":0.8},{"date":"2024-01-20","tokens":3,"cost":0.3}]},{"todayKey":"2024-01-20"}],"ok":{"daily":[{"date":"2024-01-15","tokens":10,"cost":1,"tokenIntensity":4,"costIntensity":4,"intensity":4},{"date":"2024-01-16","tokens":5,"cost":0.5,"tokenIntensity":3,"costIntensity":3,"intensity":3},{"date":"2024-01-17","tokens":8,"cost":0.8,"tokenIntensity":4,"costIntensity":4,"intensity":4},{"date":"2024-01-20","tokens":3,"cost":0.3,"tokenIntensity":2,"costIntensity":2,"intensity":2}],"dailyTotals":[{"date":"2024-01-15","tokens":10,"cost":1,"activeTimeMs":0},{"date":"2024-01-16","tokens":5,"cost":0.5,"activeTimeMs":0},{"date":"2024-01-17","tokens":8,"cost":0.8,"activeTimeMs":0},{"date":"2024-01-20","tokens":3,"cost":0.3,"activeTimeMs":0}],"monthly":[{"month":"2024-01","tokens":26,"cost":2.5999999999999996,"activeTimeMs":0,"perClient":{},"perModel":{}}],"summary":{"totalTokens":26,"totalCost":2.5999999999999996,"activeDays":4,"activeDaysComplete":true,"currentStreak":1,"longestStreak":3,"peakDayTokens":10,"favoriteModel":"","messages":0,"activeTimeMs":0}}}
+{"fn":"mergeHistories","args":[[{"daily":[{"date":"2024-01-15","tokens":100,"cost":1,"messages":2,"activeTimeMs":5000,"cacheReadTokens":10,"cacheWriteTokens":5,"outputTokens":30,"unclassifiedTokens":0,"tokenComponentsAvailable":true,"perClient":{"claude":{"tokens":100,"cost":1,"messages":2,"cacheReadTokens":10,"outputTokens":30,"unclassifiedTokens":0}},"perModel":{"opus":{"tokens":100,"cost":1,"cacheReadTokens":10,"outputTokens":30,"unclassifiedTokens":0}}}],"monthly":[{"month":"2024-01","tokens":100,"cost":1,"activeTimeMs":5000,"perClient":{"claude":{"tokens":100,"cost":1,"messages":2}},"perModel":{"opus":{"tokens":100,"cost":1}}}],"dailyTotals":[{"date":"2024-01-15","tokens":100,"cost":1,"activeTimeMs":5000}],"summary":{"activeDaysComplete":true}},{"daily":[{"date":"2024-01-15","tokens":50,"cost":0.5,"messages":1,"activeTimeMs":2000,"unpricedTokens":10,"perClient":{"codex":{"tokens":50,"cost":0.5,"messages":1,"unpricedTokens":10}},"perModel":{"gpt-5":{"tokens":50,"cost":0.5,"unpricedTokens":10}}},{"date":"2024-01-16","tokens":25,"cost":0.2,"messages":0,"activeTimeMs":1000,"perClient":{"codex":{"tokens":25,"cost":0.2,"messages":0}},"perModel":{"gpt-5":{"tokens":25,"cost":0.2}}}],"monthly":[{"month":"2024-01","tokens":75,"cost":0.7,"activeTimeMs":3000,"unpricedTokens":10,"perClient":{"codex":{"tokens":75,"cost":0.7,"messages":1,"unpricedTokens":10}},"perModel":{"gpt-5":{"tokens":75,"cost":0.7,"unpricedTokens":10}}}],"dailyTotals":[{"date":"2024-01-15","tokens":50,"cost":0.5,"activeTimeMs":2000},{"date":"2024-01-16","tokens":25,"cost":0.2,"activeTimeMs":1000}],"summary":{"activeDaysComplete":true}}],{"todayKey":"2024-01-20"}],"ok":{"daily":[{"date":"2024-01-15","tokens":150,"cost":1.5,"messages":3,"activeTimeMs":7000,"cacheReadTokens":10,"cacheWriteTokens":5,"outputTokens":30,"unclassifiedTokens":50,"tokenComponentsAvailable":false,"perClient":{"claude":{"tokens":100,"cost":1,"messages":2,"cacheReadTokens":10,"outputTokens":30,"unclassifiedTokens":0},"codex":{"tokens":50,"cost":0.5,"messages":1,"unpricedTokens":10,"unclassifiedTokens":50}},"perModel":{"opus":{"tokens":100,"cost":1,"cacheReadTokens":10,"outputTokens":30,"unclassifiedTokens":0},"gpt-5":{"tokens":50,"cost":0.5,"unpricedTokens":10,"unclassifiedTokens":50}},"unpricedTokens":10,"tokenIntensity":4,"costIntensity":4,"intensity":4},{"date":"2024-01-16","tokens":25,"cost":0.2,"messages":0,"activeTimeMs":1000,"cacheReadTokens":0,"cacheWriteTokens":0,"outputTokens":0,"unclassifiedTokens":25,"tokenComponentsAvailable":false,"perClient":{"codex":{"tokens":25,"cost":0.2,"messages":0,"unclassifiedTokens":25}},"perModel":{"gpt-5":{"tokens":25,"cost":0.2,"unclassifiedTokens":25}},"tokenIntensity":1,"costIntensity":1,"intensity":1}],"dailyTotals":[{"date":"2024-01-15","tokens":150,"cost":1.5,"activeTimeMs":7000},{"date":"2024-01-16","tokens":25,"cost":0.2,"activeTimeMs":1000}],"monthly":[{"month":"2024-01","tokens":175,"cost":1.7,"activeTimeMs":8000,"perClient":{"claude":{"tokens":100,"cost":1,"messages":2},"codex":{"tokens":75,"cost":0.7,"messages":1,"unpricedTokens":10}},"perModel":{"opus":{"tokens":100,"cost":1},"gpt-5":{"tokens":75,"cost":0.7,"unpricedTokens":10}},"unpricedTokens":10}],"summary":{"totalTokens":175,"totalCost":1.7,"activeDays":2,"activeDaysComplete":true,"currentStreak":0,"longestStreak":2,"unpricedTokens":10,"peakDayTokens":150,"favoriteModel":"opus","messages":3,"activeTimeMs":8000}}}
+{"fn":"mergeHistories","args":[[{"daily":[{"date":"2024-01-15","tokens":50,"cost":0.5,"messages":1,"activeTimeMs":2000,"unpricedTokens":10,"perClient":{"codex":{"tokens":50,"cost":0.5,"messages":1,"unpricedTokens":10}},"perModel":{"gpt-5":{"tokens":50,"cost":0.5,"unpricedTokens":10}}},{"date":"2024-01-16","tokens":25,"cost":0.2,"messages":0,"activeTimeMs":1000,"perClient":{"codex":{"tokens":25,"cost":0.2,"messages":0}},"perModel":{"gpt-5":{"tokens":25,"cost":0.2}}}],"monthly":[{"month":"2024-01","tokens":75,"cost":0.7,"activeTimeMs":3000,"unpricedTokens":10,"perClient":{"codex":{"tokens":75,"cost":0.7,"messages":1,"unpricedTokens":10}},"perModel":{"gpt-5":{"tokens":75,"cost":0.7,"unpricedTokens":10}}}],"dailyTotals":[{"date":"2024-01-15","tokens":50,"cost":0.5,"activeTimeMs":2000},{"date":"2024-01-16","tokens":25,"cost":0.2,"activeTimeMs":1000}],"summary":{"activeDaysComplete":true}}],{"todayKey":"2024-01-20"}],"ok":{"daily":[{"date":"2024-01-15","tokens":50,"cost":0.5,"messages":1,"activeTimeMs":2000,"cacheReadTokens":0,"cacheWriteTokens":0,"outputTokens":0,"unclassifiedTokens":50,"tokenComponentsAvailable":false,"perClient":{"codex":{"tokens":50,"cost":0.5,"messages":1,"unpricedTokens":10,"unclassifiedTokens":50}},"perModel":{"gpt-5":{"tokens":50,"cost":0.5,"unpricedTokens":10,"unclassifiedTokens":50}},"unpricedTokens":10,"tokenIntensity":4,"costIntensity":4,"intensity":4},{"date":"2024-01-16","tokens":25,"cost":0.2,"messages":0,"activeTimeMs":1000,"cacheReadTokens":0,"cacheWriteTokens":0,"outputTokens":0,"unclassifiedTokens":25,"tokenComponentsAvailable":false,"perClient":{"codex":{"tokens":25,"cost":0.2,"messages":0,"unclassifiedTokens":25}},"perModel":{"gpt-5":{"tokens":25,"cost":0.2,"unclassifiedTokens":25}},"tokenIntensity":3,"costIntensity":2,"intensity":2}],"dailyTotals":[{"date":"2024-01-15","tokens":50,"cost":0.5,"activeTimeMs":2000},{"date":"2024-01-16","tokens":25,"cost":0.2,"activeTimeMs":1000}],"monthly":[{"month":"2024-01","tokens":75,"cost":0.7,"activeTimeMs":3000,"perClient":{"codex":{"tokens":75,"cost":0.7,"messages":1,"unpricedTokens":10}},"perModel":{"gpt-5":{"tokens":75,"cost":0.7,"unpricedTokens":10}},"unpricedTokens":10}],"summary":{"totalTokens":75,"totalCost":0.7,"activeDays":2,"activeDaysComplete":true,"currentStreak":0,"longestStreak":2,"unpricedTokens":10,"peakDayTokens":50,"favoriteModel":"gpt-5","messages":1,"activeTimeMs":3000}}}
+{"fn":"mergeHistories","args":[[{"daily":[],"monthly":[],"summary":{}},{"daily":[{"date":"2024-01-15","tokens":100,"cost":1,"messages":2,"activeTimeMs":5000,"cacheReadTokens":10,"cacheWriteTokens":5,"outputTokens":30,"unclassifiedTokens":0,"tokenComponentsAvailable":true,"perClient":{"claude":{"tokens":100,"cost":1,"messages":2,"cacheReadTokens":10,"outputTokens":30,"unclassifiedTokens":0}},"perModel":{"opus":{"tokens":100,"cost":1,"cacheReadTokens":10,"outputTokens":30,"unclassifiedTokens":0}}}],"monthly":[{"month":"2024-01","tokens":100,"cost":1,"activeTimeMs":5000,"perClient":{"claude":{"tokens":100,"cost":1,"messages":2}},"perModel":{"opus":{"tokens":100,"cost":1}}}],"dailyTotals":[{"date":"2024-01-15","tokens":100,"cost":1,"activeTimeMs":5000}],"summary":{"activeDaysComplete":true}}],{"todayKey":"2024-01-20"}],"ok":{"daily":[{"date":"2024-01-15","tokens":100,"cost":1,"messages":2,"activeTimeMs":5000,"cacheReadTokens":10,"cacheWriteTokens":5,"outputTokens":30,"unclassifiedTokens":0,"tokenComponentsAvailable":true,"perClient":{"claude":{"tokens":100,"cost":1,"messages":2,"cacheReadTokens":10,"outputTokens":30,"unclassifiedTokens":0}},"perModel":{"opus":{"tokens":100,"cost":1,"cacheReadTokens":10,"outputTokens":30,"unclassifiedTokens":0}},"tokenIntensity":4,"costIntensity":4,"intensity":4}],"monthly":[{"month":"2024-01","tokens":100,"cost":1,"activeTimeMs":5000,"perClient":{"claude":{"tokens":100,"cost":1,"messages":2}},"perModel":{"opus":{"tokens":100,"cost":1}}}],"summary":{"totalTokens":100,"totalCost":1,"activeDays":1,"activeDaysComplete":false,"currentStreak":0,"longestStreak":1,"peakDayTokens":100,"favoriteModel":"opus","messages":2,"activeTimeMs":5000}}}
+{"fn":"mergeDailyMaps","args":[[{"daily":[{"date":"2024-01-15","tokens":100,"cost":1,"messages":2,"activeTimeMs":5000,"cacheReadTokens":10,"cacheWriteTokens":5,"outputTokens":30,"unclassifiedTokens":0,"tokenComponentsAvailable":true,"perClient":{"claude":{"tokens":100,"cost":1,"messages":2,"cacheReadTokens":10,"outputTokens":30,"unclassifiedTokens":0}},"perModel":{"opus":{"tokens":100,"cost":1,"cacheReadTokens":10,"outputTokens":30,"unclassifiedTokens":0}}}],"monthly":[{"month":"2024-01","tokens":100,"cost":1,"activeTimeMs":5000,"perClient":{"claude":{"tokens":100,"cost":1,"messages":2}},"perModel":{"opus":{"tokens":100,"cost":1}}}],"dailyTotals":[{"date":"2024-01-15","tokens":100,"cost":1,"activeTimeMs":5000}],"summary":{"activeDaysComplete":true}},{"daily":[{"date":"2024-01-15","tokens":50,"cost":0.5,"messages":1,"activeTimeMs":2000,"unpricedTokens":10,"perClient":{"codex":{"tokens":50,"cost":0.5,"messages":1,"unpricedTokens":10}},"perModel":{"gpt-5":{"tokens":50,"cost":0.5,"unpricedTokens":10}}},{"date":"2024-01-16","tokens":25,"cost":0.2,"messages":0,"activeTimeMs":1000,"perClient":{"codex":{"tokens":25,"cost":0.2,"messages":0}},"perModel":{"gpt-5":{"tokens":25,"cost":0.2}}}],"monthly":[{"month":"2024-01","tokens":75,"cost":0.7,"activeTimeMs":3000,"unpricedTokens":10,"perClient":{"codex":{"tokens":75,"cost":0.7,"messages":1,"unpricedTokens":10}},"perModel":{"gpt-5":{"tokens":75,"cost":0.7,"unpricedTokens":10}}}],"dailyTotals":[{"date":"2024-01-15","tokens":50,"cost":0.5,"activeTimeMs":2000},{"date":"2024-01-16","tokens":25,"cost":0.2,"activeTimeMs":1000}],"summary":{"activeDaysComplete":true}}]],"ok":[{"date":"2024-01-15","tokens":150,"cost":1.5,"messages":3,"activeTimeMs":7000,"cacheReadTokens":10,"cacheWriteTokens":5,"outputTokens":30,"unclassifiedTokens":50,"tokenComponentsAvailable":false,"perClient":{"claude":{"tokens":100,"cost":1,"messages":2,"cacheReadTokens":10,"outputTokens":30,"unclassifiedTokens":0},"codex":{"tokens":50,"cost":0.5,"messages":1,"unpricedTokens":10,"unclassifiedTokens":50}},"perModel":{"opus":{"tokens":100,"cost":1,"cacheReadTokens":10,"outputTokens":30,"unclassifiedTokens":0},"gpt-5":{"tokens":50,"cost":0.5,"unpricedTokens":10,"unclassifiedTokens":50}},"unpricedTokens":10},{"date":"2024-01-16","tokens":25,"cost":0.2,"messages":0,"activeTimeMs":1000,"cacheReadTokens":0,"cacheWriteTokens":0,"outputTokens":0,"unclassifiedTokens":25,"tokenComponentsAvailable":false,"perClient":{"codex":{"tokens":25,"cost":0.2,"messages":0,"unclassifiedTokens":25}},"perModel":{"gpt-5":{"tokens":25,"cost":0.2,"unclassifiedTokens":25}}}]}
+{"fn":"computeStreaks","args":[[{"date":"2024-01-15","tokens":5},{"date":"2024-01-16","tokens":3},{"date":"2024-01-18","tokens":1}],"2024-01-18"],"ok":{"currentStreak":1,"longestStreak":2}}
+{"fn":"historyPreview","args":[{"daily":[{"date":"2024-01-15","tokens":50,"cost":0.5,"messages":1,"activeTimeMs":2000,"unpricedTokens":10,"perClient":{"codex":{"tokens":50,"cost":0.5,"messages":1,"unpricedTokens":10}},"perModel":{"gpt-5":{"tokens":50,"cost":0.5,"unpricedTokens":10}}},{"date":"2024-01-16","tokens":25,"cost":0.2,"messages":0,"activeTimeMs":1000,"perClient":{"codex":{"tokens":25,"cost":0.2,"messages":0}},"perModel":{"gpt-5":{"tokens":25,"cost":0.2}}}],"monthly":[{"month":"2024-01","tokens":75,"cost":0.7,"activeTimeMs":3000,"unpricedTokens":10,"perClient":{"codex":{"tokens":75,"cost":0.7,"messages":1,"unpricedTokens":10}},"perModel":{"gpt-5":{"tokens":75,"cost":0.7,"unpricedTokens":10}}}],"dailyTotals":[{"date":"2024-01-15","tokens":50,"cost":0.5,"activeTimeMs":2000},{"date":"2024-01-16","tokens":25,"cost":0.2,"activeTimeMs":1000}],"summary":{"activeDaysComplete":true}},{"dailyDays":1,"monthlyMonths":1}],"ok":{"daily":[{"date":"2024-01-16","tokens":25,"cost":0.2,"activeTimeMs":1000}],"monthly":[{"month":"2024-01","tokens":75,"cost":0.7,"activeTimeMs":3000,"unpricedTokens":10}],"summary":{"activeDaysComplete":true}}}
+{"fn":"historyRevision","args":[{"daily":[{"date":"2024-01-15","tokens":100,"cost":1,"messages":2,"activeTimeMs":5000,"cacheReadTokens":10,"cacheWriteTokens":5,"outputTokens":30,"unclassifiedTokens":0,"tokenComponentsAvailable":true,"perClient":{"claude":{"tokens":100,"cost":1,"messages":2,"cacheReadTokens":10,"outputTokens":30,"unclassifiedTokens":0}},"perModel":{"opus":{"tokens":100,"cost":1,"cacheReadTokens":10,"outputTokens":30,"unclassifiedTokens":0}}}],"monthly":[{"month":"2024-01","tokens":100,"cost":1,"activeTimeMs":5000,"perClient":{"claude":{"tokens":100,"cost":1,"messages":2}},"perModel":{"opus":{"tokens":100,"cost":1}}}],"dailyTotals":[{"date":"2024-01-15","tokens":100,"cost":1,"activeTimeMs":5000}],"summary":{"activeDaysComplete":true}}],"ok":"9398849b3fd423df"}
+{"fn":"deviceHistoryRevision","args":[[{"deviceId":"dev1","history":{"daily":[{"date":"2024-01-15","tokens":100,"cost":1,"messages":2,"activeTimeMs":5000,"cacheReadTokens":10,"cacheWriteTokens":5,"outputTokens":30,"unclassifiedTokens":0,"tokenComponentsAvailable":true,"perClient":{"claude":{"tokens":100,"cost":1,"messages":2,"cacheReadTokens":10,"outputTokens":30,"unclassifiedTokens":0}},"perModel":{"opus":{"tokens":100,"cost":1,"cacheReadTokens":10,"outputTokens":30,"unclassifiedTokens":0}}}],"monthly":[{"month":"2024-01","tokens":100,"cost":1,"activeTimeMs":5000,"perClient":{"claude":{"tokens":100,"cost":1,"messages":2}},"perModel":{"opus":{"tokens":100,"cost":1}}}],"dailyTotals":[{"date":"2024-01-15","tokens":100,"cost":1,"activeTimeMs":5000}],"summary":{"activeDaysComplete":true}},"historyAvailable":true},{"deviceId":"dev2","history":null,"historyAvailable":false},{"deviceId":"dev3"}]],"ok":"b9d60b7b3f177f6f"}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"tokenComponentsAvailable":true,"perModel":{"auto":{"cacheReadTokens":1},"opus":{"cacheReadTokens":2}}},[{"modelId":"auto","client":"cursor"},{"modelId":"opus","client":"claude"}]],"ok":{"tokenComponentsAvailable":true,"perModel":{"cursor-auto":{"cacheReadTokens":1},"opus":{"cacheReadTokens":2}}}}
+{"fn":"normalizeTokscaleModelComponentSummary","args":[{"perModel":{"auto":{"cacheReadTokens":1}}},[{"modelId":"auto","client":"cursor"},{"modelId":"auto","client":"claude"}]],"ok":null}
+{"fn":"coerceHistory","args":[{"daily":[1],"monthly":[2],"summary":{"a":1},"dailyTotals":[],"dailyTotalsOmitted":5,"dailyTotalsRevision":"a000000000000000000000000000000000000000000000000000000000000000"}],"ok":{"daily":[1],"monthly":[2],"summary":{"a":1},"dailyTotals":[],"dailyTotalsOmitted":5,"dailyTotalsRevision":"a000000000000000000000000000000000000000000000000000000000000000"}}
+{"fn":"hasDisjointReasoning","args":["micode"],"ok":false}
+{"fn":"num","args":["$1,234.5"],"ok":1234.5}

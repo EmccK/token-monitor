@@ -1,0 +1,31 @@
+{
+  "unit": "rust/shims/history.js",
+  "files": 1,
+  "fingerprint": "6b20060b409c5d16",
+  "cases": 934,
+  "cases_hash": "09c604bb83ec5dcf",
+  "coverage": {
+    "lines": 816,
+    "reached": 666,
+    "files": [
+      {
+        "file": "rust/shims/history.js",
+        "lines": 27,
+        "reached": 27,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/history.js",
+        "lines": 626,
+        "reached": 622,
+        "missed": "57-60"
+      },
+      {
+        "file": "src/shared/providers/reasonix/paths.js",
+        "lines": 163,
+        "reached": 17,
+        "missed": "11-14, 16-25, 27-34, 36-50, 52-55, 57-72, 74-78, 80-99, 101-110, 112-118, 120-122, 124-131, 136-140, 142-143, 145-148, 150-155, 157-161, 163-164, 166-173, 175-178"
+      }
+    ]
+  }
+}
