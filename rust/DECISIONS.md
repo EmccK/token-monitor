@@ -45,10 +45,10 @@ Decision: 每个 `.js` 模块一个移植单元,crate 名 `<name>-rs`;wave 0 先
 Consequences: 大文件 usage.js 单独一个 wave;wire 按路由组进行,一个路由的所有依赖移植完才能 wire。
 
 ## ADR-008: Rust 依赖选型
-Status: accepted (2026-11-26)
+Status: accepted (2026-11-26);gzip 选型 2026-11-27 修订
 Context: 原闭包只用 node 内置模块 + dotenv。需要:HTTP 服务器、JSON、gzip、sha256、timing-safe 比较、dotenv 解析、atomic 文件写入。
-Decision: axum(front-door 脚手架默认)/tokum 栈由 `app front-door` 生成;gzip 用 flate2(Z_BEST_SPEED 对应 level 1);sha256 用 sha2;dotenv 手写解析(原 dotenv 语义简单:KEY=VALUE 行);时间戳用 std::time + 手写 ISO8601 格式化或 time crate。不引入数据库层。
-Consequences: 依赖锁定在 Cargo.lock;新增依赖必须在 wire 前评估其格式化行为(尤其 JSON 数字)。
+Decision: axum(front-door 脚手架默认)/tokum 栈由 `app front-door` 生成;sha256 用 sha2;dotenv 手写解析(原 dotenv 语义简单:KEY=VALUE 行);时间戳用 std::time + 手写 ISO8601 格式化或 time crate。不引入数据库层。**gzip(2026-11-27 修订)**:初版"flate2 level 1 = Z_BEST_SPEED"被实证推翻——node 内置 zlib 是 Chromium fork(1.3.2.1-motley),其 deflate 算法与 stock zlib 在真实负载上发散(19580 字节 JSON:node 889 字节 vs 系统 zlib 915 字节),flate2 的 zlib/zlib-ng/miniz_oxide 后端及上游 madler/zlib 全参数空间扫描均不匹配。唯一逐字节一致的方案是把 node v26.8.2 deps/zlib 的 C 源码 vendored 进 `rust/app/zlib/`(BSD 许可,LICENSE 随附),build.rs 用 cc crate 以纯标量路径编译(SIMD 只是同输出的加速,不影响字节),gzshim.c 一次性 deflate 对齐 gzipSync 调用形态。gzip 头第 9 字节(OS)无需补丁:zutil.h 按编译器平台宏取值(__APPLE__→0x13,WIN32→0x0a,其余 unix→0x03),与 node 在各平台的编译天然一致。系统熵用 getrandom crate(跨平台,对应 crypto.randomUUID 的熵源语义)。
+Consequences: 依赖锁定在 Cargo.lock;新增依赖必须在 wire 前评估其格式化行为(尤其 JSON 数字)。vendored zlib 与 node 版本的绑定关系:语料用当前 node 录制,node 升级换 zlib 版本时需对照重录(gzip 语料是裁决)。
 
 ## ADR-009: 工作方式——token-monitor 仓库 rust-port 分支,rust/ 目录承载一切
 Status: accepted (2026-11-26)

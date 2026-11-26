@@ -3,7 +3,7 @@
 ## 当前状态
 
 - 分支 `rust-port`,工作区干净时可继续。已完成:录制基线、front door、多个单元过 gate、hub 路由接线、`/api/fixed-ranges` 上传/读取链、SSE `/api/stats/stream`(ADR-006 对照验证 142 项全过,`node rust/verify-sse.mjs`)。
-- `app replay` 原版 387/387;`--build rust/app/target/release/server` 387/387,fallback 0.0%。
+- `app replay` 原版 398/398;`--build rust/app/target/release/server` 398/398,fallback 0.0%(2026-11-27 硬化后:含 10 个 gzip 字节级用例)。
 - 单元状态:16/23 个单元过 gate,权威清单见 MAP.md。
 
 ## 上游补丁与 ADR 更新(2026-11-26 午)
@@ -12,11 +12,11 @@
 - **ADR-010**:Rust 二进制缺失 `--dataFile`/`TOKEN_MONITOR_DATA_FILE` 时启动即失败(fail-fast),不提供 cwd 兜底。接线完成后需移除 hub/mod.rs 脚手架遗留的 `devices.json` cwd 默认。
 
 ## 下一步(按优先级)
-## 已知保真缺口(2026-11-27 午后审计)
+## 已知保真缺口(2026-11-27 午后审计;当日全部硬化完毕)
 
-- **shell 小型保真缺口(接线子代理报告,待硬化)**:DELETE devices persist 失败回滚正确但未外抛 500 internal_error;startup_cleanup 的 strip_session_text/redact 单元失败时静默跳过(语料无播种场景);V8 token 错误中控制字符消息按推测文案未实证;UUIDv4 用 /dev/urandom(Unix-only,Windows 需降级路径——lift 三平台前处理)。统一排入 post-SSE shell 硬化任务。
-- **gzip 字节级发散(已实测,待修)**:当前 shell 用 flate2 默认 miniz_oxide 后端,与 node zlib 输出完全不同(长度+头部均异)。实证:flate2 `zlib` 后端(链接系统 zlib)deflate 流与 node 逐字节一致,**仅 gzip 头第 9 字节(OS)node 写 0x13、flate2 写 0xff**——压缩后补丁该字节即可全等。`zlib-rs` 后端输出完全不同不可用。语料当前无任何 accept-encoding:gzip 用例——修复时需同步在 generate.js 补大响应端点的 gzip 用例重录验证。跨平台注意:vendored zlib 与 node 内置版本的 deflate 一致性需按平台实证(语料是裁决)。与 SSE 串行(同 shell 文件)。
-- **persist 时序语义**:Rust shell 目前所有写入路径同步直写 devices.json;原版默认 persistIntervalMs=600000 防抖定时器(请求路径永不传播 persist 错误),仅 persistIntervalMs=0 才同步且错误传播给调用方。replay 不可见(原版 stop() 冲刷时收敛,且 effects 不比对文件),但崩溃/重启场景有真实分歧。正确实现:queuePersist 防抖 + intervalMs=0 同步分支 + stop() 冲刷。排入 SSE 之后的 shell 任务(同文件需串行)。
+- **shell 小型保真缺口——已修复**:DELETE devices persist 失败回滚后外抛 500 internal_error(decodeURIComponent 失败同路径,"URI malformed" 与 node 逐字节一致,已对照实证);startup_cleanup 的 strip/redact/normalize/accepts 失败按原版 uncaught 语义 panic(fail-fast);UUIDv4 换 getrandom crate(跨平台熵源)。残留:V8 token 错误中控制字符消息按推测文案未实证;persist 失败的 fs 错误消息文本是 Rust io 格式而非 node `EISDIR: ... rename 'a' -> 'b'` 格式(仅在 persist 失败场景可观测,状态码/错误码/回滚语义均已一致)。
+- **gzip 字节级——已修复,旧实证结论作废**:旧记录"flate2 zlib 后端与 node 逐字节一致仅差第 9 字节"是错的——它只在小负载(单 deflate block 平凡匹配)成立;真实负载上 node 的 Chromium zlib fork(1.3.2.1-motley)与 stock zlib/flate2 各后端全发散。最终方案:vendor node v26.8.2 deps/zlib 源码(build.rs + cc 标量编译,gzshim.c 一次性 gzip),8 种负载语料与 node gzipSync level 1 逐字节全等,端到端 HTTP 实证一致;第 9 字节无需补丁(zutil.h 平台宏天然复现)。语料已补 10 个 gzip 用例(0089-0098:大页压缩/q=0 拒绝/`*` 通配压缩/小响应不压缩),全部存活双 run 稳定性检查,replay 字节级钉死。
+- **persist 时序语义——已修复**:queuePersist 防抖语义完整实现(首 deadline 不推迟/stopping 闸门/persist 成功后清状态/失败保留 persistPending);仅 ingest 与 publishFixedRanges 走 queuePersist,deleteDevice/sync writes/subscriptions/startup/stop 全部同步 persist;stop() 两阶段冲刷(排水前失败仅 log,drain 后失败 exit 1)。功能性实证:防抖 300ms 窗口文件先无后有、t+150 第二次 ingest 不推迟 t+500 首次 deadline、SIGTERM 冲刷 pending、writeJsonAtomic 紧凑 JSON+尾部单换行+`<file>.tmp` 追加式命名+父目录递归创建。另修复 ADR-010 遗留:dataFile 缺失 fail-fast。
 
 
 1. wave-0 剩余单元:hubDelta(statsPatch/applyStatsPatch 的 JSON.stringify 比较语义,见下)、config、limits/providers 的数据导出已随函数移植完毕。wave-1:clientHealth、history、hubProtocol、workbuddy/corePolicy、sessionLive、uploadDelta。
@@ -52,7 +52,7 @@
 - **相同 method+path+headers 的请求会被去重**:序列中多次轮询同端点要加区分 query(`?seq=N`),服务器忽略多余 query,不影响响应。
 - **录制状态泄漏**:hub 的 `--dataFile devices.json` 相对路径会写到 repo 根并跨 run 残留,污染录制。已用 `--db-reset 'node -e "require(\"fs\").rmSync(\"devices.json\",{force:true})"'` 解决(每次启动前删文件)。devices.json 已加 .gitignore。
 - **replay 不给 build 传 run 命令的 argv**:必须用 `--arg`(存进 rust-anything.json 的 http.args)传 `--secret fixture --dataFile devices.json`。端口走 PORT env(front door main.rs 已处理:argv --port 优先,PORT env 兜底)。
-- **gzip 用例不可录制**:响应内含时间戳噪声,压缩后无法通配,直接不稳定。录制输入里不要带 accept-encoding: gzip。gzip 正确性后续手工验证(flate2 level 1 = Z_BEST_SPEED)。
+- **gzip 用例可录制但只限无噪声端点**:压缩体字节级比对,任何墙钟噪声(receivedAt/ageMs/updatedAt/srvnow)都无法通配——stats/devices/history 永远不可 gzip 录制。fixed-range 页面是纯客户端冻结数据,可稳定录制(0089-0098 已证)。旧记录"flate2 level 1 = Z_BEST_SPEED"作废,见"已知保真缺口"节。
 - **噪声 normalizer**(已存):`ageMs="ageMs":-?[0-9]+`(墙钟派生);`srvnow=202[6-9]-...T...\.\d{3}Z`(服务器 now/receivedAt/updatedAt 时间戳,客户端时间戳用 2099/2020 年区分)。upload baseline revision 是 randomUUID,双 run 自动通配,所以有效 delta patch 流程无法用静态输入录制——靠 hubDelta 单元验证覆盖。
 - **compile 坑**:OnceLock<Mutex<Hub>> 的 set().expect 需要 Debug;HeaderMap insert 非静态 str 要转 HeaderName。
 - **gate 前记得 `cargo fmt --manifest-path <crate>/Cargo.toml`**。
