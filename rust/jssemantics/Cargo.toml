@@ -6,6 +6,7 @@ publish = false
 description = "ECMAScript conversion semantics for wire values: Number(), String(), truthiness, trim. Shared by the ported units."
 
 [dependencies]
+jiff = "0.2"
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }
 unicode-normalization = "0.1.24"
 zmij_ecma = "1.0.23"

@@ -100,10 +100,10 @@ fn get<'v>(value: &'v Value, key: &str) -> Option<&'v Value> {
 
 fn pick<'v>(value: &'v Value, keys: &[&str]) -> Option<&'v Value> {
     for key in keys {
-        if let Some(v) = get(value, key) {
-            if !jssemantics::is_undefined(v) {
-                return Some(v);
-            }
+        if let Some(v) = get(value, key)
+            && !jssemantics::is_undefined(v)
+        {
+            return Some(v);
         }
     }
     None
@@ -112,10 +112,11 @@ fn pick<'v>(value: &'v Value, keys: &[&str]) -> Option<&'v Value> {
 /// `??` semantics: first defined-and-non-null key.
 fn coalesce<'v>(value: &'v Value, keys: &[&str]) -> Option<&'v Value> {
     for key in keys {
-        if let Some(v) = get(value, key) {
-            if !v.is_null() && !jssemantics::is_undefined(v) {
-                return Some(v);
-            }
+        if let Some(v) = get(value, key)
+            && !v.is_null()
+            && !jssemantics::is_undefined(v)
+        {
+            return Some(v);
         }
     }
     None
@@ -130,16 +131,16 @@ fn as_number(value: &Value) -> Option<f64> {
             return Some(n);
         }
     }
-    if let Value::String(s) = value {
-        if !s.trim().is_empty() {
-            let stripped: String = s
-                .chars()
-                .filter(|c| *c != '%' && *c != ',' && *c != '$')
-                .collect();
-            let parsed = jssemantics::string_to_number(&stripped);
-            if parsed.is_finite() {
-                return Some(parsed);
-            }
+    if let Value::String(s) = value
+        && !s.trim().is_empty()
+    {
+        let stripped: String = s
+            .chars()
+            .filter(|c| *c != '%' && *c != ',' && *c != '$')
+            .collect();
+        let parsed = jssemantics::string_to_number(&stripped);
+        if parsed.is_finite() {
+            return Some(parsed);
         }
     }
     None
@@ -337,9 +338,12 @@ fn normalize_window_label(value: &Value) -> String {
 
 fn normalize_window_limit_id(value: &Value) -> String {
     let control = regex::Regex::new(r"[\u{0}-\u{1f}\u{7f}]").expect("static");
-    let stripped = control
-        .replace_all(&string_convert_full(value), "")
-        .to_string();
+    let text = if truthy(value) {
+        string_convert_full(value)
+    } else {
+        String::new()
+    };
+    let stripped = control.replace_all(&text, "").to_string();
     let raw = jssemantics::js_trim(&stripped).to_string();
     if !raw.is_empty() && utf16_len(&raw) <= 128 {
         raw
@@ -354,9 +358,12 @@ fn string_convert_full(value: &Value) -> String {
 
 fn normalize_window_detail(value: &Value) -> String {
     let control = regex::Regex::new(r"[\u{0}-\u{1f}\u{7f}]").expect("static");
-    let stripped = control
-        .replace_all(&string_convert_full(value), " ")
-        .to_string();
+    let text = if truthy(value) {
+        string_convert_full(value)
+    } else {
+        String::new()
+    };
+    let stripped = control.replace_all(&text, " ").to_string();
     let collapsed = regex::Regex::new(r"\s+")
         .expect("static")
         .replace_all(&stripped, " ")
@@ -408,13 +415,11 @@ fn iso_from_ms_f64(ms: f64) -> Option<String> {
 
 /// `||` semantics: first truthy key.
 fn truthy_pick<'v>(value: &'v Value, keys: &[&str]) -> Option<&'v Value> {
-    let mut last: Option<&Value> = None;
     for key in keys {
-        if let Some(v) = get(value, key) {
-            if truthy(v) {
-                return Some(v);
-            }
-            last = Some(v);
+        if let Some(v) = get(value, key)
+            && truthy(v)
+        {
+            return Some(v);
         }
     }
     None
@@ -423,13 +428,13 @@ fn truthy_pick<'v>(value: &'v Value, keys: &[&str]) -> Option<&'v Value> {
 /// `normalizeIsoTimestamp` (`limits/core.js:143`): bare numbers below 20e9 are
 /// seconds, anything else milliseconds; strings parse as dates.
 fn normalize_iso_timestamp(value: &Value) -> Value {
-    if value.is_null() || jssemantics::is_undefined(&value) {
+    if value.is_null() || jssemantics::is_undefined(value) {
         return Value::Null;
     }
-    if let Value::String(s) = value {
-        if s.is_empty() {
-            return Value::Null;
-        }
+    if let Value::String(s) = value
+        && s.is_empty()
+    {
+        return Value::Null;
     }
     let ms: f64 = if matches!(value, Value::Number(_)) {
         let n = jssemantics::to_number(value);
@@ -516,10 +521,10 @@ fn percent_from_window(input: &Value, used: Option<f64>, limit: Option<f64>) -> 
     if let Some(value) = explicit {
         return Some(clamp(value, 0.0, 100.0));
     }
-    if let (Some(u), Some(l)) = (used, limit) {
-        if l > 0.0 {
-            return Some(clamp((u / l) * 100.0, 0.0, 100.0));
-        }
+    if let (Some(u), Some(l)) = (used, limit)
+        && l > 0.0
+    {
+        return Some(clamp((u / l) * 100.0, 0.0, 100.0));
     }
     None
 }
@@ -1016,21 +1021,21 @@ fn normalize_reset_credit_grants(input: &Value) -> Vec<Value> {
             }
         };
         let mut out = Map::new();
-        if let Some(id) = get(entry, "id") {
-            if truthy(id) {
-                out.insert(
-                    String::from("id"),
-                    Value::String(jssemantics::string_convert(id)),
-                );
-            }
+        if let Some(id) = get(entry, "id")
+            && truthy(id)
+        {
+            out.insert(
+                String::from("id"),
+                Value::String(jssemantics::string_convert(id)),
+            );
         }
-        if let Some(label) = get(entry, "label") {
-            if truthy(label) {
-                out.insert(
-                    String::from("label"),
-                    Value::String(jssemantics::string_convert(label)),
-                );
-            }
+        if let Some(label) = get(entry, "label")
+            && truthy(label)
+        {
+            out.insert(
+                String::from("label"),
+                Value::String(jssemantics::string_convert(label)),
+            );
         }
         if let Some(n) = resets_left {
             out.insert(
@@ -1054,21 +1059,21 @@ fn normalize_reset_credit_grants(input: &Value) -> Vec<Value> {
             out.insert(String::from("clears"), Value::Array(clears));
         }
         let usable_now = coalesce(entry, &["usableNow", "usable_now"]);
-        if let Some(v) = usable_now {
-            if !jssemantics::is_undefined(v) {
-                out.insert(String::from("usableNow"), Value::Bool(truthy(v)));
-            }
+        if let Some(v) = usable_now
+            && !jssemantics::is_undefined(v)
+        {
+            out.insert(String::from("usableNow"), Value::Bool(truthy(v)));
         }
         let use_requires = coalesce(entry, &["useRequiresLimit", "use_requires_limit"]);
-        if let Some(v) = use_requires {
-            if !jssemantics::is_undefined(v) {
-                out.insert(String::from("useRequiresLimit"), Value::Bool(truthy(v)));
-            }
+        if let Some(v) = use_requires
+            && !jssemantics::is_undefined(v)
+        {
+            out.insert(String::from("useRequiresLimit"), Value::Bool(truthy(v)));
         }
-        if let Some(v) = get(entry, "paused") {
-            if !jssemantics::is_undefined(v) {
-                out.insert(String::from("paused"), Value::Bool(truthy(v)));
-            }
+        if let Some(v) = get(entry, "paused")
+            && !jssemantics::is_undefined(v)
+        {
+            out.insert(String::from("paused"), Value::Bool(truthy(v)));
         }
         grants.push(Value::Object(out));
     }
@@ -1269,7 +1274,7 @@ fn normalize_account_key_aliases_impl(values: &Value, account_key: &str) -> Vec<
     let Value::Array(items) = values else {
         return vec![];
     };
-    let canonical = jssemantics::js_trim(&account_key.to_string()).to_string();
+    let canonical = jssemantics::js_trim(account_key).to_string();
     let mut dedup: Vec<String> = vec![];
     for v in items {
         let text = jssemantics::js_trim(&string_or_empty(v)).to_string();
@@ -2028,6 +2033,16 @@ pub fn is_provider_stale(
     stale_after_ms: Value,
     now_ms: Value,
 ) -> Result<Value, String> {
+    if provider.is_null() {
+        return Err(String::from(
+            "Cannot read properties of null (reading 'updatedAt')",
+        )); // recorded-literal: V8 error text
+    }
+    if jssemantics::is_undefined(&provider) {
+        return Err(String::from(
+            "Cannot read properties of undefined (reading 'updatedAt')",
+        )); // recorded-literal: V8 error text
+    }
     if get(&device, "stale") == Some(&Value::Bool(true)) {
         return Ok(Value::Bool(true));
     }
@@ -2035,6 +2050,16 @@ pub fn is_provider_stale(
     let updated_text = if truthy(&updated_raw) {
         updated_raw
     } else {
+        if summary.is_null() {
+            return Err(String::from(
+                "Cannot read properties of null (reading 'updatedAt')",
+            )); // recorded-literal: V8 error text
+        }
+        if jssemantics::is_undefined(&summary) {
+            return Err(String::from(
+                "Cannot read properties of undefined (reading 'updatedAt')",
+            )); // recorded-literal: V8 error text
+        }
         get(&summary, "updatedAt").cloned().unwrap_or(Value::Null)
     };
     let updated_at = timestamp_ms(&updated_text);
@@ -2055,17 +2080,6 @@ pub fn is_provider_stale(
     } else {
         Ok(Value::Bool(false))
     }
-}
-
-fn spread_merge(base: &Value, overlay: &Value) -> Value {
-    let mut out = match base {
-        Value::Object(m) => m.clone(),
-        _ => Map::new(),
-    };
-    for (k, v) in jssemantics::spread_entries(overlay) {
-        out.insert(k, v);
-    }
-    Value::Object(out)
 }
 
 fn carry_provider_balance(winner: Value, loser: &Value) -> Value {
@@ -2182,12 +2196,11 @@ fn provider_collapse_key_for(candidate: &Value, multi_account: bool) -> String {
     }
     if has_collapse_policy(provider_id) {
         let key = provider_collapse_key(candidate, &aggregate);
-        if !key.is_empty() || provider_id != "qoder" || qoder_preserve_stale_account(candidate) {
-            if !key.is_empty() || provider_id != "qoder" {
-                if !key.is_empty() {
-                    return key;
-                }
-            }
+        if (!key.is_empty() || provider_id != "qoder" || qoder_preserve_stale_account(candidate))
+            && (!key.is_empty() || provider_id != "qoder")
+            && !key.is_empty()
+        {
+            return key;
         }
         if !key.is_empty() {
             return key;
@@ -2209,7 +2222,10 @@ pub fn aggregate_limits(
     let now = if jssemantics::is_undefined(&now_ms) {
         js_now()
     } else {
-        jssemantics::to_number(&now_ms)
+        match jssemantics::date_constructor_ms(&now_ms) {
+            Some(ms) => ms as f64,
+            None => f64::NAN,
+        }
     };
     let stale_ms = if jssemantics::is_undefined(&stale_after_ms) {
         0.0
@@ -2217,10 +2233,10 @@ pub fn aggregate_limits(
         jssemantics::to_number(&stale_after_ms)
     };
     if truthy(&devices) && !devices.is_array() {
-        return Err(String::from("(devices || []).flatMap is not a function"));
+        return Err(String::from("(devices || []).flatMap is not a function")); // recorded-literal: V8 error text
     }
     if !now.is_finite() || now.abs() > 8_640_000_000_000_000.0 {
-        return Err(String::from("Invalid time value"));
+        return Err(String::from("Invalid time value")); // recorded-literal: V8 error text
     }
     let device_list: Vec<Value> = match &devices {
         Value::Array(list) => list.clone(),
@@ -2233,10 +2249,10 @@ pub fn aggregate_limits(
             normalize_limits_summary(get(device, "limits").cloned().unwrap_or(Value::Null))?;
         if let Some(Value::Array(items)) = get(&summary, "multiAccountProviders") {
             for item in items {
-                if let Value::String(id) = item {
-                    if !multi_account.contains(id) {
-                        multi_account.push(id.clone());
-                    }
+                if let Value::String(id) = item
+                    && !multi_account.contains(id)
+                {
+                    multi_account.push(id.clone());
                 }
             }
         }
@@ -2401,10 +2417,10 @@ pub fn aggregate_limits(
         }
         let label_of = |row: &Value| {
             for key in ["accountEmail", "accountName", "accountLabel", "accountKey"] {
-                if let Some(Value::String(s)) = get(row, key) {
-                    if !s.is_empty() {
-                        return s.clone();
-                    }
+                if let Some(Value::String(s)) = get(row, key)
+                    && !s.is_empty()
+                {
+                    return s.clone();
                 }
             }
             String::new()
@@ -2435,7 +2451,7 @@ fn compute_suppressed(by_key: &[(String, Value)], multi_account: &[String]) -> V
             continue;
         }
         let rows: Vec<Value> = indices.iter().map(|i| by_key[*i].1.clone()).collect();
-        let multi = multi_account.iter().any(|m| *m == provider_id);
+        let multi = multi_account.contains(&provider_id);
         for local in suppress_candidates(&provider_id, &rows, multi) {
             suppressed.push(indices[local]);
         }
@@ -2772,7 +2788,7 @@ fn merge_opencode_provider_components(candidates: &[Value]) -> Result<Value, Str
     };
     let all_keys: Vec<Value> = candidates
         .iter()
-        .flat_map(|p| opencode_identity_keys(p))
+        .flat_map(opencode_identity_keys)
         .map(Value::String)
         .collect();
     let aliases = normalize_account_key_aliases_impl(&Value::Array(all_keys), &account_key);
@@ -2934,13 +2950,7 @@ pub fn merge_codex_transient_windows(
     let previous = normalize_limits_summary(previous_input)?;
     let current_ms = {
         let n = jssemantics::to_number(&now_ms);
-        if n.is_finite() {
-            n
-        } else if now_ms.is_null() || jssemantics::is_undefined(&now_ms) {
-            js_now()
-        } else {
-            js_now()
-        }
+        if n.is_finite() { n } else { js_now() }
     };
     let mut previous_by_identity: Vec<(String, Option<Value>)> = vec![];
     let mut eligible_previous: Vec<Value> = vec![];
@@ -3021,10 +3031,10 @@ pub fn merge_codex_transient_windows(
         let identity = codex_identity_keys(&provider);
         let mut matches: Vec<Value> = vec![];
         for key in &identity {
-            if let Some((_, Some(v))) = previous_by_identity.iter().find(|(k, _)| k == key) {
-                if !matches.contains(v) {
-                    matches.push(v.clone());
-                }
+            if let Some((_, Some(v))) = previous_by_identity.iter().find(|(k, _)| k == key)
+                && !matches.contains(v)
+            {
+                matches.push(v.clone());
             }
         }
         let identity_match = if matches.len() == 1 {
@@ -3079,11 +3089,11 @@ pub fn public_limits(limits: Value) -> Result<Value, String> {
     let scrubbed: Vec<Value> = providers
         .iter()
         .map(|provider| {
-            let mut out = match provider {
+            let source_map = match provider {
                 Value::Object(m) => m.clone(),
                 _ => Map::new(),
             };
-            for key in [
+            const STRIP: [&str; 11] = [
                 "accountKey",
                 "accountKeyPortable",
                 "relatedAccountKey",
@@ -3095,19 +3105,27 @@ pub fn public_limits(limits: Value) -> Result<Value, String> {
                 "planLabel",
                 "workspaceKind",
                 "usageSummary",
-            ] {
-                out.remove(key);
-            }
-            let balance = out.get("balance").cloned().unwrap_or(Value::Null);
-            if balance.is_null() {
-                return Value::Object(out);
-            }
-            if let Value::Object(balance_map) = balance {
-                let mut public_balance = balance_map.clone();
-                for key in ["quotaGroup", "tranches", "searchSpend", "fetchSpend"] {
-                    public_balance.remove(key);
+            ];
+            const BALANCE_STRIP: [&str; 4] =
+                ["quotaGroup", "tranches", "searchSpend", "fetchSpend"];
+            let mut out = Map::new();
+            for (key, value) in &source_map {
+                if STRIP.contains(&key.as_str()) {
+                    continue;
                 }
-                out.insert(String::from("balance"), Value::Object(public_balance));
+                if key == "balance"
+                    && let Value::Object(balance_map) = value
+                {
+                    let mut public_balance = Map::new();
+                    for (bk, bv) in balance_map {
+                        if !BALANCE_STRIP.contains(&bk.as_str()) {
+                            public_balance.insert(bk.clone(), bv.clone());
+                        }
+                    }
+                    out.insert(key.clone(), Value::Object(public_balance));
+                    continue;
+                }
+                out.insert(key.clone(), value.clone());
             }
             Value::Object(out)
         })

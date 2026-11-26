@@ -460,6 +460,24 @@ pub fn utf16_len(s: &str) -> usize {
 /// legacy fallback are out of scope here.
 pub fn parse_iso_ms(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
+    // Date-only forms (`YYYY-MM-DD`, `YYYY-MM`) are UTC midnight per ES spec.
+    if bytes.len() == 10 && bytes.get(4) == Some(&b'-') && bytes.get(7) == Some(&b'-') {
+        let year: i64 = text.get(0..4)?.parse().ok()?;
+        let month: u32 = text.get(5..7)?.parse().ok()?;
+        let day: u32 = text.get(8..10)?.parse().ok()?;
+        if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+            return None;
+        }
+        return Some(days_from_civil(year, month, day) * 86_400_000);
+    }
+    if bytes.len() == 7 && bytes.get(4) == Some(&b'-') {
+        let year: i64 = text.get(0..4)?.parse().ok()?;
+        let month: u32 = text.get(5..7)?.parse().ok()?;
+        if !(1..=12).contains(&month) {
+            return None;
+        }
+        return Some(days_from_civil(year, month, 1) * 86_400_000);
+    }
     if bytes.len() < 20 {
         return None;
     }
@@ -509,7 +527,12 @@ pub fn parse_iso_ms(text: &str) -> Option<i64> {
             let total = (oh * 60 + om) * 60_000;
             if *sign == b'+' { -total } else { total }
         }
-        _ => return None,
+        _ => {
+            // No offset: datetime forms are interpreted as local time.
+            return local_midnight_ms(year, month as u32, day as u32).map(|base| {
+                base + hour * 3_600_000 + minute * 60_000 + second * 1_000 + millis
+            });
+        }
     };
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
@@ -555,4 +578,200 @@ pub fn spread_entries(value: &Value) -> Vec<(String, Value)> {
         _ => {}
     }
     entries
+}
+
+// ---- Lenient legacy date parsing (V8 `new Date(string)` fallback) ------------------
+
+fn local_midnight_ms(year: i64, month: u32, day: u32) -> Option<i64> {
+    let date = jiff::civil::date(year as i16, month as i8, day as i8);
+    let datetime = date.at(0, 0, 0, 0);
+    let zoned = jiff::tz::TimeZone::system().to_zoned(datetime).ok()?;
+    Some(zoned.timestamp().as_millisecond() as i64)
+}
+
+fn pivot_year(n: i64) -> i64 {
+    if (0..50).contains(&n) {
+        2000 + n
+    } else if (50..100).contains(&n) {
+        1900 + n
+    } else {
+        n
+    }
+}
+
+fn month_index(word: &str) -> Option<u32> {
+    let lowered = word.to_lowercase();
+    let names = [
+        "january", "february", "march", "april", "may", "june", "july", "august", "september",
+        "october", "november", "december",
+    ];
+    let short = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    names
+        .iter()
+        .position(|m| *m == lowered)
+        .or_else(|| short.iter().position(|m| *m == lowered))
+        .map(|i| i as u32 + 1)
+}
+
+fn days_in_month_civil(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Pragmatic subset of V8's legacy `Date.parse` fallback. Covers bare numbers,
+/// slash/comma/dash numeric forms, month names, and leading garbage; trailing
+/// tokens after a complete date invalidate, mirroring observed V8 behavior.
+pub fn parse_lenient_date_ms(text: &str) -> Option<i64> {
+    if let Some(ms) = parse_iso_ms(text) {
+        return Some(ms);
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // ISO year-only form ("2024") parses as UTC midnight.
+    if trimmed.len() == 4 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let year: i64 = trimmed.parse().ok()?;
+        let days = days_from_civil(year, 1, 1);
+        return Some(days * 86_400_000);
+    }
+    // Tokenize into numbers, month names, separators and other words.
+    let mut numbers: Vec<i64> = vec![];
+    let mut months: Vec<u32> = vec![];
+    let mut garbage_after = false;
+    let mut seen_date_part = false;
+    let mut current = String::new();
+    let mut tokens: Vec<String> = vec![];
+    for ch in trimmed.chars() {
+        if ch.is_alphanumeric() {
+            current.push(ch);
+        } else {
+            if !current.is_empty() {
+                tokens.push(current.clone());
+                current.clear();
+            }
+            tokens.push(ch.to_string());
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    for token in &tokens {
+        if token.chars().all(|c| c.is_ascii_digit()) && !token.is_empty() {
+            if garbage_after {
+                return None;
+            }
+            if let Ok(n) = token.parse::<i64>() {
+                numbers.push(n);
+                seen_date_part = true;
+            }
+        } else if month_index(token).is_some() {
+            if garbage_after {
+                return None;
+            }
+            months.push(month_index(token)?);
+            seen_date_part = true;
+        } else if matches!(token.as_str(), "/" | "," | "-" | " " | "." | ":" | "\t") {
+            // separators are inert
+        } else if token.chars().any(|c| c.is_alphanumeric()) {
+            if seen_date_part {
+                garbage_after = true;
+            }
+        }
+    }
+    if garbage_after {
+        return None;
+    }
+    if numbers.is_empty() && months.is_empty() {
+        return None;
+    }
+    let (year, month, day) = if !months.is_empty() {
+        let month = months[0];
+        match numbers.len() {
+            0 => return None,
+            1 => {
+                let n = numbers[0];
+                if n > 31 {
+                    (pivot_year(n), month, 1)
+                } else {
+                    (2001, month, n as u32)
+                }
+            }
+            _ => {
+                let day = numbers[0];
+                let year = pivot_year(numbers[1]);
+                (year, month, day as u32)
+            }
+        }
+    } else {
+        match numbers.len() {
+            1 => {
+                let n = numbers[0];
+                if (1..=12).contains(&n) {
+                    (2001, n as u32, 1)
+                } else if n <= 31 {
+                    return None;
+                } else {
+                    (pivot_year(n), 1, 1)
+                }
+            }
+            2 => {
+                let month = numbers[0];
+                let day = numbers[1];
+                if !(1..=12).contains(&month) {
+                    return None;
+                }
+                (2001, month as u32, day as u32)
+            }
+            _ => {
+                let month = numbers[0];
+                let day = numbers[1];
+                if !(1..=12).contains(&month) {
+                    return None;
+                }
+                (pivot_year(numbers[2]), month as u32, day as u32)
+            }
+        }
+    };
+    if !(1..=12).contains(&month) || day < 1 || day > days_in_month_civil(year, month) {
+        return None;
+    }
+    local_midnight_ms(year, month, day)
+}
+
+/// `new Date(value)` single-argument conversion semantics.
+pub fn date_constructor_ms(value: &Value) -> Option<i64> {
+    match value {
+        Value::Null => Some(0),
+        Value::Bool(b) => Some(if *b { 1 } else { 0 }),
+        Value::Number(_) => {
+            let n = as_number(value)?;
+            if n.is_finite() && n.abs() <= 8_640_000_000_000_000.0 {
+                Some(n.trunc() as i64)
+            } else {
+                None
+            }
+        }
+        Value::String(s) => parse_lenient_date_ms(s),
+        _ => {
+            // Objects and arrays convert through ToPrimitive (string) first.
+            let text = string_convert(value);
+            if text == "[object Object]" {
+                return None;
+            }
+            parse_lenient_date_ms(&text)
+        }
+    }
 }
