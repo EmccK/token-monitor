@@ -1,0 +1,228 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "/Users/kai/Code/GithubSpace/token-monitor",
+  "unit": "rust/shims/fixedRangeSync.js",
+  "language": "ts",
+  "kind": "napi",
+  "crate_name": "fixedrangesync-rs",
+  "exports": [
+    {
+      "name": "dailyRangeKeys",
+      "file": "rust/shims/fixedRangeSync.js",
+      "line": 3,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "encodeFixedRangeSnapshot",
+      "file": "rust/shims/fixedRangeSync.js",
+      "line": 4,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "decodeFixedRangePeriod",
+      "file": "rust/shims/fixedRangeSync.js",
+      "line": 5,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "legacyFixedRangeView",
+      "file": "rust/shims/fixedRangeSync.js",
+      "line": 6,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "removedPagedClients",
+      "file": "rust/shims/fixedRangeSync.js",
+      "line": 7,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "restorePagedClientSessions",
+      "file": "rust/shims/fixedRangeSync.js",
+      "line": 8,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "redactDailyRangeSnapshot",
+      "file": "rust/shims/fixedRangeSync.js",
+      "line": 9,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "admitFixedRangeIndex",
+      "file": "rust/shims/fixedRangeSync.js",
+      "line": 10,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "admitFixedRangePage",
+      "file": "rust/shims/fixedRangeSync.js",
+      "line": 11,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "rangesMatchDeviceDay",
+      "file": "rust/shims/fixedRangeSync.js",
+      "line": 12,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "fixedRangeRowKey",
+      "file": "rust/shims/fixedRangeSync.js",
+      "line": 13,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "compareFixedRangeRows",
+      "file": "rust/shims/fixedRangeSync.js",
+      "line": 14,
+      "params": [
+        {
+          "name": "args",
+          "ts_type": "unknown",
+          "optional": true,
+          "rest": true
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": []
+}
