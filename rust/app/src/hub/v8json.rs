@@ -8,15 +8,17 @@ use serde_json::{Map, Value};
 /// land in V8 order (canonical array-index keys numerically first).
 pub fn parse(text: &str) -> Result<Value, String> {
     let units: Vec<u16> = text.encode_utf16().collect();
-    let mut parser = Parser { units: &units, pos: 0, text };
+    let mut parser = Parser {
+        units: &units,
+        pos: 0,
+    };
     parser.skip_whitespace();
     let value = parser.parse_value(true)?;
     parser.skip_whitespace();
     if parser.pos < parser.units.len() {
-        return Err(parser.position_error(
-            "Unexpected non-whitespace character after JSON",
-            parser.pos,
-        ));
+        return Err(
+            parser.position_error("Unexpected non-whitespace character after JSON", parser.pos)
+        );
     }
     Ok(value)
 }
@@ -24,7 +26,6 @@ pub fn parse(text: &str) -> Result<Value, String> {
 struct Parser<'a> {
     units: &'a [u16],
     pos: usize,
-    text: &'a str,
 }
 
 fn is_ws(unit: u16) -> bool {
@@ -80,7 +81,11 @@ impl<'a> Parser<'a> {
         let offending = self.units.get(pos).copied().unwrap_or(0);
         // The exact words undefined/NaN/Infinity report no token at all.
         let rest: String = String::from_utf16_lossy(&self.units[pos..]);
-        if pos == 0 || rest.starts_with("undefined") || rest.starts_with("NaN") || rest.starts_with("Infinity") {
+        if pos == 0
+            || rest.starts_with("undefined")
+            || rest.starts_with("NaN")
+            || rest.starts_with("Infinity")
+        {
             // Only the whole word forms drop the token part; verified inputs
             // are exactly `undefined`, `NaN`, `Infinity` at the value position.
             if rest == "undefined" || rest == "NaN" || rest == "Infinity" {
@@ -166,7 +171,9 @@ impl<'a> Parser<'a> {
                     return Ok(object_in_v8_order(entries));
                 }
                 _ => {
-                    return Err(self.position_error("Expected ',' or '}' after property value", self.pos));
+                    return Err(
+                        self.position_error("Expected ',' or '}' after property value", self.pos)
+                    );
                 }
             }
         }
@@ -196,7 +203,9 @@ impl<'a> Parser<'a> {
                     return Ok(Value::Array(items));
                 }
                 _ => {
-                    return Err(self.position_error("Expected ',' or ']' after array element", self.pos));
+                    return Err(
+                        self.position_error("Expected ',' or ']' after array element", self.pos)
+                    );
                 }
             }
         }
@@ -255,7 +264,9 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                 }
                 0x0000..=0x001F => {
-                    return Err(self.position_error("Bad control character in string literal", self.pos));
+                    return Err(
+                        self.position_error("Bad control character in string literal", self.pos)
+                    );
                 }
                 _ => {
                     out.push(unit);

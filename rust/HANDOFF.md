@@ -2,9 +2,9 @@
 
 ## 当前状态
 
-- 分支 `rust-port`,工作区干净时可继续。已完成:录制基线(377 用例)、front door、2 个单元过 gate、首个路由接线。
-- `app replay` 原版 377/377;`--build rust/app/target/release/server` 377/377,fallback 99.7%(仅 GET /api/health 纯 Rust)。
-- 单元状态:devicekind-rs ✅gate、hubbuildidentity-rs ✅gate+wired。其余 21 个单元 open(见 MAP.md)。
+- 分支 `rust-port`,工作区干净时可继续。已完成:录制基线、front door、多个单元过 gate、hub 路由接线；`/api/fixed-ranges` 上传/读取链已 Rust 化。
+- `app replay` 原版 387/387;`--build rust/app/target/release/server` 387/387,fallback 0.0%。
+- 单元状态:16/23 个单元过 gate,权威清单见 MAP.md。
 
 ## 上游补丁与 ADR 更新(2026-11-26 午)
 
@@ -15,12 +15,12 @@
 
 1. wave-0 剩余单元:hubDelta(statsPatch/applyStatsPatch 的 JSON.stringify 比较语义,见下)、config、limits/providers 的数据导出已随函数移植完毕。wave-1:clientHealth、history、hubProtocol、workbuddy/corePolicy、sessionLive、uploadDelta。
 2. usage.js(2480 行)是核心中的核心——ingest 规范化+聚合全在里面。建议用完整会话专攻。移植前必读 src/shared/usage.js 与 API.md ingest 段。
-3. 接线顺序:ingest/stats/devices/history 共享设备存储,必须作为一组接线;然后 fixed-ranges、subscriptions、sync-settings/titles。
+3. 接线顺序:ingest/stats/devices/history 共享设备存储,必须作为一组接线;fixed-ranges 已完成,后续按 MAP 中仍未接线的面推进。
 4. SSE(ADR-006)与 gzip(响应体含噪声,无法静态录制)需专门验证方案,见"已知缺口"。
 
-## 已完成单元(8 个过 gate)
+## 已完成单元
 
-devicekind、hubbuildidentity(wired)、products、projectkey、sessionactivityproviders、syncuploadinterval、currency、limitproviders、hubdelta、hubprotocol。
+16/23 个单元过 gate;逐项状态以 MAP.md 为准。
 
 ## jssemantics 共享 crate(重要)
 

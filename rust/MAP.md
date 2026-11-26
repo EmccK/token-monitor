@@ -14,7 +14,7 @@
 | 1. 脚手架 + ADR | done (2026-11-26) |
 | 2. app record 录制 + 原版 replay 100% | done (2026-11-26 初版 377;2026-11-27 v2 语料 387 含 fixed-range 正向链) |
 | 3. front-door 脚手架 + replay 100% | done (2026-11-26, fallback 99.7%) |
-| 4. 逐波移植 + wire | in progress (16/23 单元过 gate;hub 核心路由组已接线 fallback 7.7%;fixed-ranges shell 实现中) |
+| 4. 逐波移植 + wire | in progress (16/23 单元过 gate;hub 核心路由组与 fixed-ranges 已接线,HTTP replay fallback 0.0%) |
 | 5. SSE 对照验证(ADR-006) | open |
 | 6. lift + 三平台构建 | open |
 
@@ -66,7 +66,7 @@
 | 单元 | JS 文件 | 行数 | 状态 |
 | --- | --- | ---: | --- |
 | fixed-range-sync | src/shared/fixedRangeSync.js | 349 | done (gate✓ 4304/4304) |
-| fixed-range-uploads | src/shared/fixedRangeUploads.js | 233 | 纯函数 done (gate✓ 1659/1659);createFixedRangeUploads 状态机随 ingest/fixed-ranges 接线 |
+| fixed-range-uploads | src/shared/fixedRangeUploads.js | 233 | 纯函数 done (gate✓ 1659/1659);createFixedRangeUploads 状态机已随 ingest/fixed-ranges 接线,HTTP replay 验证 |
 
 ### glue(不进单元循环,由 HTTP replay 证明)
 | 部分 | 来源 | 状态 |

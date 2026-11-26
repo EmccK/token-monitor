@@ -18,7 +18,6 @@ usage-rs = { path = "../usage-rs" }
 history-rs = { path = "../history-rs" }
 synccontent-rs = { path = "../synccontent-rs" }
 subscriptiondisplay-rs = { path = "../subscriptiondisplay-rs" }
-limitscore-rs = { path = "../limitscore-rs" }
 fixedrangesync-rs = { path = "../fixedrangesync-rs" }
 hubdelta-rs = { path = "../hubdelta-rs" }
 jssemantics = { path = "../jssemantics" }

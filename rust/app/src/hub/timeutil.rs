@@ -10,9 +10,7 @@ pub fn iso_from_ms(ms: i64) -> String {
     let hour = secs_of_day / 3600;
     let minute = secs_of_day % 3600 / 60;
     let second = secs_of_day % 60;
-    format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z"
-    )
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
 /// `new Date().toISOString()`.
@@ -42,14 +40,13 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 /// Parse an ISO-8601 timestamp to epoch milliseconds, the way `Date.parse`
 /// accepts it: `YYYY-MM-DDTHH:MM:SS.sssZ` and offset variants. Returns None
 /// for anything outside that shape (the wire uses ISO strings throughout).
+#[allow(dead_code)]
 pub fn parse_iso_ms(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
     if bytes.len() < 20 {
         return None;
     }
-    let num = |from: usize, len: usize| -> Option<i64> {
-        text.get(from..from + len)?.parse().ok()
-    };
+    let num = |from: usize, len: usize| -> Option<i64> { text.get(from..from + len)?.parse().ok() };
     if bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
         return None;
     }
@@ -88,7 +85,11 @@ pub fn parse_iso_ms(text: &str) -> Option<i64> {
         Some(b'Z') => 0,
         Some(sign @ (b'+' | b'-')) => {
             let oh = num(index + 1, 2)?;
-            let colon = if bytes.get(index + 3) == Some(&b':') { 1 } else { 0 };
+            let colon = if bytes.get(index + 3) == Some(&b':') {
+                1
+            } else {
+                0
+            };
             let om = num(index + 3 + colon, 2)?;
             let total = (oh * 60 + om) * 60_000;
             if *sign == b'+' { -total } else { total }

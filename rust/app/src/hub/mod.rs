@@ -24,6 +24,8 @@ pub struct Config {
     pub host: String,
     pub secret: String,
     pub stale_after_ms: f64,
+    // Parsed for CLI compatibility; the asynchronous persist debounce is not wired yet.
+    #[allow(dead_code)]
     pub persist_interval_ms: f64,
     pub data_file: PathBuf,
     pub sync_session_titles: bool,
@@ -48,8 +50,12 @@ pub fn init(hub: Hub) {
 }
 
 pub fn with<R>(f: impl FnOnce(&mut Hub) -> R) -> R {
-    let lock = HUB.get().expect("hub initialized").lock().expect("hub lock");
-    f(&mut *Box::new(lock))
+    let mut lock = HUB
+        .get()
+        .expect("hub initialized")
+        .lock()
+        .expect("hub lock");
+    f(&mut lock)
 }
 
 /// `--name value` / `--name=value` / `--flag` parsing, mirroring `parseArgs` in config.js.
@@ -88,10 +94,10 @@ pub fn parse_args(argv: &[String]) -> HashMap<String, String> {
 }
 
 fn env_or(args: &HashMap<String, String>, key: &str, env: &str, default: &str) -> String {
-    if let Some(value) = args.get(key) {
-        if value != "__flag__" {
-            return value.clone();
-        }
+    if let Some(value) = args.get(key)
+        && value != "__flag__"
+    {
+        return value.clone();
     }
     std::env::var(env).unwrap_or_else(|_| default.to_string())
 }
@@ -105,13 +111,24 @@ pub fn config_from_argv(argv: &[String]) -> Config {
     let secret = env_or(&args, "secret", "TOKEN_MONITOR_SECRET", "")
         .trim()
         .to_string();
-    let stale_after_ms = env_or(&args, "staleAfterMs", "TOKEN_MONITOR_STALE_AFTER_MS", "600000")
-        .parse::<f64>()
-        .unwrap_or(600000.0);
-    let persist_interval_ms = env_or(&args, "persistIntervalMs", "TOKEN_MONITOR_PERSIST_INTERVAL_MS", "0")
-        .parse::<f64>()
-        .unwrap_or(0.0);
-    let default_data = std::env::var("TOKEN_MONITOR_DATA_FILE").unwrap_or_else(|_| String::from("devices.json"));
+    let stale_after_ms = env_or(
+        &args,
+        "staleAfterMs",
+        "TOKEN_MONITOR_STALE_AFTER_MS",
+        "600000",
+    )
+    .parse::<f64>()
+    .unwrap_or(600000.0);
+    let persist_interval_ms = env_or(
+        &args,
+        "persistIntervalMs",
+        "TOKEN_MONITOR_PERSIST_INTERVAL_MS",
+        "0",
+    )
+    .parse::<f64>()
+    .unwrap_or(0.0);
+    let default_data =
+        std::env::var("TOKEN_MONITOR_DATA_FILE").unwrap_or_else(|_| String::from("devices.json"));
     let data_file = args
         .get("dataFile")
         .filter(|v| v.as_str() != "__flag__")
@@ -119,7 +136,8 @@ pub fn config_from_argv(argv: &[String]) -> Config {
         .unwrap_or(default_data);
     let titles = args.contains_key("syncSessionTitles")
         || args.contains_key("sync-session-titles")
-        || std::env::var("TOKEN_MONITOR_SYNC_SESSION_TITLES").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        || std::env::var("TOKEN_MONITOR_SYNC_SESSION_TITLES")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     // Without a secret the hub binds loopback only (resolveBindHost).
     let host = if secret.is_empty() {
         let lower = host.trim().to_lowercase();
@@ -154,8 +172,14 @@ const CORS_HEADERS: &str = "authorization,content-type,x-token-monitor-secret,x-
 
 fn cors(map: &mut HeaderMap) {
     map.insert("access-control-allow-origin", HeaderValue::from_static("*"));
-    map.insert("access-control-allow-methods", HeaderValue::from_static(CORS_METHODS));
-    map.insert("access-control-allow-headers", HeaderValue::from_static(CORS_HEADERS));
+    map.insert(
+        "access-control-allow-methods",
+        HeaderValue::from_static(CORS_METHODS),
+    );
+    map.insert(
+        "access-control-allow-headers",
+        HeaderValue::from_static(CORS_HEADERS),
+    );
 }
 
 /// Whether the request's accept-encoding allows gzip, mirroring `acceptsEncoding`
@@ -184,7 +208,12 @@ pub fn accepts_gzip(headers: &HeaderMap) -> bool {
 }
 
 /// `sendJson`: JSON body with exact headers; gzip at Z_BEST_SPEED over 1024 bytes.
-pub fn send_json(status: StatusCode, body: &Value, req_headers: &HeaderMap, extra: &[(&str, &str)]) -> Response {
+pub fn send_json(
+    status: StatusCode,
+    body: &Value,
+    req_headers: &HeaderMap,
+    extra: &[(&str, &str)],
+) -> Response {
     let text = json::stringify(body);
     let mut bytes = text.into_bytes();
     let compressed = accepts_gzip(req_headers) && bytes.len() >= JSON_COMPRESSION_MIN_BYTES;
@@ -201,7 +230,10 @@ pub fn send_json(status: StatusCode, body: &Value, req_headers: &HeaderMap, extr
     }
     let mut map = HeaderMap::new();
     cors(&mut map);
-    map.insert("content-type", HeaderValue::from_static("application/json; charset=utf-8"));
+    map.insert(
+        "content-type",
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
     map.insert("cache-control", HeaderValue::from_static("no-store"));
     if compressed {
         map.insert("content-encoding", HeaderValue::from_static("gzip"));
@@ -225,7 +257,10 @@ pub fn send_json(status: StatusCode, body: &Value, req_headers: &HeaderMap, extr
 pub fn send_text(status: StatusCode, body: &str) -> Response {
     let mut map = HeaderMap::new();
     cors(&mut map);
-    map.insert("content-type", HeaderValue::from_static("text/plain; charset=utf-8"));
+    map.insert(
+        "content-type",
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
     map.insert("cache-control", HeaderValue::from_static("no-store"));
     let mut response = Response::new(axum::body::Body::from(body.to_string()));
     *response.status_mut() = status;

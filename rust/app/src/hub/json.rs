@@ -16,14 +16,11 @@ pub fn is_undefined(value: &Value) -> bool {
     jssemantics::is_undefined(value)
 }
 
-/// The undefined marker as the unit crates transport it.
-pub fn undefined() -> Value {
-    serde_json::json!({ "$undefined": true })
-}
-
 fn num_marker(value: &Value) -> Option<f64> {
     jssemantics::as_number(value).filter(|_| {
-        value.as_object().is_some_and(|o| o.len() == 1 && o.contains_key("$num"))
+        value
+            .as_object()
+            .is_some_and(|o| o.len() == 1 && o.contains_key("$num"))
     })
 }
 
@@ -144,11 +141,4 @@ fn write_string(out: &mut String, s: &str) {
         }
     }
     out.push('"');
-}
-
-/// Parse JSON text the way serde does, preserving key order and depth.
-pub fn parse(text: &str) -> Result<Value, serde_json::Error> {
-    let mut de = serde_json::Deserializer::from_str(text);
-    de.disable_recursion_limit();
-    <Value as serde::Deserialize>::deserialize(&mut de)
 }

@@ -641,20 +641,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "limitscore-rs"
-version = "0.1.0"
-dependencies = [
- "jssemantics",
- "napi",
- "napi-build",
- "napi-derive",
- "regex",
- "serde",
- "serde_json",
- "unicode-normalization",
-]
-
-[[package]]
 name = "link-section"
 version = "0.19.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -999,7 +985,6 @@ dependencies = [
  "hubbuildidentity-rs",
  "hubdelta-rs",
  "jssemantics",
- "limitscore-rs",
  "reqwest",
  "serde",
  "serde_json",

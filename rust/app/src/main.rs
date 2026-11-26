@@ -27,7 +27,10 @@ async fn main() {
         let _ = hub::store::persist_now(&mut store, &config.data_file);
     }
     hub::init(hub::Hub {
-        shell: hub::shell::Shell { baselines: hub::store::UploadBaselines::new() },
+        shell: hub::shell::Shell {
+            baselines: hub::store::UploadBaselines::new(),
+            fixed_range_uploads: hub::store::FixedRangeUploads::new(),
+        },
         server_titles_enabled,
         store,
         config,
