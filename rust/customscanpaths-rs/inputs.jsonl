@@ -1,0 +1,35 @@
+{"fn":"normalizeCustomScanPaths","args":[{"claude":["/a"," /b/ ","/a"],"kilocode":["/legacy-kilo"],"devin-cli":["/legacy-devin"],"micode":["/legacy-mimo"],"opencode":["/unsupported"],"catpaw":["/fork-only"]},{}]}
+{"fn":"normalizeCustomScanPaths","args":[{"claude":["/a"],"unknown":["/x"],"cursor":["/cursor"]},{"platform":"linux"}]}
+{"fn":"normalizeCustomScanPaths","args":[null,{}]}
+{"fn":"normalizeCustomScanPaths","args":[[],{}]}
+{"fn":"normalizeCustomScanPaths","args":[{"claude":["/a"]},{"platform":"win32"}]}
+{"fn":"normalizeCustomScanPaths","args":[{"claude":["C:\\x","c:/y","\\\\server\\share","//server/share","/posix","C:relative"]},{"platform":"win32"}]}
+{"fn":"normalizeCustomScanPaths","args":[{"claude":["/a,","/b\u0000","/c\n","relative",""]},{"platform":"linux"}]}
+{"fn":"customScanPathEntries","args":[{"claude":["/a"," /b/ ","/a"],"kilocode":["/legacy-kilo"],"devin-cli":["/legacy-devin"],"micode":["/legacy-mimo"],"opencode":["/unsupported"],"catpaw":["/fork-only"]},{}]}
+{"fn":"customScanPathEntries","args":[{"claude":["/a"],"unknown":["/x"],"cursor":["/cursor"]},{"platform":"linux"}]}
+{"fn":"customScanPathEntries","args":[null,{}]}
+{"fn":"customScanPathEntries","args":[[],{}]}
+{"fn":"customScanPathEntries","args":[{"claude":["/a"]},{"platform":"win32"}]}
+{"fn":"customScanPathEntries","args":[{"claude":["C:\\x","c:/y","\\\\server\\share","//server/share","/posix","C:relative"]},{"platform":"win32"}]}
+{"fn":"customScanPathEntries","args":[{"claude":["/a,","/b\u0000","/c\n","relative",""]},{"platform":"linux"}]}
+{"fn":"customScanPathsFingerprint","args":[{"claude":["/a"," /b/ ","/a"],"kilocode":["/legacy-kilo"],"devin-cli":["/legacy-devin"],"micode":["/legacy-mimo"],"opencode":["/unsupported"],"catpaw":["/fork-only"]},{}]}
+{"fn":"customScanPathsFingerprint","args":[{"claude":["/a"],"unknown":["/x"],"cursor":["/cursor"]},{"platform":"linux"}]}
+{"fn":"customScanPathsFingerprint","args":[null,{}]}
+{"fn":"customScanPathsFingerprint","args":[[],{}]}
+{"fn":"customScanPathsFingerprint","args":[{"claude":["/a"]},{"platform":"win32"}]}
+{"fn":"customScanPathsFingerprint","args":[{"claude":["C:\\x","c:/y","\\\\server\\share","//server/share","/posix","C:relative"]},{"platform":"win32"}]}
+{"fn":"customScanPathsFingerprint","args":[{"claude":["/a,","/b\u0000","/c\n","relative",""]},{"platform":"linux"}]}
+{"fn":"customScanPathLimitError","args":[{"claude":["/a"," /b/ ","/a"],"kilocode":["/legacy-kilo"],"devin-cli":["/legacy-devin"],"micode":["/legacy-mimo"],"opencode":["/unsupported"],"catpaw":["/fork-only"]},{}]}
+{"fn":"customScanPathLimitError","args":[{"claude":["/a"],"unknown":["/x"],"cursor":["/cursor"]},{"platform":"linux"}]}
+{"fn":"customScanPathLimitError","args":[null,{}]}
+{"fn":"customScanPathLimitError","args":[[],{}]}
+{"fn":"customScanPathLimitError","args":[{"claude":["/a"]},{"platform":"win32"}]}
+{"fn":"customScanPathLimitError","args":[{"claude":["C:\\x","c:/y","\\\\server\\share","//server/share","/posix","C:relative"]},{"platform":"win32"}]}
+{"fn":"customScanPathLimitError","args":[{"claude":["/a,","/b\u0000","/c\n","relative",""]},{"platform":"linux"}]}
+{"fn":"normalizeCustomScanPaths","args":[{"claude":["/p0","/p1","/p2","/p3","/p4","/p5","/p6","/p7","/p8","/p9","/p10","/p11","/p12","/p13","/p14","/p15","/p16","/p17","/p18","/p19"]},{"platform":"linux"}]}
+{"fn":"customScanPathLimitError","args":[{"claude":["/p0","/p1","/p2","/p3","/p4","/p5","/p6","/p7","/p8","/p9","/p10","/p11","/p12","/p13","/p14","/p15","/p16"]},{"platform":"linux"}]}
+{"fn":"normalizeCustomScanPaths","args":[{"claude":["/claude/0","/claude/1","/claude/2","/claude/3","/claude/4","/claude/5","/claude/6","/claude/7","/claude/8","/claude/9","/claude/10","/claude/11","/claude/12","/claude/13"],"codex":["/codex/0","/codex/1","/codex/2","/codex/3","/codex/4","/codex/5","/codex/6","/codex/7","/codex/8","/codex/9","/codex/10","/codex/11","/codex/12","/codex/13"],"hermes":["/hermes/0","/hermes/1","/hermes/2","/hermes/3","/hermes/4","/hermes/5","/hermes/6","/hermes/7","/hermes/8","/hermes/9","/hermes/10","/hermes/11","/hermes/12","/hermes/13"],"openclaw":["/openclaw/0","/openclaw/1","/openclaw/2","/openclaw/3","/openclaw/4","/openclaw/5","/openclaw/6","/openclaw/7","/openclaw/8","/openclaw/9","/openclaw/10","/openclaw/11","/openclaw/12","/openclaw/13"],"antigravity":["/antigravity/0","/antigravity/1","/antigravity/2","/antigravity/3","/antigravity/4","/antigravity/5","/antigravity/6","/antigravity/7","/antigravity/8","/antigravity/9","/antigravity/10","/antigravity/11","/antigravity/12","/antigravity/13"]},{"platform":"linux"}]}
+{"fn":"customScanPathLimitError","args":[{"claude":["/claude/0","/claude/1","/claude/2","/claude/3","/claude/4","/claude/5","/claude/6","/claude/7","/claude/8","/claude/9","/claude/10","/claude/11","/claude/12","/claude/13"],"codex":["/codex/0","/codex/1","/codex/2","/codex/3","/codex/4","/codex/5","/codex/6","/codex/7","/codex/8","/codex/9","/codex/10","/codex/11","/codex/12","/codex/13"],"hermes":["/hermes/0","/hermes/1","/hermes/2","/hermes/3","/hermes/4","/hermes/5","/hermes/6","/hermes/7","/hermes/8","/hermes/9","/hermes/10","/hermes/11","/hermes/12","/hermes/13"],"openclaw":["/openclaw/0","/openclaw/1","/openclaw/2","/openclaw/3","/openclaw/4","/openclaw/5","/openclaw/6","/openclaw/7","/openclaw/8","/openclaw/9","/openclaw/10","/openclaw/11","/openclaw/12","/openclaw/13"],"antigravity":["/antigravity/0","/antigravity/1","/antigravity/2","/antigravity/3","/antigravity/4","/antigravity/5","/antigravity/6","/antigravity/7","/antigravity/8","/antigravity/9","/antigravity/10","/antigravity/11","/antigravity/12","/antigravity/13"]},{"platform":"linux"}]}
+{"fn":"normalizeCustomScanPaths","args":[{"claude":["/a"],"kilo":["/new"],"kilocode":["/legacy"],"devin-cli":["/cli"],"devin-desktop":["/desktop"],"micode":["/micode"]},{"platform":"linux"}]}
+{"fn":"normalizeCustomScanPaths","args":[{"claude":["/a"]},{"platform":"linux","allowedClients":{"$set":["claude"]}}]}
+{"fn":"normalizeCustomScanPaths","args":[{"claude":["/a"],"codex":["/b"]},{"platform":"linux","allowedClients":{"$set":["claude"]}}]}

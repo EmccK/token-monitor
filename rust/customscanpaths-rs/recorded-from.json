@@ -1,0 +1,43 @@
+{
+  "unit": "rust/shims/customScanPaths.js",
+  "files": 1,
+  "fingerprint": "e0cf5942a4851b30",
+  "cases": 388,
+  "cases_hash": "5b21d56e19535203",
+  "coverage": {
+    "lines": 456,
+    "reached": 379,
+    "files": [
+      {
+        "file": "rust/shims/customScanPaths.js",
+        "lines": 7,
+        "reached": 7,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/clientCatalog.js",
+        "lines": 137,
+        "reached": 137,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/clientTracking.js",
+        "lines": 49,
+        "reached": 30,
+        "missed": "28-31, 33-43, 45-48"
+      },
+      {
+        "file": "src/shared/customScanPaths.js",
+        "lines": 195,
+        "reached": 143,
+        "missed": "132-154, 156-158, 160-170, 175-178, 187-197"
+      },
+      {
+        "file": "src/shared/tokscaleClientMapping.js",
+        "lines": 68,
+        "reached": 62,
+        "missed": "60-62, 64-66"
+      }
+    ]
+  }
+}

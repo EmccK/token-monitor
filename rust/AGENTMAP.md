@@ -41,8 +41,9 @@
 | --- | --- | ---: | --- |
 | tokscale-capabilities | src/shared/tokscaleCapabilities.js | 99 | done (gate✓ 117/117；resolver 属 shell，cov 59% 为有意切片) |
 | tokscale-config | src/shared/tokscaleConfig.js | 60 | done (gate✓ 57/57；Windows 原生目录枚举属 shell/FFI，cov 66% 为有意切片) |
+| custom-scan-paths | src/shared/customScanPaths.js 纯函数切片 | 232 | done (gate✓ 388/388；tokscaleExtraDirsEnv/canonicalDir 属 shell，cov 83% 为有意切片) |
 | tokscale-client-mapping | src/shared/tokscaleClientMapping.js | 73 | wave 0 |
-| client-sources | src/shared/clientSources.js | 614 | open(路径/平台边界多) |
+| client-sources | src/shared/clientSources.js | 614 | open(路径/平台边界多；先完成 customScanPaths 依赖切片) |
 | client-source-observations | src/shared/clientSourceObservations.js | 101 | open |
 | watch-policy | src/shared/watchPolicy.js | 1068 | open(纯规则与 FS 边界需拆分) |
 | collector-pure | src/shared/collector.js 导出纯函数切片 | 3928 | open(shim 选择导出) |
