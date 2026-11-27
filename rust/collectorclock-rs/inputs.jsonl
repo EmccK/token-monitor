@@ -1,0 +1,42 @@
+{"fn":"localTodayKey","args":[0]}
+{"fn":"collectionCalendarKey","args":[0]}
+{"fn":"computePeriodWindows","args":[0]}
+{"fn":"localTodayKey","args":[1795737600000]}
+{"fn":"collectionCalendarKey","args":[1795737600000]}
+{"fn":"computePeriodWindows","args":[1795737600000]}
+{"fn":"localTodayKey","args":[1795795199000]}
+{"fn":"collectionCalendarKey","args":[1795795199000]}
+{"fn":"computePeriodWindows","args":[1795795199000]}
+{"fn":"localTodayKey","args":[1795795200000]}
+{"fn":"collectionCalendarKey","args":[1795795200000]}
+{"fn":"computePeriodWindows","args":[1795795200000]}
+{"fn":"localTodayKey","args":[1769875200000]}
+{"fn":"collectionCalendarKey","args":[1769875200000]}
+{"fn":"computePeriodWindows","args":[1769875200000]}
+{"fn":"localTodayKey","args":[1798732800000]}
+{"fn":"collectionCalendarKey","args":[1798732800000]}
+{"fn":"computePeriodWindows","args":[1798732800000]}
+{"fn":"localTodayKey","args":[1709222400000]}
+{"fn":"collectionCalendarKey","args":[1709222400000]}
+{"fn":"computePeriodWindows","args":[1709222400000]}
+{"fn":"localTodayKey","args":[946656000000]}
+{"fn":"collectionCalendarKey","args":[946656000000]}
+{"fn":"computePeriodWindows","args":[946656000000]}
+{"fn":"localTodayKey","args":["2026-11-27T12:34:56.789Z"]}
+{"fn":"collectionCalendarKey","args":["2026-11-27T12:34:56.789Z"]}
+{"fn":"computePeriodWindows","args":["2026-11-27T12:34:56.789Z"]}
+{"fn":"localTodayKey","args":["not a date"]}
+{"fn":"collectionCalendarKey","args":["not a date"]}
+{"fn":"computePeriodWindows","args":["not a date"]}
+{"fn":"localTodayKey","args":[null]}
+{"fn":"collectionCalendarKey","args":[null]}
+{"fn":"computePeriodWindows","args":[null]}
+{"fn":"localTodayKey","args":[true]}
+{"fn":"collectionCalendarKey","args":[true]}
+{"fn":"computePeriodWindows","args":[true]}
+{"fn":"localTodayKey","args":[0]}
+{"fn":"collectionCalendarKey","args":[0]}
+{"fn":"computePeriodWindows","args":[0]}
+{"fn":"localTodayKey","args":[{"$num":"NaN"}]}
+{"fn":"collectionCalendarKey","args":[{"$num":"NaN"}]}
+{"fn":"computePeriodWindows","args":[{"$num":"NaN"}]}

@@ -1,0 +1,42 @@
+{"fn":"localTodayKey","args":[0],"ok":"1970-01-01"}
+{"fn":"collectionCalendarKey","args":[0],"ok":"Asia/Shanghai|-480"}
+{"fn":"computePeriodWindows","args":[0],"ok":{"timeZone":"Asia/Shanghai","today":{"key":"1970-01-01","endsAt":"1970-01-01T16:00:00.000Z"},"month":{"key":"1970-01","endsAt":"1970-01-31T16:00:00.000Z"}}}
+{"fn":"localTodayKey","args":[1795737600000],"ok":"2026-11-27"}
+{"fn":"collectionCalendarKey","args":[1795737600000],"ok":"Asia/Shanghai|-480"}
+{"fn":"computePeriodWindows","args":[1795737600000],"ok":{"timeZone":"Asia/Shanghai","today":{"key":"2026-11-27","endsAt":"2026-11-27T16:00:00.000Z"},"month":{"key":"2026-11","endsAt":"2026-11-30T16:00:00.000Z"}}}
+{"fn":"localTodayKey","args":[1795795199000],"ok":"2026-11-27"}
+{"fn":"collectionCalendarKey","args":[1795795199000],"ok":"Asia/Shanghai|-480"}
+{"fn":"computePeriodWindows","args":[1795795199000],"ok":{"timeZone":"Asia/Shanghai","today":{"key":"2026-11-27","endsAt":"2026-11-27T16:00:00.000Z"},"month":{"key":"2026-11","endsAt":"2026-11-30T16:00:00.000Z"}}}
+{"fn":"localTodayKey","args":[1795795200000],"ok":"2026-11-28"}
+{"fn":"collectionCalendarKey","args":[1795795200000],"ok":"Asia/Shanghai|-480"}
+{"fn":"computePeriodWindows","args":[1795795200000],"ok":{"timeZone":"Asia/Shanghai","today":{"key":"2026-11-28","endsAt":"2026-11-28T16:00:00.000Z"},"month":{"key":"2026-11","endsAt":"2026-11-30T16:00:00.000Z"}}}
+{"fn":"localTodayKey","args":[1769875200000],"ok":"2026-02-01"}
+{"fn":"collectionCalendarKey","args":[1769875200000],"ok":"Asia/Shanghai|-480"}
+{"fn":"computePeriodWindows","args":[1769875200000],"ok":{"timeZone":"Asia/Shanghai","today":{"key":"2026-02-01","endsAt":"2026-02-01T16:00:00.000Z"},"month":{"key":"2026-02","endsAt":"2026-02-28T16:00:00.000Z"}}}
+{"fn":"localTodayKey","args":[1798732800000],"ok":"2027-01-01"}
+{"fn":"collectionCalendarKey","args":[1798732800000],"ok":"Asia/Shanghai|-480"}
+{"fn":"computePeriodWindows","args":[1798732800000],"ok":{"timeZone":"Asia/Shanghai","today":{"key":"2027-01-01","endsAt":"2027-01-01T16:00:00.000Z"},"month":{"key":"2027-01","endsAt":"2027-01-31T16:00:00.000Z"}}}
+{"fn":"localTodayKey","args":[1709222400000],"ok":"2024-03-01"}
+{"fn":"collectionCalendarKey","args":[1709222400000],"ok":"Asia/Shanghai|-480"}
+{"fn":"computePeriodWindows","args":[1709222400000],"ok":{"timeZone":"Asia/Shanghai","today":{"key":"2024-03-01","endsAt":"2024-03-01T16:00:00.000Z"},"month":{"key":"2024-03","endsAt":"2024-03-31T16:00:00.000Z"}}}
+{"fn":"localTodayKey","args":[946656000000],"ok":"2000-01-01"}
+{"fn":"collectionCalendarKey","args":[946656000000],"ok":"Asia/Shanghai|-480"}
+{"fn":"computePeriodWindows","args":[946656000000],"ok":{"timeZone":"Asia/Shanghai","today":{"key":"2000-01-01","endsAt":"2000-01-01T16:00:00.000Z"},"month":{"key":"2000-01","endsAt":"2000-01-31T16:00:00.000Z"}}}
+{"fn":"localTodayKey","args":["2026-11-27T12:34:56.789Z"],"ok":"2026-11-27"}
+{"fn":"collectionCalendarKey","args":["2026-11-27T12:34:56.789Z"],"ok":"Asia/Shanghai|-480"}
+{"fn":"computePeriodWindows","args":["2026-11-27T12:34:56.789Z"],"ok":{"timeZone":"Asia/Shanghai","today":{"key":"2026-11-27","endsAt":"2026-11-27T16:00:00.000Z"},"month":{"key":"2026-11","endsAt":"2026-11-30T16:00:00.000Z"}}}
+{"fn":"localTodayKey","args":["not a date"],"ok":"NaN-NaN-NaN"}
+{"fn":"collectionCalendarKey","args":["not a date"],"ok":"Asia/Shanghai|NaN"}
+{"fn":"computePeriodWindows","args":["not a date"],"error":"Invalid time value"}
+{"fn":"localTodayKey","args":[null],"ok":"1970-01-01"}
+{"fn":"collectionCalendarKey","args":[null],"ok":"Asia/Shanghai|-480"}
+{"fn":"computePeriodWindows","args":[null],"ok":{"timeZone":"Asia/Shanghai","today":{"key":"1970-01-01","endsAt":"1970-01-01T16:00:00.000Z"},"month":{"key":"1970-01","endsAt":"1970-01-31T16:00:00.000Z"}}}
+{"fn":"localTodayKey","args":[true],"ok":"1970-01-01"}
+{"fn":"collectionCalendarKey","args":[true],"ok":"Asia/Shanghai|-480"}
+{"fn":"computePeriodWindows","args":[true],"ok":{"timeZone":"Asia/Shanghai","today":{"key":"1970-01-01","endsAt":"1970-01-01T16:00:00.000Z"},"month":{"key":"1970-01","endsAt":"1970-01-31T16:00:00.000Z"}}}
+{"fn":"localTodayKey","args":[0],"ok":"1970-01-01"}
+{"fn":"collectionCalendarKey","args":[0],"ok":"Asia/Shanghai|-480"}
+{"fn":"computePeriodWindows","args":[0],"ok":{"timeZone":"Asia/Shanghai","today":{"key":"1970-01-01","endsAt":"1970-01-01T16:00:00.000Z"},"month":{"key":"1970-01","endsAt":"1970-01-31T16:00:00.000Z"}}}
+{"fn":"localTodayKey","args":[{"$num":"NaN"}],"ok":"NaN-NaN-NaN"}
+{"fn":"collectionCalendarKey","args":[{"$num":"NaN"}],"ok":"Asia/Shanghai|NaN"}
+{"fn":"computePeriodWindows","args":[{"$num":"NaN"}],"error":"Invalid time value"}
