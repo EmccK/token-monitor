@@ -17,7 +17,7 @@ pub fn parse(text: &str) -> Result<Value, String> {
     parser.skip_whitespace();
     if parser.pos < parser.units.len() {
         return Err(
-            parser.position_error("Unexpected non-whitespace character after JSON", parser.pos)
+            parser.trailing_error("Unexpected non-whitespace character after JSON", parser.pos)
         );
     }
     Ok(value)
@@ -47,8 +47,21 @@ impl<'a> Parser<'a> {
         self.units.get(self.pos).copied()
     }
 
-    /// `<message> in JSON at position <pos> (line <l> column <c>)`.
+    /// `<message> in JSON at position <pos> (line <l> column <c>)` — most V8
+    /// JSON errors; the trailing-content error is the exception, see parse().
     fn position_error(&self, message: &str, pos: usize) -> String {
+        let (line, column) = self.line_column(pos);
+        format!("{message} in JSON at position {pos} (line {line} column {column})")
+    }
+
+    /// `<message> at position <pos> (line <l> column <c>)` — V8 formats the
+    /// trailing-content error without the `in JSON` the other errors carry.
+    fn trailing_error(&self, message: &str, pos: usize) -> String {
+        let (line, column) = self.line_column(pos);
+        format!("{message} at position {pos} (line {line} column {column})")
+    }
+
+    fn line_column(&self, pos: usize) -> (usize, usize) {
         let mut line = 1usize;
         let mut line_start = 0usize;
         for (index, unit) in self.units.iter().enumerate().take(pos) {
@@ -57,8 +70,7 @@ impl<'a> Parser<'a> {
                 line_start = index + 1;
             }
         }
-        let column = pos - line_start + 1;
-        format!("{message} in JSON at position {pos} (line {line} column {column})")
+        (line, pos - line_start + 1)
     }
 
     fn end_of_input<T>(&self) -> Result<T, String> {

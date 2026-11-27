@@ -110,11 +110,53 @@ fn empty_subscriptions() -> Value {
     )
 }
 
+/// libuv's fs error text for the read failures `readJson` warns about;
+/// anything exotic keeps the Rust io error's own words.
+fn read_error_message(error: &std::io::Error, path: &Path) -> String {
+    let display = path.display();
+    match error.kind() {
+        std::io::ErrorKind::IsADirectory => {
+            String::from("EISDIR: illegal operation on a directory, read")
+        }
+        std::io::ErrorKind::NotADirectory => {
+            format!("ENOTDIR: not a directory, open '{display}'")
+        }
+        std::io::ErrorKind::PermissionDenied => {
+            format!("EACCES: permission denied, open '{display}'")
+        }
+        _ => error.to_string(),
+    }
+}
+
 /// `readJson(dataFile, {version:1,devices:{}})` plus the repairs in createHub.
+/// A missing file is the normal first run; anything unreadable or unparseable
+/// warns exactly like the original and falls back to an empty store.
 pub fn load(path: &Path) -> Store {
-    let parsed = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| crate::hub::v8json::parse(&text).ok());
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "Could not read {}: {}",
+                    path.display(),
+                    read_error_message(&error, path)
+                );
+            }
+            None
+        }
+    };
+    let parsed = text.and_then(|text| {
+        if jssemantics::js_trim(&text).is_empty() {
+            return None;
+        }
+        match crate::hub::v8json::parse(&text) {
+            Ok(value) => Some(value),
+            Err(message) => {
+                eprintln!("Could not parse JSON in {}: {message}", path.display());
+                None
+            }
+        }
+    });
     let mut devices = Map::new();
     let mut subscriptions = empty_subscriptions();
     let mut sync_title_policies = Map::new();
