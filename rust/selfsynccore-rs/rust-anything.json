@@ -1,0 +1,139 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "/Users/kai/Code/GithubSpace/token-monitor",
+  "unit": "rust/shims/selfSyncCore.js",
+  "language": "ts",
+  "kind": "napi",
+  "crate_name": "selfsynccore-rs",
+  "exports": [
+    {
+      "name": "clampTimerDelayMs",
+      "file": "rust/shims/selfSyncCore.js",
+      "line": 3,
+      "params": [
+        {
+          "name": "value",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "fallbackMs",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "selfSyncSelected",
+      "file": "rust/shims/selfSyncCore.js",
+      "line": 4,
+      "params": [
+        {
+          "name": "selection",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "kind",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "mergeSelfSyncSelection",
+      "file": "rust/shims/selfSyncCore.js",
+      "line": 5,
+      "params": [
+        {
+          "name": "left",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "right",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "maxTimerDelayMs",
+      "file": "rust/shims/selfSyncCore.js",
+      "line": 6,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "syncMinIntervalMs",
+      "file": "rust/shims/selfSyncCore.js",
+      "line": 7,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "syncSourceEventMinIntervalMs",
+      "file": "rust/shims/selfSyncCore.js",
+      "line": 8,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "selfSyncKinds",
+      "file": "rust/shims/selfSyncCore.js",
+      "line": 9,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "selfSyncFailureCodes",
+      "file": "rust/shims/selfSyncCore.js",
+      "line": 11,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": []
+}
