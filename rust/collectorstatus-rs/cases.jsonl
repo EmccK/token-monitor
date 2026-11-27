@@ -1,0 +1,19 @@
+{"fn":"clientDataDirPresence","args":["claude,codex,cursor",{"sourceChecks":{"claude":[{"id":"home","exists":true},{"id":"xdg","exists":false}],"codex":[{"id":"home","exists":false}],"cursor":[]}}],"ok":{"claude":true,"codex":false,"cursor":false}}
+{"fn":"clientDataDirPresence","args":["x",{"sourceChecks":{"x":null}}],"error":"Cannot read properties of null (reading 'some')"}
+{"fn":"clientDataDirPresence","args":["x",{"sourceChecks":{"x":{}}}],"error":"checks.some is not a function"}
+{"fn":"clientDataDirPresence","args":["x",null],"error":"Cannot read properties of null (reading 'sourceChecks')"}
+{"fn":"statusFromSignals","args":[["claude","codex","cursor"],{"claude":true,"codex":true},{"claude":2,"codex":0,"cursor":1}],"ok":{"claude":"active","codex":"waiting","cursor":"active"}}
+{"fn":"statusFromSignals","args":[["x"],{"x":false},{"x":"2"}],"ok":{"x":"active"}}
+{"fn":"statusFromSignals","args":[["x"],{"x":true},{"x":null}],"ok":{"x":"waiting"}}
+{"fn":"statusFromSignals","args":[null,{},{}],"error":"clients is not iterable"}
+{"fn":"statusFromSignals","args":[{},{},{}],"error":"clients is not iterable"}
+{"fn":"deriveClientStatus","args":[" Claude, codex,,CURSOR ",{"clients":{"claude":5,"cursor":3}},{"sourceChecks":{"claude":[{"id":"home","exists":true},{"id":"xdg","exists":false}],"codex":[{"id":"home","exists":false}],"cursor":[]}}],"ok":{"claude":"active","codex":"missing","cursor":"active"}}
+{"fn":"deriveClientStatus","args":["",{"clients":{}},{"sourceChecks":{"claude":[{"id":"home","exists":true},{"id":"xdg","exists":false}],"codex":[{"id":"home","exists":false}],"cursor":[]}}],"ok":{}}
+{"fn":"wslPeriodsForPreview","args":[{"today":{"tokens":1},"month":{"tokens":2}},"2026-11-27","2026-11-27"],"ok":{"today":{"tokens":1},"month":{"tokens":2}}}
+{"fn":"wslPeriodsForPreview","args":[{"today":{"tokens":1},"month":{"tokens":2}},"2026-11-26","2026-11-27"],"ok":{"today":null,"month":{"tokens":2}}}
+{"fn":"wslPeriodsForPreview","args":[{"today":{"tokens":1},"month":{"tokens":2}},"2026-10-27","2026-11-27"],"ok":{"today":null,"month":null}}
+{"fn":"wslPeriodsForPreview","args":[null,"2026-11-27","2026-11-27"],"ok":{"today":null,"month":null}}
+{"fn":"wslPeriodsForPreview","args":[{"today":{"tokens":1},"month":{"tokens":2}},"",""],"ok":{"today":{"tokens":1},"month":{"tokens":2}}}
+{"fn":"wslPeriodsForPreview","args":[{"today":{"tokens":1},"month":{"tokens":2}},"2026-11-27",null],"error":"Cannot read properties of null (reading 'slice')"}
+{"fn":"wslPeriodsForPreview","args":[{"today":{"tokens":1},"month":{"tokens":2}},"2026-11-27",0],"error":"todayKey.slice is not a function"}
+{"fn":"wslPeriodsForPreview","args":[{"today":{"tokens":1},"month":{"tokens":2}},{},"2026-11-27"],"error":"key.slice is not a function"}

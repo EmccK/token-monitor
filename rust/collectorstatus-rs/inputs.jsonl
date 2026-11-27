@@ -1,0 +1,19 @@
+{"fn":"clientDataDirPresence","args":["claude,codex,cursor",{"sourceChecks":{"claude":[{"id":"home","exists":true},{"id":"xdg","exists":false}],"codex":[{"id":"home","exists":false}],"cursor":[]}}]}
+{"fn":"clientDataDirPresence","args":["x",{"sourceChecks":{"x":null}}]}
+{"fn":"clientDataDirPresence","args":["x",{"sourceChecks":{"x":{}}}]}
+{"fn":"clientDataDirPresence","args":["x",null]}
+{"fn":"statusFromSignals","args":[["claude","codex","cursor"],{"claude":true,"codex":true},{"claude":2,"codex":0,"cursor":1}]}
+{"fn":"statusFromSignals","args":[["x"],{"x":false},{"x":"2"}]}
+{"fn":"statusFromSignals","args":[["x"],{"x":true},{"x":null}]}
+{"fn":"statusFromSignals","args":[null,{},{}]}
+{"fn":"statusFromSignals","args":[{},{},{}]}
+{"fn":"deriveClientStatus","args":[" Claude, codex,,CURSOR ",{"clients":{"claude":5,"cursor":3}},{"sourceChecks":{"claude":[{"id":"home","exists":true},{"id":"xdg","exists":false}],"codex":[{"id":"home","exists":false}],"cursor":[]}}]}
+{"fn":"deriveClientStatus","args":["",{"clients":{}},{"sourceChecks":{"claude":[{"id":"home","exists":true},{"id":"xdg","exists":false}],"codex":[{"id":"home","exists":false}],"cursor":[]}}]}
+{"fn":"wslPeriodsForPreview","args":[{"today":{"tokens":1},"month":{"tokens":2}},"2026-11-27","2026-11-27"]}
+{"fn":"wslPeriodsForPreview","args":[{"today":{"tokens":1},"month":{"tokens":2}},"2026-11-26","2026-11-27"]}
+{"fn":"wslPeriodsForPreview","args":[{"today":{"tokens":1},"month":{"tokens":2}},"2026-10-27","2026-11-27"]}
+{"fn":"wslPeriodsForPreview","args":[null,"2026-11-27","2026-11-27"]}
+{"fn":"wslPeriodsForPreview","args":[{"today":{"tokens":1},"month":{"tokens":2}},"",""]}
+{"fn":"wslPeriodsForPreview","args":[{"today":{"tokens":1},"month":{"tokens":2}},"2026-11-27",null]}
+{"fn":"wslPeriodsForPreview","args":[{"today":{"tokens":1},"month":{"tokens":2}},"2026-11-27",0]}
+{"fn":"wslPeriodsForPreview","args":[{"today":{"tokens":1},"month":{"tokens":2}},{},"2026-11-27"]}
