@@ -766,11 +766,13 @@ async function scenarioFixedRanges() {
 // backlog 后开始跳帧(needsSnapshot);恢复读取排空队列后,末端必须收到
 // event:stats / reason:snapshot 的重同步帧。帧计数随内核缓冲抖动,只比对定性形态
 // 与末端重同步帧内容——两侧实现分别断言同一套不变量。
+// 时间戳只回拨 45 秒:无 periodWindows 的记录按服务器 UTC 日键归期,回拨 1 小时
+// 会在 UTC 午夜后第一小时内全部落入"昨天",today.totalTokens 归零,断言恒假。
 async function scenarioBackpressure() {
   const pair = await startPair();
   const name = 'S8-backpressure';
   try {
-    const base = new Date(Date.now() - 3_600_000).toISOString();
+    const base = new Date(Date.now() - 45_000).toISOString();
     for (let d = 0; d < 60; d += 1) {
       const sessions = {};
       for (let s = 0; s < 4; s += 1) {
@@ -802,7 +804,7 @@ async function scenarioBackpressure() {
 
     // 30 个广播窗口,内容帧帧变更;总量约 6MB,远超 1MiB backlog 上限。
     for (let round = 0; round < 30; round += 1) {
-      const at = new Date(Date.now() - 3_600_000 + round * 1000).toISOString();
+      const at = new Date(Date.now() - 45_000 + round * 1000).toISOString();
       const body = {
         deviceId: 'dev-0',
         updatedAt: at,
