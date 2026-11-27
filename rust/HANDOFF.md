@@ -7,6 +7,7 @@
 - 二进制:macOS arm64 6,859,872 字节(strip 后,ADR-011),动态依赖仅 libSystem/libiconv;无 node 的 PATH 下 smoke 通过。
 - 三平台(ADR-012):linux x86_64 交叉构建成功且 qemu 容器 runtime smoke 通过;windows x86_64-gnu 交叉链接成功、导入表无 libnode.dll(未做运行时验证)。命令序列见文末"跨平台构建"。
 - 单元状态:23/23 全部 done/n/a,权威清单见 MAP.md。
+- **agent Rust 化已开工**:wave 0/1 与 collector 若干纯切片已过 gate;权威清单见 AGENTMAP.md。collector 已拆成 collectorcore/collectorclock/collectorstatus/collectoractivity 等 napi 单元;FS、process.cwd、sourceChecks、pricing/config fingerprint、watch/openWatch、tokscale 子进程与状态机均属 shell。低覆盖率若来自 collector/usage/history 依赖闭包稀释,按 intentional slice 解释。
 - 语料大文件:`fixedrangesync-rs`/`fixedrangeuploads-rs` 的 `inputs.jsonl`/`cases.jsonl` 以 `.jsonl.gz` 形式入库(合计约 12MB)。fresh clone 后先运行 `rust/corpus.sh extract` 解出裸 JSONL,再跑对应单元 gate;重新录制后用 `rust/corpus.sh pack` 更新压缩语料。裸 JSONL 已 gitignore;`rust/app-cases` 不压缩,app replay 不依赖该步骤。
 
 ## 上游补丁与 ADR 更新(2026-11-26 午)
