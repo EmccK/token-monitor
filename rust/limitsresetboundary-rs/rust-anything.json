@@ -1,0 +1,117 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "/Users/kai/Code/GithubSpace/token-monitor",
+  "unit": "rust/shims/limitsResetBoundary.js",
+  "language": "ts",
+  "kind": "napi",
+  "crate_name": "limitsresetboundary-rs",
+  "exports": [
+    {
+      "name": "limitsResetBoundaryDelayMs",
+      "file": "rust/shims/limitsResetBoundary.js",
+      "line": 3,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "limitsResetBoundaryMinTimerMs",
+      "file": "rust/shims/limitsResetBoundary.js",
+      "line": 4,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "limitsResetBoundaryMaxTimerMs",
+      "file": "rust/shims/limitsResetBoundary.js",
+      "line": 5,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "limitResetBoundaryEntries",
+      "file": "rust/shims/limitsResetBoundary.js",
+      "line": 6,
+      "params": [
+        {
+          "name": "limits",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "nextLimitsResetBoundary",
+      "file": "rust/shims/limitsResetBoundary.js",
+      "line": 8,
+      "params": [
+        {
+          "name": "limits",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "nowMs",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "attempted",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "pruneAttemptedResetBoundaries",
+      "file": "rust/shims/limitsResetBoundary.js",
+      "line": 11,
+      "params": [
+        {
+          "name": "limits",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "attempted",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": []
+}

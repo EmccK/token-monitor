@@ -49,6 +49,7 @@
 | reasonix-paths | src/shared/providers/reasonix/paths.js | 186 | done (gate✓ 53/53, cov 98%；process.cwd fallback 属 shell 边界) |
 | client-source-paths | src/shared/clientSources.js（仅 cherry/antigravity 路径叶子） | 614 | done (gate✓ 24/24；低 cov 是整依赖闭包稀释，非切片遗漏) |
 | watch-policy-core | src/shared/watchPolicy.js（polling 决策 + sqlite sidecar 归因） | 1068 | done (gate✓ 67/67；watch entries/openWatch/FS ignore 规则属 shell) |
+| limits-reset-boundary | src/shared/limits/resetBoundary.js | 88 | done (gate✓ 37/37, cov 100%, fuzz 189/189；Set 经数组观测适配) |
 | tokscale-client-mapping | src/shared/tokscaleClientMapping.js | 73 | wave 0 |
 | client-sources | src/shared/clientSources.js | 614 | open(路径/平台边界多；先完成 customScanPaths 依赖切片) |
 | client-source-observations | src/shared/clientSourceObservations.js | 101 | open |

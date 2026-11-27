@@ -1,0 +1,25 @@
+{
+  "unit": "rust/shims/limitsResetBoundary.js",
+  "files": 1,
+  "fingerprint": "e093aed2c887430a",
+  "cases": 37,
+  "cases_hash": "94abf0c5522ed043",
+  "coverage": {
+    "lines": 90,
+    "reached": 90,
+    "files": [
+      {
+        "file": "rust/shims/limitsResetBoundary.js",
+        "lines": 16,
+        "reached": 16,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/limits/resetBoundary.js",
+        "lines": 74,
+        "reached": 74,
+        "missed": ""
+      }
+    ]
+  }
+}

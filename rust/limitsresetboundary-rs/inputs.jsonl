@@ -1,0 +1,37 @@
+{"fn":"limitsResetBoundaryDelayMs","args":[]}
+{"fn":"limitsResetBoundaryMinTimerMs","args":[]}
+{"fn":"limitsResetBoundaryMaxTimerMs","args":[]}
+{"fn":"limitResetBoundaryEntries","args":[{"providers":[{"provider":" minimax ","accountKey":" key ","accountEmail":" USER@EXAMPLE.COM ","accountName":" Name ","accountLabel":" Label ","sourceDetail":" detail ","windows":[{"kind":"weekly","resetsAt":"2026-12-01T00:00:00.000Z"}]}]}]}
+{"fn":"limitResetBoundaryEntries","args":[null]}
+{"fn":"limitResetBoundaryEntries","args":[{}]}
+{"fn":"limitResetBoundaryEntries","args":[{"providers":[]}]}
+{"fn":"limitResetBoundaryEntries","args":[{"providers":[{"provider":"x","windows":[{"kind":"bad","resetsAt":"not a date"},{}]}]}]}
+{"fn":"limitResetBoundaryEntries","args":[{"providers":[{"provider":"x","windows":[{"kind":"a","resetsAt":"2026-12-01T00:00:00Z"},{"kind":"b","resetsAt":"2026-12-01T00:00:00Z"}]}]}]}
+{"fn":"nextLimitsResetBoundary","args":[{"providers":[{"provider":" minimax ","accountKey":" key ","accountEmail":" USER@EXAMPLE.COM ","accountName":" Name ","accountLabel":" Label ","sourceDetail":" detail ","windows":[{"kind":"weekly","resetsAt":"2026-12-01T00:00:00.000Z"}]}]},1764547170000,[]]}
+{"fn":"nextLimitsResetBoundary","args":[{"providers":[{"provider":" minimax ","accountKey":" key ","accountEmail":" USER@EXAMPLE.COM ","accountName":" Name ","accountLabel":" Label ","sourceDetail":" detail ","windows":[{"kind":"weekly","resetsAt":"2026-12-01T00:00:00.000Z"}]}]},1764547230000,[]]}
+{"fn":"nextLimitsResetBoundary","args":[{"providers":[{"provider":" minimax ","accountKey":" key ","accountEmail":" USER@EXAMPLE.COM ","accountName":" Name ","accountLabel":" Label ","sourceDetail":" detail ","windows":[{"kind":"weekly","resetsAt":"2026-12-01T00:00:00.000Z"}]}]},0,[]]}
+{"fn":"nextLimitsResetBoundary","args":[{"providers":[{"provider":" minimax ","accountKey":" key ","accountEmail":" USER@EXAMPLE.COM ","accountName":" Name ","accountLabel":" Label ","sourceDetail":" detail ","windows":[{"kind":"weekly","resetsAt":"2026-12-01T00:00:00.000Z"}]}]},1764547170000,["minimax:key:USER@EXAMPLE.COM:Label:weekly:2026-12-01T00:00:00.000Z"]]}
+{"fn":"nextLimitsResetBoundary","args":[{"providers":[{"provider":" minimax ","accountKey":" key ","accountEmail":" USER@EXAMPLE.COM ","accountName":" Name ","accountLabel":" Label ","sourceDetail":" detail ","windows":[{"kind":"weekly","resetsAt":"2026-12-01T00:00:00.000Z"}]}]},1764547170000,[1,"minimax:key:USER@EXAMPLE.COM:Label:weekly:2026-12-01T00:00:00.000Z"]]}
+{"fn":"nextLimitsResetBoundary","args":[{"providers":[]},1764547170000,[]]}
+{"fn":"nextLimitsResetBoundary","args":[{"providers":[{"provider":"a","windows":[{"kind":"x","resetsAt":"2026-12-01T00:00:00Z"}]},{"provider":"a","windows":[{"kind":"x","resetsAt":"2026-12-01T00:00:00Z"}]},{"provider":"b","windows":[{"kind":"x","resetsAt":"2026-12-01T00:00:00Z"}]},{"provider":"c","windows":[{"kind":"x","resetsAt":"2026-12-01T00:00:01Z"}]}]},1764547170000,[]]}
+{"fn":"pruneAttemptedResetBoundaries","args":[{"providers":[{"provider":" minimax ","accountKey":" key ","accountEmail":" USER@EXAMPLE.COM ","accountName":" Name ","accountLabel":" Label ","sourceDetail":" detail ","windows":[{"kind":"weekly","resetsAt":"2026-12-01T00:00:00.000Z"}]}]},["minimax:key:USER@EXAMPLE.COM:Label:weekly:2026-12-01T00:00:00.000Z","stale","minimax:key:USER@EXAMPLE.COM:Label:weekly:2026-12-01T00:00:00.000Z",1]]}
+{"fn":"pruneAttemptedResetBoundaries","args":[{"providers":[{"provider":" minimax ","accountKey":" key ","accountEmail":" USER@EXAMPLE.COM ","accountName":" Name ","accountLabel":" Label ","sourceDetail":" detail ","windows":[{"kind":"weekly","resetsAt":"2026-12-01T00:00:00.000Z"}]}]},["stale"]]}
+{"fn":"pruneAttemptedResetBoundaries","args":[{"providers":[]},["minimax:key:USER@EXAMPLE.COM:Label:weekly:2026-12-01T00:00:00.000Z"]]}
+{"fn":"nextLimitsResetBoundary","args":[{"providers":[{"provider":" minimax ","accountKey":" key ","accountEmail":" USER@EXAMPLE.COM ","accountName":" Name ","accountLabel":" Label ","sourceDetail":" detail ","windows":[{"kind":"weekly","resetsAt":"2026-12-01T00:00:00.000Z"}]}]},1764547170000,null]}
+{"fn":"limitResetBoundaryEntries","args":[{"providers":{}}]}
+{"fn":"limitResetBoundaryEntries","args":[{"providers":true}]}
+{"fn":"limitResetBoundaryEntries","args":[{"providers":"ab"}]}
+{"fn":"limitResetBoundaryEntries","args":[{"providers":1}]}
+{"fn":"limitResetBoundaryEntries","args":[{"providers":[{"provider":"x","windows":{}}]}]}
+{"fn":"limitResetBoundaryEntries","args":[{"providers":[{"provider":"x","windows":true}]}]}
+{"fn":"limitResetBoundaryEntries","args":[{"providers":[{"provider":"x","windows":"ab"}]}]}
+{"fn":"limitResetBoundaryEntries","args":[{"providers":[{"provider":"x","windows":1}]}]}
+{"fn":"nextLimitsResetBoundary","args":[{"providers":[{"windows":[{"resetsAt":"2026-01-01T00:00:00Z"}]}]},0,null]}
+{"fn":"nextLimitsResetBoundary","args":[{"providers":[]},0,null]}
+{"fn":"pruneAttemptedResetBoundaries","args":[{"providers":[]},null]}
+{"fn":"nextLimitsResetBoundary","args":[{"providers":[{"windows":[{"resetsAt":"2026-01-01T00:00:00Z"}]}]},0,{}]}
+{"fn":"nextLimitsResetBoundary","args":[{"providers":[]},0,{}]}
+{"fn":"pruneAttemptedResetBoundaries","args":[{"providers":[]},{}]}
+{"fn":"nextLimitsResetBoundary","args":[{"providers":[{"windows":[{"resetsAt":"2026-01-01T00:00:00Z"}]}]},0,true]}
+{"fn":"nextLimitsResetBoundary","args":[{"providers":[]},0,true]}
+{"fn":"pruneAttemptedResetBoundaries","args":[{"providers":[]},true]}
