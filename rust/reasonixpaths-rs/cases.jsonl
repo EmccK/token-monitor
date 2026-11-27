@@ -1,0 +1,53 @@
+{"fn":"cleanEnvDir","args":["${HOME}/.reasonix/./stats/../stats",{"env":{"HOME":"/home/alice","REASONIX_ROOT":"/srv/reasonix"},"platform":"linux","cwdDir":"/workspace"}],"ok":"/home/alice/.reasonix/stats"}
+{"fn":"cleanEnvDir","args":["${MISSING:-fallback/./stats}",{"env":{"HOME":"/home/alice","REASONIX_ROOT":"/srv/reasonix"},"platform":"linux","cwdDir":"/workspace"}],"ok":"/workspace/fallback/stats"}
+{"fn":"cleanEnvDir","args":["${REASONIX_ROOT}/../reasonix",{"env":{"HOME":"/home/alice","REASONIX_ROOT":"/srv/reasonix"},"platform":"linux","cwdDir":"/workspace"}],"ok":"/srv/reasonix"}
+{"fn":"cleanEnvDir","args":["~/reasonix/../stats",{"env":{"HOME":"/home/alice","REASONIX_ROOT":"/srv/reasonix"},"homeDir":"/home/alice","platform":"linux","cwdDir":"/workspace"}],"ok":"/home/alice/stats"}
+{"fn":"cleanEnvDir","args":["relative/./reasonix/../stats",{"env":{"HOME":"/home/alice","REASONIX_ROOT":"/srv/reasonix"},"platform":"linux","cwdDir":"/workspace"}],"ok":"/workspace/relative/stats"}
+{"fn":"cleanEnvDir","args":["/",{"env":{"HOME":"/home/alice","REASONIX_ROOT":"/srv/reasonix"},"platform":"linux","cwdDir":"/workspace"}],"ok":"/"}
+{"fn":"cleanEnvDir","args":["~\\reasonix\\..\\stats",{"env":{"USERPROFILE":"C:\\Users\\alice"},"homeDir":"C:\\Users\\alice","platform":"win32","cwdDir":"C:\\workspace"}],"ok":"C:\\Users\\alice\\stats"}
+{"fn":"cleanEnvDir","args":["relative\\.\\reasonix\\..\\stats",{"env":{},"platform":"win32","cwdDir":"C:\\workspace"}],"ok":"C:\\workspace\\relative\\stats"}
+{"fn":"cleanEnvDir","args":["${REASONIX_HOME}",{"env":{"REASONIX_HOME":"${REASONIX_ROOT}","REASONIX_ROOT":"/srv/reasonix"},"platform":"linux","cwdDir":"/workspace"}],"ok":"/workspace/${REASONIX_ROOT}"}
+{"fn":"cleanEnvDir","args":["",{"env":{},"platform":"linux","cwdDir":"/workspace"}],"ok":""}
+{"fn":"cleanEnvDir","args":[null,{"env":{},"platform":"linux","cwdDir":"/workspace"}],"ok":""}
+{"fn":"resolveReasonixHome","args":[{"platform":"darwin","homeDir":"/Users/alice","env":{}}],"ok":"/Users/alice/.reasonix"}
+{"fn":"resolveReasonixStatsDir","args":[{"platform":"darwin","homeDir":"/Users/alice","env":{}}],"ok":"/Users/alice/.reasonix/stats"}
+{"fn":"resolveReasonixHome","args":[{"platform":"linux","homeDir":"/home/alice","env":{}}],"ok":"/home/alice/.reasonix"}
+{"fn":"resolveReasonixStatsDir","args":[{"platform":"linux","homeDir":"/home/alice","env":{}}],"ok":"/home/alice/.reasonix/stats"}
+{"fn":"resolveReasonixHome","args":[{"platform":"win32","homeDir":"C:\\Users\\alice","env":{"APPDATA":"C:\\Users\\alice\\AppData\\Roaming"}}],"ok":"C:\\Users\\alice\\AppData\\Roaming\\reasonix"}
+{"fn":"resolveReasonixStatsDir","args":[{"platform":"win32","homeDir":"C:\\Users\\alice","env":{"APPDATA":"C:\\Users\\alice\\AppData\\Roaming"}}],"ok":"C:\\Users\\alice\\AppData\\Roaming\\reasonix\\stats"}
+{"fn":"resolveReasonixHome","args":[{"platform":"linux","homeDir":"/home/alice","env":{"REASONIX_HOME":"/srv/reasonix","REASONIX_STATE_HOME":"/var/lib/reasonix-state"}}],"ok":"/var/lib/reasonix-state"}
+{"fn":"resolveReasonixStatsDir","args":[{"platform":"linux","homeDir":"/home/alice","env":{"REASONIX_HOME":"/srv/reasonix","REASONIX_STATE_HOME":"/var/lib/reasonix-state"}}],"ok":"/var/lib/reasonix-state/stats"}
+{"fn":"resolveReasonixHome","args":[{"platform":"linux","homeDir":"/home/alice","env":{"REASONIX_HOME":"/srv/reasonix"}}],"ok":"/srv/reasonix"}
+{"fn":"resolveReasonixStatsDir","args":[{"platform":"linux","homeDir":"/home/alice","env":{"REASONIX_HOME":"/srv/reasonix"}}],"ok":"/srv/reasonix/stats"}
+{"fn":"resolveReasonixHome","args":[{"platform":"win32","homeDir":"C:\\Users\\alice","env":{}}],"ok":"C:\\Users\\alice\\AppData\\Roaming\\reasonix"}
+{"fn":"resolveReasonixStatsDir","args":[{"platform":"win32","homeDir":"C:\\Users\\alice","env":{}}],"ok":"C:\\Users\\alice\\AppData\\Roaming\\reasonix\\stats"}
+{"fn":"resolveReasonixHome","args":[{"platform":"linux","homeDir":"/home/alice","env":{"REASONIX_HOME":"relative/home","PWD":"/pwd"}}],"ok":"/pwd/relative/home"}
+{"fn":"resolveReasonixStatsDir","args":[{"platform":"linux","homeDir":"/home/alice","env":{"REASONIX_HOME":"relative/home","PWD":"/pwd"}}],"ok":"/pwd/relative/home/stats"}
+{"fn":"resolveReasonixHome","args":[{"platform":"linux","homeDir":"/home/alice","env":{"REASONIX_HOME":"${HOME}/rx","HOME":"/envhome"}}],"ok":"/envhome/rx"}
+{"fn":"resolveReasonixStatsDir","args":[{"platform":"linux","homeDir":"/home/alice","env":{"REASONIX_HOME":"${HOME}/rx","HOME":"/envhome"}}],"ok":"/envhome/rx/stats"}
+{"fn":"resolveReasonixHome","args":[null],"error":"Cannot read properties of null (reading 'platform')"}
+{"fn":"resolveReasonixStatsDir","args":[null],"error":"Cannot read properties of null (reading 'platform')"}
+{"fn":"cleanEnvDir","args":["relative/path",{"platform":"linux","homeDir":"/home/alice","env":{"PWD":"/pwd","INIT_CWD":"/init"},"cwdDir":""}],"ok":"/pwd/relative/path"}
+{"fn":"cleanEnvDir","args":["relative/path",{"platform":"linux","homeDir":"/home/alice","env":{"PWD":"","INIT_CWD":"/init"},"cwdDir":""}],"ok":"/init/relative/path"}
+{"fn":"cleanEnvDir","args":["relative/path",{"platform":"linux","homeDir":"/home/alice","env":{"PWD":"/pwd","INIT_CWD":"/init"},"cwdDir":"/explicit"}],"ok":"/explicit/relative/path"}
+{"fn":"cleanEnvDir","args":["relative\\path",{"platform":"win32","homeDir":"C:\\Users\\alice","env":{"PWD":"C:\\pwd"},"cwdDir":""}],"ok":"C:\\pwd\\relative\\path"}
+{"fn":"resolveReasonixHome","args":[{"platform":"linux","homeDir":"/home/alice","env":{"REASONIX_HOME":"relative/home","PWD":"/pwd"}}],"ok":"/pwd/relative/home"}
+{"fn":"cleanEnvDir","args":["\\\\server\\share\\..\\x",{"platform":"win32","homeDir":"C:\\Users\\alice","env":{},"cwdDir":"C:\\workspace"}],"ok":"\\\\server\\share\\x"}
+{"fn":"cleanEnvDir","args":["\\\\server\\share\\dir\\..\\x",{"platform":"win32","homeDir":"C:\\Users\\alice","env":{},"cwdDir":"C:\\workspace"}],"ok":"\\\\server\\share\\x"}
+{"fn":"cleanEnvDir","args":["\\root\\..\\x",{"platform":"win32","homeDir":"C:\\Users\\alice","env":{},"cwdDir":"C:\\workspace"}],"ok":"\\x"}
+{"fn":"cleanEnvDir","args":["C:relative\\..\\x",{"platform":"win32","homeDir":"C:\\Users\\alice","env":{},"cwdDir":"C:\\workspace"}],"ok":"C:\\workspace\\x"}
+{"fn":"cleanEnvDir","args":["C:\\base\\..\\x",{"platform":"win32","homeDir":"C:\\Users\\alice","env":{},"cwdDir":"C:\\workspace"}],"ok":"C:\\x"}
+{"fn":"cleanEnvDir","args":[null,{"platform":"linux","homeDir":"/home/alice","env":{},"cwdDir":"/workspace"}],"ok":""}
+{"fn":"cleanEnvDir","args":["x",null],"error":"Cannot read properties of null (reading 'platform')"}
+{"fn":"cleanEnvDir","args":["x",{"platform":"linux","homeDir":"/home/alice","env":null,"cwdDir":"/workspace"}],"ok":"/workspace/x"}
+{"fn":"cleanEnvDir","args":["~/x",{"platform":"linux","homeDir":"","env":null,"cwdDir":"/workspace"}],"error":"Cannot read properties of null (reading 'HOME')"}
+{"fn":"cleanEnvDir","args":["${MISSING}/x",{"platform":"linux","homeDir":"/home/alice","env":{},"cwdDir":"/workspace"}],"ok":"/x"}
+{"fn":"cleanEnvDir","args":["${MISSING:-}/x",{"platform":"linux","homeDir":"/home/alice","env":{},"cwdDir":"/workspace"}],"ok":"/x"}
+{"fn":"cleanEnvDir","args":["${BAD}/${HOME}/x",{"platform":"linux","homeDir":"/home/alice","env":{"HOME":"/envhome"},"cwdDir":"/workspace"}],"ok":"/envhome/x"}
+{"fn":"cleanEnvDir","args":["${HOME",{"platform":"linux","homeDir":"/home/alice","env":{"HOME":"/envhome"},"cwdDir":"/workspace"}],"ok":"/workspace/${HOME"}
+{"fn":"resolveReasonixHome","args":[{"platform":"linux","homeDir":"/home/alice","env":{"REASONIX_HOME":"relative/home","PWD":"/pwd","INIT_CWD":"/init"}}],"ok":"/pwd/relative/home"}
+{"fn":"resolveReasonixHome","args":[{"platform":"linux","homeDir":"/home/alice","env":{"REASONIX_HOME":"relative/home","PWD":"","INIT_CWD":"/init"}}],"ok":"/init/relative/home"}
+{"fn":"resolveReasonixHome","args":[{"platform":"linux","homeDir":"/home/alice","env":{"REASONIX_HOME":"relative/home"},"cwdDir":"/explicit"}],"ok":"/explicit/relative/home"}
+{"fn":"reasonixClient","args":[],"ok":"reasonix"}
+{"fn":"reasonixSourceCheckId","args":[],"ok":"reasonix-stats"}
+{"fn":"resolveReasonixHome","args":[{"platform":"win32","homeDir":"","env":{"HOMEDRIVE":"","HOMEPATH":"\\Users\\hp","APPDATA":"D:\\Roaming"},"cwdDir":"C:\\workspace"}],"ok":"D:\\Roaming\\reasonix"}

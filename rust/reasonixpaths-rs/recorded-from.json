@@ -1,0 +1,25 @@
+{
+  "unit": "rust/shims/reasonixPaths.js",
+  "files": 1,
+  "fingerprint": "d6d13c31cd48598b",
+  "cases": 53,
+  "cases_hash": "64296b4eef2741a8",
+  "coverage": {
+    "lines": 171,
+    "reached": 168,
+    "files": [
+      {
+        "file": "rust/shims/reasonixPaths.js",
+        "lines": 8,
+        "reached": 8,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/providers/reasonix/paths.js",
+        "lines": 163,
+        "reached": 160,
+        "missed": "64, 128-129"
+      }
+    ]
+  }
+}

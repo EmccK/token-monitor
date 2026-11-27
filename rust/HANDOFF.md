@@ -57,6 +57,7 @@
 - **录制状态泄漏**:hub 的 `--dataFile devices.json` 相对路径会写到 repo 根并跨 run 残留,污染录制。已用 `--db-reset 'node -e "require(\"fs\").rmSync(\"devices.json\",{force:true})"'` 解决(每次启动前删文件)。devices.json 已加 .gitignore。
 - **replay 的 `--arg` 与 `--port` 分工**:`--secret fixture --dataFile devices.json` 走 `--arg`(存进 rust-anything.json 的 http.args,harness 自动追加);端口必须在 build 命令里写 `--port {port}`(lift 后二进制与 node 一样不读 plain PORT env,见文末"前门 replay 调用方式演变")。
 - **gzip 用例可录制但只限无噪声端点**:压缩体字节级比对,任何墙钟噪声(receivedAt/ageMs/updatedAt/srvnow)都无法通配——stats/devices/history 永远不可 gzip 录制。fixed-range 页面是纯客户端冻结数据,可稳定录制(0089-0098 已证)。旧记录"flate2 level 1 = Z_BEST_SPEED"作废,见"已知保真缺口"节。
+- **unit record 的环境噪声**:`record --count 0 --inputs <file>` 只录制定向输入,适用于 `process.cwd()`/FS/env 边界会导致原版与 Rust scratch cwd 不同的单元。不要手工删改 `cases.jsonl`(gate 的 recording 指纹会拒绝);把不可控 OS fallback 记入 shell 边界,并用 `cwdDir`/显式 env 输入覆盖可控路径逻辑。
 - **噪声 normalizer**(已存):`ageMs="ageMs":-?[0-9]+`(墙钟派生);`srvnow=202[6-9]-...T...\.\d{3}Z`(服务器 now/receivedAt/updatedAt 时间戳,客户端时间戳用 2099/2020 年区分)。upload baseline revision 是 randomUUID,双 run 自动通配,所以有效 delta patch 流程无法用静态输入录制——靠 hubDelta 单元验证覆盖。
 - **compile 坑**:OnceLock<Mutex<Hub>> 的 set().expect 需要 Debug;HeaderMap insert 非静态 str 要转 HeaderName。
 - **gate 前记得 `cargo fmt --manifest-path <crate>/Cargo.toml`**。
