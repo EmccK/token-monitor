@@ -1,0 +1,25 @@
+{
+  "unit": "rust/shims/clientSourceRegistration.js",
+  "files": 1,
+  "fingerprint": "6f881ae44c991b48",
+  "cases": 102,
+  "cases_hash": "67f0346988521d99",
+  "coverage": {
+    "lines": 122,
+    "reached": 122,
+    "files": [
+      {
+        "file": "rust/shims/clientSourceRegistration.js",
+        "lines": 8,
+        "reached": 8,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/clientSourceRegistration.js",
+        "lines": 114,
+        "reached": 114,
+        "missed": ""
+      }
+    ]
+  }
+}

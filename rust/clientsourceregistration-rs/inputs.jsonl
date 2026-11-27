@@ -1,0 +1,9 @@
+{"fn":"simpleHostSourceRoots","args":["claude","/home/u"]}
+{"fn":"simpleHostSourceRoots","args":["pi","/home/u"]}
+{"fn":"simpleHostSourceRoots","args":["omp","/home/u"]}
+{"fn":"simpleHostSourceRoots","args":["qwen","/home/u"]}
+{"fn":"simpleHostSourceRoots","args":["fx","/home/u"]}
+{"fn":"simpleHostSourceRoots","args":["missing","/home/u"]}
+{"fn":"simpleHostSourceRoots","args":["claude","/home//u/../v"]}
+{"fn":"simpleHostSourceRoots","args":["claude",null]}
+{"fn":"simpleHostSourceRoots","args":["claude",0]}

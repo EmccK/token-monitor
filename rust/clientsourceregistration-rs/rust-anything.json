@@ -1,0 +1,80 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "/Users/kai/Code/GithubSpace/token-monitor",
+  "unit": "rust/shims/clientSourceRegistration.js",
+  "language": "ts",
+  "kind": "napi",
+  "crate_name": "clientsourceregistration-rs",
+  "exports": [
+    {
+      "name": "claudeDesktopAppRoots",
+      "file": "rust/shims/clientSourceRegistration.js",
+      "line": 3,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "sourceMarkers",
+      "file": "rust/shims/clientSourceRegistration.js",
+      "line": 4,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "wslDataMarkers",
+      "file": "rust/shims/clientSourceRegistration.js",
+      "line": 5,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "markerClients",
+      "file": "rust/shims/clientSourceRegistration.js",
+      "line": 6,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "simpleHostSourceRoots",
+      "file": "rust/shims/clientSourceRegistration.js",
+      "line": 7,
+      "params": [
+        {
+          "name": "client",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "home",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": []
+}
