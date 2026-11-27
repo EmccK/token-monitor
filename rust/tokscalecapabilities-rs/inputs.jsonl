@@ -1,0 +1,16 @@
+{"fn":"parseSupportedClients","args":["  --client <CLIENTS> [possible values: claude,\n    antigravity-cli, dsh, synthetic]\n"]}
+{"fn":"parseSupportedClients","args":["  --format <FORMAT> [possible values: json, table]\n  --client <CLIENTS> [possible values: claude, dsh]\n"]}
+{"fn":"parseSupportedClients","args":["  --format <FORMAT> [possible values: json, table]\n"]}
+{"fn":"parseSupportedClients","args":["  --client <CLIENTS>\n  --format <FORMAT> [possible values: json, table]\n"]}
+{"fn":"parseSupportedClients","args":["  --client <CLIENTS>\n  -f, --format <FORMAT> [possible values: json, table]\n"]}
+{"fn":"parseSupportedClients","args":["prefix --clientx [possible values: nope]\n  --client <CLIENTS> [Possible Values: claude,\n dsh ]\n"]}
+{"fn":"parseSupportedClients","args":[null]}
+{"fn":"parseSupportedClients","args":[0]}
+{"fn":"filterSupportedClients","args":["claude,dsh,claude,unknown",{"$set":["claude","dsh"]}]}
+{"fn":"filterSupportedClients","args":["claude,dsh,unknown",["claude","dsh"]]}
+{"fn":"filterSupportedClients","args":[" claude, ,dsh ",["claude","dsh"]]}
+{"fn":"filterSupportedClients","args":["",["claude"]]}
+{"fn":"filterSupportedClients","args":[null,["claude"]]}
+{"fn":"filterSupportedClients","args":["abc","abc"]}
+{"fn":"filterSupportedClients","args":["claude",null]}
+{"fn":"filterSupportedClients","args":["claude",true]}

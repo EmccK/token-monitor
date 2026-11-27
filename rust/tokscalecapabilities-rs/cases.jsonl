@@ -1,0 +1,117 @@
+{"fn":"parseSupportedClients","args":[{"a":{"b":"c"}}],"error":"tokscale --help did not mention --client"}
+{"fn":"parseSupportedClients","args":[true],"error":"tokscale --help did not mention --client"}
+{"fn":"parseSupportedClients","args":[{}],"error":"tokscale --help did not mention --client"}
+{"fn":"parseSupportedClients","args":[[]],"error":"tokscale --help did not mention --client"}
+{"fn":"parseSupportedClients","args":["x"],"error":"tokscale --help did not mention --client"}
+{"fn":"parseSupportedClients","args":[{"a":"b"}],"error":"tokscale --help did not mention --client"}
+{"fn":"parseSupportedClients","args":[0],"error":"tokscale --help did not mention --client"}
+{"fn":"parseSupportedClients","args":[null],"error":"tokscale --help did not mention --client"}
+{"fn":"parseSupportedClients","args":[["a",1]],"error":"tokscale --help did not mention --client"}
+{"fn":"parseSupportedClients","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"error":"tokscale --help did not mention --client"}
+{"fn":"parseSupportedClients","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"error":"tokscale --help did not mention --client"}
+{"fn":"parseSupportedClients","args":[[3,1,2]],"error":"tokscale --help did not mention --client"}
+{"fn":"filterSupportedClients","args":["x",true],"error":"boolean true is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[["a",1],[]],"ok":""}
+{"fn":"filterSupportedClients","args":[{},["a",1]],"ok":""}
+{"fn":"filterSupportedClients","args":[{"a":{"b":"c"}},"x"],"ok":""}
+{"fn":"filterSupportedClients","args":[{},null],"ok":""}
+{"fn":"filterSupportedClients","args":[{"a":{"b":"c"}},null],"ok":""}
+{"fn":"filterSupportedClients","args":["x",{"a":"b"}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[[],["a",1]],"ok":""}
+{"fn":"filterSupportedClients","args":[{"a":{"b":"c"}},true],"error":"boolean true is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":["x","x"],"ok":"x"}
+{"fn":"filterSupportedClients","args":[0,0],"ok":""}
+{"fn":"filterSupportedClients","args":[0,["a",1]],"ok":""}
+{"fn":"filterSupportedClients","args":[["a",1],{"a":{"b":"c"}}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[{"a":{"b":"c"}},0],"ok":""}
+{"fn":"filterSupportedClients","args":[true,{}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[{"a":"b"},{}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[{},true],"error":"boolean true is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[0,null],"ok":""}
+{"fn":"filterSupportedClients","args":[[],{}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":["x",[]],"ok":""}
+{"fn":"filterSupportedClients","args":[{"a":"b"},0],"ok":""}
+{"fn":"filterSupportedClients","args":[{"a":"b"},[]],"ok":""}
+{"fn":"filterSupportedClients","args":[null,{"a":{"b":"c"}}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":["x",null],"ok":""}
+{"fn":"filterSupportedClients","args":[null,[]],"ok":""}
+{"fn":"filterSupportedClients","args":[{},0],"ok":""}
+{"fn":"filterSupportedClients","args":[{"a":"b"},{"a":"b"}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[{"a":"b"},{"a":{"b":"c"}}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[["a",1],["a",1]],"ok":"a"}
+{"fn":"filterSupportedClients","args":[null,{"a":"b"}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[{"a":{"b":"c"}},{}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":["x",{"a":{"b":"c"}}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[true,{"a":"b"}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[null,true],"error":"boolean true is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[["a",1],{}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[0,{}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[0,{"a":{"b":"c"}}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[null,["a",1]],"ok":""}
+{"fn":"filterSupportedClients","args":[0,true],"error":"boolean true is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[{"a":{"b":"c"}},{"a":"b"}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[[],"x"],"ok":""}
+{"fn":"filterSupportedClients","args":[{"a":{"b":"c"}},[]],"ok":""}
+{"fn":"filterSupportedClients","args":[{"a":"b"},null],"ok":""}
+{"fn":"filterSupportedClients","args":["x",{}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[{"a":"b"},true],"error":"boolean true is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[{},"x"],"ok":""}
+{"fn":"filterSupportedClients","args":["X","x"],"ok":""}
+{"fn":"filterSupportedClients","args":[[],{"a":{"b":"c"}}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[["a",1],{"a":"b"}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[true,"x"],"ok":""}
+{"fn":"filterSupportedClients","args":["x",["a",1]],"ok":""}
+{"fn":"filterSupportedClients","args":[null,"x"],"ok":""}
+{"fn":"filterSupportedClients","args":[true,0],"ok":""}
+{"fn":"filterSupportedClients","args":[true,true],"error":"boolean true is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[true,[]],"ok":""}
+{"fn":"filterSupportedClients","args":[[],true],"error":"boolean true is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[[],0],"ok":""}
+{"fn":"filterSupportedClients","args":[[],[]],"ok":""}
+{"fn":"filterSupportedClients","args":[true,null],"ok":""}
+{"fn":"filterSupportedClients","args":[{},{}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[[],{"a":"b"}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[{"a":"b"},["a",1]],"ok":""}
+{"fn":"filterSupportedClients","args":[["a",1],"x"],"ok":""}
+{"fn":"filterSupportedClients","args":[["a",1],true],"error":"boolean true is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[{},{"a":{"b":"c"}}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[["a",1],0],"ok":""}
+{"fn":"filterSupportedClients","args":[{},{"a":"b"}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[true,["a",1]],"ok":""}
+{"fn":"filterSupportedClients","args":[null,null],"ok":""}
+{"fn":"filterSupportedClients","args":[null,0],"ok":""}
+{"fn":"filterSupportedClients","args":[0,"x"],"ok":""}
+{"fn":"filterSupportedClients","args":[{"a":{"b":"c"}},{"a":{"b":"c"}}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[0,{"a":"b"}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[null,{}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[["a",1],null],"ok":""}
+{"fn":"filterSupportedClients","args":[0,[]],"ok":""}
+{"fn":"filterSupportedClients","args":[true,{"a":{"b":"c"}}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[[],null],"ok":""}
+{"fn":"filterSupportedClients","args":[{"a":{"b":"c"}},["a",1]],"ok":""}
+{"fn":"filterSupportedClients","args":["x",0],"ok":""}
+{"fn":"filterSupportedClients","args":[{},[]],"ok":""}
+{"fn":"filterSupportedClients","args":[{"a":"b"},"x"],"ok":""}
+{"fn":"filterSupportedClients","args":["x","X"],"ok":""}
+{"fn":"filterSupportedClients","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6},true],"error":"boolean true is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7},true],"error":"boolean true is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":[[3,1,2],true],"error":"boolean true is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":["x",{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":["x",{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"error":"object is not iterable (cannot read property Symbol(Symbol.iterator))"}
+{"fn":"filterSupportedClients","args":["x",[3,1,2]],"ok":""}
+{"fn":"parseSupportedClients","args":["  --client <CLIENTS> [possible values: claude,\n    antigravity-cli, dsh, synthetic]\n"],"ok":["claude","antigravity-cli","dsh","synthetic"]}
+{"fn":"parseSupportedClients","args":["  --format <FORMAT> [possible values: json, table]\n  --client <CLIENTS> [possible values: claude, dsh]\n"],"ok":["claude","dsh"]}
+{"fn":"parseSupportedClients","args":["  --format <FORMAT> [possible values: json, table]\n"],"error":"tokscale --help did not mention --client"}
+{"fn":"parseSupportedClients","args":["  --client <CLIENTS>\n  --format <FORMAT> [possible values: json, table]\n"],"error":"tokscale --help did not list --client possible values"}
+{"fn":"parseSupportedClients","args":["  --client <CLIENTS>\n  -f, --format <FORMAT> [possible values: json, table]\n"],"error":"tokscale --help did not list --client possible values"}
+{"fn":"parseSupportedClients","args":["prefix --clientx [possible values: nope]\n  --client <CLIENTS> [Possible Values: claude,\n dsh ]\n"],"ok":["claude","dsh"]}
+{"fn":"parseSupportedClients","args":[null],"error":"tokscale --help did not mention --client"}
+{"fn":"parseSupportedClients","args":[0],"error":"tokscale --help did not mention --client"}
+{"fn":"filterSupportedClients","args":["claude,dsh,claude,unknown",{"$set":["claude","dsh"]}],"ok":"claude,dsh,claude"}
+{"fn":"filterSupportedClients","args":["claude,dsh,unknown",["claude","dsh"]],"ok":"claude,dsh"}
+{"fn":"filterSupportedClients","args":[" claude, ,dsh ",["claude","dsh"]],"ok":"claude,dsh"}
+{"fn":"filterSupportedClients","args":["",["claude"]],"ok":""}
+{"fn":"filterSupportedClients","args":[null,["claude"]],"ok":""}
+{"fn":"filterSupportedClients","args":["abc","abc"],"ok":""}
+{"fn":"filterSupportedClients","args":["claude",null],"ok":""}
+{"fn":"filterSupportedClients","args":["claude",true],"error":"boolean true is not iterable (cannot read property Symbol(Symbol.iterator))"}

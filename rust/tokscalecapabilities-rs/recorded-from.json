@@ -1,0 +1,25 @@
+{
+  "unit": "rust/shims/tokscaleCapabilities.js",
+  "files": 1,
+  "fingerprint": "ef0ae97c842960db",
+  "cases": 117,
+  "cases_hash": "11fe5fc61a35eefd",
+  "coverage": {
+    "lines": 96,
+    "reached": 57,
+    "files": [
+      {
+        "file": "rust/shims/tokscaleCapabilities.js",
+        "lines": 5,
+        "reached": 5,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/tokscaleCapabilities.js",
+        "lines": 91,
+        "reached": 52,
+        "missed": "51-54, 56-58, 60-84, 86-90, 92-93"
+      }
+    ]
+  }
+}

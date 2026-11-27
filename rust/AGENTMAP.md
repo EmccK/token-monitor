@@ -39,7 +39,7 @@
 
 | 单元 | JS 文件 | 行数 | 状态 |
 | --- | --- | ---: | --- |
-| tokscale-capabilities | src/shared/tokscaleCapabilities.js | 99 | open |
+| tokscale-capabilities | src/shared/tokscaleCapabilities.js | 99 | done (gate✓ 117/117；resolver 属 shell，cov 59% 为有意切片) |
 | tokscale-config | src/shared/tokscaleConfig.js | 60 | open |
 | tokscale-client-mapping | src/shared/tokscaleClientMapping.js | 73 | wave 0 |
 | client-sources | src/shared/clientSources.js | 614 | open(路径/平台边界多) |
