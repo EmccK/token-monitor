@@ -206,6 +206,10 @@ fn join_values(values: &[Value]) -> Result<String, String> {
     posix_join_values(values)
 }
 
+pub fn host_path_join_strings(values: &[String]) -> String {
+    posix_join_strs(values).unwrap_or_default()
+}
+
 fn join_strings(values: &[String]) -> Result<String, String> {
     posix_join_strs(values)
 }

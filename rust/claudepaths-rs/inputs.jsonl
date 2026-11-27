@@ -1,0 +1,6 @@
+{"fn":"resolveClaudeConfigDir","args":[{"homeDir":"/home/u","env":{}}]}
+{"fn":"resolveClaudeConfigDir","args":[{"homeDir":"/home/u","env":{"CLAUDE_CONFIG_DIR":" /x "}}]}
+{"fn":"resolveClaudeConfigDir","args":[{"homeDir":"/home/u","env":{"CLAUDE_CONFIG_DIR":" /x "},"useEnvRoots":false}]}
+{"fn":"claudeSessionRoots","args":[{"homeDir":"/home/u","env":{}}]}
+{"fn":"claudeSessionRoots","args":[{"homeDir":"/home//u/../v","env":{}}]}
+{"fn":"claudeSessionRoots","args":[null]}

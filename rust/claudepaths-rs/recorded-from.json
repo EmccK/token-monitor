@@ -1,0 +1,25 @@
+{
+  "unit": "rust/shims/claudePaths.js",
+  "files": 1,
+  "fingerprint": "dc4cfcbed0b44f54",
+  "cases": 30,
+  "cases_hash": "8e8679484bbdca9e",
+  "coverage": {
+    "lines": 27,
+    "reached": 27,
+    "files": [
+      {
+        "file": "rust/shims/claudePaths.js",
+        "lines": 5,
+        "reached": 5,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/providers/claude/paths.js",
+        "lines": 22,
+        "reached": 22,
+        "missed": ""
+      }
+    ]
+  }
+}

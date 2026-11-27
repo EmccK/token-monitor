@@ -1,0 +1,30 @@
+{"fn":"resolveClaudeConfigDir","args":[0],"ok":".claude"}
+{"fn":"resolveClaudeConfigDir","args":[[]],"ok":".claude"}
+{"fn":"resolveClaudeConfigDir","args":[{}],"ok":".claude"}
+{"fn":"resolveClaudeConfigDir","args":[["a",1]],"ok":".claude"}
+{"fn":"resolveClaudeConfigDir","args":[null],"error":"Cannot destructure property 'env' of '(intermediate value)(intermediate value)(intermediate value)' as it is null."}
+{"fn":"resolveClaudeConfigDir","args":[{"a":{"b":"c"}}],"ok":".claude"}
+{"fn":"resolveClaudeConfigDir","args":[true],"ok":".claude"}
+{"fn":"resolveClaudeConfigDir","args":["x"],"ok":".claude"}
+{"fn":"resolveClaudeConfigDir","args":[{"a":"b"}],"ok":".claude"}
+{"fn":"resolveClaudeConfigDir","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":".claude"}
+{"fn":"resolveClaudeConfigDir","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":".claude"}
+{"fn":"resolveClaudeConfigDir","args":[[3,1,2]],"ok":".claude"}
+{"fn":"claudeSessionRoots","args":[null],"error":"Cannot destructure property 'env' of '(intermediate value)(intermediate value)(intermediate value)' as it is null."}
+{"fn":"claudeSessionRoots","args":[{}],"ok":{"projects":".claude/projects","transcripts":".claude/transcripts"}}
+{"fn":"claudeSessionRoots","args":[{"a":"b"}],"ok":{"projects":".claude/projects","transcripts":".claude/transcripts"}}
+{"fn":"claudeSessionRoots","args":["x"],"ok":{"projects":".claude/projects","transcripts":".claude/transcripts"}}
+{"fn":"claudeSessionRoots","args":[{"a":{"b":"c"}}],"ok":{"projects":".claude/projects","transcripts":".claude/transcripts"}}
+{"fn":"claudeSessionRoots","args":[["a",1]],"ok":{"projects":".claude/projects","transcripts":".claude/transcripts"}}
+{"fn":"claudeSessionRoots","args":[true],"ok":{"projects":".claude/projects","transcripts":".claude/transcripts"}}
+{"fn":"claudeSessionRoots","args":[[]],"ok":{"projects":".claude/projects","transcripts":".claude/transcripts"}}
+{"fn":"claudeSessionRoots","args":[0],"ok":{"projects":".claude/projects","transcripts":".claude/transcripts"}}
+{"fn":"claudeSessionRoots","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":{"projects":".claude/projects","transcripts":".claude/transcripts"}}
+{"fn":"claudeSessionRoots","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":{"projects":".claude/projects","transcripts":".claude/transcripts"}}
+{"fn":"claudeSessionRoots","args":[[3,1,2]],"ok":{"projects":".claude/projects","transcripts":".claude/transcripts"}}
+{"fn":"resolveClaudeConfigDir","args":[{"homeDir":"/home/u","env":{}}],"ok":"/home/u/.claude"}
+{"fn":"resolveClaudeConfigDir","args":[{"homeDir":"/home/u","env":{"CLAUDE_CONFIG_DIR":" /x "}}],"ok":"/x"}
+{"fn":"resolveClaudeConfigDir","args":[{"homeDir":"/home/u","env":{"CLAUDE_CONFIG_DIR":" /x "},"useEnvRoots":false}],"ok":"/home/u/.claude"}
+{"fn":"claudeSessionRoots","args":[{"homeDir":"/home/u","env":{}}],"ok":{"projects":"/home/u/.claude/projects","transcripts":"/home/u/.claude/transcripts"}}
+{"fn":"claudeSessionRoots","args":[{"homeDir":"/home//u/../v","env":{}}],"ok":{"projects":"/home/v/.claude/projects","transcripts":"/home/v/.claude/transcripts"}}
+{"fn":"claudeSessionRoots","args":[null],"error":"Cannot destructure property 'env' of '(intermediate value)(intermediate value)(intermediate value)' as it is null."}
