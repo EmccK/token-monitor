@@ -1,0 +1,26 @@
+{"fn":"isPreSplitEntry","args":[null]}
+{"fn":"isPreSplitEntry","args":[{}]}
+{"fn":"isPreSplitEntry","args":[{"clientIdentityGeneration":null}]}
+{"fn":"isPreSplitEntry","args":[{"clientIdentityGeneration":1}]}
+{"fn":"isPreSplitEntry","args":[{"clientIdentityGeneration":2}]}
+{"fn":"isPreSplitEntry","args":[{"clientIdentityGeneration":"2"}]}
+{"fn":"isPreSplitEntry","args":[{"clientIdentityGeneration":"1.5"}]}
+{"fn":"mergedClientIdFor","args":["omp"]}
+{"fn":"mergedClientIdFor","args":[" OMP "]}
+{"fn":"mergedClientIdFor","args":["pi"]}
+{"fn":"mergedClientIdFor","args":[null]}
+{"fn":"splitClientIdFor","args":["pi"]}
+{"fn":"splitClientIdFor","args":[" PI "]}
+{"fn":"splitClientIdFor","args":["omp"]}
+{"fn":"splitClientIdFor","args":[0]}
+{"fn":"seedSplitClients","args":["pi",{}]}
+{"fn":"seedSplitClients","args":["pi,omp",{}]}
+{"fn":"seedSplitClients","args":["pi,pi",{}]}
+{"fn":"seedSplitClients","args":["codex",{}]}
+{"fn":"seedSplitClients","args":["",{}]}
+{"fn":"seedSplitClients","args":[null,{}]}
+{"fn":"seedSplitClients","args":["pi",null]}
+{"fn":"seedSplitClients","args":["pi"]}
+{"fn":"seedSplitClients","args":["pi",{"applied":"omp"}]}
+{"fn":"seedSplitClients","args":["pi",{"applied":[" OMP ",0,null,true,["x"]]}]}
+{"fn":"seedSplitClients","args":["pi",{"applied":[]}]}

@@ -1,0 +1,31 @@
+{
+  "unit": "rust/shims/clientTracking.js",
+  "files": 1,
+  "fingerprint": "21ca9c259de91798",
+  "cases": 135,
+  "cases_hash": "27cadab197eb3513",
+  "coverage": {
+    "lines": 198,
+    "reached": 198,
+    "files": [
+      {
+        "file": "rust/shims/clientTracking.js",
+        "lines": 12,
+        "reached": 12,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/clientCatalog.js",
+        "lines": 137,
+        "reached": 137,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/clientTracking.js",
+        "lines": 49,
+        "reached": 49,
+        "missed": ""
+      }
+    ]
+  }
+}

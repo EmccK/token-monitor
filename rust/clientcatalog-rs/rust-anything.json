@@ -1,0 +1,89 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "/Users/kai/Code/GithubSpace/token-monitor",
+  "unit": "rust/shims/clientCatalog.js",
+  "language": "ts",
+  "kind": "napi",
+  "crate_name": "clientcatalog-rs",
+  "exports": [
+    {
+      "name": "clientCatalog",
+      "file": "rust/shims/clientCatalog.js",
+      "line": 3,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "nonCatalogClientLabels",
+      "file": "rust/shims/clientCatalog.js",
+      "line": 4,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "clientIds",
+      "file": "rust/shims/clientCatalog.js",
+      "line": 5,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "defaultClientIds",
+      "file": "rust/shims/clientCatalog.js",
+      "line": 6,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "forkOnlyClientIds",
+      "file": "rust/shims/clientCatalog.js",
+      "line": 7,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "clientLabels",
+      "file": "rust/shims/clientCatalog.js",
+      "line": 8,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "knownClientList",
+      "file": "rust/shims/clientCatalog.js",
+      "line": 9,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": []
+}

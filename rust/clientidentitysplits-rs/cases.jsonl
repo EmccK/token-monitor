@@ -1,0 +1,153 @@
+{"fn":"clientIdentityGeneration","args":[],"ok":2}
+{"fn":"clientIdentitySplits","args":[],"ok":[{"merged":"pi","split":"omp"}]}
+{"fn":"isPreSplitEntry","args":[0],"ok":true}
+{"fn":"isPreSplitEntry","args":[{"a":{"b":"c"}}],"ok":true}
+{"fn":"isPreSplitEntry","args":[{"a":"b"}],"ok":true}
+{"fn":"isPreSplitEntry","args":[[]],"ok":true}
+{"fn":"isPreSplitEntry","args":[null],"ok":true}
+{"fn":"isPreSplitEntry","args":[["a",1]],"ok":true}
+{"fn":"isPreSplitEntry","args":[true],"ok":true}
+{"fn":"isPreSplitEntry","args":[{}],"ok":true}
+{"fn":"isPreSplitEntry","args":["x"],"ok":true}
+{"fn":"isPreSplitEntry","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":true}
+{"fn":"isPreSplitEntry","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":true}
+{"fn":"isPreSplitEntry","args":[[3,1,2]],"ok":true}
+{"fn":"mergedClientIdFor","args":[{"a":"b"}],"ok":null}
+{"fn":"mergedClientIdFor","args":[{"a":{"b":"c"}}],"ok":null}
+{"fn":"mergedClientIdFor","args":[{}],"ok":null}
+{"fn":"mergedClientIdFor","args":[0],"ok":null}
+{"fn":"mergedClientIdFor","args":[null],"ok":null}
+{"fn":"mergedClientIdFor","args":[[]],"ok":null}
+{"fn":"mergedClientIdFor","args":[true],"ok":null}
+{"fn":"mergedClientIdFor","args":[["a",1]],"ok":null}
+{"fn":"mergedClientIdFor","args":["x"],"ok":null}
+{"fn":"mergedClientIdFor","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":null}
+{"fn":"mergedClientIdFor","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":null}
+{"fn":"mergedClientIdFor","args":[[3,1,2]],"ok":null}
+{"fn":"seedSplitClients","args":[0,null],"error":"Cannot read properties of null (reading 'applied')"}
+{"fn":"seedSplitClients","args":[["a",1],true],"ok":{"clients":"a,1","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[true,"x"],"ok":{"clients":"true","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[null,{}],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[0,{}],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[[],0],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{},{"a":"b"}],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":["x","x"],"ok":{"clients":"x","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[0,0],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[0,true],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{"a":"b"},0],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[["a",1],{}],"ok":{"clients":"a,1","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[null,true],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{"a":"b"},[]],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{"a":"b"},"x"],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{"a":"b"},{"a":"b"}],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[[],{"a":{"b":"c"}}],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{"a":"b"},{}],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[true,true],"ok":{"clients":"true","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{"a":{"b":"c"}},{}],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":["x",null],"error":"Cannot read properties of null (reading 'applied')"}
+{"fn":"seedSplitClients","args":[0,"x"],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[0,{"a":{"b":"c"}}],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[["a",1],{"a":"b"}],"ok":{"clients":"a,1","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[["a",1],null],"error":"Cannot read properties of null (reading 'applied')"}
+{"fn":"seedSplitClients","args":[{"a":"b"},null],"error":"Cannot read properties of null (reading 'applied')"}
+{"fn":"seedSplitClients","args":[0,{"a":"b"}],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[[],null],"error":"Cannot read properties of null (reading 'applied')"}
+{"fn":"seedSplitClients","args":[0,[]],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{},{}],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[null,["a",1]],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{},0],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{"a":{"b":"c"}},{"a":"b"}],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[true,{}],"ok":{"clients":"true","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[true,[]],"ok":{"clients":"true","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":["x",{"a":{"b":"c"}}],"ok":{"clients":"x","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":["x",{}],"ok":{"clients":"x","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{},{"a":{"b":"c"}}],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[["a",1],["a",1]],"ok":{"clients":"a,1","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[["a",1],0],"ok":{"clients":"a,1","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{},null],"error":"Cannot read properties of null (reading 'applied')"}
+{"fn":"seedSplitClients","args":[[],{}],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[null,0],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{"a":{"b":"c"}},null],"error":"Cannot read properties of null (reading 'applied')"}
+{"fn":"seedSplitClients","args":[null,"x"],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[true,{"a":{"b":"c"}}],"ok":{"clients":"true","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":["x",[]],"ok":{"clients":"x","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":["x",true],"ok":{"clients":"x","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[[],[]],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[[],"x"],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[[],["a",1]],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[null,{"a":"b"}],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{"a":{"b":"c"}},0],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[0,["a",1]],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{},[]],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[["a",1],{"a":{"b":"c"}}],"ok":{"clients":"a,1","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{"a":{"b":"c"}},"x"],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[true,["a",1]],"ok":{"clients":"true","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[["a",1],"x"],"ok":{"clients":"a,1","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[true,{"a":"b"}],"ok":{"clients":"true","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[[],{"a":"b"}],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":["x",{"a":"b"}],"ok":{"clients":"x","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[null,null],"error":"Cannot read properties of null (reading 'applied')"}
+{"fn":"seedSplitClients","args":[{"a":"b"},{"a":{"b":"c"}}],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{"a":{"b":"c"}},{"a":{"b":"c"}}],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{"a":{"b":"c"}},[]],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{"a":"b"},["a",1]],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{},"x"],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":["x",0],"ok":{"clients":"x","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[null,{"a":{"b":"c"}}],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":["x",["a",1]],"ok":{"clients":"x","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[true,null],"error":"Cannot read properties of null (reading 'applied')"}
+{"fn":"seedSplitClients","args":[null,[]],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{},["a",1]],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{"a":"b"},true],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":["X","x"],"ok":{"clients":"x","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{},true],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[[],true],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{"a":{"b":"c"}},["a",1]],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{"a":{"b":"c"}},true],"ok":{"clients":"[object object]","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[["a",1],[]],"ok":{"clients":"a,1","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[true,0],"ok":{"clients":"true","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":["x","X"],"ok":{"clients":"x","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6},null],"error":"Cannot read properties of null (reading 'applied')"}
+{"fn":"seedSplitClients","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7},null],"error":"Cannot read properties of null (reading 'applied')"}
+{"fn":"seedSplitClients","args":[[3,1,2],null],"error":"Cannot read properties of null (reading 'applied')"}
+{"fn":"seedSplitClients","args":[0,{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[0,{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[0,[3,1,2]],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"splitClientIdFor","args":[[]],"ok":null}
+{"fn":"splitClientIdFor","args":[{}],"ok":null}
+{"fn":"splitClientIdFor","args":[0],"ok":null}
+{"fn":"splitClientIdFor","args":["x"],"ok":null}
+{"fn":"splitClientIdFor","args":[{"a":{"b":"c"}}],"ok":null}
+{"fn":"splitClientIdFor","args":[true],"ok":null}
+{"fn":"splitClientIdFor","args":[{"a":"b"}],"ok":null}
+{"fn":"splitClientIdFor","args":[["a",1]],"ok":null}
+{"fn":"splitClientIdFor","args":[null],"ok":null}
+{"fn":"splitClientIdFor","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":null}
+{"fn":"splitClientIdFor","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":null}
+{"fn":"splitClientIdFor","args":[[3,1,2]],"ok":null}
+{"fn":"isPreSplitEntry","args":[null],"ok":true}
+{"fn":"isPreSplitEntry","args":[{}],"ok":true}
+{"fn":"isPreSplitEntry","args":[{"clientIdentityGeneration":null}],"ok":true}
+{"fn":"isPreSplitEntry","args":[{"clientIdentityGeneration":1}],"ok":true}
+{"fn":"isPreSplitEntry","args":[{"clientIdentityGeneration":2}],"ok":false}
+{"fn":"isPreSplitEntry","args":[{"clientIdentityGeneration":"2"}],"ok":false}
+{"fn":"isPreSplitEntry","args":[{"clientIdentityGeneration":"1.5"}],"ok":true}
+{"fn":"mergedClientIdFor","args":["omp"],"ok":"pi"}
+{"fn":"mergedClientIdFor","args":[" OMP "],"ok":"pi"}
+{"fn":"mergedClientIdFor","args":["pi"],"ok":null}
+{"fn":"mergedClientIdFor","args":[null],"ok":null}
+{"fn":"splitClientIdFor","args":["pi"],"ok":"omp"}
+{"fn":"splitClientIdFor","args":[" PI "],"ok":"omp"}
+{"fn":"splitClientIdFor","args":["omp"],"ok":null}
+{"fn":"splitClientIdFor","args":[0],"ok":null}
+{"fn":"seedSplitClients","args":["pi",{}],"ok":{"clients":"pi,omp","evaluated":["omp"],"seeded":["omp"]}}
+{"fn":"seedSplitClients","args":["pi,omp",{}],"ok":{"clients":"pi,omp","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":["pi,pi",{}],"ok":{"clients":"pi,omp,pi,omp","evaluated":["omp"],"seeded":["omp","omp"]}}
+{"fn":"seedSplitClients","args":["codex",{}],"ok":{"clients":"codex","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":["",{}],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":[null,{}],"ok":{"clients":"","evaluated":["omp"],"seeded":[]}}
+{"fn":"seedSplitClients","args":["pi",null],"error":"Cannot read properties of null (reading 'applied')"}
+{"fn":"seedSplitClients","args":["pi"],"ok":{"clients":"pi,omp","evaluated":["omp"],"seeded":["omp"]}}
+{"fn":"seedSplitClients","args":["pi",{"applied":"omp"}],"ok":{"clients":"pi","evaluated":[],"seeded":[]}}
+{"fn":"seedSplitClients","args":["pi",{"applied":[" OMP ",0,null,true,["x"]]}],"ok":{"clients":"pi","evaluated":[],"seeded":[]}}
+{"fn":"seedSplitClients","args":["pi",{"applied":[]}],"ok":{"clients":"pi,omp","evaluated":["omp"],"seeded":["omp"]}}

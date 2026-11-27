@@ -1,0 +1,19 @@
+{"fn":"normalizeTrackedClientId","args":[" kilocode "]}
+{"fn":"normalizeTrackedClientId","args":["DEVIN-CLI"]}
+{"fn":"normalizeTrackedClientId","args":["devin-desktop"]}
+{"fn":"normalizeTrackedClientId","args":["micode"]}
+{"fn":"normalizeTrackedClientId","args":[" Claude "]}
+{"fn":"normalizeTrackedClientId","args":[null]}
+{"fn":"normalizeTrackedClientId","args":[0]}
+{"fn":"normalizeTrackedClientId","args":[["kilo"]]}
+{"fn":"normalizeClientsCsv","args":["claude, kilocode,devin-cli, claude,, micode"]}
+{"fn":"normalizeClientsCsv","args":[" pi , OMP,pi,senpi"]}
+{"fn":"normalizeClientsCsv","args":[""]}
+{"fn":"normalizeClientsCsv","args":[null]}
+{"fn":"normalizeClientsCsv","args":[0]}
+{"fn":"normalizeClientsCsv","args":[["claude","codex"]]}
+{"fn":"clientsCsvForSetting","args":[null]}
+{"fn":"clientsCsvForSetting","args":[null,"pi,omp"]}
+{"fn":"clientsCsvForSetting","args":["kilo,devin-cli","codex"]}
+{"fn":"clientsCsvForSetting","args":["","pi"]}
+{"fn":"clientsCsvForSetting","args":["claude"]}

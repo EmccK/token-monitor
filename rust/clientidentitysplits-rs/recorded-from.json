@@ -1,0 +1,25 @@
+{
+  "unit": "rust/shims/clientIdentitySplits.js",
+  "files": 1,
+  "fingerprint": "0a0f23f6f6c97f53",
+  "cases": 153,
+  "cases_hash": "834ee7cc4cbcc56a",
+  "coverage": {
+    "lines": 123,
+    "reached": 123,
+    "files": [
+      {
+        "file": "rust/shims/clientIdentitySplits.js",
+        "lines": 12,
+        "reached": 12,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/clientIdentitySplits.js",
+        "lines": 111,
+        "reached": 111,
+        "missed": ""
+      }
+    ]
+  }
+}

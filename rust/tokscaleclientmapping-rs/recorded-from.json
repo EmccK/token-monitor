@@ -1,0 +1,25 @@
+{
+  "unit": "rust/shims/tokscaleClientMapping.js",
+  "files": 1,
+  "fingerprint": "0ab833fee1e7f973",
+  "cases": 41,
+  "cases_hash": "c0de28f3f8b16396",
+  "coverage": {
+    "lines": 78,
+    "reached": 78,
+    "files": [
+      {
+        "file": "rust/shims/tokscaleClientMapping.js",
+        "lines": 10,
+        "reached": 10,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/tokscaleClientMapping.js",
+        "lines": 68,
+        "reached": 68,
+        "missed": ""
+      }
+    ]
+  }
+}

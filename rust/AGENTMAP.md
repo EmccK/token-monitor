@@ -14,7 +14,7 @@
 | 阶段 | 内容 | 出口标准 | 状态 |
 | --- | --- | --- | --- |
 | A0 | 移植决策、依赖闭包、单元波次 | ADR-013 + 本地图 | done |
-| A1 | 配置与客户端身份叶子单元 | clientCatalog/clientTracking/clientIdentitySplits/tokscaleClientMapping 过 gate | open |
+| A1 | 配置与客户端身份叶子单元 | clientCatalog/clientTracking/clientIdentitySplits/tokscaleClientMapping 过 gate | done (2026-11-27) |
 | A2 | collector 纯函数切片 | tokscale capabilities/config、watch policy、client sources、period/window/calendar helper 过 gate | open |
 | A3 | usage-only `--once` 骨架 | Rust shell 能调用 tokscale、组 wire summary、dry-run/POST;受控夹具对照 | open |
 | A4 | runtime 状态编排 | orderedSink/deviceState/deviceRuntime、错误路径、flush/stop 语义 | open |
@@ -30,10 +30,10 @@
 
 | 单元 | JS 文件 | 行数 | 状态 |
 | --- | --- | ---: | --- |
-| client-catalog | src/shared/clientCatalog.js | 142 | open |
-| client-tracking | src/shared/clientTracking.js | 57 | open(依赖 client-catalog) |
-| client-identity-splits | src/shared/clientIdentitySplits.js | 119 | open |
-| tokscale-client-mapping | src/shared/tokscaleClientMapping.js | 73 | open |
+| client-catalog | src/shared/clientCatalog.js | 142 | done (gate✓ 7/7, cov 100%) |
+| client-tracking | src/shared/clientTracking.js | 57 | done (gate✓ 135/135, cov 100%) |
+| client-identity-splits | src/shared/clientIdentitySplits.js | 119 | done (gate✓ 153/153, cov 100%) |
+| tokscale-client-mapping | src/shared/tokscaleClientMapping.js | 73 | done (gate✓ 41/41, cov 100%) |
 
 ### wave 1 — collector 边界纯函数
 

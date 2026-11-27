@@ -1,0 +1,15 @@
+{"fn":"tokscaleScanClientIds","args":["mistral"]}
+{"fn":"tokscaleScanClientIds","args":["antigravity"]}
+{"fn":"tokscaleScanClientIds","args":["mimo"]}
+{"fn":"tokscaleScanClientIds","args":["kilo"]}
+{"fn":"tokscaleScanClientIds","args":["devin"]}
+{"fn":"tokscaleScanClientIds","args":["claude"]}
+{"fn":"tokscaleScanClientIds","args":[null]}
+{"fn":"tokscaleScanClientIds","args":[0]}
+{"fn":"tokscaleScanClientIds","args":[["claude","codex"]]}
+{"fn":"tokscaleScanClientIds","args":[{"x":1}]}
+{"fn":"tokscaleCustomScanClientIds","args":["antigravity"]}
+{"fn":"tokscaleCustomScanClientIds","args":["kilo"]}
+{"fn":"tokscaleCustomScanClientIds","args":["mistral"]}
+{"fn":"tokscaleCustomScanClientIds","args":["claude"]}
+{"fn":"tokscaleCustomScanClientIds","args":[null]}

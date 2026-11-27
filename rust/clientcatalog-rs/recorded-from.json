@@ -1,0 +1,25 @@
+{
+  "unit": "rust/shims/clientCatalog.js",
+  "files": 1,
+  "fingerprint": "e1c53068f6b0484e",
+  "cases": 7,
+  "cases_hash": "f8f6d6012ffb276b",
+  "coverage": {
+    "lines": 150,
+    "reached": 150,
+    "files": [
+      {
+        "file": "rust/shims/clientCatalog.js",
+        "lines": 13,
+        "reached": 13,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/clientCatalog.js",
+        "lines": 137,
+        "reached": 137,
+        "missed": ""
+      }
+    ]
+  }
+}
