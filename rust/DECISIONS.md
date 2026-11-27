@@ -61,3 +61,15 @@ Status: accepted (2026-11-26)
 Context: Node 原版的 dataFile 默认值是 `path.join(projectRoot(), 'data', 'devices.json')`(server.js:67, 801),锚点 `projectRoot()` 是 config.js 文件位置的上两级——即 JS 仓库根。Rust 二进制没有等价锚点:可执行文件位置取决于安装布局(/usr/local/bin 等只读位置不能写),cwd 语义随启动目录漂移,两个候选都引入隐性错误行为。replay 验证链路始终显式传 `--dataFile`(original.rs),默认值不影响验证。
 Decision: Rust 二进制不提供默认值——`--dataFile` 或 `TOKEN_MONITOR_DATA_FILE` 必须显式给定,缺失时启动即失败并指明两个配置方式。这是对原版的**有意偏差**:原版的默认本身不可移植,fail-fast 比错误的隐式默认更符合部署安全。若未来确立二进制分发布局(如平台数据目录约定),可修订本 ADR。
 Consequences: HUBSPEC 13.14 的待决策项关闭;hub/mod.rs 中脚手架遗留的 `devices.json` cwd 兜底必须移除;文档与启动错误文案保持一致。
+
+## ADR-011: lift 后二进制形态——接受 napi 死重,strip 裁符号,不启用 LTO
+Status: accepted (2026-11-27)
+Context: lift 后 rust/app 是纯 Rust 产品二进制,但单元 crate 为 record/diff 桥而生,传递依赖 napi/napi-sys 进入产物。约束禁止改动单元 crate 内部,napi 依赖面无法消除。实证:napi-sys 默认 feature `dyn-symbols`——全部平台上 napi 符号经运行时动态加载(libloading),静态符号表是惰性 stub,非 node 宿主进程内永不调用也不解析;产物对 libnode 零链接依赖(macOS otool 仅 libSystem/libiconv,windows 导入表仅系统 dll)。死重只是编译进二进制的未用代码,不活跃、无运行时成本。
+Decision: 接受 napi 死重——它在既定约束下不可移除且实证惰性。release profile `strip = "symbols"`(macOS arm64 8,539,040 → 6,859,872 字节,-19.7%);thin-lto 实测无收益(7,016,816 字节,反而略大于纯 strip)且增加编译时间,不启用。移除未直接使用的 serde 显式依赖(serde_json 传递依赖不受影响)。替代方案——上游 codegen 给 #[napi] 导出加 feature gate(HANDOFF 方案A)——需要改 rust-anything 上游且触及全部单元 crate,与"不动单元 crate 内部"的约束冲突,不取。
+Consequences: 二进制尺寸的天花板由单元 crate 闭包决定;若未来约束放宽(feature-gate 落地),可重开本条。getrandom/zmij_ecma/futures-core 各有一处直接使用,保留。
+
+## ADR-012: 跨平台构建——docker 交叉编译,windows-gnu 用 stub libnode 满足 napi 构建脚本
+Status: accepted (2026-11-27)
+Context: ADR-004 要求 macOS/Linux/Windows 三平台。宿主只有 macOS arm64;无原生 linux/windows 机器,docker 可用。
+Decision: 在 debian 容器内交叉编译。linux x86_64:gcc-x86-64-linux-gnu 工具链,一次构建成功;产物经 `--platform linux/amd64`(qemu)容器运行时 smoke(启动日志/health/鉴权/ingest/SIGTERM 冲刷全过)。windows x86_64-gnu:mingw-w64 工具链;napi 3.16.3 build.rs 对 windows-gnu 无条件要求 libnode.dll 并 panic——这是 dyn-symbols 成为默认之前的残留逻辑(实际链接零符号引用),用 mingw 编译一个空 stub dll 满足其文件查找即可链接成功,导入表不含 libnode.dll。msvc 路线需要 xwin 拉取 MSVC/UCRT 头文件与库 + clang-cl,成本远超收益,不取。windows 产物未做运行时验证(无 windows 环境),证据止于链接成功与导入表干净。
+Consequences: gzip 头第 9 字节按 zutil.h 平台宏天然逐平台正确(ADR-008),交叉编译不改变该性质。具体命令序列在 HANDOFF.md;windows 运行验证留给有 windows 环境时的后续工作。

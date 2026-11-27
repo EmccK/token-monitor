@@ -1,10 +1,12 @@
-# HANDOFF.md — 移植交接(2026-11-26)
+# HANDOFF.md — 移植交接(2026-11-27 lift 完成)
 
 ## 当前状态
 
-- 分支 `rust-port`,工作区干净时可继续。已完成:录制基线、front door、多个单元过 gate、hub 路由接线、`/api/fixed-ranges` 上传/读取链、SSE `/api/stats/stream`(ADR-006 对照验证 142 项全过,`node rust/verify-sse.mjs`)。
-- `app replay` 原版 398/398;`--build rust/app/target/release/server` 398/398,fallback 0.0%(2026-11-27 硬化后:含 10 个 gzip 字节级用例)。
-- 单元状态:16/23 个单元过 gate,权威清单见 MAP.md。
+- **移植完成**。`rust/app/target/release/server` 是纯 Rust 产品二进制(前门/原版代理已拆),字节级替代 `node src/hub/server.js`。终验:`app replay` 398/398 fallback 0.0%;`node rust/verify-sse.mjs` 142/142;`cargo test` 11/11(含 8 个启动/关闭集成测试);clippy -D warnings 干净。
+- **replay 调用方式(lift 后已变)**:二进制与 node 原版一样不读 plain `PORT` env(只读 `TOKEN_MONITOR_PORT`),harness 的 `{port}` 必须进 argv:`rust-anything app replay --build "rust/app/target/release/server --port {port}"`(`--secret fixture --dataFile devices.json` 由 rust-anything.json 的 http.args 自动追加)。
+- 二进制:macOS arm64 6,859,872 字节(strip 后,ADR-011),动态依赖仅 libSystem/libiconv;无 node 的 PATH 下 smoke 通过。
+- 三平台(ADR-012):linux x86_64 交叉构建成功且 qemu 容器 runtime smoke 通过;windows x86_64-gnu 交叉链接成功、导入表无 libnode.dll(未做运行时验证)。命令序列见文末"跨平台构建"。
+- 单元状态:23/23 全部 done/n/a,权威清单见 MAP.md。
 
 ## 上游补丁与 ADR 更新(2026-11-26 午)
 
@@ -19,14 +21,15 @@
 - **persist 时序语义——已修复**:queuePersist 防抖语义完整实现(首 deadline 不推迟/stopping 闸门/persist 成功后清状态/失败保留 persistPending);仅 ingest 与 publishFixedRanges 走 queuePersist,deleteDevice/sync writes/subscriptions/startup/stop 全部同步 persist;stop() 两阶段冲刷(排水前失败仅 log,drain 后失败 exit 1)。功能性实证:防抖 300ms 窗口文件先无后有、t+150 第二次 ingest 不推迟 t+500 首次 deadline、SIGTERM 冲刷 pending、writeJsonAtomic 紧凑 JSON+尾部单换行+`<file>.tmp` 追加式命名+父目录递归创建。另修复 ADR-010 遗留:dataFile 缺失 fail-fast。
 
 
-1. wave-0 剩余单元:hubDelta(statsPatch/applyStatsPatch 的 JSON.stringify 比较语义,见下)、config、limits/providers 的数据导出已随函数移植完毕。wave-1:clientHealth、history、hubProtocol、workbuddy/corePolicy、sessionLive、uploadDelta。
-2. usage.js(2480 行)是核心中的核心——ingest 规范化+聚合全在里面。建议用完整会话专攻。移植前必读 src/shared/usage.js 与 API.md ingest 段。
-3. 接线顺序:ingest/stats/devices/history 共享设备存储,必须作为一组接线;fixed-ranges 已完成,后续按 MAP 中仍未接线的面推进。
-4. gzip(响应体含噪声,无法静态录制)需专门验证方案,见"已知缺口";SSE 已由 rust/verify-sse.mjs 双 hub 对照覆盖。
+## 剩余工作(可选,非阻塞)
+
+1. windows 运行时验证:windows-gnu 产物目前只有链接成功+导入表干净的证据(ADR-012),有 windows 环境时跑一遍 startup smoke(tests/startup.rs 的用例手工重演)。
+2. 启动恢复路径(titles 清理/persist 读取)的专门录制:录制从空状态开始,恢复路径未进语料,可加 `--fresh` 种子文件录一轮。
+3. 若上游 rust-anything 给 #[napi] 导出加 feature gate(方案A,见"关键路径分析"节),可重开 ADR-011 裁掉 napi 死重。
 
 ## 已完成单元
 
-16/23 个单元过 gate;逐项状态以 MAP.md 为准。
+23/23 全部 done/n/a;逐项状态以 MAP.md 为准。
 
 ## jssemantics 共享 crate(重要)
 
@@ -51,7 +54,7 @@
 - **record 覆盖不足时用 --inputs**:生成用例很难随机命中有效枚举值(如 'node-hub')。`record <crate> --inputs <crate>/inputs.jsonl`,格式 `{"fn":"name","args":[...]}`。
 - **相同 method+path+headers 的请求会被去重**:序列中多次轮询同端点要加区分 query(`?seq=N`),服务器忽略多余 query,不影响响应。
 - **录制状态泄漏**:hub 的 `--dataFile devices.json` 相对路径会写到 repo 根并跨 run 残留,污染录制。已用 `--db-reset 'node -e "require(\"fs\").rmSync(\"devices.json\",{force:true})"'` 解决(每次启动前删文件)。devices.json 已加 .gitignore。
-- **replay 不给 build 传 run 命令的 argv**:必须用 `--arg`(存进 rust-anything.json 的 http.args)传 `--secret fixture --dataFile devices.json`。端口走 PORT env(front door main.rs 已处理:argv --port 优先,PORT env 兜底)。
+- **replay 的 `--arg` 与 `--port` 分工**:`--secret fixture --dataFile devices.json` 走 `--arg`(存进 rust-anything.json 的 http.args,harness 自动追加);端口必须在 build 命令里写 `--port {port}`(lift 后二进制与 node 一样不读 plain PORT env,见文末"前门 replay 调用方式演变")。
 - **gzip 用例可录制但只限无噪声端点**:压缩体字节级比对,任何墙钟噪声(receivedAt/ageMs/updatedAt/srvnow)都无法通配——stats/devices/history 永远不可 gzip 录制。fixed-range 页面是纯客户端冻结数据,可稳定录制(0089-0098 已证)。旧记录"flate2 level 1 = Z_BEST_SPEED"作废,见"已知保真缺口"节。
 - **噪声 normalizer**(已存):`ageMs="ageMs":-?[0-9]+`(墙钟派生);`srvnow=202[6-9]-...T...\.\d{3}Z`(服务器 now/receivedAt/updatedAt 时间戳,客户端时间戳用 2099/2020 年区分)。upload baseline revision 是 randomUUID,双 run 自动通配,所以有效 delta patch 流程无法用静态输入录制——靠 hubDelta 单元验证覆盖。
 - **compile 坑**:OnceLock<Mutex<Hub>> 的 set().expect 需要 Debug;HeaderMap insert 非静态 str 要转 HeaderName。
@@ -81,11 +84,11 @@ cargo fmt --manifest-path rust/<name>-rs/Cargo.toml && rust-anything gate rust/<
 
 ## 已知缺口(录制覆盖不到,需专门验证)
 
-1. ~~SSE /api/stats/stream~~ 已补齐(2026-11-27):`node rust/verify-sse.mjs` 双 hub 对照,9 场景 142 项断言——三类客户端初始帧、ingest 防抖/freshness 协商/delta 链、delete/settings/titles/subscriptions 立即广播、fixed-ranges 发布广播、delta 中途入链、背压跳帧与 drain 重同步、心跳。已知未覆盖:blocked 客户端的心跳抑制(需 30s+ 阻塞窗口)、心跳与广播帧交错时序。
-2. gzip 压缩响应字节:验证 flate2 level 1 输出解压后与原文一致即可(压缩字节本身无需字节级一致——wire 契约是解压后内容)。
+1. ~~SSE /api/stats/stream~~ 已补齐(2026-11-27):`node rust/verify-sse.mjs` 双 hub 对照,9 场景 142 项断言——三类客户端初始帧、ingest 防抖/freshness 协商/delta 链、delete/settings/titles/subscriptions 立即广播、fixed-ranges 发布广播、delta 中途入链、背压跳帧与 drain 重同步、心跳。已知未覆盖:blocked 客户端的心跳抑制(需 30s+ 阻塞窗口)、心跳与广播帧交错时序。**S8 时间敏感性已修**:背压场景曾回拨 1 小时造数,UTC 午夜后第一小时内数据全部落入"昨天",today.totalTokens 归零致两个断言恒假(node/rust 同假,帧比对本身不受影响)——已改为回拨 45 秒,残留在午夜前后 45 秒窗口(0.05%/天)。
+2. ~~gzip 压缩响应字节~~ 已字节级钉死(vendored Chromium zlib + 语料 0089-0098,见"已知保真缺口"节)。
 3. delta upload 有效 patch 流程(baseline token 随机):靠 hubDelta 单元 record/diff 覆盖;409/400 路径已在 HTTP 录制。
 4. 启动恢复逻辑(titles 清理/persist 读取):录制从空状态开始,恢复路径未覆盖。可后续加 --fresh 种子文件专门录制一轮。
-5. 关闭行为(503 hub_stopping、drain):时序行为,手工验证。
+5. ~~关闭行为(503 hub_stopping、drain)~~ 已覆盖(2026-11-27):tests/startup.rs 集成测试——SIGTERM 冲刷 pending persist、5s drain deadline 强关、503 hub_stopping gate;启动参数校验/日志字节级对照均在内。`cd rust/app && cargo test` 可跑。
 
 ## 工作流备忘
 
@@ -227,11 +230,11 @@ port 内部的 args 数组解包逻辑可机械转换：函数头构造 `let arg
 
 js.rs 的 `number_to_string` 也是完整 ECMAScript Number::toString 实现（k/n/digits 算法），数字格式化可以信它；但整行 JSON 序列化（含字符串转义/键序）需要 json.rs 那种完整 write_value。
 
-### 前门 replay 调用陷阱（差点误判验证体系失效）
+### 前门 replay 调用方式演变（lift 后陷阱已消除，调用方式已变）
 
-`rust-anything app replay --build` 的命令行**不能包含 `--port {port}`**——前门会把自身 argv 透传给原版子进程（original.rs `.args(std::env::args_os().skip(1))`），node 的 parseArgs 后者覆盖前者，子进程转而抢占前门的端口，前门 bind 失败死掉，所有请求直接由 node 原版回答——replay 假通过且 fallback 显示 0.0%（日志从未写入）。正确调用：`--build "rust/app/target/release/server --secret fixture --dataFile devices.json"`（不含 port，harness 用 PORT env 分配）。正确状态下 fallback 99.7%（只 health 纯 Rust）。
+**lift 后（当前）**：`--build "rust/app/target/release/server --port {port}"`。二进制是纯 Rust，与 node 原版一样只读 `TOKEN_MONITOR_PORT`、不读 plain `PORT` env，所以 harness 分配的端口必须经 `{port}` 进 argv（harness 对 build 命令每个词做 `{port}` 替换，另总是设置 PORT env——被正确忽略）。`--secret fixture --dataFile devices.json` 不必重复，http.args 自动追加。
 
-上游 rust-anything 隐患（未修）：front_door_http.rs:278 的透传顺序对任何 `--port` 类参数都会破坏子进程端口分配。front door 只是脚手架，lift 后无子进程，暂不修。
+**lift 前的历史陷阱（已随前门拆除消失，存档备查）**：前门时代命令行**不能**含 `--port {port}`——前门把自身 argv 透传给原版子进程，node parseArgs 后者覆盖前者，子进程抢占前门端口，前门 bind 失败死掉，所有请求由 node 原版直接回答——replay 假通过且 fallback 假 0.0%。当时正确调用不含 port，靠前门内 PORT env 兜底——那是脚手架行为而非保真目标（node 从来不读 plain PORT）。
 
 ### fixed-range-uploads 纯函数 done (gate passed, 1659/1659)
 
@@ -241,3 +244,45 @@ js.rs 的 `number_to_string` 也是完整 ECMAScript Number::toString 实现（k
 - 键序陷阱实证：`{...entry, page, revision, ...}` 中 spread 先按键序复制，后四键**原位覆盖或追加**（entry 已有 page 键时位置不变值更新）；输出对象永远带全部四键（undefined 值键也在）。serde indexmap insert 语义天然一致。
 - **jssemantics 修复（影响面注意）**：local_midnight_ms 对 lenient 解析产生的越界年份（`year as i16` 截断后）和非法 month/day 直接 jiff panic——已加前置校验返回 None。panic/环绕年份输出不可能存在于任何通过的语料（否则 diff 早就失败），故对依赖单元零回归（limitscore 765/765 复验）。lenient 玄学分歧（bare "0"→year2000、ISO 无时区 len-19、year-first 斜杠式、日溢出翻滚）仍在——fuzz-dates 探针 160/1492 分歧全在语料外，按既定 rabbit-hole 边界不深挖。
 - 数组 record 的变异：JS 数组接受字符串键但 JSON.stringify 只序列化索引——wire 上变异不可见，port 直接 no-op。
+
+## 跨平台构建(ADR-012,2026-11-27 实证命令序列)
+
+宿主 macOS arm64 + docker。debian 容器 `wangkai9799/rustify-ci:rust1-bookworm-node22`(任意带 rustup 的 debian 镜像均可)。源码副本必须排除 target(fixedrangesync-rs/fixedrangeuploads-rs 语料本身约 470MB,属正常)。**容器是临时的,构建与取证必须在同一容器会话内完成**(产物拷出到挂载目录)。
+
+linux x86_64(arm64 容器原生速度交叉):
+
+```
+docker run --rm --platform linux/arm64 -v /path/to/rust:/src:ro -v /tmp/out:/out <image> bash -c '
+  rustup target add x86_64-unknown-linux-gnu &&
+  apt-get update -qq && apt-get install -y -qq gcc-x86-64-linux-gnu &&
+  cp -r /src /work && cd /work/app &&
+  CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+  cargo build --release --target x86_64-unknown-linux-gnu &&
+  cp target/x86_64-unknown-linux-gnu/release/server /out/server-linux-x86_64'
+```
+
+linux runtime smoke(amd64 qemu 容器,二进制拷入后跑启动日志/health/401/200/ingest/SIGTERM 冲刷,2026-11-27 全过):
+
+```
+docker run --rm --platform linux/amd64 -v /tmp/out:/out:ro <image> bash /smoke.sh
+```
+
+windows x86_64-gnu(关键:stub libnode.dll 绕过 napi 3.16.3 build.rs 的 windows-gnu 查找——dyn-symbols 默认开后没有任何符号引用该 dll,导入表干净):
+
+```
+docker run --rm --platform linux/arm64 -v /path/to/rust:/src:ro -v /tmp/out:/out <image> bash -c '
+  rustup target add x86_64-pc-windows-gnu &&
+  apt-get update -qq && apt-get install -y -qq gcc-x86-64-linux-gnu mingw-w64 &&
+  mkdir -p /tmp/stubnode && printf "void __napi_noop(void) {}\n" > /tmp/stubnode/empty.c &&
+  x86_64-w64-mingw32-gcc -shared -o /tmp/stubnode/libnode.dll /tmp/stubnode/empty.c &&
+  cp -r /src /work && cd /work/app &&
+  LIBNODE_PATH=/tmp/stubnode \
+  CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc \
+  CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
+  cargo build --release --target x86_64-pc-windows-gnu &&
+  x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/server.exe | grep -i "DLL Name" &&
+  cp target/x86_64-pc-windows-gnu/release/server.exe /out/server-windows-x86_64.exe'
+```
+
+实证结果(2026-11-27):linux ELF x86-64 9,860,368 字节(未 strip 配置前;strip 后会更小——profile 是全平台生效的);windows PE32+ 15,304,398 字节,导入表仅 KERNEL32/USERENV/WS2_32/msvcrt/ntdll/bcryptprimitives 等系统 dll,无 libnode.dll。

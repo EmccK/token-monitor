@@ -1,7 +1,7 @@
 # MAP.md — token-monitor hub Rust 移植地图
 
 **目标**: 独立 Rust 二进制,字节级替代 `node src/hub/server.js`(npm run hub),replay 100%,fallback 0,lift 后纯 Rust。
-决策索引见 [DECISIONS.md](DECISIONS.md)(ADR-001~009);术语见 [GLOSSARY.md](GLOSSARY.md)。
+决策索引见 [DECISIONS.md](DECISIONS.md)(ADR-001~012);术语见 [GLOSSARY.md](GLOSSARY.md)。
 
 ## 状态图例
 
@@ -14,9 +14,9 @@
 | 1. 脚手架 + ADR | done (2026-11-26) |
 | 2. app record 录制 + 原版 replay 100% | done (2026-11-26 初版 377;2026-11-27 v2 语料 387 含 fixed-range 正向链) |
 | 3. front-door 脚手架 + replay 100% | done (2026-11-26, fallback 99.7%) |
-| 4. 逐波移植 + wire | in progress (16/23 单元过 gate;hub 核心路由组与 fixed-ranges 已接线,HTTP replay fallback 0.0%) |
-| 5. SSE 对照验证(ADR-006) | done (2026-11-27,rust/verify-sse.mjs 9 场景全过) |
-| 6. lift + 三平台构建 | open |
+| 4. 逐波移植 + wire | done (23 单元全部 done/n/a;全部路由纯 Rust,HTTP replay 398/398 fallback 0.0%) |
+| 5. SSE 对照验证(ADR-006) | done (2026-11-27,rust/verify-sse.mjs 9 场景 142 项全过) |
+| 6. lift + 三平台构建 | done (2026-11-27:纯 Rust 二进制,前门/代理已拆;macOS arm64 运行验证+linux x86_64 qemu smoke+windows-gnu 交叉链接,见 ADR-011/012) |
 
 ## 单元(按依赖波次;行数为 JS 行数)
 
@@ -71,9 +71,9 @@
 ### glue(不进单元循环,由 HTTP replay 证明)
 | 部分 | 来源 | 状态 |
 | --- | --- | --- |
-| server shell:store、路由、auth、shutdown | src/hub/server.js | open |
+| server shell:store、路由、auth、shutdown | src/hub/server.js | done (replay + tests/startup.rs 集成测试) |
 | SSE fanout/心跳/背压 | src/hub/server.js + hubProtocol.js | done (verify-sse.mjs 双 hub 对照) |
-| 持久化 writeJsonAtomic/queuePersist | src/hub/server.js + config.js | open |
+| 持久化 writeJsonAtomic/queuePersist | src/hub/server.js + config.js | done (时序语义实证,见 HANDOFF) |
 
 ## 路由 → 依赖单元(wire 顺序参考)
 

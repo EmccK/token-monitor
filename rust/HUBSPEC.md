@@ -861,7 +861,8 @@ stats 内的整数）注意：JS 里 `Math.round`/`toFixed(6)` 的结果序列�
   按 syncSessionTitlesEnabled 的 1/true/yes/on 规则。
 - dataFile 默认值是 `path.join(projectRoot(), 'data', 'devices.json')`（server.js:67, 801），
   其中 `projectRoot()` 是**config.js 文件位置的上两级**（config.js:8-10），即 JS 仓库根，不是进程 cwd。
-  Rust 二进制没有等价锚点，需要决策：按可执行文件位置模拟、按 cwd，还是要求显式 `--dataFile`——
-  建议与 ADR 持有者确认后补一条 ADR。
-- 脚手架 main.rs 现存的参数处理与本文有多处偏差（PORT env fallback、`600000` 默认之外的 coerce、
-  dataFile 默认值未走 projectRoot 等），接线时以本文为准修正。
+  Rust 二进制没有等价锚点——ADR-010 决策：不提供默认值，`--dataFile`/`TOKEN_MONITOR_DATA_FILE`
+  缺失即启动失败（有意偏差，fail-fast 优于不可移植的隐式默认）。
+- 以上各条已在 rust/app 落地（2026-11-27 启动对齐）：`||`/`??` 链按 JS 短路语义、persistIntervalMs
+  裸旗标在 env fallback 之前即死、RangeError 文案与退出码、port 范围校验的 libuv 文案、
+  启动日志三行字节级一致、plain `PORT` env 与 node 一样不读。tests/startup.rs 集成测试钉住。
