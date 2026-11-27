@@ -7,6 +7,7 @@
 - 二进制:macOS arm64 6,859,872 字节(strip 后,ADR-011),动态依赖仅 libSystem/libiconv;无 node 的 PATH 下 smoke 通过。
 - 三平台(ADR-012):linux x86_64 交叉构建成功且 qemu 容器 runtime smoke 通过;windows x86_64-gnu 交叉链接成功、导入表无 libnode.dll(未做运行时验证)。命令序列见文末"跨平台构建"。
 - 单元状态:23/23 全部 done/n/a,权威清单见 MAP.md。
+- 语料大文件:`fixedrangesync-rs`/`fixedrangeuploads-rs` 的 `inputs.jsonl`/`cases.jsonl` 以 `.jsonl.gz` 形式入库(合计约 12MB)。fresh clone 后先运行 `rust/corpus.sh extract` 解出裸 JSONL,再跑对应单元 gate;重新录制后用 `rust/corpus.sh pack` 更新压缩语料。裸 JSONL 已 gitignore;`rust/app-cases` 不压缩,app replay 不依赖该步骤。
 
 ## 上游补丁与 ADR 更新(2026-11-26 午)
 
@@ -247,7 +248,7 @@ js.rs 的 `number_to_string` 也是完整 ECMAScript Number::toString 实现（k
 
 ## 跨平台构建(ADR-012,2026-11-27 实证命令序列)
 
-宿主 macOS arm64 + docker。debian 容器 `wangkai9799/rustify-ci:rust1-bookworm-node22`(任意带 rustup 的 debian 镜像均可)。源码副本必须排除 target(fixedrangesync-rs/fixedrangeuploads-rs 语料本身约 470MB,属正常)。**容器是临时的,构建与取证必须在同一容器会话内完成**(产物拷出到挂载目录)。
+宿主 macOS arm64 + docker。debian 容器 `wangkai9799/rustify-ci:rust1-bookworm-node22`(任意带 rustup 的 debian 镜像均可)。源码副本必须排除 target;若复制整个 rust 目录,fixedrangesync-rs/fixedrangeuploads-rs 的压缩语料约 12MB 属正常(仅构建 app 时可排除 `*-rs/cases.jsonl*` 与 `*-rs/inputs.jsonl*`)。**容器是临时的,构建与取证必须在同一容器会话内完成**(产物拷出到挂载目录)。
 
 linux x86_64(arm64 容器原生速度交叉):
 

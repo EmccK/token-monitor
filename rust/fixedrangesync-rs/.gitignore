@@ -5,3 +5,5 @@ pkg/
 *.so
 *.pyd
 __pycache__/
+/cases.jsonl
+/inputs.jsonl
