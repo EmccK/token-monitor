@@ -1,0 +1,57 @@
+{"fn":"tokscaleConfigDir","args":[["a",1]],"ok":"/Users/kai/.config/tokscale"}
+{"fn":"tokscaleConfigDir","args":[{"a":"b"}],"ok":"/Users/kai/.config/tokscale"}
+{"fn":"tokscaleConfigDir","args":[{"a":{"b":"c"}}],"ok":"/Users/kai/.config/tokscale"}
+{"fn":"tokscaleConfigDir","args":[true],"ok":"/Users/kai/.config/tokscale"}
+{"fn":"tokscaleConfigDir","args":[[]],"ok":"/Users/kai/.config/tokscale"}
+{"fn":"tokscaleConfigDir","args":[0],"ok":"/Users/kai/.config/tokscale"}
+{"fn":"tokscaleConfigDir","args":[{}],"ok":"/Users/kai/.config/tokscale"}
+{"fn":"tokscaleConfigDir","args":[null],"error":"Cannot read properties of null (reading 'env')"}
+{"fn":"tokscaleConfigDir","args":["x"],"ok":"/Users/kai/.config/tokscale"}
+{"fn":"tokscaleConfigDir","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":"/Users/kai/.config/tokscale"}
+{"fn":"tokscaleConfigDir","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":"/Users/kai/.config/tokscale"}
+{"fn":"tokscaleConfigDir","args":[[3,1,2]],"ok":"/Users/kai/.config/tokscale"}
+{"fn":"tokscaleHomeDir","args":[null],"error":"Cannot read properties of null (reading 'env')"}
+{"fn":"tokscaleHomeDir","args":[["a",1]],"ok":"/Users/kai"}
+{"fn":"tokscaleHomeDir","args":[[]],"ok":"/Users/kai"}
+{"fn":"tokscaleHomeDir","args":[{"a":"b"}],"ok":"/Users/kai"}
+{"fn":"tokscaleHomeDir","args":[0],"ok":"/Users/kai"}
+{"fn":"tokscaleHomeDir","args":[true],"ok":"/Users/kai"}
+{"fn":"tokscaleHomeDir","args":[{}],"ok":"/Users/kai"}
+{"fn":"tokscaleHomeDir","args":["x"],"ok":"/Users/kai"}
+{"fn":"tokscaleHomeDir","args":[{"a":{"b":"c"}}],"ok":"/Users/kai"}
+{"fn":"tokscaleHomeDir","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":"/Users/kai"}
+{"fn":"tokscaleHomeDir","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":"/Users/kai"}
+{"fn":"tokscaleHomeDir","args":[[3,1,2]],"ok":"/Users/kai"}
+{"fn":"customPricingPath","args":[{"a":"b"}],"ok":"/Users/kai/.config/tokscale/custom-pricing.json"}
+{"fn":"customPricingPath","args":["x"],"ok":"/Users/kai/.config/tokscale/custom-pricing.json"}
+{"fn":"customPricingPath","args":[null],"error":"Cannot read properties of null (reading 'env')"}
+{"fn":"customPricingPath","args":[0],"ok":"/Users/kai/.config/tokscale/custom-pricing.json"}
+{"fn":"customPricingPath","args":[["a",1]],"ok":"/Users/kai/.config/tokscale/custom-pricing.json"}
+{"fn":"customPricingPath","args":[{}],"ok":"/Users/kai/.config/tokscale/custom-pricing.json"}
+{"fn":"customPricingPath","args":[true],"ok":"/Users/kai/.config/tokscale/custom-pricing.json"}
+{"fn":"customPricingPath","args":[{"a":{"b":"c"}}],"ok":"/Users/kai/.config/tokscale/custom-pricing.json"}
+{"fn":"customPricingPath","args":[[]],"ok":"/Users/kai/.config/tokscale/custom-pricing.json"}
+{"fn":"customPricingPath","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":"/Users/kai/.config/tokscale/custom-pricing.json"}
+{"fn":"customPricingPath","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":"/Users/kai/.config/tokscale/custom-pricing.json"}
+{"fn":"customPricingPath","args":[[3,1,2]],"ok":"/Users/kai/.config/tokscale/custom-pricing.json"}
+{"fn":"tokscaleConfigDir","args":[{"platform":"darwin","homeDir":"/home/u","env":{"TOKSCALE_CONFIG_DIR":"/tmp/iso"}}],"ok":"/tmp/iso"}
+{"fn":"tokscaleConfigDir","args":[{"platform":"win32","homeDir":"/home/u","env":{"TOKSCALE_CONFIG_DIR":"/tmp/iso"}}],"ok":"/tmp/iso"}
+{"fn":"tokscaleConfigDir","args":[{"platform":"linux","homeDir":"/home/u","env":{"TOKSCALE_CONFIG_DIR":"/tmp/iso"}}],"ok":"/tmp/iso"}
+{"fn":"tokscaleConfigDir","args":[{"platform":"darwin","homeDir":"/Users/u","env":{"TOKSCALE_CONFIG_DIR":""}}],"ok":"/Users/u/.config/tokscale"}
+{"fn":"tokscaleConfigDir","args":[{"platform":"darwin","homeDir":"/Users/u","env":{}}],"ok":"/Users/u/.config/tokscale"}
+{"fn":"tokscaleConfigDir","args":[{"platform":"win32","windowsFolders":{},"homeDir":"C:\\Users\\u","env":{"APPDATA":"C:\\Users\\u\\AppData\\Roaming"}}],"ok":"C:\\Users\\u\\AppData\\Roaming/tokscale"}
+{"fn":"tokscaleConfigDir","args":[{"platform":"win32","windowsFolders":{},"homeDir":"C:\\Users\\u","env":{}}],"ok":"C:\\Users\\u/AppData/Roaming/tokscale"}
+{"fn":"tokscaleHomeDir","args":[{"platform":"win32","homeDir":"C:\\Users\\u","env":{"HOME":"D:\\sandbox\\home"}}],"ok":"D:\\sandbox\\home"}
+{"fn":"tokscaleHomeDir","args":[{"platform":"win32","homeDir":"C:\\Users\\u","env":{"HOME":"/home/u"}}],"ok":"C:\\Users\\u"}
+{"fn":"tokscaleHomeDir","args":[{"platform":"win32","homeDir":"C:\\Users\\u","env":{"HOME":"C:relative"}}],"ok":"C:\\Users\\u"}
+{"fn":"tokscaleConfigDir","args":[{"platform":"linux","homeDir":"/home/u","env":{"XDG_CONFIG_HOME":"/xdg"}}],"ok":"/xdg/tokscale"}
+{"fn":"tokscaleConfigDir","args":[{"platform":"linux","homeDir":"/home/u","env":{"XDG_CONFIG_HOME":"relative/dir"}}],"ok":"/home/u/.config/tokscale"}
+{"fn":"customPricingPath","args":[{"platform":"darwin","homeDir":"/Users/u","env":{}}],"ok":"/Users/u/.config/tokscale/custom-pricing.json"}
+{"fn":"tokscaleConfigDir","args":[{"platform":"win32","homeDir":"C:\\Users\\u","windowsFolders":{"roaming":"D:\\Roaming"},"env":{"APPDATA":"Z:\\wrong","HOME":"Z:\\other"}}],"ok":"D:\\Roaming/tokscale"}
+{"fn":"customPricingPath","args":[{"platform":"win32","homeDir":"C:\\Users\\u","windowsFolders":{"roaming":"D:\\Roaming"},"env":{"APPDATA":"Z:\\wrong","HOME":"Z:\\other"}}],"ok":"D:\\Roaming/tokscale/custom-pricing.json"}
+{"fn":"tokscaleConfigDir","args":[{"platform":"win32","homeDir":"C:\\Users\\u","windowsFolders":{"roaming":"D:\\Roaming"},"env":{"TOKSCALE_CONFIG_DIR":"Z:\\explicit"}}],"ok":"Z:\\explicit"}
+{"fn":"tokscaleConfigDir","args":[{"platform":"linux","homeDir":"/home//u/../u","env":{}}],"ok":"/home/u/.config/tokscale"}
+{"fn":"tokscaleConfigDir","args":[{"platform":"linux","homeDir":"/","env":{}}],"ok":"/.config/tokscale"}
+{"fn":"tokscaleConfigDir","args":[{"platform":"darwin","homeDir":"","env":{"HOME":"/tmp/record-home"}}],"ok":"/Users/kai/.config/tokscale"}
+{"fn":"tokscaleHomeDir","args":[{"platform":"darwin","homeDir":"","env":{"HOME":"/tmp/record-home"}}],"ok":"/Users/kai"}
+{"fn":"tokscaleConfigDir","args":[null],"error":"Cannot read properties of null (reading 'env')"}

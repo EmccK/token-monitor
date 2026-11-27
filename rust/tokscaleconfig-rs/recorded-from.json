@@ -1,0 +1,31 @@
+{
+  "unit": "rust/shims/tokscaleConfig.js",
+  "files": 1,
+  "fingerprint": "cca11d9276673565",
+  "cases": 57,
+  "cases_hash": "98925000d191b059",
+  "coverage": {
+    "lines": 89,
+    "reached": 59,
+    "files": [
+      {
+        "file": "rust/shims/tokscaleConfig.js",
+        "lines": 6,
+        "reached": 6,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/tokscaleConfig.js",
+        "lines": 50,
+        "reached": 50,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/windowsKnownFolders.js",
+        "lines": 33,
+        "reached": 3,
+        "missed": "5-26, 28-35"
+      }
+    ]
+  }
+}

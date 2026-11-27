@@ -40,7 +40,7 @@
 | 单元 | JS 文件 | 行数 | 状态 |
 | --- | --- | ---: | --- |
 | tokscale-capabilities | src/shared/tokscaleCapabilities.js | 99 | done (gate✓ 117/117；resolver 属 shell，cov 59% 为有意切片) |
-| tokscale-config | src/shared/tokscaleConfig.js | 60 | open |
+| tokscale-config | src/shared/tokscaleConfig.js | 60 | done (gate✓ 57/57；Windows 原生目录枚举属 shell/FFI，cov 66% 为有意切片) |
 | tokscale-client-mapping | src/shared/tokscaleClientMapping.js | 73 | wave 0 |
 | client-sources | src/shared/clientSources.js | 614 | open(路径/平台边界多) |
 | client-source-observations | src/shared/clientSourceObservations.js | 101 | open |
