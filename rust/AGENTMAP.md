@@ -48,10 +48,11 @@
 | dsh-paths | src/shared/providers/dsh/paths.js | 59 | done (gate✓ 52/52, cov 100%) |
 | reasonix-paths | src/shared/providers/reasonix/paths.js | 186 | done (gate✓ 53/53, cov 98%；process.cwd fallback 属 shell 边界) |
 | client-source-paths | src/shared/clientSources.js（仅 cherry/antigravity 路径叶子） | 614 | done (gate✓ 24/24；低 cov 是整依赖闭包稀释，非切片遗漏) |
+| watch-policy-core | src/shared/watchPolicy.js（polling 决策 + sqlite sidecar 归因） | 1068 | done (gate✓ 67/67；watch entries/openWatch/FS ignore 规则属 shell) |
 | tokscale-client-mapping | src/shared/tokscaleClientMapping.js | 73 | wave 0 |
 | client-sources | src/shared/clientSources.js | 614 | open(路径/平台边界多；先完成 customScanPaths 依赖切片) |
 | client-source-observations | src/shared/clientSourceObservations.js | 101 | open |
-| watch-policy | src/shared/watchPolicy.js | 1068 | open(纯规则与 FS 边界需拆分) |
+| watch-policy | src/shared/watchPolicy.js | 1068 | partial(watch-policy-core 已过 gate；纯规则与 FS 边界仍需拆分) |
 | collector-pure | src/shared/collector.js 导出纯函数切片 | 3928 | open(shim 选择导出) |
 
 ### wave 2+ — 状态机/IO/网络(暂不进 napi 单元循环)
