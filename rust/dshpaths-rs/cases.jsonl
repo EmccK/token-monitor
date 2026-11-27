@@ -1,0 +1,52 @@
+{"fn":"dshClient","args":[],"ok":"dsh"}
+{"fn":"dshSourceCheckId","args":[],"ok":"dsh-sessions"}
+{"fn":"resolveDshHome","args":[null],"error":"Cannot read properties of null (reading 'env')"}
+{"fn":"resolveDshHome","args":[{}],"ok":".dsh"}
+{"fn":"resolveDshHome","args":[[]],"ok":".dsh"}
+{"fn":"resolveDshHome","args":["x"],"ok":".dsh"}
+{"fn":"resolveDshHome","args":[true],"ok":".dsh"}
+{"fn":"resolveDshHome","args":[{"a":"b"}],"ok":".dsh"}
+{"fn":"resolveDshHome","args":[0],"ok":".dsh"}
+{"fn":"resolveDshHome","args":[["a",1]],"ok":".dsh"}
+{"fn":"resolveDshHome","args":[{"a":{"b":"c"}}],"ok":".dsh"}
+{"fn":"resolveDshHome","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":".dsh"}
+{"fn":"resolveDshHome","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":".dsh"}
+{"fn":"resolveDshHome","args":[[3,1,2]],"ok":".dsh"}
+{"fn":"resolveDshSessionsDir","args":[{}],"ok":".dsh/sessions"}
+{"fn":"resolveDshSessionsDir","args":[true],"ok":".dsh/sessions"}
+{"fn":"resolveDshSessionsDir","args":[{"a":"b"}],"ok":".dsh/sessions"}
+{"fn":"resolveDshSessionsDir","args":[["a",1]],"ok":".dsh/sessions"}
+{"fn":"resolveDshSessionsDir","args":["x"],"ok":".dsh/sessions"}
+{"fn":"resolveDshSessionsDir","args":[{"a":{"b":"c"}}],"ok":".dsh/sessions"}
+{"fn":"resolveDshSessionsDir","args":[[]],"ok":".dsh/sessions"}
+{"fn":"resolveDshSessionsDir","args":[0],"ok":".dsh/sessions"}
+{"fn":"resolveDshSessionsDir","args":[null],"error":"Cannot read properties of null (reading 'platform')"}
+{"fn":"resolveDshSessionsDir","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":".dsh/sessions"}
+{"fn":"resolveDshSessionsDir","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":".dsh/sessions"}
+{"fn":"resolveDshSessionsDir","args":[[3,1,2]],"ok":".dsh/sessions"}
+{"fn":"resolveDshHome","args":[{"homeDir":"/home/u","env":{},"platform":"linux"}],"ok":"/home/u/.dsh"}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"/home/u","env":{},"platform":"linux"}],"ok":"/home/u/.dsh/sessions"}
+{"fn":"resolveDshHome","args":[{"homeDir":"/home/u","env":{"DSH_HOME":"/dsh"},"platform":"linux"}],"ok":"/dsh"}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"/home/u","env":{"DSH_HOME":"/dsh"},"platform":"linux"}],"ok":"/dsh/sessions"}
+{"fn":"resolveDshHome","args":[{"homeDir":"/home/u","env":{"DSH_HOME":"  "},"platform":"linux"}],"ok":"/home/u/.dsh"}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"/home/u","env":{"DSH_HOME":"  "},"platform":"linux"}],"ok":"/home/u/.dsh/sessions"}
+{"fn":"resolveDshHome","args":[{"homeDir":"","env":{"HOME":"/env/home"},"platform":"linux"}],"ok":"/env/home/.dsh"}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"","env":{"HOME":"/env/home"},"platform":"linux"}],"ok":"/env/home/.dsh/sessions"}
+{"fn":"resolveDshHome","args":[{"homeDir":"","env":{"USERPROFILE":"C:\\Users\\p"},"platform":"win32"}],"ok":"C:\\Users\\p\\.dsh"}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"","env":{"USERPROFILE":"C:\\Users\\p"},"platform":"win32"}],"ok":"C:\\Users\\p\\.dsh\\sessions"}
+{"fn":"resolveDshHome","args":[{"homeDir":"","env":{"HOME":"D:\\home"},"platform":"win32"}],"ok":"D:\\home\\.dsh"}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"","env":{"HOME":"D:\\home"},"platform":"win32"}],"ok":"D:\\home\\.dsh\\sessions"}
+{"fn":"resolveDshHome","args":[{"homeDir":"","env":{"HOMEDRIVE":"C:","HOMEPATH":"\\Users\\hp"},"platform":"win32"}],"ok":"C:\\Users\\hp\\.dsh"}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"","env":{"HOMEDRIVE":"C:","HOMEPATH":"\\Users\\hp"},"platform":"win32"}],"ok":"C:\\Users\\hp\\.dsh\\sessions"}
+{"fn":"resolveDshHome","args":[{"homeDir":"C:\\Users\\u\\","env":{},"platform":"win32"}],"ok":"C:\\Users\\u\\.dsh"}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"C:\\Users\\u\\","env":{},"platform":"win32"}],"ok":"C:\\Users\\u\\.dsh\\sessions"}
+{"fn":"resolveDshHome","args":[{"homeDir":"/home/u\\","env":{},"platform":"linux"}],"ok":"/home/u/.dsh"}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"/home/u\\","env":{},"platform":"linux"}],"ok":"/home/u/.dsh/sessions"}
+{"fn":"resolveDshHome","args":[{"homeDir":"/home/u","env":{"DSH_HOME":"~/x"},"platform":"linux"}],"ok":"~/x"}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"/home/u","env":{"DSH_HOME":"~/x"},"platform":"linux"}],"ok":"~/x/sessions"}
+{"fn":"resolveDshHome","args":[{"homeDir":"/home/u","env":null,"platform":"linux"}],"ok":"/home/u/.dsh"}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"/home/u","env":null,"platform":"linux"}],"ok":"/home/u/.dsh/sessions"}
+{"fn":"resolveDshHome","args":[{"homeDir":"","env":null,"platform":"linux"}],"error":"Cannot read properties of null (reading 'HOME')"}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"","env":null,"platform":"linux"}],"error":"Cannot read properties of null (reading 'HOME')"}
+{"fn":"resolveDshHome","args":[null],"error":"Cannot read properties of null (reading 'env')"}
+{"fn":"resolveDshSessionsDir","args":[null],"error":"Cannot read properties of null (reading 'platform')"}

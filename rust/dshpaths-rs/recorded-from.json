@@ -1,0 +1,25 @@
+{
+  "unit": "rust/shims/dshPaths.js",
+  "files": 1,
+  "fingerprint": "3e8d90b26822d810",
+  "cases": 52,
+  "cases_hash": "aac80ae8f27601ef",
+  "coverage": {
+    "lines": 59,
+    "reached": 59,
+    "files": [
+      {
+        "file": "rust/shims/dshPaths.js",
+        "lines": 7,
+        "reached": 7,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/providers/dsh/paths.js",
+        "lines": 52,
+        "reached": 52,
+        "missed": ""
+      }
+    ]
+  }
+}

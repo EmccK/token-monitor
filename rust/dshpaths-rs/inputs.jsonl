@@ -1,0 +1,26 @@
+{"fn":"resolveDshHome","args":[{"homeDir":"/home/u","env":{},"platform":"linux"}]}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"/home/u","env":{},"platform":"linux"}]}
+{"fn":"resolveDshHome","args":[{"homeDir":"/home/u","env":{"DSH_HOME":"/dsh"},"platform":"linux"}]}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"/home/u","env":{"DSH_HOME":"/dsh"},"platform":"linux"}]}
+{"fn":"resolveDshHome","args":[{"homeDir":"/home/u","env":{"DSH_HOME":"  "},"platform":"linux"}]}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"/home/u","env":{"DSH_HOME":"  "},"platform":"linux"}]}
+{"fn":"resolveDshHome","args":[{"homeDir":"","env":{"HOME":"/env/home"},"platform":"linux"}]}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"","env":{"HOME":"/env/home"},"platform":"linux"}]}
+{"fn":"resolveDshHome","args":[{"homeDir":"","env":{"USERPROFILE":"C:\\Users\\p"},"platform":"win32"}]}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"","env":{"USERPROFILE":"C:\\Users\\p"},"platform":"win32"}]}
+{"fn":"resolveDshHome","args":[{"homeDir":"","env":{"HOME":"D:\\home"},"platform":"win32"}]}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"","env":{"HOME":"D:\\home"},"platform":"win32"}]}
+{"fn":"resolveDshHome","args":[{"homeDir":"","env":{"HOMEDRIVE":"C:","HOMEPATH":"\\Users\\hp"},"platform":"win32"}]}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"","env":{"HOMEDRIVE":"C:","HOMEPATH":"\\Users\\hp"},"platform":"win32"}]}
+{"fn":"resolveDshHome","args":[{"homeDir":"C:\\Users\\u\\","env":{},"platform":"win32"}]}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"C:\\Users\\u\\","env":{},"platform":"win32"}]}
+{"fn":"resolveDshHome","args":[{"homeDir":"/home/u\\","env":{},"platform":"linux"}]}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"/home/u\\","env":{},"platform":"linux"}]}
+{"fn":"resolveDshHome","args":[{"homeDir":"/home/u","env":{"DSH_HOME":"~/x"},"platform":"linux"}]}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"/home/u","env":{"DSH_HOME":"~/x"},"platform":"linux"}]}
+{"fn":"resolveDshHome","args":[{"homeDir":"/home/u","env":null,"platform":"linux"}]}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"/home/u","env":null,"platform":"linux"}]}
+{"fn":"resolveDshHome","args":[{"homeDir":"","env":null,"platform":"linux"}]}
+{"fn":"resolveDshSessionsDir","args":[{"homeDir":"","env":null,"platform":"linux"}]}
+{"fn":"resolveDshHome","args":[null]}
+{"fn":"resolveDshSessionsDir","args":[null]}
