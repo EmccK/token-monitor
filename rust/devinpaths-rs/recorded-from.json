@@ -1,0 +1,25 @@
+{
+  "unit": "rust/shims/devinPaths.js",
+  "files": 1,
+  "fingerprint": "61e98872950b3fad",
+  "cases": 74,
+  "cases_hash": "04ebb6a1ee1840c0",
+  "coverage": {
+    "lines": 109,
+    "reached": 109,
+    "files": [
+      {
+        "file": "rust/shims/devinPaths.js",
+        "lines": 9,
+        "reached": 9,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/providers/devin/paths.js",
+        "lines": 100,
+        "reached": 100,
+        "missed": ""
+      }
+    ]
+  }
+}

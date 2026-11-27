@@ -1,0 +1,35 @@
+{"fn":"devinCliDbDirs","args":[{"homeDir":"/home/u","env":{},"platform":"linux"}]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"/home/u","env":{},"platform":"linux"}]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"/home/u","env":{},"platform":"linux"}]}
+{"fn":"devinCliDbDirs","args":[{"homeDir":"/home/u","env":{"XDG_DATA_HOME":"/data/xdg"},"platform":"linux"}]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"/home/u","env":{"XDG_DATA_HOME":"/data/xdg"},"platform":"linux"}]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"/home/u","env":{"XDG_DATA_HOME":"/data/xdg"},"platform":"linux"}]}
+{"fn":"devinCliDbDirs","args":[{"homeDir":"C:\\Users\\u","env":{"APPDATA":"D:\\Roaming"},"platform":"win32"}]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"C:\\Users\\u","env":{"APPDATA":"D:\\Roaming"},"platform":"win32"}]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"C:\\Users\\u","env":{"APPDATA":"D:\\Roaming"},"platform":"win32"}]}
+{"fn":"devinCliDbDirs","args":[{"homeDir":"/home/u\\","env":{},"platform":"linux"}]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"/home/u\\","env":{},"platform":"linux"}]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"/home/u\\","env":{},"platform":"linux"}]}
+{"fn":"devinCliDbDirs","args":[{"homeDir":"","env":{"HOME":"/env/home"},"platform":"linux"}]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"","env":{"HOME":"/env/home"},"platform":"linux"}]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"","env":{"HOME":"/env/home"},"platform":"linux"}]}
+{"fn":"devinCliDbDirs","args":[{"homeDir":"","env":{"USERPROFILE":"C:\\Users\\p"},"platform":"win32"}]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"","env":{"USERPROFILE":"C:\\Users\\p"},"platform":"win32"}]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"","env":{"USERPROFILE":"C:\\Users\\p"},"platform":"win32"}]}
+{"fn":"devinCliDbDirs","args":[{"homeDir":"C:\\Profile","env":{"HOME":"D:\\native\\home"},"platform":"win32"}]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"C:\\Profile","env":{"HOME":"D:\\native\\home"},"platform":"win32"}]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"C:\\Profile","env":{"HOME":"D:\\native\\home"},"platform":"win32"}]}
+{"fn":"devinCliDbDirs","args":[{"homeDir":"C:\\Profile","env":{"HOME":"/posix/home"},"platform":"win32"}]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"C:\\Profile","env":{"HOME":"/posix/home"},"platform":"win32"}]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"C:\\Profile","env":{"HOME":"/posix/home"},"platform":"win32"}]}
+{"fn":"devinCliDbDirs","args":[{"homeDir":"","env":{"HOMEDRIVE":"C:","HOMEPATH":"\\Users\\hp"},"platform":"win32"}]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"","env":{"HOMEDRIVE":"C:","HOMEPATH":"\\Users\\hp"},"platform":"win32"}]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"","env":{"HOMEDRIVE":"C:","HOMEPATH":"\\Users\\hp"},"platform":"win32"}]}
+{"fn":"devinCliDbDirs","args":[{"homeDir":"/home/u","env":{"XDG_DATA_HOME":"  "},"platform":"linux"}]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"/home/u","env":{"XDG_DATA_HOME":"  "},"platform":"linux"}]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"/home/u","env":{"XDG_DATA_HOME":"  "},"platform":"linux"}]}
+{"fn":"devinCliDbDirs","args":[{"homeDir":"/home/u","env":{"APPDATA":"D:\\Roaming"},"platform":"darwin"}]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"/home/u","env":{"APPDATA":"D:\\Roaming"},"platform":"darwin"}]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"/home/u","env":{"APPDATA":"D:\\Roaming"},"platform":"darwin"}]}
+{"fn":"devinCliDbDirs","args":[null]}
+{"fn":"devinDesktopAcpDirs","args":[null]}

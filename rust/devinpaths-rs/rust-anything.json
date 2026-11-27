@@ -1,0 +1,99 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "/Users/kai/Code/GithubSpace/token-monitor",
+  "unit": "rust/shims/devinPaths.js",
+  "language": "ts",
+  "kind": "napi",
+  "crate_name": "devinpaths-rs",
+  "exports": [
+    {
+      "name": "devinClient",
+      "file": "rust/shims/devinPaths.js",
+      "line": 3,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "devinCliSourceCheckId",
+      "file": "rust/shims/devinPaths.js",
+      "line": 4,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "devinDesktopSourceCheckId",
+      "file": "rust/shims/devinPaths.js",
+      "line": 5,
+      "params": [],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "devinCliDbDirs",
+      "file": "rust/shims/devinPaths.js",
+      "line": 6,
+      "params": [
+        {
+          "name": "options",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "devinCliDbPaths",
+      "file": "rust/shims/devinPaths.js",
+      "line": 7,
+      "params": [
+        {
+          "name": "options",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "devinDesktopAcpDirs",
+      "file": "rust/shims/devinPaths.js",
+      "line": 8,
+      "params": [
+        {
+          "name": "options",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": []
+}

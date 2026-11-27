@@ -44,6 +44,7 @@
 | custom-scan-paths | src/shared/customScanPaths.js 纯函数切片 | 232 | done (gate✓ 388/388；tokscaleExtraDirsEnv/canonicalDir 属 shell，cov 83% 为有意切片) |
 | client-source-registration | src/shared/clientSourceRegistration.js | 112 | done (gate✓ 102/102, cov 100%) |
 | claude-paths | src/shared/providers/claude/paths.js | 27 | done (gate✓ 30/30, cov 100%) |
+| devin-paths | src/shared/providers/devin/paths.js | 109 | done (gate✓ 74/74, cov 100%) |
 | tokscale-client-mapping | src/shared/tokscaleClientMapping.js | 73 | wave 0 |
 | client-sources | src/shared/clientSources.js | 614 | open(路径/平台边界多；先完成 customScanPaths 依赖切片) |
 | client-source-observations | src/shared/clientSourceObservations.js | 101 | open |

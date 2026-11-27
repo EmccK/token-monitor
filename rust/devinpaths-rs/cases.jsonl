@@ -1,0 +1,74 @@
+{"fn":"devinClient","args":[],"ok":"devin"}
+{"fn":"devinCliSourceCheckId","args":[],"ok":"devin-cli-db"}
+{"fn":"devinDesktopSourceCheckId","args":[],"ok":"devin-desktop-acp"}
+{"fn":"devinCliDbDirs","args":[0],"ok":[".local/share/devin/cli","AppData/Roaming/devin/cli"]}
+{"fn":"devinCliDbDirs","args":[["a",1]],"ok":[".local/share/devin/cli","AppData/Roaming/devin/cli"]}
+{"fn":"devinCliDbDirs","args":[{"a":{"b":"c"}}],"ok":[".local/share/devin/cli","AppData/Roaming/devin/cli"]}
+{"fn":"devinCliDbDirs","args":[{"a":"b"}],"ok":[".local/share/devin/cli","AppData/Roaming/devin/cli"]}
+{"fn":"devinCliDbDirs","args":[[]],"ok":[".local/share/devin/cli","AppData/Roaming/devin/cli"]}
+{"fn":"devinCliDbDirs","args":[true],"ok":[".local/share/devin/cli","AppData/Roaming/devin/cli"]}
+{"fn":"devinCliDbDirs","args":[{}],"ok":[".local/share/devin/cli","AppData/Roaming/devin/cli"]}
+{"fn":"devinCliDbDirs","args":["x"],"ok":[".local/share/devin/cli","AppData/Roaming/devin/cli"]}
+{"fn":"devinCliDbDirs","args":[null],"error":"Cannot read properties of null (reading 'platform')"}
+{"fn":"devinCliDbDirs","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":[".local/share/devin/cli","AppData/Roaming/devin/cli"]}
+{"fn":"devinCliDbDirs","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":[".local/share/devin/cli","AppData/Roaming/devin/cli"]}
+{"fn":"devinCliDbDirs","args":[[3,1,2]],"ok":[".local/share/devin/cli","AppData/Roaming/devin/cli"]}
+{"fn":"devinCliDbPaths","args":[true],"ok":[".local/share/devin/cli/sessions.db","AppData/Roaming/devin/cli/sessions.db"]}
+{"fn":"devinCliDbPaths","args":["x"],"ok":[".local/share/devin/cli/sessions.db","AppData/Roaming/devin/cli/sessions.db"]}
+{"fn":"devinCliDbPaths","args":[{"a":"b"}],"ok":[".local/share/devin/cli/sessions.db","AppData/Roaming/devin/cli/sessions.db"]}
+{"fn":"devinCliDbPaths","args":[0],"ok":[".local/share/devin/cli/sessions.db","AppData/Roaming/devin/cli/sessions.db"]}
+{"fn":"devinCliDbPaths","args":[{"a":{"b":"c"}}],"ok":[".local/share/devin/cli/sessions.db","AppData/Roaming/devin/cli/sessions.db"]}
+{"fn":"devinCliDbPaths","args":[["a",1]],"ok":[".local/share/devin/cli/sessions.db","AppData/Roaming/devin/cli/sessions.db"]}
+{"fn":"devinCliDbPaths","args":[null],"error":"Cannot read properties of null (reading 'platform')"}
+{"fn":"devinCliDbPaths","args":[[]],"ok":[".local/share/devin/cli/sessions.db","AppData/Roaming/devin/cli/sessions.db"]}
+{"fn":"devinCliDbPaths","args":[{}],"ok":[".local/share/devin/cli/sessions.db","AppData/Roaming/devin/cli/sessions.db"]}
+{"fn":"devinCliDbPaths","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":[".local/share/devin/cli/sessions.db","AppData/Roaming/devin/cli/sessions.db"]}
+{"fn":"devinCliDbPaths","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":[".local/share/devin/cli/sessions.db","AppData/Roaming/devin/cli/sessions.db"]}
+{"fn":"devinCliDbPaths","args":[[3,1,2]],"ok":[".local/share/devin/cli/sessions.db","AppData/Roaming/devin/cli/sessions.db"]}
+{"fn":"devinDesktopAcpDirs","args":[true],"ok":["Library/Application Support/Devin/User/acp-events",".config/Devin/User/acp-events",".config/devin/User/acp-events","AppData/Roaming/Devin/User/acp-events"]}
+{"fn":"devinDesktopAcpDirs","args":[{}],"ok":["Library/Application Support/Devin/User/acp-events",".config/Devin/User/acp-events",".config/devin/User/acp-events","AppData/Roaming/Devin/User/acp-events"]}
+{"fn":"devinDesktopAcpDirs","args":[{"a":{"b":"c"}}],"ok":["Library/Application Support/Devin/User/acp-events",".config/Devin/User/acp-events",".config/devin/User/acp-events","AppData/Roaming/Devin/User/acp-events"]}
+{"fn":"devinDesktopAcpDirs","args":["x"],"ok":["Library/Application Support/Devin/User/acp-events",".config/Devin/User/acp-events",".config/devin/User/acp-events","AppData/Roaming/Devin/User/acp-events"]}
+{"fn":"devinDesktopAcpDirs","args":[{"a":"b"}],"ok":["Library/Application Support/Devin/User/acp-events",".config/Devin/User/acp-events",".config/devin/User/acp-events","AppData/Roaming/Devin/User/acp-events"]}
+{"fn":"devinDesktopAcpDirs","args":[[]],"ok":["Library/Application Support/Devin/User/acp-events",".config/Devin/User/acp-events",".config/devin/User/acp-events","AppData/Roaming/Devin/User/acp-events"]}
+{"fn":"devinDesktopAcpDirs","args":[["a",1]],"ok":["Library/Application Support/Devin/User/acp-events",".config/Devin/User/acp-events",".config/devin/User/acp-events","AppData/Roaming/Devin/User/acp-events"]}
+{"fn":"devinDesktopAcpDirs","args":[0],"ok":["Library/Application Support/Devin/User/acp-events",".config/Devin/User/acp-events",".config/devin/User/acp-events","AppData/Roaming/Devin/User/acp-events"]}
+{"fn":"devinDesktopAcpDirs","args":[null],"error":"Cannot read properties of null (reading 'platform')"}
+{"fn":"devinDesktopAcpDirs","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":["Library/Application Support/Devin/User/acp-events",".config/Devin/User/acp-events",".config/devin/User/acp-events","AppData/Roaming/Devin/User/acp-events"]}
+{"fn":"devinDesktopAcpDirs","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":["Library/Application Support/Devin/User/acp-events",".config/Devin/User/acp-events",".config/devin/User/acp-events","AppData/Roaming/Devin/User/acp-events"]}
+{"fn":"devinDesktopAcpDirs","args":[[3,1,2]],"ok":["Library/Application Support/Devin/User/acp-events",".config/Devin/User/acp-events",".config/devin/User/acp-events","AppData/Roaming/Devin/User/acp-events"]}
+{"fn":"devinCliDbDirs","args":[{"homeDir":"/home/u","env":{},"platform":"linux"}],"ok":["/home/u/.local/share/devin/cli","/home/u/AppData/Roaming/devin/cli"]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"/home/u","env":{},"platform":"linux"}],"ok":["/home/u/.local/share/devin/cli/sessions.db","/home/u/AppData/Roaming/devin/cli/sessions.db"]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"/home/u","env":{},"platform":"linux"}],"ok":["/home/u/Library/Application Support/Devin/User/acp-events","/home/u/.config/Devin/User/acp-events","/home/u/.config/devin/User/acp-events","/home/u/AppData/Roaming/Devin/User/acp-events"]}
+{"fn":"devinCliDbDirs","args":[{"homeDir":"/home/u","env":{"XDG_DATA_HOME":"/data/xdg"},"platform":"linux"}],"ok":["/data/xdg/devin/cli","/home/u/AppData/Roaming/devin/cli"]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"/home/u","env":{"XDG_DATA_HOME":"/data/xdg"},"platform":"linux"}],"ok":["/data/xdg/devin/cli/sessions.db","/home/u/AppData/Roaming/devin/cli/sessions.db"]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"/home/u","env":{"XDG_DATA_HOME":"/data/xdg"},"platform":"linux"}],"ok":["/home/u/Library/Application Support/Devin/User/acp-events","/home/u/.config/Devin/User/acp-events","/home/u/.config/devin/User/acp-events","/home/u/AppData/Roaming/Devin/User/acp-events"]}
+{"fn":"devinCliDbDirs","args":[{"homeDir":"C:\\Users\\u","env":{"APPDATA":"D:\\Roaming"},"platform":"win32"}],"ok":["C:\\Users\\u\\.local\\share\\devin\\cli","D:\\Roaming\\devin\\cli","C:\\Users\\u\\AppData\\Roaming\\devin\\cli"]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"C:\\Users\\u","env":{"APPDATA":"D:\\Roaming"},"platform":"win32"}],"ok":["C:\\Users\\u\\.local\\share\\devin\\cli\\sessions.db","D:\\Roaming\\devin\\cli\\sessions.db","C:\\Users\\u\\AppData\\Roaming\\devin\\cli\\sessions.db"]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"C:\\Users\\u","env":{"APPDATA":"D:\\Roaming"},"platform":"win32"}],"ok":["C:\\Users\\u\\Library\\Application Support\\Devin\\User\\acp-events","C:\\Users\\u\\.config\\Devin\\User\\acp-events","C:\\Users\\u\\.config\\devin\\User\\acp-events","D:\\Roaming\\Devin\\User\\acp-events","C:\\Users\\u\\AppData\\Roaming\\Devin\\User\\acp-events"]}
+{"fn":"devinCliDbDirs","args":[{"homeDir":"/home/u\\","env":{},"platform":"linux"}],"ok":["/home/u\\/.local/share/devin/cli","/home/u\\/AppData/Roaming/devin/cli"]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"/home/u\\","env":{},"platform":"linux"}],"ok":["/home/u\\/.local/share/devin/cli/sessions.db","/home/u\\/AppData/Roaming/devin/cli/sessions.db"]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"/home/u\\","env":{},"platform":"linux"}],"ok":["/home/u\\/Library/Application Support/Devin/User/acp-events","/home/u\\/.config/Devin/User/acp-events","/home/u\\/.config/devin/User/acp-events","/home/u\\/AppData/Roaming/Devin/User/acp-events"]}
+{"fn":"devinCliDbDirs","args":[{"homeDir":"","env":{"HOME":"/env/home"},"platform":"linux"}],"ok":["/env/home/.local/share/devin/cli","/env/home/AppData/Roaming/devin/cli"]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"","env":{"HOME":"/env/home"},"platform":"linux"}],"ok":["/env/home/.local/share/devin/cli/sessions.db","/env/home/AppData/Roaming/devin/cli/sessions.db"]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"","env":{"HOME":"/env/home"},"platform":"linux"}],"ok":["/env/home/Library/Application Support/Devin/User/acp-events","/env/home/.config/Devin/User/acp-events","/env/home/.config/devin/User/acp-events","/env/home/AppData/Roaming/Devin/User/acp-events"]}
+{"fn":"devinCliDbDirs","args":[{"homeDir":"","env":{"USERPROFILE":"C:\\Users\\p"},"platform":"win32"}],"ok":["C:\\Users\\p\\.local\\share\\devin\\cli","C:\\Users\\p\\AppData\\Roaming\\devin\\cli"]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"","env":{"USERPROFILE":"C:\\Users\\p"},"platform":"win32"}],"ok":["C:\\Users\\p\\.local\\share\\devin\\cli\\sessions.db","C:\\Users\\p\\AppData\\Roaming\\devin\\cli\\sessions.db"]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"","env":{"USERPROFILE":"C:\\Users\\p"},"platform":"win32"}],"ok":["C:\\Users\\p\\Library\\Application Support\\Devin\\User\\acp-events","C:\\Users\\p\\.config\\Devin\\User\\acp-events","C:\\Users\\p\\.config\\devin\\User\\acp-events","C:\\Users\\p\\AppData\\Roaming\\Devin\\User\\acp-events"]}
+{"fn":"devinCliDbDirs","args":[{"homeDir":"C:\\Profile","env":{"HOME":"D:\\native\\home"},"platform":"win32"}],"ok":["D:\\native\\home\\.local\\share\\devin\\cli","D:\\native\\home\\AppData\\Roaming\\devin\\cli"]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"C:\\Profile","env":{"HOME":"D:\\native\\home"},"platform":"win32"}],"ok":["D:\\native\\home\\.local\\share\\devin\\cli\\sessions.db","D:\\native\\home\\AppData\\Roaming\\devin\\cli\\sessions.db"]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"C:\\Profile","env":{"HOME":"D:\\native\\home"},"platform":"win32"}],"ok":["D:\\native\\home\\Library\\Application Support\\Devin\\User\\acp-events","D:\\native\\home\\.config\\Devin\\User\\acp-events","D:\\native\\home\\.config\\devin\\User\\acp-events","D:\\native\\home\\AppData\\Roaming\\Devin\\User\\acp-events"]}
+{"fn":"devinCliDbDirs","args":[{"homeDir":"C:\\Profile","env":{"HOME":"/posix/home"},"platform":"win32"}],"ok":["C:\\Profile\\.local\\share\\devin\\cli","C:\\Profile\\AppData\\Roaming\\devin\\cli"]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"C:\\Profile","env":{"HOME":"/posix/home"},"platform":"win32"}],"ok":["C:\\Profile\\.local\\share\\devin\\cli\\sessions.db","C:\\Profile\\AppData\\Roaming\\devin\\cli\\sessions.db"]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"C:\\Profile","env":{"HOME":"/posix/home"},"platform":"win32"}],"ok":["C:\\Profile\\Library\\Application Support\\Devin\\User\\acp-events","C:\\Profile\\.config\\Devin\\User\\acp-events","C:\\Profile\\.config\\devin\\User\\acp-events","C:\\Profile\\AppData\\Roaming\\Devin\\User\\acp-events"]}
+{"fn":"devinCliDbDirs","args":[{"homeDir":"","env":{"HOMEDRIVE":"C:","HOMEPATH":"\\Users\\hp"},"platform":"win32"}],"ok":["C:\\Users\\hp\\.local\\share\\devin\\cli","C:\\Users\\hp\\AppData\\Roaming\\devin\\cli"]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"","env":{"HOMEDRIVE":"C:","HOMEPATH":"\\Users\\hp"},"platform":"win32"}],"ok":["C:\\Users\\hp\\.local\\share\\devin\\cli\\sessions.db","C:\\Users\\hp\\AppData\\Roaming\\devin\\cli\\sessions.db"]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"","env":{"HOMEDRIVE":"C:","HOMEPATH":"\\Users\\hp"},"platform":"win32"}],"ok":["C:\\Users\\hp\\Library\\Application Support\\Devin\\User\\acp-events","C:\\Users\\hp\\.config\\Devin\\User\\acp-events","C:\\Users\\hp\\.config\\devin\\User\\acp-events","C:\\Users\\hp\\AppData\\Roaming\\Devin\\User\\acp-events"]}
+{"fn":"devinCliDbDirs","args":[{"homeDir":"/home/u","env":{"XDG_DATA_HOME":"  "},"platform":"linux"}],"ok":["/home/u/.local/share/devin/cli","/home/u/AppData/Roaming/devin/cli"]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"/home/u","env":{"XDG_DATA_HOME":"  "},"platform":"linux"}],"ok":["/home/u/.local/share/devin/cli/sessions.db","/home/u/AppData/Roaming/devin/cli/sessions.db"]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"/home/u","env":{"XDG_DATA_HOME":"  "},"platform":"linux"}],"ok":["/home/u/Library/Application Support/Devin/User/acp-events","/home/u/.config/Devin/User/acp-events","/home/u/.config/devin/User/acp-events","/home/u/AppData/Roaming/Devin/User/acp-events"]}
+{"fn":"devinCliDbDirs","args":[{"homeDir":"/home/u","env":{"APPDATA":"D:\\Roaming"},"platform":"darwin"}],"ok":["/home/u/.local/share/devin/cli","/home/u/AppData/Roaming/devin/cli"]}
+{"fn":"devinCliDbPaths","args":[{"homeDir":"/home/u","env":{"APPDATA":"D:\\Roaming"},"platform":"darwin"}],"ok":["/home/u/.local/share/devin/cli/sessions.db","/home/u/AppData/Roaming/devin/cli/sessions.db"]}
+{"fn":"devinDesktopAcpDirs","args":[{"homeDir":"/home/u","env":{"APPDATA":"D:\\Roaming"},"platform":"darwin"}],"ok":["/home/u/Library/Application Support/Devin/User/acp-events","/home/u/.config/Devin/User/acp-events","/home/u/.config/devin/User/acp-events","/home/u/AppData/Roaming/Devin/User/acp-events"]}
+{"fn":"devinCliDbDirs","args":[null],"error":"Cannot read properties of null (reading 'platform')"}
+{"fn":"devinDesktopAcpDirs","args":[null],"error":"Cannot read properties of null (reading 'platform')"}
