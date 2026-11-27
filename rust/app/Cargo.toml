@@ -23,12 +23,15 @@ hubprotocol-rs = { path = "../hubprotocol-rs" }
 futures-core = "0.3"
 jssemantics = { path = "../jssemantics" }
 serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }
-serde = { version = "1.0.229", features = ["derive"] }
 zmij_ecma = "1.0.23"
 
 getrandom = "0.4"
 
 [build-dependencies]
 cc = "1"
+
+# 产品二进制直接发布,符号表占约 1.7MB 且无消费者;thin-lto 实测无额外收益,不加。
+[profile.release]
+strip = "symbols"
 
 [workspace]
