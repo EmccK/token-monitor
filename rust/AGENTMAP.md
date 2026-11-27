@@ -54,11 +54,12 @@
 | collector-core | src/shared/collector.js（env/client filter/history 决策） | 3928 | done (gate✓ 371/371；低 cov 是整依赖闭包稀释，非切片遗漏) |
 | collector-clock | src/shared/collector.js（本地日期键/calendar key/period windows） | 3928 | done (gate✓ 42/42；Date 经 epoch-ms 观测适配，极端年份受 jiff 范围约束) |
 | collector-status | src/shared/collector.js（注入式 source presence/status/wsl preview） | 3928 | done (gate✓ 19/19；sourceChecks 缺失时的 FS 探测属 shell) |
+| collector-activity | src/shared/collector.js（history/today 的 client activity day 合并） | 3928 | done (gate✓ 7/7；复用 history alias + usage canonical 规则) |
 | tokscale-client-mapping | src/shared/tokscaleClientMapping.js | 73 | wave 0 |
 | client-sources | src/shared/clientSources.js | 614 | open(路径/平台边界多；先完成 customScanPaths 依赖切片) |
 | client-source-observations | src/shared/clientSourceObservations.js | 101 | open |
 | watch-policy | src/shared/watchPolicy.js | 1068 | partial(watch-policy-core 已过 gate；纯规则与 FS 边界仍需拆分) |
-| collector-pure | src/shared/collector.js 导出纯函数切片 | 3928 | partial(collector-core/collector-clock/collector-status 已过 gate；范围/anchor/activity 切片待拆) |
+| collector-pure | src/shared/collector.js 导出纯函数切片 | 3928 | partial(core/clock/status/activity 已过 gate；native-range/anchor/health 组合切片待拆) |
 
 ### wave 2+ — 状态机/IO/网络(暂不进 napi 单元循环)
 
