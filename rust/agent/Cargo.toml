@@ -1,0 +1,16 @@
+[package]
+name = "token-monitor-agent"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "token-monitor-agent"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "process", "signal"] }
+serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }
+jssemantics = { path = "../jssemantics" }
+
+[workspace]
