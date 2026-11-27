@@ -73,3 +73,9 @@ Status: accepted (2026-11-27)
 Context: ADR-004 要求 macOS/Linux/Windows 三平台。宿主只有 macOS arm64;无原生 linux/windows 机器,docker 可用。
 Decision: 在 debian 容器内交叉编译。linux x86_64:gcc-x86-64-linux-gnu 工具链,一次构建成功;产物经 `--platform linux/amd64`(qemu)容器运行时 smoke(启动日志/health/鉴权/ingest/SIGTERM 冲刷全过)。windows x86_64-gnu:mingw-w64 工具链;napi 3.16.3 build.rs 对 windows-gnu 无条件要求 libnode.dll 并 panic——这是 dyn-symbols 成为默认之前的残留逻辑(实际链接零符号引用),用 mingw 编译一个空 stub dll 满足其文件查找即可链接成功,导入表不含 libnode.dll。msvc 路线需要 xwin 拉取 MSVC/UCRT 头文件与库 + clang-cl,成本远超收益,不取。windows 产物未做运行时验证(无 windows 环境),证据止于链接成功与导入表干净。
 Consequences: gzip 头第 9 字节按 zutil.h 平台宏天然逐平台正确(ADR-008),交叉编译不改变该性质。具体命令序列在 HANDOFF.md;windows 运行验证留给有 windows 环境时的后续工作。
+
+## ADR-013: 范围扩展——headless agent 作为第二个产品二进制移植
+Status: accepted (2026-11-27)
+Context: ADR-001 曾明确排除 agent,原因是闭包 267 文件/约 6.5 万行且 OS 集成面大。hub 已完成并验证后,用户要求继续 Rust 化。agent 是下一个有独立部署价值的组件:它是无头进程,理论上可像 hub 一样交付单二进制;但其闭包实测 266 文件/64782 行,171 个 provider 文件,复杂度远高于 hub。`rust/app` 与 `rust/app-cases` 已被 hub 占用,rust-anything 当前单仓库单 app 的假设不能直接复用。
+Decision: 扩展范围,启动 headless agent(`node src/agent/agent.js`)移植,最终目标是纯 Rust 替代二进制;widget、Worker、原生 UI 组件仍不在范围内。tokscale 扫描器本身已是 Rust 二进制,作为外部 pinned 子进程调用,不重写。等价标准仍是受控夹具下外部可观察行为字节级一致:stdout/stderr/exit code、HTTP effect、写盘文件与 wire payload;墙钟/pid/临时路径等噪声必须显式 normalizer。采用阶段路线:先做配置/身份/collector 纯函数切片,再做 usage-only `--once` 骨架,随后按 AGENTMAP 的 runtime、archive、watch、sync、limits、OS/WSL 阶段扩展。agent shell 与行为 harness 放 `rust/agent`,不覆盖 hub 的 `rust/app`。
+Consequences: 这不是单个大爆炸重写;每个阶段必须有可重复对照证据。由于完整 provider/limits/OS 面积极大,不能以“agent 已启动”宣称迁移完成;完成标准以 AGENTMAP 阶段出口与最终全功能对照为准。若上游 rust-anything 未来支持一仓库多 app,可重评是否把 agent harness 纳入 `app record/replay`。

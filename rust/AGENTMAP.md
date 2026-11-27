@@ -1,0 +1,65 @@
+# AGENTMAP.md — token-monitor headless agent Rust 移植地图
+
+**目标**: 最终产出纯 Rust headless agent,替代 `node src/agent/agent.js`;CLI flags、env vars、wire payload、持久化文件与外部副作用在受控夹具环境下字节级一致。本地图是 agent 专用;hub 移植的已完成状态仍以 [MAP.md](MAP.md) 为准。
+
+## 范围事实(2026-11-27 静态闭包)
+
+- `src/agent/agent.js` 本地 require 闭包:**266 文件 / 64782 行**。
+- 其中 `src/shared/providers/` 171 文件,是最大面积;`src/shared/collector.js` 单文件 3928 行,`src/shared/usage.js` 2479 行,limits/provider 网络层数千行。
+- hub 阶段已有可复用 crate:`usage`、`history`、`client-health`、`hub-protocol`、`fixed-range-sync`、`fixed-range-uploads`、`sync-content`、`session-live`、`limits-core` 等。它们是同一批 shared JS 模块的 byte 级移植,不代表 collector/runtime 已完成。
+- `tokscale` 扫描器本身已是 Rust 二进制;agent 移植的边界是编排、归一化、状态、持久化、上传与 OS 集成,不重写 tokscale 扫描器。
+
+## 阶段路线
+
+| 阶段 | 内容 | 出口标准 | 状态 |
+| --- | --- | --- | --- |
+| A0 | 移植决策、依赖闭包、单元波次 | ADR-013 + 本地图 | done |
+| A1 | 配置与客户端身份叶子单元 | clientCatalog/clientTracking/clientIdentitySplits/tokscaleClientMapping 过 gate | open |
+| A2 | collector 纯函数切片 | tokscale capabilities/config、watch policy、client sources、period/window/calendar helper 过 gate | open |
+| A3 | usage-only `--once` 骨架 | Rust shell 能调用 tokscale、组 wire summary、dry-run/POST;受控夹具对照 | open |
+| A4 | runtime 状态编排 | orderedSink/deviceState/deviceRuntime、错误路径、flush/stop 语义 | open |
+| A5 | 持久化与归档 | session/daily archive、anchor、cold start、strict failure 语义 | open |
+| A6 | watch 与常驻进程 | watcherHost/fileWatcher/watchPolicy、3-5s 更新契约、interval fallback | open |
+| A7 | syncPayload 与 titleSync | 上传分页/delta/content、title 协商/撤销/清理 journal | open |
+| A8 | limits runtime 与 providers | 调度/并发/退避/凭据;37+ provider 按目录分批 | open |
+| A9 | OS/WSL/跨平台 | macOS/Linux/Windows、WSL、进程优先级、SQLite/文件系统边缘 | open |
+
+## 单元波次(初版,随实现修正)
+
+### wave 0 — 配置与身份叶子
+
+| 单元 | JS 文件 | 行数 | 状态 |
+| --- | --- | ---: | --- |
+| client-catalog | src/shared/clientCatalog.js | 142 | open |
+| client-tracking | src/shared/clientTracking.js | 57 | open(依赖 client-catalog) |
+| client-identity-splits | src/shared/clientIdentitySplits.js | 119 | open |
+| tokscale-client-mapping | src/shared/tokscaleClientMapping.js | 73 | open |
+
+### wave 1 — collector 边界纯函数
+
+| 单元 | JS 文件 | 行数 | 状态 |
+| --- | --- | ---: | --- |
+| tokscale-capabilities | src/shared/tokscaleCapabilities.js | 99 | open |
+| tokscale-config | src/shared/tokscaleConfig.js | 60 | open |
+| tokscale-client-mapping | src/shared/tokscaleClientMapping.js | 73 | wave 0 |
+| client-sources | src/shared/clientSources.js | 614 | open(路径/平台边界多) |
+| client-source-observations | src/shared/clientSourceObservations.js | 101 | open |
+| watch-policy | src/shared/watchPolicy.js | 1068 | open(纯规则与 FS 边界需拆分) |
+| collector-pure | src/shared/collector.js 导出纯函数切片 | 3928 | open(shim 选择导出) |
+
+### wave 2+ — 状态机/IO/网络(暂不进 napi 单元循环)
+
+orderedSink、deviceState、usageRuntime、deviceRuntime、collector tick 状态机、watcherHost、selfSyncThrottle、sessionUsageArchiveStore、syncPayload、titleSync、limitsRuntime。这些按 rust-anything 既有纪律属于 shell/glue 或异步状态机:用 Rust shell 手写,单元 crate 只承接其中可抽出的纯函数,最终由 agent 行为对照证明。
+
+## 验证策略
+
+1. 纯函数单元继续走 `bridge/record/diff/gate`;输入优先从原仓库 node:test 捕获。
+2. agent 不是 HTTP server,且 `rust/app` 已被 hub 占用;`rust-anything app` 的单应用假设不适用于本仓库第二个产品二进制。agent shell 的对照 harness 手工建在 `rust/agent`(或使用上游未来多 app 能力),不走 hub 的 `rust/app-cases`。
+3. 受控夹具必须隔离 HOME、TOKEN_MONITOR_SHARED_DIR、tokscale 缓存与 hub sink。动态字段(墙钟、receivedAt、duration、pid、路径前缀)只能用明确 normalizer;扫描结果本身不得伪造。
+4. 第一行为里程碑不是全功能 parity,而是 usage-only `--once`:limits/archive/watch/title-sync 关闭时,Rust 与 Node 在同一夹具 HOME 下产生一致 summary 与 HTTP effect。其后每个阶段扩展功能矩阵。
+
+## 明确不做
+
+- 不重写 tokscale 扫描器;它是外部 pinned Rust 二进制。
+- 不移植 Electron widget、Cloudflare Worker、macOS/Windows 原生 UI 组件。
+- 不为“简单”改变 wire shape、CLI/env 兼容性、客户端 partition key 或 watch 3-5 秒契约。
