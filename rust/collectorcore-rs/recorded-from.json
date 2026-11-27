@@ -1,0 +1,775 @@
+{
+  "unit": "rust/shims/collectorCore.js",
+  "files": 1,
+  "fingerprint": "4a50af1d4f87d807",
+  "cases": 371,
+  "cases_hash": "43d9fc298649064a",
+  "coverage": {
+    "lines": 26636,
+    "reached": 5007,
+    "files": [
+      {
+        "file": "rust/shims/collectorCore.js",
+        "lines": 7,
+        "reached": 7,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/abortSignal.js",
+        "lines": 14,
+        "reached": 5,
+        "missed": "3-8, 10-12"
+      },
+      {
+        "file": "src/shared/appVersion.js",
+        "lines": 8,
+        "reached": 8,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/clientCatalog.js",
+        "lines": 137,
+        "reached": 137,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/clientHealth.js",
+        "lines": 497,
+        "reached": 261,
+        "missed": "80-84, 86-92, 94-98, 100-111, 116-118, 120-163, 299-301, 303-307, 309-312, 314-319, 324-329, 340-351, 358-361, 363-375, 382-389, 391-404, 413-456, 465-496, 499-507"
+      },
+      {
+        "file": "src/shared/clientIdentitySplits.js",
+        "lines": 111,
+        "reached": 66,
+        "missed": "41-44, 48-51, 55-58, 78-110"
+      },
+      {
+        "file": "src/shared/clientSourceObservations.js",
+        "lines": 91,
+        "reached": 17,
+        "missed": "9-11, 13-15, 17-24, 28-33, 38-50, 52-76, 83-88, 90-99"
+      },
+      {
+        "file": "src/shared/clientSourceRegistration.js",
+        "lines": 114,
+        "reached": 109,
+        "missed": "114-118"
+      },
+      {
+        "file": "src/shared/clientSources.js",
+        "lines": 597,
+        "reached": 83,
+        "missed": "36-40, 46-48, 50-53, 55-58, 60-66, 68-94, 96-107, 113-115, 129-136, 138-143, 145-147, 159-205, 207-215, 227-598, 602-605"
+      },
+      {
+        "file": "src/shared/clientTracking.js",
+        "lines": 49,
+        "reached": 30,
+        "missed": "28-31, 33-43, 45-48"
+      },
+      {
+        "file": "src/shared/collector.js",
+        "lines": 3796,
+        "reached": 466,
+        "missed": "129-137, 139-152, 158-160, 163-168, 170-178, 241-260, 262-272, 274-292, 294-301, 303-309, 311-344, 352-399, 419-441, 443-458, 471-477, 496-498, 503-505, 509-514, 520-538, 550-568, 570-573, 575-578, 580-652, 663-668, 676-680, 684-690, 692-698, 700-724, 726-728, 730-732, 736-743, 748-754, 756-758, 762-782, 784-807, 809-813, 821-823, 825-828, 834-845, 851-853, 855-957, 965-981, 983-999, 1001-1006, 1008-1017, 1019-1023, 1025-1034, 1064-1068, 1072-1076, 1078-1175, 1185-1191, 1193-1465, 1467-1479, 1481-1621, 1623-1630, 1632-1679, 1681-1733, 1735-1757, 1759-1784, 1786-1815, 1817-1824, 1826-1837, 1839-2014, 2016-2022, 2028-2034, 2040-2048, 2050-2053, 2060-2075, 2084-2104, 2114-2189, 2196-2203, 2205-2211, 2213-2218, 2220-2222, 2224-2229, 2231-2238, 2243-2263, 2265-2269, 2271-2275, 2277-2290, 2313-2336, 2354-2614, 2616-2622, 2624-2633, 2635-2640, 2642-2646, 2648-2651, 2653-2702, 2704-2734, 2736-2738, 2740-2743, 2745-2765, 2767-2768, 2770-3179, 3181-3191, 3193-3343, 3345-3350, 3352-3359, 3361-3398, 3400-3413, 3415-3428, 3430-3456, 3458-3574, 3576-3620, 3622-3666, 3668-3696, 3698-3716, 3718-3730, 3732-3771, 3773-3815, 3817-3843, 3845-3861"
+      },
+      {
+        "file": "src/shared/config.js",
+        "lines": 140,
+        "reached": 39,
+        "missed": "8-10, 12-21, 23-43, 45-60, 62-67, 69-71, 73-75, 77-79, 105-107, 109-113, 115-121, 123-140, 142-144"
+      },
+      {
+        "file": "src/shared/customScanPaths.js",
+        "lines": 195,
+        "reached": 75,
+        "missed": "51-56, 58-83, 85-95, 97-111, 113-118, 127-130, 132-154, 156-158, 160-170, 175-178, 187-197"
+      },
+      {
+        "file": "src/shared/dailyHistoryArchive.js",
+        "lines": 912,
+        "reached": 47,
+        "missed": "18-23, 25-76, 78-94, 96-112, 114-125, 127-132, 134-173, 175-204, 206-230, 234-262, 264-266, 278-287, 289-317, 319-326, 328-360, 362-392, 394-403, 405-433, 435-456, 458-470, 472-504, 506-508, 510-512, 514-524, 526-535, 540-566, 568-609, 615-651, 653-664, 666-683, 685-697, 699-725, 727-740, 742-777, 779-782, 784-813, 815-847, 849-852, 854-869, 871-881, 883-887, 889-911, 913-943"
+      },
+      {
+        "file": "src/shared/deviceHardware.js",
+        "lines": 43,
+        "reached": 8,
+        "missed": "9-15, 17-40, 43-46"
+      },
+      {
+        "file": "src/shared/deviceKind.js",
+        "lines": 12,
+        "reached": 9,
+        "missed": "9-11"
+      },
+      {
+        "file": "src/shared/hashKey.js",
+        "lines": 8,
+        "reached": 3,
+        "missed": "5-9"
+      },
+      {
+        "file": "src/shared/history.js",
+        "lines": 626,
+        "reached": 75,
+        "missed": "25-29, 31-37, 42-64, 66-73, 75-77, 79-82, 84-92, 107-109, 111-116, 118-122, 124-135, 137-155, 159-272, 274-278, 283-297, 299-302, 309-314, 318-341, 343-358, 360-375, 377-386, 388-390, 395-407, 409-422, 426-434, 436-449, 454-460, 462-463, 465-474, 476-488, 490-514, 516-529, 531-537, 543-546, 548-559, 561-572, 574-584, 587-600, 603-611, 613-621, 626-636, 638-640, 646-666"
+      },
+      {
+        "file": "src/shared/limits/core.js",
+        "lines": 752,
+        "reached": 56,
+        "missed": "29-36, 38-40, 42-46, 48-51, 53-56, 58-61, 63-66, 68-71, 73-86, 88-101, 103-107, 109-116, 118-121, 123-128, 130-133, 135-138, 140-142, 144-153, 155-162, 164-167, 169-174, 176-211, 215-236, 238-329, 331-351, 353-383, 388-418, 420-425, 427-429, 431-434, 436-463, 465-473, 475-537, 539-542, 544-557, 559-564, 566-569, 571-580, 582-585, 587-590, 592-604, 606-609, 617-624, 626-635, 637-644, 648-650, 652-665, 667-693, 695-702, 704-750, 752-778, 785-793"
+      },
+      {
+        "file": "src/shared/limits/products.js",
+        "lines": 11,
+        "reached": 6,
+        "missed": "7-11"
+      },
+      {
+        "file": "src/shared/limits/providerHelpers.js",
+        "lines": 244,
+        "reached": 59,
+        "missed": "15-17, 19-23, 28-35, 40-47, 55-63, 65-69, 71-75, 77-79, 81-90, 92-97, 99-110, 112-116, 129-135, 137-184, 186-218, 222-226, 228-230, 235-239, 241-245"
+      },
+      {
+        "file": "src/shared/limits/providerPolicies.js",
+        "lines": 27,
+        "reached": 27,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/limits/providers.js",
+        "lines": 142,
+        "reached": 125,
+        "missed": "111-116, 126-136"
+      },
+      {
+        "file": "src/shared/limits/resetBoundary.js",
+        "lines": 74,
+        "reached": 12,
+        "missed": "7-35, 37-63, 65-70"
+      },
+      {
+        "file": "src/shared/osVersion.js",
+        "lines": 142,
+        "reached": 9,
+        "missed": "11-13, 15-17, 19-24, 26-32, 34-41, 43-53, 55-60, 62-72, 74-81, 83-90, 92-98, 100-108, 110-122, 124-126, 128-137, 139-154, 158-161"
+      },
+      {
+        "file": "src/shared/outboundFetch.js",
+        "lines": 110,
+        "reached": 39,
+        "missed": "20-31, 38-41, 43-51, 53-55, 57-62, 68-75, 84-85, 87-88, 90-95, 97-106, 109-117"
+      },
+      {
+        "file": "src/shared/pricingCatalog.js",
+        "lines": 95,
+        "reached": 15,
+        "missed": "16-18, 22-29, 31-57, 59-67, 69-73, 75-96, 98-103"
+      },
+      {
+        "file": "src/shared/probeDeadline.js",
+        "lines": 62,
+        "reached": 8,
+        "missed": "4-10, 13-19, 21-27, 29-35, 37-41, 43-51, 53-54, 56-65"
+      },
+      {
+        "file": "src/shared/processStarts.js",
+        "lines": 63,
+        "reached": 6,
+        "missed": "5-31, 36-65"
+      },
+      {
+        "file": "src/shared/projectKey.js",
+        "lines": 19,
+        "reached": 8,
+        "missed": "8-11, 13-19"
+      },
+      {
+        "file": "src/shared/projectRoot.js",
+        "lines": 74,
+        "reached": 27,
+        "missed": "22-38, 44-49, 51-69, 74-78"
+      },
+      {
+        "file": "src/shared/providers/alibaba/corePolicy.js",
+        "lines": 6,
+        "reached": 5,
+        "missed": "5"
+      },
+      {
+        "file": "src/shared/providers/antigravity/acpPaths.js",
+        "lines": 31,
+        "reached": 8,
+        "missed": "11-33"
+      },
+      {
+        "file": "src/shared/providers/antigravity/corePolicy.js",
+        "lines": 41,
+        "reached": 17,
+        "missed": "8-11, 14-16, 19-31, 34-36, 38"
+      },
+      {
+        "file": "src/shared/providers/antigravity/selfSync.js",
+        "lines": 297,
+        "reached": 61,
+        "missed": "32-34, 36-40, 42-48, 57-77, 79-87, 89-98, 106-130, 132-145, 156-297"
+      },
+      {
+        "file": "src/shared/providers/antigravity/sessionMetadata.js",
+        "lines": 308,
+        "reached": 20,
+        "missed": "15-21, 25-32, 34-37, 41-45, 47-68, 70-95, 97-103, 105-117, 119-129, 131-151, 153-155, 157-173, 175-190, 192-208, 210-215, 217-245, 247-320, 322-323"
+      },
+      {
+        "file": "src/shared/providers/catpaw/paths.js",
+        "lines": 51,
+        "reached": 8,
+        "missed": "10-13, 15-26, 28-50, 52-55"
+      },
+      {
+        "file": "src/shared/providers/catpaw/sessionContext.js",
+        "lines": 140,
+        "reached": 31,
+        "missed": "20-30, 36-55, 64-68, 70-71, 73-95, 97-103, 110-123, 125-127, 129-152"
+      },
+      {
+        "file": "src/shared/providers/catpaw/sessionMetadata.js",
+        "lines": 23,
+        "reached": 10,
+        "missed": "12-24"
+      },
+      {
+        "file": "src/shared/providers/claude/desktopSessionTitles.js",
+        "lines": 110,
+        "reached": 15,
+        "missed": "15-24, 26-35, 37-55, 60-71, 73-116"
+      },
+      {
+        "file": "src/shared/providers/claude/paths.js",
+        "lines": 22,
+        "reached": 7,
+        "missed": "5-8, 14-17, 19-25"
+      },
+      {
+        "file": "src/shared/providers/claude/sessionMetadata.js",
+        "lines": 773,
+        "reached": 89,
+        "missed": "44-64, 66-71, 73-75, 77-81, 83-100, 102-130, 140-163, 165-201, 203-209, 218-230, 232-236, 238-246, 248-261, 263-307, 309-332, 334-351, 353-383, 385-387, 389-404, 408-415, 425-431, 439-542, 544-559, 561-585, 587-605, 614-630, 632-640, 642-645, 647-793"
+      },
+      {
+        "file": "src/shared/providers/codebuddy/extension.js",
+        "lines": 255,
+        "reached": 41,
+        "missed": "27-29, 31-40, 42-50, 57-73, 75-82, 84-91, 93-99, 103-124, 129-140, 142-148, 150-181, 183-194, 196-205, 207-209, 211-217, 222-233, 235-261, 263-266, 268-271"
+      },
+      {
+        "file": "src/shared/providers/codebuddy/paths.js",
+        "lines": 57,
+        "reached": 33,
+        "missed": "26-28, 39-56, 58-60"
+      },
+      {
+        "file": "src/shared/providers/codebuddy/sessionMetadata.js",
+        "lines": 237,
+        "reached": 41,
+        "missed": "28-37, 39-74, 76-101, 103-112, 114-128, 133-137, 139-170, 177-203, 207-212, 220-248"
+      },
+      {
+        "file": "src/shared/providers/codebuddy/subagents.js",
+        "lines": 113,
+        "reached": 42,
+        "missed": "36-43, 47-53, 58-84, 91-95, 97-117, 119-121"
+      },
+      {
+        "file": "src/shared/providers/codebuddy/transcript.js",
+        "lines": 164,
+        "reached": 74,
+        "missed": "50-56, 61-70, 72-76, 87-91, 94-103, 106-110, 114-117, 122-124, 126-128, 130-132, 134-139, 142-170"
+      },
+      {
+        "file": "src/shared/providers/codex/auth.js",
+        "lines": 240,
+        "reached": 14,
+        "missed": "5-12, 14-21, 23-25, 27-29, 31-39, 41-46, 48-56, 58-60, 62-72, 74-83, 85-88, 90-94, 96-104, 106-108, 110-121, 123-127, 129-136, 138-153, 155-165, 167-190, 192-214, 216-251"
+      },
+      {
+        "file": "src/shared/providers/codex/corePolicy.js",
+        "lines": 127,
+        "reached": 35,
+        "missed": "13-19, 24-26, 31-33, 40-56, 62-74, 81-87, 89-104, 106-109, 111-128, 134-136, 138"
+      },
+      {
+        "file": "src/shared/providers/codex/localExecutor.js",
+        "lines": 81,
+        "reached": 12,
+        "missed": "9-23, 25-66, 74-85"
+      },
+      {
+        "file": "src/shared/providers/codex/localUsage.js",
+        "lines": 177,
+        "reached": 10,
+        "missed": "7-20, 22-85, 87-96, 102-104, 106-120, 122-149, 153-185"
+      },
+      {
+        "file": "src/shared/providers/codex/localUsageSource.js",
+        "lines": 376,
+        "reached": 15,
+        "missed": "18-25, 27-75, 77-79, 81-102, 104-119, 121-132, 134-187, 189-225, 227-278, 280-325, 327-371, 373-389"
+      },
+      {
+        "file": "src/shared/providers/codex/localUsageStore.js",
+        "lines": 184,
+        "reached": 6,
+        "missed": "8-10, 12-26, 28-31, 33-67, 69-125, 127-144, 146-156, 158-162, 164-177, 179-181, 183-185, 187-190, 192-194, 196-198"
+      },
+      {
+        "file": "src/shared/providers/codex/sessionContext.js",
+        "lines": 193,
+        "reached": 35,
+        "missed": "37-44, 46-90, 92-109, 113-193, 195-197, 199-201"
+      },
+      {
+        "file": "src/shared/providers/codex/sessionIdentity.js",
+        "lines": 47,
+        "reached": 8,
+        "missed": "10-48"
+      },
+      {
+        "file": "src/shared/providers/codex/sessionMetadata.js",
+        "lines": 301,
+        "reached": 48,
+        "missed": "28-30, 32-37, 39-44, 46-54, 61-71, 73-85, 87-94, 96-101, 103-112, 119-121, 123-125, 127-131, 133-143, 145-147, 149-196, 198-200, 202-206, 208-227, 229-236, 238-256, 258-277, 279-311"
+      },
+      {
+        "file": "src/shared/providers/codex/transcript.js",
+        "lines": 47,
+        "reached": 11,
+        "missed": "11-13, 18-50"
+      },
+      {
+        "file": "src/shared/providers/copilot/corePolicy.js",
+        "lines": 4,
+        "reached": 4,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/providers/cursor/auth.js",
+        "lines": 405,
+        "reached": 40,
+        "missed": "24-32, 34-36, 38-43, 45-53, 55-63, 65-78, 80-83, 85-98, 100-111, 113-131, 133-141, 143-151, 153-163, 165-180, 182-187, 189-215, 217-224, 226-231, 233-282, 284-296, 298-303, 305-315, 317-323, 325-333, 335-338, 343-354, 356-370, 372-385, 387-406, 408-417, 419-421"
+      },
+      {
+        "file": "src/shared/providers/cursor/corePolicy.js",
+        "lines": 12,
+        "reached": 5,
+        "missed": "5-11"
+      },
+      {
+        "file": "src/shared/providers/cursor/desktopState.js",
+        "lines": 31,
+        "reached": 7,
+        "missed": "6-18, 23-29, 31-34"
+      },
+      {
+        "file": "src/shared/providers/cursor/lifecycle.js",
+        "lines": 65,
+        "reached": 7,
+        "missed": "10-14, 16-22, 24-45, 47-53, 55-62, 64-72"
+      },
+      {
+        "file": "src/shared/providers/cursor/selfSync.js",
+        "lines": 53,
+        "reached": 18,
+        "missed": "19-53"
+      },
+      {
+        "file": "src/shared/providers/cursor/sessionMetadata.js",
+        "lines": 257,
+        "reached": 15,
+        "missed": "10-16, 20-27, 29-32, 34-38, 40-46, 48-76, 84-104, 106-193, 195-267"
+      },
+      {
+        "file": "src/shared/providers/cursor/usageEvents.js",
+        "lines": 113,
+        "reached": 16,
+        "missed": "11-17, 20-24, 26-32, 34-37, 43-48, 50-73, 78-80, 82-89, 91-112, 114-124"
+      },
+      {
+        "file": "src/shared/providers/cursor/usageSource.js",
+        "lines": 221,
+        "reached": 20,
+        "missed": "9-12, 20-25, 27-38, 42-45, 50-57, 62-76, 78-99, 101-201, 203-231"
+      },
+      {
+        "file": "src/shared/providers/devin/paths.js",
+        "lines": 100,
+        "reached": 36,
+        "missed": "24-27, 29-44, 50-53, 55-62, 67-79, 81-83, 85-100"
+      },
+      {
+        "file": "src/shared/providers/devin/sessionMetadata.js",
+        "lines": 122,
+        "reached": 25,
+        "missed": "18-25, 27-31, 38-40, 45-78, 80-89, 94-130"
+      },
+      {
+        "file": "src/shared/providers/droid/sessionMetadata.js",
+        "lines": 74,
+        "reached": 15,
+        "missed": "10-12, 14-16, 18-20, 22-32, 34-39, 41-54, 56-74"
+      },
+      {
+        "file": "src/shared/providers/dsh/paths.js",
+        "lines": 52,
+        "reached": 17,
+        "missed": "14-17, 19-30, 32-41, 43-48, 50-52"
+      },
+      {
+        "file": "src/shared/providers/dsh/sessionFiles.js",
+        "lines": 553,
+        "reached": 120,
+        "missed": "37-51, 70-73, 78-85, 87-89, 91-103, 109-126, 128-159, 163-205, 207-209, 222-241, 243-275, 277-280, 282-284, 286-289, 298-350, 352-354, 356-365, 367-377, 379-384, 386-393, 395-396, 404-434, 436-457, 459-499, 506-511, 513-518, 523-526, 537-552, 559-569"
+      },
+      {
+        "file": "src/shared/providers/dsh/sessionMetadata.js",
+        "lines": 150,
+        "reached": 17,
+        "missed": "20-27, 29-72, 74-102, 104-155"
+      },
+      {
+        "file": "src/shared/providers/grok/sessionContext.js",
+        "lines": 116,
+        "reached": 23,
+        "missed": "22-32, 34-90, 98-110, 112-123"
+      },
+      {
+        "file": "src/shared/providers/grok/sessionMetadata.js",
+        "lines": 203,
+        "reached": 46,
+        "missed": "21-26, 31-45, 53-61, 66-71, 81-85, 87-94, 98-124, 126-130, 132-151, 153-208"
+      },
+      {
+        "file": "src/shared/providers/hermes/profiles.js",
+        "lines": 49,
+        "reached": 9,
+        "missed": "7-10, 12-13, 15-22, 24-25, 27-31, 33-34, 36-42, 44-48, 50-51, 53-55"
+      },
+      {
+        "file": "src/shared/providers/kimi/sessionMetadata.js",
+        "lines": 202,
+        "reached": 64,
+        "missed": "21-23, 25-35, 37-58, 60-67, 74-95, 105-107, 109-116, 127-134, 155-177, 179-208"
+      },
+      {
+        "file": "src/shared/providers/mcode/paths.js",
+        "lines": 54,
+        "reached": 20,
+        "missed": "18-20, 22-49, 51-53"
+      },
+      {
+        "file": "src/shared/providers/minimax/corePolicy.js",
+        "lines": 19,
+        "reached": 7,
+        "missed": "4, 7-13, 15-18"
+      },
+      {
+        "file": "src/shared/providers/muse/corePolicy.js",
+        "lines": 12,
+        "reached": 6,
+        "missed": "4-7, 9, 11"
+      },
+      {
+        "file": "src/shared/providers/omp/paths.js",
+        "lines": 11,
+        "reached": 5,
+        "missed": "7-9, 11-13"
+      },
+      {
+        "file": "src/shared/providers/omp/subagents.js",
+        "lines": 66,
+        "reached": 8,
+        "missed": "9-39, 43-48, 50-64, 66-68, 70-72"
+      },
+      {
+        "file": "src/shared/providers/opencode/corePolicy.js",
+        "lines": 218,
+        "reached": 61,
+        "missed": "18-24, 47-51, 56-63, 68-89, 94-102, 108-120, 126-144, 149-162, 164-222, 228"
+      },
+      {
+        "file": "src/shared/providers/opencode/goLimits.js",
+        "lines": 200,
+        "reached": 65,
+        "missed": "22-30, 35-36, 39-44, 48-77, 79-85, 90-94, 98-105, 107-116, 130-141, 146-149, 151-153, 155, 157-159, 161-162, 164-171, 173-178, 183-192, 194-200, 202-203"
+      },
+      {
+        "file": "src/shared/providers/opencode/session.js",
+        "lines": 450,
+        "reached": 73,
+        "missed": "14-17, 19-23, 25-27, 29-31, 33-35, 37-41, 54-58, 60-89, 93-96, 101-107, 109-122, 124-172, 174-179, 181-220, 222-232, 234-258, 309-320, 322-376, 378-411, 415-419, 421-432, 434-450, 452-457, 459-480"
+      },
+      {
+        "file": "src/shared/providers/opendesign/corePolicy.js",
+        "lines": 10,
+        "reached": 5,
+        "missed": "4, 6-9"
+      },
+      {
+        "file": "src/shared/providers/pi/paths.js",
+        "lines": 13,
+        "reached": 7,
+        "missed": "9-11, 13-15"
+      },
+      {
+        "file": "src/shared/providers/prime-agent/paths.js",
+        "lines": 23,
+        "reached": 6,
+        "missed": "8-24"
+      },
+      {
+        "file": "src/shared/providers/qoder/corePolicy.js",
+        "lines": 40,
+        "reached": 10,
+        "missed": "8-11, 14-16, 19-21, 24-34, 37-45"
+      },
+      {
+        "file": "src/shared/providers/reasonix/fileIo.js",
+        "lines": 118,
+        "reached": 16,
+        "missed": "13-15, 17-27, 29-48, 50-53, 55-70, 72-90, 92-100, 102-106, 108-122"
+      },
+      {
+        "file": "src/shared/providers/reasonix/paths.js",
+        "lines": 163,
+        "reached": 17,
+        "missed": "11-14, 16-25, 27-34, 36-50, 52-55, 57-72, 74-78, 80-99, 101-110, 112-118, 120-122, 124-131, 136-140, 142-143, 145-148, 150-155, 157-161, 163-164, 166-173, 175-178"
+      },
+      {
+        "file": "src/shared/providers/reasonix/sessionDetail.js",
+        "lines": 854,
+        "reached": 70,
+        "missed": "55-57, 59-63, 65-72, 74-77, 79-88, 90-93, 95-98, 100-117, 119-122, 124-126, 128-132, 134-144, 146-149, 151-153, 155-159, 161-164, 166-186, 188-204, 206-209, 211-220, 222-235, 237-248, 250-256, 258-260, 262-283, 285-295, 297-299, 301-311, 313-316, 318-325, 327-351, 353-359, 369-371, 373-380, 382-383, 385-392, 394-397, 399-406, 408-411, 413-430, 432-439, 442-448, 451-453, 455-481, 483-504, 506-507, 509-596, 598-602, 604-620, 622-628, 630-637, 639-650, 652-664, 666-686, 688-713, 715-717, 719-736, 738-749, 751-755, 757-772, 774-827, 829-832, 834-836, 838-852, 854-856, 858-862, 864-894, 896-915"
+      },
+      {
+        "file": "src/shared/providers/reasonix/sessionGuard.js",
+        "lines": 44,
+        "reached": 18,
+        "missed": "16-18, 20-30, 32-43"
+      },
+      {
+        "file": "src/shared/providers/reasonix/sessions.js",
+        "lines": 592,
+        "reached": 56,
+        "missed": "40-42, 44-46, 48-51, 53-61, 63-70, 72-76, 78-80, 82-84, 86-93, 95-98, 100-109, 111-113, 115-123, 130-135, 137-148, 150-152, 154-160, 162-166, 168-172, 174-206, 208-214, 216-221, 223-225, 227-231, 233-260, 262-274, 276-279, 281-288, 290-303, 305-324, 326-366, 368-370, 372-374, 376-389, 391-414, 416-421, 423-453, 455-461, 463-472, 474-480, 482-493, 495-501, 503-509, 511-515, 517-530, 532-542, 544-555, 557-578, 580-616, 618-625, 627-630"
+      },
+      {
+        "file": "src/shared/providers/reasonix/watchPaths.js",
+        "lines": 53,
+        "reached": 24,
+        "missed": "15-17, 19-31, 38-45, 47-51"
+      },
+      {
+        "file": "src/shared/providers/senpi/paths.js",
+        "lines": 153,
+        "reached": 11,
+        "missed": "11-13, 15-17, 22-39, 41-85, 87-128, 130-132, 134-157, 159-162"
+      },
+      {
+        "file": "src/shared/providers/workbuddy/corePolicy.js",
+        "lines": 11,
+        "reached": 7,
+        "missed": "7-9, 11"
+      },
+      {
+        "file": "src/shared/providers/workbuddy/identity.js",
+        "lines": 21,
+        "reached": 16,
+        "missed": "17-21"
+      },
+      {
+        "file": "src/shared/providers/workbuddy/sessionContext.js",
+        "lines": 94,
+        "reached": 25,
+        "missed": "17-27, 36-42, 44-45, 47-65, 67-73, 80-84, 86-88, 90-104"
+      },
+      {
+        "file": "src/shared/providers/workbuddy/sessionMetadata.js",
+        "lines": 44,
+        "reached": 18,
+        "missed": "17-22, 26-39, 41-46"
+      },
+      {
+        "file": "src/shared/providers/zcode/sessionMetadata.js",
+        "lines": 141,
+        "reached": 32,
+        "missed": "18-24, 38-44, 46-49, 51-58, 62-65, 73-110, 112-152"
+      },
+      {
+        "file": "src/shared/selfSyncThrottle.js",
+        "lines": 379,
+        "reached": 140,
+        "missed": "67-71, 79-82, 84-91, 127-142, 150-154, 156-165, 167-189, 191-200, 205-230, 232-234, 239-244, 264-273, 275-281, 283-302, 304-339, 341-360, 362-375, 377-383, 385-393"
+      },
+      {
+        "file": "src/shared/sessionActivityProviders.js",
+        "lines": 17,
+        "reached": 16,
+        "missed": "16"
+      },
+      {
+        "file": "src/shared/sessionActivityRegistry.js",
+        "lines": 66,
+        "reached": 22,
+        "missed": "23-26, 30-69"
+      },
+      {
+        "file": "src/shared/sessionActivityScheduler.js",
+        "lines": 53,
+        "reached": 4,
+        "missed": "5-13, 15-54"
+      },
+      {
+        "file": "src/shared/sessionActivityWatch.js",
+        "lines": 93,
+        "reached": 8,
+        "missed": "10-13, 15-23, 25-46, 48-56, 58-61, 63-99"
+      },
+      {
+        "file": "src/shared/sessionContext.js",
+        "lines": 59,
+        "reached": 32,
+        "missed": "26-29, 31-37, 39-49, 56-60"
+      },
+      {
+        "file": "src/shared/sessionFiles.js",
+        "lines": 214,
+        "reached": 17,
+        "missed": "15-17, 19-26, 28-33, 35-42, 44-57, 59-61, 65-71, 73-91, 93-95, 97-101, 103-113, 117-145, 147-165, 167-228"
+      },
+      {
+        "file": "src/shared/sessionLive.js",
+        "lines": 269,
+        "reached": 114,
+        "missed": "21-24, 26-29, 31-35, 44-46, 48-52, 54-58, 62-67, 72-78, 80-88, 92-94, 98-104, 106-111, 130-142, 148-158, 174-179, 181-185, 196-199, 201-212, 214-224, 228-240, 254-269"
+      },
+      {
+        "file": "src/shared/sessionMetadata.js",
+        "lines": 588,
+        "reached": 89,
+        "missed": "28-31, 33-36, 38-46, 48-68, 70-77, 86-89, 91-116, 118-148, 152-187, 189-196, 200-205, 209-215, 221-238, 240-251, 283-285, 287-296, 303-313, 315-328, 330-367, 369-379, 381-493, 497-507, 509-602"
+      },
+      {
+        "file": "src/shared/sessionPromptCache.js",
+        "lines": 56,
+        "reached": 3,
+        "missed": "3-5, 7-9, 12-49, 51-59"
+      },
+      {
+        "file": "src/shared/sqliteReadOnly.js",
+        "lines": 19,
+        "reached": 4,
+        "missed": "6-8, 10-21"
+      },
+      {
+        "file": "src/shared/subprocessPriority.js",
+        "lines": 50,
+        "reached": 25,
+        "missed": "29-53"
+      },
+      {
+        "file": "src/shared/subprocessTermination.js",
+        "lines": 113,
+        "reached": 28,
+        "missed": "16-18, 20-22, 26-36, 38-44, 46-55, 62-77, 79-87, 89-101, 103-110, 112-116"
+      },
+      {
+        "file": "src/shared/syncUploadInterval.js",
+        "lines": 33,
+        "reached": 16,
+        "missed": "12-19, 21-29"
+      },
+      {
+        "file": "src/shared/t3/sessionActivity.js",
+        "lines": 123,
+        "reached": 13,
+        "missed": "16-121, 124-127"
+      },
+      {
+        "file": "src/shared/t3/sessionIdentity.js",
+        "lines": 62,
+        "reached": 19,
+        "missed": "22, 24-31, 33-55, 57-60, 62-68"
+      },
+      {
+        "file": "src/shared/t3/sessionMetadata.js",
+        "lines": 435,
+        "reached": 35,
+        "missed": "12-14, 16-19, 35-40, 42-52, 54-76, 80-123, 125-150, 152-204, 217-438, 440-442, 444-448"
+      },
+      {
+        "file": "src/shared/tokscaleCapabilities.js",
+        "lines": 91,
+        "reached": 28,
+        "missed": "10-34, 36-43, 56-58, 63-84, 86-90"
+      },
+      {
+        "file": "src/shared/tokscaleClientMapping.js",
+        "lines": 68,
+        "reached": 65,
+        "missed": "64-66"
+      },
+      {
+        "file": "src/shared/tokscaleConfig.js",
+        "lines": 50,
+        "reached": 14,
+        "missed": "12-15, 17-19, 25-31, 33-38, 40, 42-48, 50-54, 56-58"
+      },
+      {
+        "file": "src/shared/tokscalePlatform.js",
+        "lines": 13,
+        "reached": 2,
+        "missed": "3-13"
+      },
+      {
+        "file": "src/shared/usage/agentPid.js",
+        "lines": 16,
+        "reached": 8,
+        "missed": "8-15"
+      },
+      {
+        "file": "src/shared/usage.js",
+        "lines": 2355,
+        "reached": 255,
+        "missed": "56-63, 65-74, 76-82, 84-93, 95-103, 109-114, 119-124, 126-128, 130-133, 135-138, 140-144, 146-148, 153-156, 159-170, 173-182, 184-193, 195-213, 218-235, 237-285, 287-349, 351-354, 356-359, 361-366, 368-371, 373-376, 378-381, 383-385, 387-394, 396-409, 413-416, 418-424, 426-464, 466-485, 487-492, 494-515, 517-530, 532-535, 539-547, 551-556, 558-561, 563-565, 567-569, 571-573, 581-601, 603-609, 611-613, 615-617, 619-623, 625-639, 645-666, 668-675, 678-686, 688-727, 733-860, 862-868, 870-902, 904-909, 911-983, 985-997, 999-1039, 1041-1219, 1223-1225, 1227-1250, 1256-1267, 1269-1327, 1329-1340, 1348-1366, 1368-1375, 1377-1385, 1387-1389, 1391-1393, 1395-1398, 1404-1422, 1426-1431, 1436-1490, 1492-1498, 1500-1526, 1528-1535, 1537-1548, 1550-1558, 1560-1628, 1630-1632, 1634-1648, 1650-1653, 1655-1676, 1678-1684, 1686-1744, 1749-1765, 1772-1779, 1787-1794, 1805-1808, 1858-1908, 1913-1986, 1990-1996, 2003-2016, 2020-2114, 2128-2144, 2146-2148, 2150-2154, 2156-2163, 2165-2176, 2178-2182, 2186-2216, 2218-2226, 2228-2242, 2244-2250, 2269-2279, 2285-2324, 2335-2348, 2350-2420, 2422-2449"
+      },
+      {
+        "file": "src/shared/watchPolicy.js",
+        "lines": 1018,
+        "reached": 310,
+        "missed": "36-38, 48-67, 81-93, 95-105, 107-152, 154-156, 170-207, 209-228, 351-359, 362-367, 369-400, 407-409, 415-424, 429-467, 469-475, 477-511, 513-525, 527-536, 538-544, 546-551, 553-570, 572-596, 598-615, 617-631, 633-654, 656-669, 671-686, 688-705, 707-780, 782-799, 815-819, 823-827, 829-838, 875-909, 914-921, 934-986, 988-998, 1030-1041"
+      },
+      {
+        "file": "src/shared/watcherHost.js",
+        "lines": 332,
+        "reached": 82,
+        "missed": "36-59, 61-65, 67-72, 74-87, 89-92, 95-99, 101-131, 166-168, 170-175, 180-206, 212-224, 226-248, 250-278, 280-291, 293-298, 300-301, 303-305, 307-331, 337-342, 348-353"
+      },
+      {
+        "file": "src/shared/windowsKnownFolders.js",
+        "lines": 33,
+        "reached": 3,
+        "missed": "5-26, 28-35"
+      },
+      {
+        "file": "src/shared/wslUsage.js",
+        "lines": 272,
+        "reached": 30,
+        "missed": "17-24, 26-37, 39-41, 45-55, 57-67, 71-73, 75-107, 109-127, 131-135, 137-189, 191-203, 205-212, 214-276"
+      }
+    ]
+  }
+}

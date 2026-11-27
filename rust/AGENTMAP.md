@@ -51,11 +51,12 @@
 | watch-policy-core | src/shared/watchPolicy.js（polling 决策 + sqlite sidecar 归因） | 1068 | done (gate✓ 67/67；watch entries/openWatch/FS ignore 规则属 shell) |
 | limits-reset-boundary | src/shared/limits/resetBoundary.js | 88 | done (gate✓ 37/37, cov 100%, fuzz 189/189；Set 经数组观测适配) |
 | self-sync-core | src/shared/selfSyncThrottle.js（纯选择/计时切片） | 393 | done (gate✓ 311/311；throttle/queue 状态机属 shell) |
+| collector-core | src/shared/collector.js（env/client filter/history 决策） | 3928 | done (gate✓ 371/371；低 cov 是整依赖闭包稀释，非切片遗漏) |
 | tokscale-client-mapping | src/shared/tokscaleClientMapping.js | 73 | wave 0 |
 | client-sources | src/shared/clientSources.js | 614 | open(路径/平台边界多；先完成 customScanPaths 依赖切片) |
 | client-source-observations | src/shared/clientSourceObservations.js | 101 | open |
 | watch-policy | src/shared/watchPolicy.js | 1068 | partial(watch-policy-core 已过 gate；纯规则与 FS 边界仍需拆分) |
-| collector-pure | src/shared/collector.js 导出纯函数切片 | 3928 | open(shim 选择导出) |
+| collector-pure | src/shared/collector.js 导出纯函数切片 | 3928 | partial(collector-core 已过 gate；时钟/范围/anchor/status 切片待拆) |
 
 ### wave 2+ — 状态机/IO/网络(暂不进 napi 单元循环)
 

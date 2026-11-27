@@ -1,0 +1,39 @@
+{"fn":"tokscaleEnvWithBlanksDropped","args":[{"XDG_DATA_HOME":"","XDG_CONFIG_HOME":"  ","TOKSCALE_HEADLESS_DIR":"\t","OTHER":"x"},"linux"]}
+{"fn":"tokscaleEnvWithBlanksDropped","args":[{"XDG_DATA_HOME":"","XDG_CONFIG_HOME":"  ","TOKSCALE_HEADLESS_DIR":"\t","OTHER":"x"},"darwin"]}
+{"fn":"tokscaleEnvWithBlanksDropped","args":[{"XDG_DATA_HOME":"","XDG_CONFIG_HOME":"  ","TOKSCALE_HEADLESS_DIR":"\t","OTHER":"x"},"win32"]}
+{"fn":"tokscaleEnvWithBlanksDropped","args":[{"xdg_data_home":"","Xdg_Config_Home":" ","tokscale_headless_dir":""},"win32"]}
+{"fn":"tokscaleEnvWithBlanksDropped","args":[{"xdg_data_home":"","Xdg_Config_Home":" ","tokscale_headless_dir":""},"linux"]}
+{"fn":"tokscaleEnvWithBlanksDropped","args":[{"XDG_DATA_HOME":"/data","XDG_CONFIG_HOME":" x ","TOKSCALE_HEADLESS_DIR":0},"linux"]}
+{"fn":"tokscaleEnvWithBlanksDropped","args":[{"OTHER":"x"},"linux"]}
+{"fn":"tokscaleEnvWithBlanksDropped","args":[null,"linux"]}
+{"fn":"tokscaleEnvWithBlanksDropped","args":[{"XDG_DATA_HOME":""},["win32"]]}
+{"fn":"tokscaleClientFilter","args":["claude,codex"]}
+{"fn":"tokscaleClientFilter","args":["devin"]}
+{"fn":"tokscaleClientFilter","args":["devin-cli,devin"]}
+{"fn":"tokscaleClientFilter","args":["mimo,micode"]}
+{"fn":"tokscaleClientFilter","args":["mistral,vibe"]}
+{"fn":"tokscaleClientFilter","args":[" claude ,,codex"]}
+{"fn":"tokscaleClientFilter","args":[""]}
+{"fn":"tokscaleClientFilter","args":[null]}
+{"fn":"tokscaleClientFilter","args":[123]}
+{"fn":"tokscaleClientFilter","args":[true]}
+{"fn":"tokscaleClientFilter","args":[["devin"]]}
+{"fn":"normalizeHistoryIntervalMs","args":[300000]}
+{"fn":"normalizeHistoryIntervalMs","args":[600000]}
+{"fn":"normalizeHistoryIntervalMs","args":[900000]}
+{"fn":"normalizeHistoryIntervalMs","args":[1800000]}
+{"fn":"normalizeHistoryIntervalMs","args":[3600000]}
+{"fn":"normalizeHistoryIntervalMs","args":[1]}
+{"fn":"normalizeHistoryIntervalMs","args":["300000"]}
+{"fn":"normalizeHistoryIntervalMs","args":[null]}
+{"fn":"normalizeHistoryIntervalMs","args":[true]}
+{"fn":"normalizeHistoryIntervalMs","args":[0]}
+{"fn":"shouldIncludeHistory","args":[1000,0,900,false,true]}
+{"fn":"shouldIncludeHistory","args":[899,0,900,false,true]}
+{"fn":"shouldIncludeHistory","args":[900,0,900,false,true]}
+{"fn":"shouldIncludeHistory","args":[1000,0,900,true,true]}
+{"fn":"shouldIncludeHistory","args":[1000,0,900,true,false]}
+{"fn":"shouldIncludeHistory","args":[1000,0,900,false,false]}
+{"fn":"shouldIncludeHistory","args":["1000","0","900",false,true]}
+{"fn":"shouldIncludeHistory","args":[1000,null,900,false,true]}
+{"fn":"shouldIncludeHistory","args":[1000,0,null,false,true]}
