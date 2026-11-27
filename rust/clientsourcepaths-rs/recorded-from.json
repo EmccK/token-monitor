@@ -1,0 +1,169 @@
+{
+  "unit": "rust/shims/clientSourcePaths.js",
+  "files": 1,
+  "fingerprint": "bfce8897836407cc",
+  "cases": 24,
+  "cases_hash": "f54b739b14e55444",
+  "coverage": {
+    "lines": 2856,
+    "reached": 831,
+    "files": [
+      {
+        "file": "rust/shims/clientSourcePaths.js",
+        "lines": 5,
+        "reached": 5,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/abortSignal.js",
+        "lines": 14,
+        "reached": 5,
+        "missed": "3-8, 10-12"
+      },
+      {
+        "file": "src/shared/clientCatalog.js",
+        "lines": 137,
+        "reached": 137,
+        "missed": ""
+      },
+      {
+        "file": "src/shared/clientSourceRegistration.js",
+        "lines": 114,
+        "reached": 109,
+        "missed": "114-118"
+      },
+      {
+        "file": "src/shared/clientSources.js",
+        "lines": 597,
+        "reached": 107,
+        "missed": "36-40, 46-48, 60-66, 68-94, 113-115, 129-136, 138-143, 145-147, 159-205, 207-215, 227-598"
+      },
+      {
+        "file": "src/shared/clientTracking.js",
+        "lines": 49,
+        "reached": 30,
+        "missed": "28-31, 33-43, 45-48"
+      },
+      {
+        "file": "src/shared/customScanPaths.js",
+        "lines": 195,
+        "reached": 75,
+        "missed": "51-56, 58-83, 85-95, 97-111, 113-118, 127-130, 132-154, 156-158, 160-170, 175-178, 187-197"
+      },
+      {
+        "file": "src/shared/providers/antigravity/acpPaths.js",
+        "lines": 31,
+        "reached": 8,
+        "missed": "11-33"
+      },
+      {
+        "file": "src/shared/providers/catpaw/paths.js",
+        "lines": 51,
+        "reached": 8,
+        "missed": "10-13, 15-26, 28-50, 52-55"
+      },
+      {
+        "file": "src/shared/providers/claude/paths.js",
+        "lines": 22,
+        "reached": 7,
+        "missed": "5-8, 14-17, 19-25"
+      },
+      {
+        "file": "src/shared/providers/cursor/lifecycle.js",
+        "lines": 65,
+        "reached": 7,
+        "missed": "10-14, 16-22, 24-45, 47-53, 55-62, 64-72"
+      },
+      {
+        "file": "src/shared/providers/cursor/usageEvents.js",
+        "lines": 113,
+        "reached": 16,
+        "missed": "11-17, 20-24, 26-32, 34-37, 43-48, 50-73, 78-80, 82-89, 91-112, 114-124"
+      },
+      {
+        "file": "src/shared/providers/devin/paths.js",
+        "lines": 100,
+        "reached": 36,
+        "missed": "24-27, 29-44, 50-53, 55-62, 67-79, 81-83, 85-100"
+      },
+      {
+        "file": "src/shared/providers/dsh/paths.js",
+        "lines": 52,
+        "reached": 17,
+        "missed": "14-17, 19-30, 32-41, 43-48, 50-52"
+      },
+      {
+        "file": "src/shared/providers/hermes/profiles.js",
+        "lines": 49,
+        "reached": 9,
+        "missed": "7-10, 12-13, 15-22, 24-25, 27-31, 33-34, 36-42, 44-48, 50-51, 53-55"
+      },
+      {
+        "file": "src/shared/providers/kimi/sessionMetadata.js",
+        "lines": 202,
+        "reached": 64,
+        "missed": "21-23, 25-35, 37-58, 60-67, 74-95, 105-107, 109-116, 127-134, 155-177, 179-208"
+      },
+      {
+        "file": "src/shared/providers/mcode/paths.js",
+        "lines": 54,
+        "reached": 20,
+        "missed": "18-20, 22-49, 51-53"
+      },
+      {
+        "file": "src/shared/providers/prime-agent/paths.js",
+        "lines": 23,
+        "reached": 6,
+        "missed": "8-24"
+      },
+      {
+        "file": "src/shared/providers/reasonix/paths.js",
+        "lines": 163,
+        "reached": 17,
+        "missed": "11-14, 16-25, 27-34, 36-50, 52-55, 57-72, 74-78, 80-99, 101-110, 112-118, 120-122, 124-131, 136-140, 142-143, 145-148, 150-155, 157-161, 163-164, 166-173, 175-178"
+      },
+      {
+        "file": "src/shared/providers/senpi/paths.js",
+        "lines": 153,
+        "reached": 11,
+        "missed": "11-13, 15-17, 22-39, 41-85, 87-128, 130-132, 134-157, 159-162"
+      },
+      {
+        "file": "src/shared/sqliteReadOnly.js",
+        "lines": 19,
+        "reached": 4,
+        "missed": "6-8, 10-21"
+      },
+      {
+        "file": "src/shared/t3/sessionIdentity.js",
+        "lines": 62,
+        "reached": 19,
+        "missed": "22, 24-31, 33-55, 57-60, 62-68"
+      },
+      {
+        "file": "src/shared/t3/sessionMetadata.js",
+        "lines": 435,
+        "reached": 35,
+        "missed": "12-14, 16-19, 35-40, 42-52, 54-76, 80-123, 125-150, 152-204, 217-438, 440-442, 444-448"
+      },
+      {
+        "file": "src/shared/tokscaleClientMapping.js",
+        "lines": 68,
+        "reached": 62,
+        "missed": "60-62, 64-66"
+      },
+      {
+        "file": "src/shared/tokscaleConfig.js",
+        "lines": 50,
+        "reached": 14,
+        "missed": "12-15, 17-19, 25-31, 33-38, 40, 42-48, 50-54, 56-58"
+      },
+      {
+        "file": "src/shared/windowsKnownFolders.js",
+        "lines": 33,
+        "reached": 3,
+        "missed": "5-26, 28-35"
+      }
+    ]
+  }
+}

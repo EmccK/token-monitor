@@ -47,6 +47,7 @@
 | devin-paths | src/shared/providers/devin/paths.js | 109 | done (gate✓ 74/74, cov 100%) |
 | dsh-paths | src/shared/providers/dsh/paths.js | 59 | done (gate✓ 52/52, cov 100%) |
 | reasonix-paths | src/shared/providers/reasonix/paths.js | 186 | done (gate✓ 53/53, cov 98%；process.cwd fallback 属 shell 边界) |
+| client-source-paths | src/shared/clientSources.js（仅 cherry/antigravity 路径叶子） | 614 | done (gate✓ 24/24；低 cov 是整依赖闭包稀释，非切片遗漏) |
 | tokscale-client-mapping | src/shared/tokscaleClientMapping.js | 73 | wave 0 |
 | client-sources | src/shared/clientSources.js | 614 | open(路径/平台边界多；先完成 customScanPaths 依赖切片) |
 | client-source-observations | src/shared/clientSourceObservations.js | 101 | open |

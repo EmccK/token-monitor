@@ -1,0 +1,24 @@
+{"fn":"cherryStudioTranscriptRoots","args":[{"homeDir":"/home/alice","platform":"darwin","env":{}}]}
+{"fn":"cherryStudioTranscriptRoots","args":[{"homeDir":"/home/alice","platform":"linux","env":{}}]}
+{"fn":"cherryStudioTranscriptRoots","args":[{"homeDir":"/home/alice","platform":"win32","env":{}}]}
+{"fn":"cherryStudioTranscriptRoots","args":[{"homeDir":"C:\\Users\\alice","platform":"win32","env":{"APPDATA":"D:\\Roaming"}}]}
+{"fn":"cherryStudioTranscriptRoots","args":[{"homeDir":"C:\\Users\\alice","platform":"win32","env":{"APPDATA":"   "}}]}
+{"fn":"cherryStudioTranscriptRoots","args":[{"homeDir":"/home/alice","platform":"linux","env":{"XDG_CONFIG_HOME":"/xdg"}}]}
+{"fn":"cherryStudioTranscriptRoots","args":[{"homeDir":"/home/alice","platform":"linux","env":{"XDG_CONFIG_HOME":"relative"}}]}
+{"fn":"cherryStudioTranscriptRoots","args":[{"homeDir":"/home/alice","platform":"other","env":{}}]}
+{"fn":"cherryStudioTranscriptRoots","args":[{"homeDir":"","platform":"linux","env":{"XDG_CONFIG_HOME":"/xdg"}}]}
+{"fn":"cherryStudioTranscriptRoots","args":[{}]}
+{"fn":"cherryStudioTranscriptRoots","args":[null]}
+{"fn":"cherryStudioTranscriptRoots","args":[{"homeDir":"/h","platform":"linux","env":null}]}
+{"fn":"cherryStudioTranscriptRoots","args":[{"homeDir":"/h","platform":"darwin","env":null}]}
+{"fn":"cherryStudioTranscriptRoots","args":[{"homeDir":123,"platform":"darwin","env":{}}]}
+{"fn":"antigravityCliDataDir","args":[{"homeDir":"/home/alice","env":{}}]}
+{"fn":"antigravityCliDataDir","args":[{"homeDir":"C:\\Users\\alice","env":{"GEMINI_CLI_HOME":"D:\\gemini"}}]}
+{"fn":"antigravityCliDataDir","args":[{"homeDir":"C:\\Users\\alice","env":{"GEMINI_CLI_HOME":""}}]}
+{"fn":"antigravityCliDataDir","args":[{"homeDir":"/home/alice"}]}
+{"fn":"antigravityCliDataDir","args":[{}]}
+{"fn":"antigravityCliDataDir","args":[null]}
+{"fn":"antigravityCliDataDir","args":[{"homeDir":null,"env":{}}]}
+{"fn":"antigravityCliDataDir","args":[{"homeDir":"/h","env":null}]}
+{"fn":"antigravityCliDataDir","args":[{"homeDir":"/h","env":{"GEMINI_CLI_HOME":123}}]}
+{"fn":"antigravityCliDataDir","args":[{"homeDir":"/h","env":{"GEMINI_CLI_HOME":true}}]}
