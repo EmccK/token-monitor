@@ -62,6 +62,25 @@ pub async fn run_tokscale_process_capture(
     timeout_ms: u64,
     stderr_max_bytes: usize,
 ) -> Result<ProcessCapture, ProcessFailure> {
+    run_tokscale_process_capture_cancellable(
+        command,
+        client,
+        args,
+        timeout_ms,
+        stderr_max_bytes,
+        None,
+    )
+    .await
+}
+
+pub async fn run_tokscale_process_capture_cancellable(
+    command: &TokscaleCommand,
+    client: &str,
+    args: &[String],
+    timeout_ms: u64,
+    stderr_max_bytes: usize,
+    cancel: Option<&crate::cancellation::CancellationToken>,
+) -> Result<ProcessCapture, ProcessFailure> {
     use tokio::io::AsyncReadExt;
 
     let mut process = tokio::process::Command::new(&command.bin);
@@ -114,21 +133,44 @@ pub async fn run_tokscale_process_capture(
         }
         out
     });
-    let wait_result =
-        tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), child.wait()).await;
-    let (status, timed_out) = match wait_result {
-        Ok(result) => (Some(result.map_err(|error| error.to_string())), false),
-        Err(_) => {
-            let _ = terminate_child(&mut child, child_pid).await;
-            (None, true)
+    let wait = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), child.wait());
+    let (status, terminal_stage) = if let Some(cancel) = cancel {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = terminate_child(&mut child, child_pid).await;
+                (None, "cancelled")
+            }
+            wait_result = wait => match wait_result {
+                Ok(result) => (Some(result.map_err(|error| error.to_string())), ""),
+                Err(_) => {
+                    let _ = terminate_child(&mut child, child_pid).await;
+                    (None, "timeout")
+                }
+            }
+        }
+    } else {
+        match wait.await {
+            Ok(result) => (Some(result.map_err(|error| error.to_string())), ""),
+            Err(_) => {
+                let _ = terminate_child(&mut child, child_pid).await;
+                (None, "timeout")
+            }
         }
     };
-    if timed_out {
+    if !terminal_stage.is_empty() {
         stderr_task.abort();
         stdout_task.abort();
         return Err(ProcessFailure {
-            code: "sync-timeout",
-            stage: "timeout",
+            code: if terminal_stage == "timeout" {
+                "sync-timeout"
+            } else {
+                "sync-failed"
+            },
+            stage: if terminal_stage == "timeout" {
+                "timeout"
+            } else {
+                "cancelled"
+            },
             detail: String::from("unknown"),
             exit_code: None,
             child_pid,
@@ -162,4 +204,66 @@ pub async fn run_tokscale_process_capture(
         });
     }
     Ok(ProcessCapture { stdout, stderr })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellation_terminates_and_confirms_child_close() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("tm-sync-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let pid_file = root.join("pid");
+        let bin = root.join("fake-tokscale");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nwhile true; do /bin/sleep 1; done\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&bin).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&bin, permissions).unwrap();
+        let cancel = crate::cancellation::CancellationToken::default();
+        let task_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            let command = TokscaleCommand {
+                bin,
+                prefix_args: vec![],
+                env: vec![],
+                identity: String::from("sync-cancel-test"),
+            };
+            let args = vec![String::from("cursor"), String::from("sync")];
+            run_tokscale_process_capture_cancellable(
+                &command,
+                "cursor",
+                &args,
+                30_000,
+                1024,
+                Some(&task_cancel),
+            )
+            .await
+        });
+        for _ in 0..100 {
+            if pid_file.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let pid = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap();
+        cancel.cancel();
+        let failure = task.await.unwrap().unwrap_err();
+        assert_eq!(failure.stage, "cancelled");
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
