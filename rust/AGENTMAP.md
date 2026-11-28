@@ -56,9 +56,9 @@
 | collector-status | src/shared/collector.js（注入式 source presence/status/wsl preview） | 3928 | done (gate✓ 19/19；sourceChecks 缺失时的 FS 探测属 shell) |
 | collector-activity | src/shared/collector.js（history/today 的 client activity day 合并） | 3928 | done (gate✓ 7/7；复用 history alias + usage canonical 规则) |
 | tokscale-client-mapping | src/shared/tokscaleClientMapping.js | 73 | wave 0 |
-| client-sources | src/shared/clientSources.js | 614 | partial(agent shell 已接 root 表；watch target/configFiles 派生未接) |
+| client-sources | src/shared/clientSources.js | 614 | partial(agent shell 已接 root 表与 watch candidates/existing roots 派生；attribution/config file predicates 未接) |
 | client-source-observations | src/shared/clientSourceObservations.js | 101 | partial(stat-only probing/clientStatus/clientHealth 已接；visible diagnostics/WSL 未接) |
-| watch-policy | src/shared/watchPolicy.js | 1068 | partial(watch-policy-core 已过 gate；纯规则与 FS 边界仍需拆分) |
+| watch-policy | src/shared/watchPolicy.js | 1068 | partial(watch-policy-core 已过 gate；agent shell 已接 watch roots 派生；attribution/ignore/openWatch 未接) |
 | collector-pure | src/shared/collector.js 导出纯函数切片 | 3928 | partial(core/clock/status/activity 已过 gate；native-range/anchor/health 组合切片待拆) |
 
 ### wave 2+ — 状态机/IO/网络(暂不进 napi 单元循环)

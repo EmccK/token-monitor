@@ -51,6 +51,44 @@ fn dirname(path: &str) -> String {
         .unwrap_or_default()
 }
 
+fn normalize_absolute_lexical(path: &str) -> String {
+    let input = Path::new(path);
+    let absolute = if input.is_absolute() {
+        input.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(input)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized.push(".");
+    }
+    normalized.to_string_lossy().into_owned()
+}
+
+fn canonical_watch_file_path(file: &str, platform: &str) -> String {
+    let dir = dirname(file);
+    let name = Path::new(file)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut resolved = normalize_absolute_lexical(&dir);
+    if platform == "win32" {
+        resolved = realpath_or(&resolved);
+    }
+    join(&resolved, &[&name])
+}
+
 fn nonblank<'a>(env: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
     env.get(key)
         .map(String::as_str)
@@ -653,7 +691,12 @@ fn senpi_project_cwds(sessions: &str) -> HashSet<String> {
     projects
 }
 
-fn senpi_roots(home: &str, env: &HashMap<String, String>) -> Vec<SourceRoot> {
+struct SenpiTopology {
+    roots: Vec<SourceRoot>,
+    config_files: Vec<String>,
+}
+
+fn senpi_topology(home: &str, env: &HashMap<String, String>) -> SenpiTopology {
     let sessions = nonblank(env, "SENPI_CODING_AGENT_DIR")
         .map(|dir| join(dir, &["sessions"]))
         .unwrap_or_else(|| join(home, &[".senpi", "agent", "sessions"]));
@@ -677,6 +720,7 @@ fn senpi_roots(home: &str, env: &HashMap<String, String>) -> Vec<SourceRoot> {
     }
     let user_state = read_senpi_task_state(home);
     let mut task_dirs = HashSet::new();
+    let mut config_files = Vec::new();
     let mut sorted_projects = projects.into_iter().collect::<Vec<_>>();
     sorted_projects.sort();
     for project in sorted_projects {
@@ -693,6 +737,9 @@ fn senpi_roots(home: &str, env: &HashMap<String, String>) -> Vec<SourceRoot> {
             }
         };
         task_dirs.insert(dir);
+        for name in ["omo.jsonc", "omo.json"] {
+            config_files.push(join(&project, &[".omo", name]));
+        }
     }
     let home_projects = join(home, &[".omo", "agent", "projects"]);
     if let Ok(entries) = std::fs::read_dir(&home_projects) {
@@ -713,7 +760,65 @@ fn senpi_roots(home: &str, env: &HashMap<String, String>) -> Vec<SourceRoot> {
     if let Some(extra) = extra {
         roots.push(SourceRoot::new("senpi-sessions", extra));
     }
-    roots
+    SenpiTopology {
+        roots,
+        config_files,
+    }
+}
+
+fn senpi_roots(home: &str, env: &HashMap<String, String>) -> Vec<SourceRoot> {
+    senpi_topology(home, env).roots
+}
+
+struct SenpiWatchTarget {
+    path: String,
+    recursive: bool,
+}
+
+fn existing_ancestor(path: &str) -> String {
+    let mut current = path.to_string();
+    while !is_dir(&current) {
+        let parent = dirname(&current);
+        if parent.is_empty() || parent == current {
+            break;
+        }
+        current = parent;
+    }
+    current
+}
+
+fn senpi_watch_dirs(home: &str, env: &HashMap<String, String>) -> Vec<String> {
+    let topology = senpi_topology(home, env);
+    let mut targets = topology
+        .roots
+        .iter()
+        .map(|root| SenpiWatchTarget {
+            path: root.dir.clone(),
+            recursive: true,
+        })
+        .collect::<Vec<_>>();
+    targets.extend(topology.config_files.iter().map(|file| SenpiWatchTarget {
+        path: file.clone(),
+        recursive: false,
+    }));
+    targets.push(SenpiWatchTarget {
+        path: join(home, &[".omo", "agent", "projects"]),
+        recursive: false,
+    });
+    let mut dirs = Vec::new();
+    for target in targets {
+        let start = if target.recursive {
+            target.path.clone()
+        } else {
+            dirname(&target.path)
+        };
+        let dir = existing_ancestor(&start);
+        let parent = dirname(&dir);
+        if is_dir(&dir) && dir != home && parent != dir && !dir.is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
 }
 
 fn catpaw_sources(
@@ -1521,6 +1626,215 @@ pub fn client_source_roots(
     Ok(by_client)
 }
 
+fn unique_push(list: &mut Vec<String>, values: impl IntoIterator<Item = String>) {
+    for value in values {
+        if !list.contains(&value) {
+            list.push(value);
+        }
+    }
+}
+
+fn existing_dirs(values: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    unique_push(&mut out, values.into_iter().filter(|dir| is_dir(dir)));
+    out
+}
+
+fn cursor_desktop_watch_roots(
+    home: &str,
+    platform: &str,
+    env: &HashMap<String, String>,
+) -> Vec<String> {
+    let suffix = ["Cursor", "User", "globalStorage"];
+    if platform == "darwin" {
+        return vec![join(
+            home,
+            &[&["Library", "Application Support"][..], &suffix[..]].concat(),
+        )];
+    }
+    if platform == "win32" {
+        let mut out = Vec::new();
+        if let Some(appdata) = nonblank(env, "APPDATA") {
+            out.push(join(appdata, &suffix));
+        }
+        out.push(join(
+            home,
+            &["AppData", "Roaming", "Cursor", "User", "globalStorage"],
+        ));
+        let mut seen = HashSet::new();
+        return out
+            .into_iter()
+            .filter(|dir| seen.insert(dir.clone()))
+            .collect();
+    }
+    vec![join(home, &[".config", "Cursor", "User", "globalStorage"])]
+}
+
+fn antigravity_data_roots(home: &str) -> Vec<String> {
+    ["antigravity", "antigravity-ide", "antigravity-backup"]
+        .iter()
+        .map(|name| join(home, &[".gemini", name]))
+        .collect()
+}
+
+fn antigravity_summary_candidates(
+    home: &str,
+    env: &HashMap<String, String>,
+    platform: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(explicit) = nonblank(env, "ANTIGRAVITY_HOME") {
+        out.push(join(explicit, &["conversation_summaries.db"]));
+    }
+    if let Some(explicit) = nonblank(env, "ANTIGRAVITY_DATA_DIR") {
+        out.push(join(explicit, &["conversation_summaries.db"]));
+    }
+    for root in antigravity_data_roots(home) {
+        out.push(join(&root, &["conversation_summaries.db"]));
+    }
+    let cli_parent = dirname(&antigravity_cli_data_dir(home, env));
+    out.push(join(&cli_parent, &["conversation_summaries.db"]));
+    for dir in discover_antigravity_acp_paths(home, env) {
+        out.push(join(&dirname(&dir), &["conversation_summaries.db"]));
+    }
+    let mut seen = HashSet::new();
+    out.into_iter()
+        .map(|file| canonical_watch_file_path(&file, platform))
+        .filter(|file| seen.insert(file.clone()))
+        .collect()
+}
+
+fn reasonix_native_watch_roots(
+    home: &str,
+    env: &HashMap<String, String>,
+    platform: &str,
+) -> Result<Vec<String>, String> {
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned());
+    let state_home = string_port(reasonixpaths_rs::port::resolve_reasonix_home(json!({
+        "env": env_json(env),
+        "homeDir": home,
+        "platform": platform,
+        "cwdDir": cwd
+    }))?)?;
+    Ok(vec![
+        join(&state_home, &["sessions"]),
+        join(&state_home, &["projects"]),
+    ])
+}
+
+/// Paths worth handing to a watcher before existence filtering. This is the
+/// Rust shell counterpart of `clientWatchCandidates`: Copilot's overlapping
+/// data children collapse into their parent, Kiro's unbounded GlobalStorage
+/// stays interval-only, and Senpi adds the nearest existing ancestors of its
+/// config-file targets.
+pub fn client_watch_candidates(
+    clients_csv: &str,
+    env: &HashMap<String, String>,
+    home: &str,
+    platform: &str,
+) -> Result<HashMap<String, Vec<String>>, String> {
+    let roots = client_source_roots(clients_csv, env, home, platform)?;
+    let ts_home = tokscale_home(env, home, platform)?;
+    let mut by_client = HashMap::new();
+    for (client, roots) in roots {
+        let dirs = roots
+            .into_iter()
+            .filter(|root| {
+                !(client == "copilot"
+                    && ["copilot-otel", "copilot-session-state"].contains(&root.id.as_str()))
+                    && root.id != "kiro-ide-globalstorage"
+            })
+            .map(|root| root.dir)
+            .collect::<Vec<_>>();
+        by_client.insert(client, dirs);
+    }
+    if clients_csv
+        .split(',')
+        .map(|client| client.trim().to_ascii_lowercase())
+        .any(|client| client == "senpi")
+        && let Some(existing) = by_client.get_mut("senpi")
+    {
+        existing.extend(senpi_watch_dirs(&ts_home, env));
+        let mut seen = HashSet::new();
+        existing.retain(|dir| seen.insert(dir.clone()));
+    }
+    Ok(by_client)
+}
+
+/// Existing watch roots for one collection tick. Headless agent options do not
+/// expose structured custom scan paths, so self-sync cache roots are excluded
+/// and only external provider sources are added back, matching the original
+/// headless input surface.
+pub fn watch_client_roots(
+    clients_csv: &str,
+    env: &HashMap<String, String>,
+    home: &str,
+    platform: &str,
+) -> Result<HashMap<String, Vec<String>>, String> {
+    let candidates = client_watch_candidates(clients_csv, env, home, platform)?;
+    let enabled: HashSet<String> = clients_csv
+        .split(',')
+        .map(|client| client.trim().to_ascii_lowercase())
+        .filter(|client| !client.is_empty())
+        .collect();
+    let mut roots_by_client = HashMap::new();
+    for (client, dirs) in candidates {
+        let external = if client == "cursor" || client == "antigravity" {
+            Vec::new()
+        } else {
+            dirs
+        };
+        let existing = existing_dirs(external);
+        if !existing.is_empty() {
+            roots_by_client.insert(client, existing);
+        }
+    }
+    if enabled.contains("cursor") {
+        let cursor_roots = existing_dirs(cursor_desktop_watch_roots(home, platform, env));
+        if !cursor_roots.is_empty() {
+            unique_push(
+                roots_by_client.entry(String::from("cursor")).or_default(),
+                cursor_roots,
+            );
+        }
+    }
+    if enabled.contains("antigravity") {
+        let antigravity = roots_by_client
+            .entry(String::from("antigravity"))
+            .or_default();
+        unique_push(antigravity, existing_dirs(antigravity_data_roots(home)));
+        let cli_dir = antigravity_cli_data_dir(home, env);
+        if is_dir(&cli_dir) {
+            unique_push(antigravity, [cli_dir]);
+        }
+        let acp_dirs = discover_antigravity_acp_paths(home, env);
+        let summary_dirs = antigravity_summary_candidates(home, env, platform)
+            .into_iter()
+            .map(|file| dirname(&file))
+            .filter(|dir| is_dir(dir))
+            .collect::<Vec<_>>();
+        if !acp_dirs.is_empty() || !summary_dirs.is_empty() {
+            unique_push(antigravity, acp_dirs);
+            unique_push(antigravity, summary_dirs);
+        }
+        if antigravity.is_empty() {
+            roots_by_client.remove("antigravity");
+        }
+    }
+    if enabled.contains("reasonix") {
+        let native = existing_dirs(reasonix_native_watch_roots(home, env, platform)?);
+        if !native.is_empty() {
+            unique_push(
+                roots_by_client.entry(String::from("reasonix")).or_default(),
+                native,
+            );
+        }
+    }
+    Ok(roots_by_client)
+}
+
 fn copilot_workspace_has_chat_sessions(root: &str) -> bool {
     let Ok(entries) = std::fs::read_dir(root) else {
         return false;
@@ -1684,6 +1998,123 @@ mod tests {
         assert!(roots.iter().any(|root| root.id == "senpi-sessions"
             && root.dir == home.join(".senpi/agent/sessions").to_string_lossy()));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn watch_candidates_collapse_copilot_and_skip_interval_only_kiro() {
+        let root = std::env::temp_dir().join(format!("tm-watch-candidates-{}", std::process::id()));
+        let home = root.join("home");
+        let project = root.join("project");
+        let sessions = home.join(".senpi/agent/sessions/p1");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            sessions.join("session.jsonl"),
+            format!(
+                "{{\"type\":\"session\",\"cwd\":\"{}\"}}\n",
+                project.display()
+            ),
+        )
+        .unwrap();
+        let home_text = home.to_string_lossy().into_owned();
+        let candidates =
+            client_watch_candidates("copilot,kiro,senpi", &env(), &home_text, "darwin").unwrap();
+        let copilot_home = home.join(".copilot").to_string_lossy().into_owned();
+        let copilot = &candidates["copilot"];
+        assert!(copilot.contains(&copilot_home));
+        assert!(!copilot.iter().any(|dir| dir.ends_with(".copilot/otel")));
+        assert!(
+            !copilot
+                .iter()
+                .any(|dir| dir.ends_with(".copilot/session-state"))
+        );
+        let kiro = &candidates["kiro"];
+        assert!(kiro.iter().any(|dir| dir.ends_with(".kiro/sessions")));
+        assert!(!kiro.iter().any(|dir| dir.contains("kiro.kiroagent")));
+        let project_text = project.to_string_lossy().into_owned();
+        assert!(candidates["senpi"].contains(&project_text));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn watch_roots_exclude_selfsync_caches_and_add_external_sources() {
+        let root = std::env::temp_dir().join(format!("tm-watch-roots-{}", std::process::id()));
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join("Library/Application Support/Cursor/User/globalStorage"))
+            .unwrap();
+        std::fs::create_dir_all(home.join(".config/tokscale/cursor-cache")).unwrap();
+        std::fs::create_dir_all(home.join(".config/tokscale/antigravity-cache")).unwrap();
+        std::fs::create_dir_all(home.join(".gemini/antigravity")).unwrap();
+        std::fs::create_dir_all(home.join(".gemini/antigravity-cli/conversations")).unwrap();
+        std::fs::create_dir_all(
+            home.join(".t3/userdata/providers/antigravity/p1/antigravity-acp/conversations"),
+        )
+        .unwrap();
+        let home_text = home.to_string_lossy().into_owned();
+        let roots = watch_client_roots("cursor,antigravity", &env(), &home_text, "darwin").unwrap();
+        assert_eq!(
+            roots["cursor"],
+            vec![
+                home.join("Library/Application Support/Cursor/User/globalStorage")
+                    .to_string_lossy()
+                    .into_owned()
+            ]
+        );
+        let antigravity = &roots["antigravity"];
+        assert!(
+            !antigravity
+                .iter()
+                .any(|dir| dir.contains("antigravity-cache"))
+        );
+        for expected in [
+            home.join(".gemini/antigravity"),
+            home.join(".gemini/antigravity-cli/conversations"),
+            home.join(".gemini/antigravity-cli"),
+            home.join(".t3/userdata/providers/antigravity/p1/antigravity-acp/conversations"),
+            home.join(".t3/userdata/providers/antigravity/p1/antigravity-acp"),
+        ] {
+            assert!(
+                antigravity.contains(&expected.to_string_lossy().into_owned()),
+                "missing {}",
+                expected.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reasonix_watch_roots_use_native_sessions_and_projects() {
+        let root = std::env::temp_dir().join(format!("tm-watch-reasonix-{}", std::process::id()));
+        let home = root.join("home");
+        let state = root.join("reasonix-state");
+        std::fs::create_dir_all(state.join("sessions")).unwrap();
+        std::fs::create_dir_all(state.join("projects")).unwrap();
+        let env = HashMap::from([(
+            String::from("REASONIX_STATE_HOME"),
+            state.to_string_lossy().into_owned(),
+        )]);
+        let home_text = home.to_string_lossy().into_owned();
+        let roots = watch_client_roots("reasonix", &env, &home_text, "darwin").unwrap();
+        assert_eq!(
+            roots["reasonix"],
+            vec![
+                state.join("sessions").to_string_lossy().into_owned(),
+                state.join("projects").to_string_lossy().into_owned()
+            ]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn canonical_watch_file_path_normalizes_dot_segments() {
+        assert_eq!(
+            canonical_watch_file_path("/tmp/a/../b/conversation_summaries.db", "darwin"),
+            "/tmp/b/conversation_summaries.db"
+        );
+        assert_eq!(
+            canonical_watch_file_path("/tmp/a/./b/conversation_summaries.db-wal", "darwin"),
+            "/tmp/a/b/conversation_summaries.db-wal"
+        );
     }
 
     #[test]
