@@ -406,15 +406,19 @@ async fn scan_watch_periods(
 
 enum CollectionMode<'a> {
     Full {
-        include_history: bool,
+        force_history: bool,
     },
     Watch {
         target_clients: &'a [String],
-        include_history: bool,
+        force_history: bool,
     },
 }
 
-pub const WATCH_ANCHOR_UNAVAILABLE: &str = "watch anchor unavailable";
+pub struct CollectionRun {
+    pub summary: Value,
+    pub used_full_scan: bool,
+}
+
 pub const PRICING_CHANGED_DURING_SCAN: &str = "pricing changed during scan";
 pub const SOURCES_CHANGED_DURING_SCAN: &str = "scan sources changed during scan";
 fn normalize_graph_history(parsed: Value, today_key: &str) -> Result<Value, String> {
@@ -610,6 +614,8 @@ pub struct CollectionState {
     pub usage_anchor: Option<UsageAnchor>,
     pub cursor_snapshot_key: Option<String>,
     pub cursor_restart_read_done: bool,
+    pub history_execution: crate::runtime::HistoryExecutionState,
+    pub last_include_history: bool,
     pub last_history_scan_succeeded: bool,
     pub last_rollover_history_detected: bool,
 }
@@ -622,10 +628,41 @@ impl Default for CollectionState {
             usage_anchor: None,
             cursor_snapshot_key: None,
             cursor_restart_read_done: false,
+            history_execution: crate::runtime::HistoryExecutionState::default(),
+            last_include_history: false,
             last_history_scan_succeeded: false,
             last_rollover_history_detected: false,
         }
     }
+}
+
+pub(crate) fn runtime_input_revisions(
+    clients: &str,
+    env: &HashMap<String, String>,
+    home: &str,
+) -> Result<(String, String), String> {
+    Ok((
+        pricing_revision(env)?,
+        crate::sources::scan_source_fingerprint(
+            clients,
+            env,
+            home,
+            crate::pricing::host_platform(),
+        )?,
+    ))
+}
+
+pub(crate) fn initialize_runtime_input_revisions(
+    state: &mut CollectionState,
+    clients: &str,
+    env: &HashMap<String, String>,
+    home: &str,
+) -> Result<(), String> {
+    let (pricing, source) = runtime_input_revisions(clients, env, home)?;
+    state
+        .history_execution
+        .initialize_revisions(pricing, source);
+    Ok(())
 }
 
 async fn collect_usage_once(
@@ -636,43 +673,91 @@ async fn collect_usage_once(
     mode: CollectionMode<'_>,
     state: &mut CollectionState,
     cursor_snapshot: Option<&CursorSnapshot>,
-) -> Result<Value, String> {
-    let include_history = match mode {
-        CollectionMode::Full { include_history } => include_history,
-        CollectionMode::Watch {
-            include_history, ..
-        } => include_history,
-    };
-    let full_scan = matches!(mode, CollectionMode::Full { .. });
-    let mut committed_anchor = None;
-    let mut committed_anchor_partitions = None;
-    let clients = seed_agent_clients(&config.clients, data_dir, !config.dry_run)?;
-    if clients.is_empty() {
-        return Err(String::from("no tracked clients configured"));
-    }
-    let platform = match std::env::consts::OS {
-        "macos" => "darwin",
-        "windows" => "win32",
-        other => other,
-    };
-    let arch = match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        "x86_64" => "x64",
-        other => other,
-    };
+) -> Result<CollectionRun, String> {
+    let platform = crate::pricing::host_platform();
+    let arch = crate::pricing::host_arch();
     let process_env: Vec<(String, String)> = env
         .iter()
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     let command = tokscale_command(platform, arch, process_env)
         .ok_or_else(|| String::from("tokscale binary or shim was not found"))?;
+    collect_usage_once_with_command(
+        config,
+        env,
+        data_dir,
+        hostname,
+        mode,
+        state,
+        cursor_snapshot,
+        &command,
+        collection_clock_ms(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn collect_usage_once_with_command(
+    config: &AgentConfig,
+    env: &HashMap<String, String>,
+    data_dir: &Path,
+    hostname: &str,
+    mode: CollectionMode<'_>,
+    state: &mut CollectionState,
+    cursor_snapshot: Option<&CursorSnapshot>,
+    command: &crate::tokscale::TokscaleCommand,
+    collected_ms: i64,
+) -> Result<CollectionRun, String> {
+    state.last_include_history = false;
+    state.last_rollover_history_detected = false;
+    state.last_history_scan_succeeded = true;
+    let force_history = match mode {
+        CollectionMode::Full { force_history } => force_history,
+        CollectionMode::Watch { force_history, .. } => force_history,
+    };
+    let requested_full_scan = matches!(mode, CollectionMode::Full { .. });
+    let mut committed_anchor = None;
+    let mut committed_anchor_partitions = None;
+    let clients = seed_agent_clients(&config.clients, data_dir, !config.dry_run)?;
+    if clients.is_empty() {
+        return Err(String::from("no tracked clients configured"));
+    }
+    let platform = crate::pricing::host_platform();
+    let arch = crate::pricing::host_arch();
     let home = env
         .get("HOME")
         .or_else(|| env.get("USERPROFILE"))
         .cloned()
         .unwrap_or_default();
+    let (tick_pricing_revision, tick_source_revision) =
+        runtime_input_revisions(&clients, env, &home)?;
+    let anchor_keys = state
+        .usage_anchor
+        .as_ref()
+        .map(|anchor| (anchor.date_key.clone(), anchor.calendar_key.clone()));
+    let history_plan = state.history_execution.plan(
+        collected_ms,
+        config.history_interval_ms,
+        config.history_enabled,
+        force_history,
+        anchor_keys.as_ref().map(|(date_key, _)| date_key.as_str()),
+        anchor_keys
+            .as_ref()
+            .map(|(_, calendar_key)| calendar_key.as_str()),
+        &tick_pricing_revision,
+        &tick_source_revision,
+    )?;
+    if history_plan.inputs_invalidated {
+        state.usage_anchor = None;
+        state.cursor_snapshot_key = None;
+    }
+    state.last_rollover_history_detected =
+        config.history_enabled && history_plan.local_day_rolled_over;
+    state.last_include_history = history_plan.include_history;
+    let include_history = history_plan.include_history;
+    state.last_history_scan_succeeded = !include_history;
     crate::selfsync::maybe_sync_antigravity(
-        &command,
+        command,
         &clients,
         &home,
         env,
@@ -681,27 +766,9 @@ async fn collect_usage_once(
         config.dry_run,
     )
     .await?;
-    let collected_ms = collection_clock_ms();
-    let today_key = local_today_key(collected_ms)?;
-    let tick_pricing_revision = pricing_revision(env)?;
-    let tick_source_revision =
-        crate::sources::scan_source_fingerprint(&clients, env, &home, platform)?;
-    let inputs_changed = state.usage_anchor.as_ref().is_some_and(|anchor| {
-        anchor.pricing_revision != tick_pricing_revision
-            || anchor.source_revision != tick_source_revision
-    });
+    let today_key = history_plan.today_key.clone();
+    let calendar_key = history_plan.calendar_key.clone();
     let period_windows = compute_period_windows(collected_ms)?;
-    let local_day_rolled_over = state
-        .usage_anchor
-        .as_ref()
-        .is_some_and(|anchor| anchor.date_key != today_key);
-    state.last_rollover_history_detected = config.history_enabled && local_day_rolled_over;
-    let include_history = include_history
-        || (full_scan && inputs_changed)
-        || (config.history_enabled && local_day_rolled_over);
-    if include_history {
-        state.last_history_scan_succeeded = false;
-    }
     let windows = full_tick_windows(&today_key, &config.all_time_since, true, false);
     let time_zone = prop(&period_windows, "timeZone")
         .and_then(Value::as_str)
@@ -719,7 +786,7 @@ async fn collect_usage_once(
     };
     let active_cursor_snapshot = if cursor_lane { cursor_snapshot } else { None };
     let scan_job = ScanJob {
-        command: &command,
+        command,
         clients: &clients,
         scan_clients: &scan_clients,
         cursor_snapshot: active_cursor_snapshot,
@@ -728,6 +795,15 @@ async fn collect_usage_once(
         workspaces: config.projects_enabled,
         data_dir,
     };
+    let watch_anchor = if requested_full_scan {
+        None
+    } else {
+        state
+            .usage_anchor
+            .clone()
+            .filter(|anchor| anchor.date_key == today_key && anchor.calendar_key == calendar_key)
+    };
+    let full_scan = requested_full_scan || watch_anchor.is_none();
     let periods = if full_scan {
         scan_full_periods(
             &scan_job,
@@ -741,16 +817,7 @@ async fn collect_usage_once(
             unreachable!()
         };
         let requested_targets = normalized_target_clients(&clients, target_clients)?;
-        let calendar_key = crate::scan::collection_calendar_key(collected_ms)?;
-        let anchor = state.usage_anchor.clone().filter(|anchor| {
-            anchor.date_key == today_key
-                && anchor.calendar_key == calendar_key
-                && anchor.pricing_revision == tick_pricing_revision
-                && anchor.source_revision == tick_source_revision
-        });
-        let Some(anchor) = anchor else {
-            return Err(String::from(WATCH_ANCHOR_UNAVAILABLE));
-        };
+        let anchor = watch_anchor.as_ref().expect("checked above");
         let target_clients = if crate::watchdelta::can_target_today_partitions(
             &anchor.today_partitions,
             &requested_targets,
@@ -759,7 +826,7 @@ async fn collect_usage_once(
         } else {
             Vec::new()
         };
-        scan_watch_periods(&scan_job, &target_clients, &anchor).await?
+        scan_watch_periods(&scan_job, &target_clients, anchor).await?
     };
     let NativePeriods {
         today,
@@ -796,7 +863,7 @@ async fn collect_usage_once(
             active_cursor_snapshot.and_then(crate::cursorsnapshot::snapshot_usage_key);
         committed_anchor = Some(UsageAnchor {
             date_key: today_key.clone(),
-            calendar_key: crate::scan::collection_calendar_key(collected_ms)?,
+            calendar_key,
             today: today.clone(),
             month: month.clone(),
             all_time: all_time.clone(),
@@ -824,7 +891,7 @@ async fn collect_usage_once(
             let native_graph = if graph_clients.is_empty() {
                 None
             } else {
-                match run_graph_scan(&command, graph_clients, &time_zone, 60_000).await {
+                match run_graph_scan(command, graph_clients, &time_zone, 60_000).await {
                     Ok(graph) => Some(graph),
                     Err(error) => {
                         eprintln!("tokscale graph failed: {error}");
@@ -968,20 +1035,15 @@ async fn collect_usage_once(
     }
     let finalized = finalize_summary(Value::Object(summary), config.projects_enabled)?;
     if let Some(anchor) = committed_anchor {
-        match pricing_revision(env) {
-            Ok(revision) => {
-                if let Err(error) = persist_usage_anchor(
-                    data_dir,
-                    &anchor,
-                    &clients,
-                    &config.all_time_since,
-                    config.projects_enabled,
-                    &revision,
-                ) {
-                    eprintln!("collector anchor write failed: {error}");
-                }
-            }
-            Err(error) => eprintln!("collector anchor pricing fingerprint failed: {error}"),
+        if let Err(error) = persist_usage_anchor(
+            data_dir,
+            &anchor,
+            &clients,
+            &config.all_time_since,
+            config.projects_enabled,
+            &tick_pricing_revision,
+        ) {
+            eprintln!("collector anchor write failed: {error}");
         }
         state.cursor_snapshot_key = anchor.cursor_snapshot_key.clone();
         state.usage_anchor = Some(anchor);
@@ -990,7 +1052,10 @@ async fn collect_usage_once(
     {
         anchor.today_partitions = today_partitions;
     }
-    Ok(finalized)
+    Ok(CollectionRun {
+        summary: finalized,
+        used_full_scan: full_scan,
+    })
 }
 
 /// First raw-usage vertical slice. This deliberately does not claim collector
@@ -1001,19 +1066,11 @@ pub async fn collect_raw_usage_once(
     env: &HashMap<String, String>,
     data_dir: &Path,
     hostname: &str,
-    include_history: bool,
+    force_history: bool,
     state: &mut CollectionState,
 ) -> Result<Value, String> {
-    collect_raw_usage_once_with_cursor(
-        config,
-        env,
-        data_dir,
-        hostname,
-        include_history,
-        state,
-        None,
-    )
-    .await
+    collect_raw_usage_once_with_cursor(config, env, data_dir, hostname, force_history, state, None)
+        .await
 }
 
 pub async fn collect_raw_usage_once_with_cursor(
@@ -1021,16 +1078,38 @@ pub async fn collect_raw_usage_once_with_cursor(
     env: &HashMap<String, String>,
     data_dir: &Path,
     hostname: &str,
-    include_history: bool,
+    force_history: bool,
     state: &mut CollectionState,
     cursor_snapshot: Option<&CursorSnapshot>,
 ) -> Result<Value, String> {
+    Ok(collect_raw_usage_run_with_cursor(
+        config,
+        env,
+        data_dir,
+        hostname,
+        force_history,
+        state,
+        cursor_snapshot,
+    )
+    .await?
+    .summary)
+}
+
+pub(crate) async fn collect_raw_usage_run_with_cursor(
+    config: &AgentConfig,
+    env: &HashMap<String, String>,
+    data_dir: &Path,
+    hostname: &str,
+    force_history: bool,
+    state: &mut CollectionState,
+    cursor_snapshot: Option<&CursorSnapshot>,
+) -> Result<CollectionRun, String> {
     collect_usage_once(
         config,
         env,
         data_dir,
         hostname,
-        CollectionMode::Full { include_history },
+        CollectionMode::Full { force_history },
         state,
         cursor_snapshot,
     )
@@ -1086,10 +1165,35 @@ pub async fn collect_watch_usage_once_with_cursor_and_history(
     data_dir: &Path,
     hostname: &str,
     target_clients: &[String],
-    include_history: bool,
+    force_history: bool,
     state: &mut CollectionState,
     cursor_snapshot: Option<&CursorSnapshot>,
 ) -> Result<Value, String> {
+    Ok(collect_watch_usage_run_with_cursor_and_history(
+        config,
+        env,
+        data_dir,
+        hostname,
+        target_clients,
+        force_history,
+        state,
+        cursor_snapshot,
+    )
+    .await?
+    .summary)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn collect_watch_usage_run_with_cursor_and_history(
+    config: &AgentConfig,
+    env: &HashMap<String, String>,
+    data_dir: &Path,
+    hostname: &str,
+    target_clients: &[String],
+    force_history: bool,
+    state: &mut CollectionState,
+    cursor_snapshot: Option<&CursorSnapshot>,
+) -> Result<CollectionRun, String> {
     collect_usage_once(
         config,
         env,
@@ -1097,7 +1201,7 @@ pub async fn collect_watch_usage_once_with_cursor_and_history(
         hostname,
         CollectionMode::Watch {
             target_clients,
-            include_history,
+            force_history,
         },
         state,
         cursor_snapshot,
@@ -1535,6 +1639,146 @@ print(json.dumps({'schemaVersion': 1, 'windows': windows}))
                 now,
             ),
             None
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stale_watch_anchor_rolls_over_into_full_scan_with_history() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-rollover-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let collected_ms = collection_clock_ms();
+        let today_key = local_today_key(collected_ms).unwrap();
+        let yesterday_key = crate::scan::day_key_add_days(&today_key, -1).unwrap();
+        let calendar_key = crate::scan::collection_calendar_key(collected_ms).unwrap();
+        let log_file = root.join("tokscale-log.jsonl");
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+today = '__TODAY__'
+with open('__LOG__', 'a') as handle:
+    handle.write(json.dumps({'args': args}) + '\n')
+row = {
+    'client': 'claude',
+    'sessionId': 'rollover-session',
+    'totalTokens': 10,
+    'inputTokens': 6,
+    'outputTokens': 4,
+    'costUsd': 0,
+    'messageCount': 1,
+    'model': 'claude-test-model',
+    'date': today,
+    'lastUsedAt': today + 'T01:00:00.000Z'
+}
+if '--help' in args or '-h' in args:
+    print('Usage: tokscale [options] [command]\n--client <clients> [possible values: claude]')
+elif 'graph' in args:
+    print(json.dumps({'contributions': [{
+        'date': today,
+        'clients': [{
+            'client': 'claude',
+            'model': 'claude-test-model',
+            'tokens': {'input': 6, 'output': 4},
+            'cost': 0,
+            'messages': 1
+        }]
+    }]}))
+elif '--window' in args:
+    windows = {}
+    index = 0
+    while index < len(args):
+        if args[index] == '--window' and index + 1 < len(args):
+            name = args[index + 1].split(':', 1)[0]
+            windows[name] = {'entries': [row] if name in ('today', 'month', 'allTime') else []}
+            index += 2
+        else:
+            index += 1
+    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+else:
+    print(json.dumps({'entries': [row]}))
+"#
+        .replace("__TODAY__", &today_key)
+        .replace("__LOG__", &log_file.display().to_string());
+        let command = fake_tokscale(&script, "rollover-history-test");
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let argv = vec![
+            String::from("--clients"),
+            String::from("claude"),
+            String::from("--projects"),
+            String::from("0"),
+        ];
+        let config = crate::config::config_from(&argv, &env, "rollover-test");
+        let empty = usage_period(serde_json::json!([])).unwrap();
+        let mut state = CollectionState {
+            usage_anchor: Some(UsageAnchor {
+                date_key: yesterday_key,
+                calendar_key,
+                today: empty.clone(),
+                month: empty.clone(),
+                all_time: empty,
+                today_partitions: usage_partitions(serde_json::json!([])).unwrap(),
+                cursor_snapshot_key: None,
+                native_past_ranges: None,
+                pricing_revision: String::from("anchor-pricing"),
+                source_revision: String::from("anchor-source"),
+                captured_at_ms: collected_ms - 86_400_000,
+            }),
+            ..CollectionState::default()
+        };
+        let target_clients = vec![String::from("claude")];
+        let run = collect_usage_once_with_command(
+            &config,
+            &env,
+            &data_dir,
+            "rollover-test-host",
+            CollectionMode::Watch {
+                target_clients: &target_clients,
+                force_history: false,
+            },
+            &mut state,
+            None,
+            &command,
+            collected_ms,
+        )
+        .await
+        .unwrap();
+        assert!(run.used_full_scan);
+        assert!(state.last_rollover_history_detected);
+        assert!(state.last_include_history);
+        assert!(state.last_history_scan_succeeded);
+        assert_eq!(
+            state
+                .usage_anchor
+                .as_ref()
+                .map(|anchor| anchor.date_key.as_str()),
+            Some(today_key.as_str())
+        );
+        assert!(
+            run.summary
+                .get("history")
+                .and_then(|history| history.get("daily"))
+                .and_then(Value::as_array)
+                .is_some_and(|days| !days.is_empty()),
+            "rollover tick must publish normalized graph history: {}",
+            run.summary
+        );
+        let invocations = std::fs::read_to_string(&log_file).unwrap();
+        assert!(
+            invocations.contains("graph"),
+            "fake tokscale log: {invocations}"
+        );
+        assert!(
+            invocations.contains("--window"),
+            "fake tokscale log: {invocations}"
         );
         let _ = std::fs::remove_dir_all(root);
     }
