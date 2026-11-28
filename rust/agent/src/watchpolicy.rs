@@ -1,7 +1,7 @@
 use crate::sources::{
-    antigravity_data_roots, antigravity_summary_candidates, client_source_roots,
-    client_watch_candidates, cursor_desktop_watch_roots, reasonix_native_watch_roots,
-    senpi_watch_targets, tokscale_home,
+    antigravity_cli_data_dir, antigravity_data_roots, antigravity_summary_candidates,
+    client_source_roots, client_watch_candidates, cursor_desktop_watch_roots,
+    reasonix_native_watch_roots, senpi_watch_targets, tokscale_home,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -44,6 +44,7 @@ enum Policy {
     ZcodeDb,
     ZedDb,
     CodeBuddyLogs,
+    KeepEverything,
 }
 
 #[derive(Debug, Clone)]
@@ -123,7 +124,8 @@ fn source_name(kind: &Policy, name: &str) -> bool {
         | Policy::DevinCliDb
         | Policy::ZcodeDb
         | Policy::ZedDb
-        | Policy::CodeBuddyLogs => false,
+        | Policy::CodeBuddyLogs
+        | Policy::KeepEverything => false,
     }
 }
 
@@ -518,6 +520,7 @@ fn policy_ignores(policy: &Policy, parts: &[String], resolved: &str) -> bool {
             direct_child_ignore(parts, db_sidecar_name(name, "threads.db"))
         }
         Policy::CodeBuddyLogs => !["CodeBuddyIDE", "VSCode"].contains(&parts[0].as_str()),
+        Policy::KeepEverything => false,
         _ => recursive_source_files(policy, parts, resolved),
     }
 }
@@ -907,6 +910,112 @@ pub fn watch_policy_entries(
         with_basename("codebuddy", "Logs"),
         Policy::CodeBuddyLogs,
     );
+
+    // The current headless input surface has no structured custom scan paths.
+    // With that input fixed, every recursive fallback root is a built-in root
+    // and receives the keep-everything contract. Copilot's built-in roots are
+    // already bounded above; self-synced cache roots stay excluded, while ACP
+    // and parse-local Antigravity CLI stores are explicit exceptions.
+    const CLIENT_ORDER: &[&str] = &[
+        "claude",
+        "codex",
+        "hermes",
+        "jcode",
+        "prime-agent",
+        "junie",
+        "opencodereview",
+        "goose",
+        "mistral",
+        "opencode",
+        "openclaw",
+        "amp",
+        "droid",
+        "cursor",
+        "antigravity",
+        "gemini",
+        "kimi",
+        "qwen",
+        "grok",
+        "copilot",
+        "pi",
+        "omp",
+        "senpi",
+        "zed",
+        "kilo",
+        "commandcode",
+        "mimo",
+        "muse",
+        "zcode",
+        "codebuddy",
+        "workbuddy",
+        "proma",
+        "catpaw",
+        "qoder",
+        "qodercn",
+        "mcode",
+        "reasonix",
+        "dsh",
+        "kiro",
+        "cline",
+        "cherrystudio",
+        "lmstudio",
+        "unsloth",
+        "devin",
+        "fx",
+    ];
+    let acp_dirs = roots
+        .get("antigravity")
+        .into_iter()
+        .flatten()
+        .filter(|root| root.id == "t3-antigravity-acp")
+        .map(|root| root.dir.clone())
+        .collect::<HashSet<_>>();
+    let mut recursive_roots = Vec::new();
+    for client in CLIENT_ORDER {
+        let Some(dirs) = candidates.get(*client) else {
+            continue;
+        };
+        for dir in dirs {
+            if *client == "copilot" {
+                continue;
+            }
+            if matches!(*client, "cursor" | "antigravity")
+                && !(*client == "antigravity" && acp_dirs.contains(dir))
+            {
+                continue;
+            }
+            if claimed
+                .get(*client)
+                .is_some_and(|claimed_dirs| claimed_dirs.contains(dir))
+            {
+                continue;
+            }
+            recursive_roots.push(canonical_root(dir));
+        }
+    }
+    let antigravity_enabled = clients_csv
+        .split(',')
+        .map(|client| client.trim().to_ascii_lowercase())
+        .any(|client| client == "antigravity");
+    let cli_dir = antigravity_cli_data_dir(home, env);
+    if antigravity_enabled
+        && std::fs::metadata(&cli_dir)
+            .map(|stat| stat.is_dir())
+            .unwrap_or(false)
+    {
+        recursive_roots.push(canonical_root(&cli_dir));
+    }
+    let mut recursive_seen = HashSet::new();
+    for root in recursive_roots {
+        if recursive_seen.insert(root.clone()) {
+            entries.push(WatchPolicyEntry {
+                client: String::new(),
+                prefix: descendant_prefix(&root),
+                root,
+                policy: Policy::KeepEverything,
+            });
+        }
+    }
     Ok(entries)
 }
 
@@ -1117,6 +1226,48 @@ mod tests {
             &entries,
             "/tmp/senpi-root/projects/p/other/x"
         ));
+    }
+
+    #[test]
+    fn recursive_fallback_roots_keep_deep_files() {
+        let temp = std::env::temp_dir().join(format!("tm-watch-fallback-{}", std::process::id()));
+        let home = temp.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let home_text = home.to_string_lossy().into_owned();
+        let entries = watch_policy_entries("zcode", &HashMap::new(), &home_text, "darwin").unwrap();
+        let recursive = home.join(".zcode/projects").to_string_lossy().into_owned();
+        assert!(entries.iter().any(|entry| entry.root == recursive));
+        assert!(!watch_path_ignored(
+            &entries,
+            &home
+                .join(".zcode/projects/noise/deep.txt")
+                .to_string_lossy()
+        ));
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn antigravity_cli_store_is_recursive_fallback_but_sync_cache_is_not() {
+        let temp =
+            std::env::temp_dir().join(format!("tm-watch-ag-fallback-{}", std::process::id()));
+        let home = temp.join("home");
+        let cli = home.join(".gemini/antigravity-cli/conversations");
+        std::fs::create_dir_all(&cli).unwrap();
+        let home_text = home.to_string_lossy().into_owned();
+        let entries =
+            watch_policy_entries("antigravity", &HashMap::new(), &home_text, "darwin").unwrap();
+        let cli_text = cli.to_string_lossy().into_owned();
+        assert!(entries.iter().any(|entry| entry.root == cli_text));
+        assert!(!watch_path_ignored(
+            &entries,
+            &cli.join("nested/noise.bin").to_string_lossy()
+        ));
+        let cache = home
+            .join(".config/tokscale/antigravity-cache")
+            .to_string_lossy()
+            .into_owned();
+        assert!(!entries.iter().any(|entry| entry.root == cache));
+        let _ = std::fs::remove_dir_all(temp);
     }
 
     #[test]

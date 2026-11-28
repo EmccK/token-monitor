@@ -339,7 +339,7 @@ fn cursor_cache_dir(env: &HashMap<String, String>, tokscale_home: &str) -> Strin
     join(&config, &["cursor-cache"])
 }
 
-fn antigravity_cli_data_dir(home: &str, env: &HashMap<String, String>) -> String {
+pub(crate) fn antigravity_cli_data_dir(home: &str, env: &HashMap<String, String>) -> String {
     let gemini_home = nonblank_path(env, "GEMINI_CLI_HOME", join(home, &[".gemini"]));
     join(&gemini_home, &["antigravity-cli", "conversations"])
 }
