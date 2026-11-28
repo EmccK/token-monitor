@@ -101,6 +101,37 @@ pub fn native_range_start(
     }
 }
 
+pub fn matching_native_past_ranges(
+    saved: &serde_json::Value,
+    today_key: &str,
+    week_starts_on: i64,
+) -> Option<serde_json::Value> {
+    if saved.get("todayKey").and_then(serde_json::Value::as_str) != Some(today_key)
+        || saved
+            .get("weekStartsOn")
+            .and_then(serde_json::Value::as_i64)
+            != Some(week_starts_on)
+    {
+        return None;
+    }
+    for name in ["yesterday", "week", "last7", "last30"] {
+        let period = saved.get("periods").and_then(|periods| periods.get(name));
+        if !period.is_some_and(serde_json::Value::is_object) {
+            return None;
+        }
+        let expected = native_range_start(name, today_key, week_starts_on).ok()?;
+        if saved
+            .get("starts")
+            .and_then(|starts| starts.get(name))
+            .and_then(serde_json::Value::as_str)
+            != Some(expected.as_str())
+        {
+            return None;
+        }
+    }
+    Some(saved.clone())
+}
+
 pub fn native_range_past_days(today_key: &str, include_month: bool) -> Result<Vec<String>, String> {
     let count = 29 + i64::from(include_month);
     (1..=count)
@@ -809,6 +840,32 @@ mod tests {
             "2026-11-16"
         );
         assert!(native_range_start("unknown", "2026-11-27", 1).is_err());
+    }
+
+    #[test]
+    fn matching_native_past_ranges_requires_same_day_and_complete_starts() {
+        let saved = serde_json::json!({
+            "todayKey": "2026-11-27",
+            "weekStartsOn": 1,
+            "starts": {
+                "yesterday": "2026-11-26",
+                "week": "2026-11-23",
+                "last7": "2026-11-21",
+                "last30": "2026-10-29"
+            },
+            "periods": {
+                "yesterday": {},
+                "week": {},
+                "last7": {},
+                "last30": {}
+            }
+        });
+        assert!(matching_native_past_ranges(&saved, "2026-11-27", 1).is_some());
+        assert!(matching_native_past_ranges(&saved, "2026-11-28", 1).is_none());
+        assert!(matching_native_past_ranges(&saved, "2026-11-27", 0).is_none());
+        let mut missing = saved.clone();
+        missing["periods"].as_object_mut().unwrap().remove("last30");
+        assert!(matching_native_past_ranges(&missing, "2026-11-27", 1).is_none());
     }
 
     #[test]
