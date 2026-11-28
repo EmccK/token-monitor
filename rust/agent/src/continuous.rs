@@ -789,6 +789,7 @@ fn arm_source_timer(
 struct SourceCatchupInput<'a> {
     due: &'a [String],
     clients_csv: &'a str,
+    include_history: bool,
     published_cursor_revision: Option<u64>,
 }
 
@@ -842,7 +843,7 @@ async fn run_source_catchup(
         ctx,
         uploader,
         due.to_vec(),
-        false,
+        input.include_history,
         state,
         cursor_source,
         lane_sync,
@@ -1197,10 +1198,13 @@ pub async fn run_continuous(
                     .map(|active| active.clients.as_str())
                     .unwrap_or(&config.clients);
                 let cursor_selected = due.iter().any(|client| client == "cursor");
+                let include_history = rollover_history_pending && config.history_enabled;
+                let mut tick_succeeded = false;
                 if let Some((used_full_fallback, scan_cursor_revision)) = run_source_catchup(
                     SourceCatchupInput {
                         due: &due,
                         clients_csv: sync_clients,
+                        include_history,
                         published_cursor_revision,
                     },
                     &ctx,
@@ -1211,6 +1215,7 @@ pub async fn run_continuous(
                 )
                 .await
                 {
+                    tick_succeeded = true;
                     if used_full_fallback || cursor_selected {
                         published_cursor_revision = scan_cursor_revision;
                     }
@@ -1218,6 +1223,14 @@ pub async fn run_continuous(
                         last_full_scan_at_ms = Some(now_ms());
                     }
                 }
+                settle_rollover_history(
+                    &mut rollover_history_pending,
+                    &mut rollover_retry_at,
+                    include_history,
+                    state.last_history_scan_succeeded,
+                    false,
+                    tick_succeeded,
+                );
                 let now = now_ms();
                 source_sync_at = arm_source_timer(&source_queue, &state, now);
             }
@@ -1237,11 +1250,13 @@ pub async fn run_continuous(
                     cursor_snapshot_refresh_once = true;
                     next_full_at = Some(Instant::now());
                 } else {
+                    let include_history = rollover_history_pending && config.history_enabled;
+                    let mut tick_succeeded = false;
                     match collect_targeted_or_upgraded_and_post(
                         &ctx,
                         &mut uploader,
                         vec![String::from("cursor")],
-                        false,
+                        include_history,
                         &mut state,
                         cursor_source.as_ref(),
                         CursorLaneSync::Skip,
@@ -1250,6 +1265,7 @@ pub async fn run_continuous(
                     .await
                     {
                         Ok((true, scan_cursor_revision)) => {
+                            tick_succeeded = true;
                             published_cursor_revision = scan_cursor_revision;
                             last_full_scan_at_ms = Some(now_ms());
                             refresh_watch(
@@ -1261,10 +1277,19 @@ pub async fn run_continuous(
                             .await
                         }
                         Ok((false, scan_cursor_revision)) => {
+                            tick_succeeded = true;
                             published_cursor_revision = scan_cursor_revision;
                         }
                         Err(error) => eprintln!("Token Monitor agent cursor cache tick failed: {error}"),
                     }
+                    settle_rollover_history(
+                        &mut rollover_history_pending,
+                        &mut rollover_retry_at,
+                        include_history,
+                        state.last_history_scan_succeeded,
+                        false,
+                        tick_succeeded,
+                    );
                 }
             }
             _ = shutdown_signal() => {
