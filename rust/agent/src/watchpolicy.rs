@@ -1,8 +1,11 @@
-use crate::sources::{client_source_roots, client_watch_candidates};
+use crate::sources::{
+    antigravity_data_roots, antigravity_summary_candidates, client_source_roots,
+    client_watch_candidates, cursor_desktop_watch_roots, senpi_watch_targets, tokscale_home,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Policy {
     ClaudeSourceFiles,
     CodexArchives,
@@ -12,6 +15,18 @@ enum Policy {
     ClineCliJson,
     DshSessionLogs,
     GrokSessionFiles,
+    GrokUnifiedLog,
+    KiroSessions,
+    KiroCliDb,
+    SenpiTargets(Vec<crate::sources::SenpiWatchTarget>),
+    Hermes,
+    OpenClaw,
+    CopilotData,
+    CopilotWorkspaceStorage,
+    CopilotEmptyWindowSessions,
+    CursorDesktopState,
+    AntigravityHome,
+    AntigravitySummary(String),
 }
 
 #[derive(Debug, Clone)]
@@ -48,7 +63,7 @@ fn is_dsh_session_log_name(name: &str) -> bool {
     }
 }
 
-fn source_name(kind: Policy, name: &str) -> bool {
+fn source_name(kind: &Policy, name: &str) -> bool {
     match kind {
         Policy::ClaudeSourceFiles => name.ends_with(".jsonl") || name.ends_with(".meta.json"),
         Policy::GeminiSourceFiles => name.ends_with(".json") || name.ends_with(".jsonl"),
@@ -62,15 +77,24 @@ fn source_name(kind: Policy, name: &str) -> bool {
             "events.jsonl",
         ]
         .contains(&name),
-        Policy::CodexArchives | Policy::KiloDb => false,
+        Policy::CodexArchives
+        | Policy::KiloDb
+        | Policy::GrokUnifiedLog
+        | Policy::KiroSessions
+        | Policy::KiroCliDb
+        | Policy::SenpiTargets(_)
+        | Policy::Hermes
+        | Policy::OpenClaw
+        | Policy::CopilotData
+        | Policy::CopilotWorkspaceStorage
+        | Policy::CopilotEmptyWindowSessions
+        | Policy::CursorDesktopState
+        | Policy::AntigravityHome
+        | Policy::AntigravitySummary(_) => false,
     }
 }
 
-fn recursive_source_files(kind: Policy, parts: &[String], resolved: &str) -> bool {
-    let source = parts
-        .last()
-        .map(|name| source_name(kind, name))
-        .unwrap_or(false);
+fn recursive_file_ignore(source: bool, resolved: &str) -> bool {
     let Ok(stat) = std::fs::symlink_metadata(resolved) else {
         return !source;
     };
@@ -83,21 +107,204 @@ fn recursive_source_files(kind: Policy, parts: &[String], resolved: &str) -> boo
     !stat.is_dir() && !source
 }
 
-fn direct_kilo_db(parts: &[String]) -> bool {
-    if parts.len() > 1 {
-        return true;
-    }
-    let name = parts.first().map(String::as_str).unwrap_or("");
-    !(name == "kilo.db" || name == "kilo.db-wal" || name == "kilo.db-shm")
+fn recursive_source_files(kind: &Policy, parts: &[String], resolved: &str) -> bool {
+    let source = parts
+        .last()
+        .map(|name| source_name(kind, name))
+        .unwrap_or(false);
+    recursive_file_ignore(source, resolved)
 }
 
-fn policy_ignores(policy: Policy, parts: &[String], resolved: &str) -> bool {
+fn direct_child_ignore(parts: &[String], source: bool) -> bool {
+    parts.len() > 1 || !source
+}
+
+fn direct_kilo_db(parts: &[String]) -> bool {
+    let name = parts.first().map(String::as_str).unwrap_or("");
+    direct_child_ignore(
+        parts,
+        name == "kilo.db" || name == "kilo.db-wal" || name == "kilo.db-shm",
+    )
+}
+
+fn db_sidecar_name(name: &str, base: &str) -> bool {
+    name == base || name == format!("{base}-wal") || name == format!("{base}-shm")
+}
+
+fn openclaw_db_name(name: &str) -> bool {
+    db_sidecar_name(name, "openclaw-agent.sqlite")
+}
+
+fn copilot_db_name(name: &str) -> bool {
+    db_sidecar_name(name, "data.db") || db_sidecar_name(name, "session-store.db")
+}
+
+fn codex_home_transcript_dir(name: &str) -> bool {
+    name == "sessions" || name == "archived_sessions"
+}
+
+fn kiro_source_name(name: &str, parts: &[String]) -> bool {
+    if parts.first().is_some_and(|part| part == "cli") {
+        return name.ends_with(".json") || name.ends_with(".jsonl");
+    }
+    parts.len() > 1
+        && parts[parts.len() - 2].starts_with("sess_")
+        && (name == "session.json" || name == "messages.jsonl")
+}
+
+fn kiro_ignores(parts: &[String], resolved: &str) -> bool {
+    if parts.len() == 1 && parts[0] == "cli" {
+        return false;
+    }
+    if parts[0] != "cli"
+        && parts.iter().enumerate().any(|(index, part)| {
+            part == "snapshots" && index > 0 && parts[index - 1].starts_with("sess_")
+        })
+    {
+        return true;
+    }
+    let source = parts
+        .last()
+        .is_some_and(|name| kiro_source_name(name, parts));
+    recursive_file_ignore(source, resolved)
+}
+
+fn senpi_project_child_shape(target: &str, file: &str) -> bool {
+    let prefix = format!("{target}{}", std::path::MAIN_SEPARATOR);
+    if !file.starts_with(&prefix) {
+        return false;
+    }
+    let relative = &file[prefix.len()..];
+    let parts = relative
+        .split(std::path::MAIN_SEPARATOR)
+        .collect::<Vec<_>>();
+    parts.len() == 1
+        || (parts.get(1) == Some(&"senpi-task")
+            && (parts.len() == 2 || parts.get(2) == Some(&"children")))
+}
+
+fn senpi_ignores(targets: &[crate::sources::SenpiWatchTarget], file: &str) -> bool {
+    let separator = std::path::MAIN_SEPARATOR;
+    !targets.iter().any(|target| {
+        let target_path = canonical_root(&target.path);
+        file == target_path
+            || target_path.starts_with(&format!("{file}{separator}"))
+            || (target.recursive && file.starts_with(&format!("{target_path}{separator}")))
+            || (target.project_children && senpi_project_child_shape(&target_path, file))
+    })
+}
+
+fn hermes_ignores(parts: &[String]) -> bool {
+    let name = parts.last().map(String::as_str).unwrap_or("");
+    if ["state.db", "state.db-wal", "state.db-shm"].contains(&name) {
+        return false;
+    }
+    !(parts[0] == "logs"
+        && (parts.len() == 1 || (parts.len() == 2 && parts[1].starts_with("agent.log"))))
+}
+
+fn openclaw_ignores(parts: &[String]) -> bool {
+    if parts.len() == 1 {
+        return false;
+    }
+    if parts[1] == "sessions" || parts[1] == "session-sqlite-import-archive" {
+        return false;
+    }
+    if parts[1] != "agent" {
+        return true;
+    }
+    if parts.len() == 2 {
+        return false;
+    }
+    if parts.len() == 3 {
+        return parts[2] != "codex-home" && parts[2] != "cli-auth" && !openclaw_db_name(&parts[2]);
+    }
+    if parts[2] == "codex-home" {
+        return !codex_home_transcript_dir(&parts[3]);
+    }
+    if parts[2] != "cli-auth" {
+        return true;
+    }
+    if parts[3] != "codex" {
+        return true;
+    }
+    if parts.len() <= 5 {
+        return false;
+    }
+    !codex_home_transcript_dir(&parts[5])
+}
+
+fn copilot_data_ignores(parts: &[String]) -> bool {
+    if parts[0] == "otel" {
+        return false;
+    }
+    if parts[0] == "session-state" {
+        return parts.len() > 2 && !(parts.len() == 3 && parts[2] == "events.jsonl");
+    }
+    if parts.len() == 1 {
+        return !copilot_db_name(&parts[0]);
+    }
+    true
+}
+
+fn copilot_workspace_ignores(parts: &[String]) -> bool {
+    if parts.len() == 1 {
+        return false;
+    }
+    if parts[1] == "chatSessions" {
+        return false;
+    }
+    if parts.len() == 2 && parts[1] == "workspace.json" {
+        return false;
+    }
+    true
+}
+
+fn antigravity_home_ignores(parts: &[String]) -> bool {
+    if parts.len() == 1 {
+        return !["annotations", "brain", "conversations"].contains(&parts[0].as_str())
+            && parts[0] != "agyhub_summaries_proto.pb";
+    }
+    if !["annotations", "brain", "conversations"].contains(&parts[0].as_str()) {
+        return true;
+    }
+    if parts[0] == "brain" {
+        return parts.len() > 2;
+    }
+    false
+}
+
+fn policy_ignores(policy: &Policy, parts: &[String], resolved: &str) -> bool {
     match policy {
         Policy::CodexArchives => Path::new(resolved)
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.ends_with(".jsonl.zst")),
         Policy::KiloDb => direct_kilo_db(parts),
+        Policy::GrokUnifiedLog => {
+            let name = parts.first().map(String::as_str).unwrap_or("");
+            direct_child_ignore(parts, name == "unified.jsonl")
+        }
+        Policy::KiroSessions => kiro_ignores(parts, resolved),
+        Policy::KiroCliDb => {
+            let name = parts.first().map(String::as_str).unwrap_or("");
+            direct_child_ignore(parts, db_sidecar_name(name, "data.sqlite3"))
+        }
+        Policy::SenpiTargets(targets) => senpi_ignores(targets, resolved),
+        Policy::Hermes => hermes_ignores(parts),
+        Policy::OpenClaw => openclaw_ignores(parts),
+        Policy::CopilotData => copilot_data_ignores(parts),
+        Policy::CopilotWorkspaceStorage => copilot_workspace_ignores(parts),
+        Policy::CopilotEmptyWindowSessions => parts.len() != 1 || !parts[0].ends_with(".jsonl"),
+        Policy::CursorDesktopState => {
+            let name = parts.first().map(String::as_str).unwrap_or("");
+            direct_child_ignore(parts, name == "state.vscdb" || name == "state.vscdb-wal")
+        }
+        Policy::AntigravityHome => antigravity_home_ignores(parts),
+        Policy::AntigravitySummary(name) => {
+            let child = parts.first().map(String::as_str).unwrap_or("");
+            direct_child_ignore(parts, child == name || child == format!("{name}-wal"))
+        }
         _ => recursive_source_files(policy, parts, resolved),
     }
 }
@@ -110,14 +317,18 @@ fn bound(
     policy: Policy,
 ) {
     let seen = claimed.entry(client.into()).or_default();
+    for dir in &dirs {
+        seen.insert(dir.clone());
+    }
+    let mut canonical_seen = HashSet::new();
     for root in dirs {
         let root = canonical_root(&root);
-        if seen.insert(root.clone()) {
+        if canonical_seen.insert(root.clone()) {
             entries.push(WatchPolicyEntry {
                 client: client.into(),
                 prefix: descendant_prefix(&root),
                 root,
-                policy,
+                policy: policy.clone(),
             });
         }
     }
@@ -212,6 +423,142 @@ pub fn watch_policy_entries(
         source_dirs("grok", &["grok-sessions"]),
         Policy::GrokSessionFiles,
     );
+    bound(
+        &mut entries,
+        &mut claimed,
+        "kiro",
+        source_dirs("kiro", &["kiro-sessions"]),
+        Policy::KiroSessions,
+    );
+    if clients_csv
+        .split(',')
+        .map(|client| client.trim().to_ascii_lowercase())
+        .any(|client| client == "senpi")
+    {
+        let ts_home = tokscale_home(env, home, platform)?;
+        let targets = senpi_watch_targets(&ts_home, env);
+        bound(
+            &mut entries,
+            &mut claimed,
+            "senpi",
+            candidates.get("senpi").cloned().unwrap_or_default(),
+            Policy::SenpiTargets(targets),
+        );
+    }
+    if let Some(dirs) = candidates.get("hermes") {
+        bound(
+            &mut entries,
+            &mut claimed,
+            "hermes",
+            dirs.clone(),
+            Policy::Hermes,
+        );
+    }
+    if let Some(dirs) = candidates.get("openclaw") {
+        bound(
+            &mut entries,
+            &mut claimed,
+            "openclaw",
+            dirs.clone(),
+            Policy::OpenClaw,
+        );
+    }
+    bound(
+        &mut entries,
+        &mut claimed,
+        "copilot",
+        source_dirs("copilot", &["copilot-data", "copilot-session-store"]),
+        Policy::CopilotData,
+    );
+    bound(
+        &mut entries,
+        &mut claimed,
+        "copilot",
+        source_dirs("copilot", &["vscode-workspace-storage"]),
+        Policy::CopilotWorkspaceStorage,
+    );
+    bound(
+        &mut entries,
+        &mut claimed,
+        "copilot",
+        source_dirs("copilot", &["vscode-empty-window-sessions"]),
+        Policy::CopilotEmptyWindowSessions,
+    );
+    if clients_csv
+        .split(',')
+        .map(|client| client.trim().to_ascii_lowercase())
+        .any(|client| client == "cursor")
+    {
+        bound(
+            &mut entries,
+            &mut claimed,
+            "cursor",
+            cursor_desktop_watch_roots(home, platform, env),
+            Policy::CursorDesktopState,
+        );
+    }
+    if clients_csv
+        .split(',')
+        .map(|client| client.trim().to_ascii_lowercase())
+        .any(|client| client == "antigravity")
+    {
+        bound(
+            &mut entries,
+            &mut claimed,
+            "antigravity",
+            antigravity_data_roots(home),
+            Policy::AntigravityHome,
+        );
+        for file in antigravity_summary_candidates(home, env, platform) {
+            let dir = Path::new(&file)
+                .parent()
+                .map(|dir| dir.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let name = Path::new(&file)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            bound(
+                &mut entries,
+                &mut claimed,
+                "antigravity",
+                vec![dir],
+                Policy::AntigravitySummary(name),
+            );
+        }
+    }
+    if let Some(dirs) = candidates.get("grok") {
+        bound(
+            &mut entries,
+            &mut claimed,
+            "grok",
+            dirs.iter()
+                .filter(|dir| {
+                    Path::new(dir)
+                        .file_name()
+                        .is_some_and(|name| name == "logs")
+                })
+                .cloned()
+                .collect(),
+            Policy::GrokUnifiedLog,
+        );
+    }
+    if let Some(dirs) = candidates.get("kiro") {
+        bound(
+            &mut entries,
+            &mut claimed,
+            "kiro",
+            dirs.iter()
+                .filter(|dir| {
+                    Path::new(dir)
+                        .file_name()
+                        .is_some_and(|name| name == "kiro-cli")
+                })
+                .cloned()
+                .collect(),
+            Policy::KiroCliDb,
+        );
+    }
     Ok(entries)
 }
 
@@ -233,7 +580,7 @@ pub fn watch_path_ignored(entries: &[WatchPolicyEntry], target: &str) -> bool {
             .split(std::path::MAIN_SEPARATOR)
             .map(str::to_string)
             .collect::<Vec<_>>();
-        if !policy_ignores(entry.policy, &parts, &resolved) {
+        if !policy_ignores(&entry.policy, &parts, &resolved) {
             return false;
         }
     }
@@ -275,6 +622,152 @@ mod tests {
             &entries,
             &temp.join("outside").to_string_lossy()
         ));
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    fn entry(root: &Path, policy: Policy) -> WatchPolicyEntry {
+        let root = root.to_string_lossy().into_owned();
+        WatchPolicyEntry {
+            client: "test".into(),
+            prefix: descendant_prefix(&root),
+            root,
+            policy,
+        }
+    }
+
+    #[test]
+    fn complex_provider_shapes_match_watch_contract() {
+        let temp = std::env::temp_dir().join(format!("tm-watch-complex-{}", std::process::id()));
+        let root = temp.join("root");
+        std::fs::create_dir_all(root.join("sess_a")).unwrap();
+        std::fs::write(root.join("sess_a/session.json"), "").unwrap();
+        std::fs::write(root.join("sess_a/noise.txt"), "").unwrap();
+
+        let kiro = vec![entry(&root, Policy::KiroSessions)];
+        assert!(!watch_path_ignored(
+            &kiro,
+            &root.join("sess_a/session.json").to_string_lossy()
+        ));
+        assert!(watch_path_ignored(
+            &kiro,
+            &root.join("sess_a/noise.txt").to_string_lossy()
+        ));
+        assert!(watch_path_ignored(
+            &kiro,
+            &root.join("sess_a/snapshots/x").to_string_lossy()
+        ));
+
+        let hermes = vec![entry(&root, Policy::Hermes)];
+        assert!(!watch_path_ignored(
+            &hermes,
+            &root.join("state.db-wal").to_string_lossy()
+        ));
+        assert!(!watch_path_ignored(
+            &hermes,
+            &root.join("logs/agent.log.1").to_string_lossy()
+        ));
+        assert!(watch_path_ignored(
+            &hermes,
+            &root.join("logs/deep/x").to_string_lossy()
+        ));
+
+        let openclaw = vec![entry(&root, Policy::OpenClaw)];
+        assert!(!watch_path_ignored(
+            &openclaw,
+            &root
+                .join("a1/agent/openclaw-agent.sqlite-wal")
+                .to_string_lossy()
+        ));
+        assert!(!watch_path_ignored(
+            &openclaw,
+            &root
+                .join("a1/agent/codex-home/sessions/x")
+                .to_string_lossy()
+        ));
+        assert!(watch_path_ignored(
+            &openclaw,
+            &root.join("a1/agent/codex-home/noise/x").to_string_lossy()
+        ));
+
+        let copilot = vec![entry(&root, Policy::CopilotData)];
+        assert!(!watch_path_ignored(
+            &copilot,
+            &root.join("session-store.db-wal").to_string_lossy()
+        ));
+        assert!(!watch_path_ignored(
+            &copilot,
+            &root.join("session-state/s1/events.jsonl").to_string_lossy()
+        ));
+        assert!(watch_path_ignored(
+            &copilot,
+            &root.join("session-state/s1/other.txt").to_string_lossy()
+        ));
+
+        let cursor = vec![entry(&root, Policy::CursorDesktopState)];
+        assert!(!watch_path_ignored(
+            &cursor,
+            &root.join("state.vscdb-wal").to_string_lossy()
+        ));
+        assert!(watch_path_ignored(
+            &cursor,
+            &root.join("deep/state.vscdb").to_string_lossy()
+        ));
+
+        let antigravity = vec![entry(&root, Policy::AntigravityHome)];
+        assert!(!watch_path_ignored(
+            &antigravity,
+            &root.join("conversations/deep/x").to_string_lossy()
+        ));
+        assert!(!watch_path_ignored(
+            &antigravity,
+            &root.join("brain/session1").to_string_lossy()
+        ));
+        assert!(watch_path_ignored(
+            &antigravity,
+            &root.join("brain/session1/file").to_string_lossy()
+        ));
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn senpi_project_children_shape_is_bounded() {
+        let root = Path::new("/tmp/senpi-root");
+        let target = crate::sources::SenpiWatchTarget {
+            path: String::from("/tmp/senpi-root/projects"),
+            recursive: false,
+            project_children: true,
+        };
+        let entries = vec![entry(root, Policy::SenpiTargets(vec![target]))];
+        assert!(!watch_path_ignored(&entries, "/tmp/senpi-root/projects/p"));
+        assert!(!watch_path_ignored(
+            &entries,
+            "/tmp/senpi-root/projects/p/senpi-task/children/x"
+        ));
+        assert!(watch_path_ignored(
+            &entries,
+            "/tmp/senpi-root/projects/p/other/x"
+        ));
+    }
+
+    #[test]
+    fn bounded_duplicate_roots_across_bindings_are_preserved() {
+        let temp = std::env::temp_dir().join(format!("tm-watch-ag-dup-{}", std::process::id()));
+        let home = temp.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let home_text = home.to_string_lossy().into_owned();
+        let entries =
+            watch_policy_entries("antigravity", &HashMap::new(), &home_text, "darwin").unwrap();
+        let antigravity = home
+            .join(".gemini/antigravity")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.root == antigravity)
+                .count(),
+            2
+        );
         let _ = std::fs::remove_dir_all(temp);
     }
 

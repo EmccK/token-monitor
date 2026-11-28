@@ -118,7 +118,7 @@ fn string_port(value: Value) -> Result<String, String> {
         .ok_or_else(|| String::from("path helper did not return a string"))
 }
 
-fn tokscale_home(
+pub(crate) fn tokscale_home(
     env: &HashMap<String, String>,
     home: &str,
     platform: &str,
@@ -770,9 +770,11 @@ fn senpi_roots(home: &str, env: &HashMap<String, String>) -> Vec<SourceRoot> {
     senpi_topology(home, env).roots
 }
 
-struct SenpiWatchTarget {
-    path: String,
-    recursive: bool,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SenpiWatchTarget {
+    pub(crate) path: String,
+    pub(crate) recursive: bool,
+    pub(crate) project_children: bool,
 }
 
 fn existing_ancestor(path: &str) -> String {
@@ -787,7 +789,10 @@ fn existing_ancestor(path: &str) -> String {
     current
 }
 
-fn senpi_watch_dirs(home: &str, env: &HashMap<String, String>) -> Vec<String> {
+pub(crate) fn senpi_watch_targets(
+    home: &str,
+    env: &HashMap<String, String>,
+) -> Vec<SenpiWatchTarget> {
     let topology = senpi_topology(home, env);
     let mut targets = topology
         .roots
@@ -795,18 +800,25 @@ fn senpi_watch_dirs(home: &str, env: &HashMap<String, String>) -> Vec<String> {
         .map(|root| SenpiWatchTarget {
             path: root.dir.clone(),
             recursive: true,
+            project_children: false,
         })
         .collect::<Vec<_>>();
     targets.extend(topology.config_files.iter().map(|file| SenpiWatchTarget {
         path: file.clone(),
         recursive: false,
+        project_children: false,
     }));
     targets.push(SenpiWatchTarget {
         path: join(home, &[".omo", "agent", "projects"]),
         recursive: false,
+        project_children: true,
     });
+    targets
+}
+
+fn senpi_watch_dirs(home: &str, env: &HashMap<String, String>) -> Vec<String> {
     let mut dirs = Vec::new();
-    for target in targets {
+    for target in senpi_watch_targets(home, env) {
         let start = if target.recursive {
             target.path.clone()
         } else {
@@ -822,15 +834,10 @@ fn senpi_watch_dirs(home: &str, env: &HashMap<String, String>) -> Vec<String> {
 }
 
 fn senpi_watch_target_paths(home: &str, env: &HashMap<String, String>) -> Vec<String> {
-    let topology = senpi_topology(home, env);
-    let mut targets = topology
-        .roots
+    senpi_watch_targets(home, env)
         .into_iter()
-        .map(|root| root.dir)
-        .collect::<Vec<_>>();
-    targets.extend(topology.config_files);
-    targets.push(join(home, &[".omo", "agent", "projects"]));
-    targets
+        .map(|target| target.path)
+        .collect()
 }
 
 fn catpaw_sources(
@@ -1652,7 +1659,7 @@ fn existing_dirs(values: impl IntoIterator<Item = String>) -> Vec<String> {
     out
 }
 
-fn cursor_desktop_watch_roots(
+pub(crate) fn cursor_desktop_watch_roots(
     home: &str,
     platform: &str,
     env: &HashMap<String, String>,
@@ -1682,14 +1689,14 @@ fn cursor_desktop_watch_roots(
     vec![join(home, &[".config", "Cursor", "User", "globalStorage"])]
 }
 
-fn antigravity_data_roots(home: &str) -> Vec<String> {
+pub(crate) fn antigravity_data_roots(home: &str) -> Vec<String> {
     ["antigravity", "antigravity-ide", "antigravity-backup"]
         .iter()
         .map(|name| join(home, &[".gemini", name]))
         .collect()
 }
 
-fn antigravity_summary_candidates(
+pub(crate) fn antigravity_summary_candidates(
     home: &str,
     env: &HashMap<String, String>,
     platform: &str,
