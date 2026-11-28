@@ -1,7 +1,7 @@
 use serde_json::{Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::tokscale::{TokscaleCommand, run_json_detailed};
+use crate::tokscale::{TokscaleCommand, run_json_detailed, run_output};
 
 pub const TOKSCALE_SESSION_GROUP_BY: &str = "client,session,model";
 pub const TOKSCALE_WORKSPACE_GROUP_BY: &str = "client,workspace,session,model";
@@ -179,6 +179,187 @@ fn is_unknown_window(stderr: &str) -> bool {
         .contains("unexpected argument '--window'")
 }
 
+fn capability_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, Option<Vec<String>>>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Option<Vec<String>>>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn cached_capabilities(identity: &str) -> Option<Option<Vec<String>>> {
+    capability_cache().lock().ok()?.get(identity).cloned()
+}
+
+fn remember_capabilities(identity: &str, supported: Option<Vec<String>>) {
+    if let Ok(mut cache) = capability_cache().lock() {
+        cache.insert(identity.to_string(), supported);
+    }
+}
+
+fn is_unknown_client(error: &crate::tokscale::TokscaleFailure) -> bool {
+    error.exit_code == Some(2)
+        && error.stderr.to_ascii_lowercase().contains("--client")
+        && !is_unknown_window(&error.stderr)
+}
+
+fn filter_supported_clients(requested: &str, supported: &[String]) -> Result<String, String> {
+    let supported = Value::Array(
+        supported
+            .iter()
+            .map(|client| Value::String(client.clone()))
+            .collect(),
+    );
+    let filtered = tokscalecapabilities_rs::port::filter_supported_clients(
+        Value::String(requested.to_string()),
+        supported,
+    )?;
+    Ok(filtered.as_str().unwrap_or_default().to_string())
+}
+
+fn empty_scan_result(leading_flags: &[String]) -> Value {
+    if leading_flags.iter().any(|flag| flag == "--window") {
+        let mut windows = Map::new();
+        let mut index = 0;
+        while index + 1 < leading_flags.len() {
+            if leading_flags[index] == "--window" {
+                let name = leading_flags[index + 1]
+                    .split(':')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                if !name.is_empty() {
+                    windows.insert(name, object(&[("entries", Value::Array(vec![]))]));
+                }
+                index += 2;
+            } else {
+                index += 1;
+            }
+        }
+        return object(&[
+            ("schemaVersion", Value::from(1)),
+            ("windows", Value::Object(windows)),
+        ]);
+    }
+    object(&[("entries", Value::Array(vec![]))])
+}
+
+fn string_array(value: Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn probe_help_clients(command: &TokscaleCommand) -> Result<Vec<String>, String> {
+    let args = [String::from("--help")];
+    let output = run_output(command, &args, 10_000)
+        .await
+        .map_err(|error| error.message)?;
+    if !output.status.success() {
+        return Err(format!(
+            "--help exited with code {}: {}",
+            output.status.code().unwrap_or(-1),
+            if output.stderr.trim().is_empty() {
+                output.stdout.trim()
+            } else {
+                output.stderr.trim()
+            }
+        ));
+    }
+    let parsed = tokscalecapabilities_rs::port::parse_supported_clients(Value::String(format!(
+        "{}
+{}",
+        output.stdout, output.stderr
+    )))?;
+    Ok(string_array(parsed))
+}
+
+async fn fork_only_clients_accepted(
+    command: &TokscaleCommand,
+    clients: &[String],
+) -> Result<bool, String> {
+    if clients.is_empty() {
+        return Ok(false);
+    }
+    let home = std::env::temp_dir().join(format!(
+        "tm-tokscale-probe-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(&home).map_err(|error| error.to_string())?;
+    let args = vec![
+        String::from("--json"),
+        String::from("--client"),
+        clients.join(","),
+        String::from("--today"),
+        String::from("--home"),
+        home.display().to_string(),
+        String::from("--no-spinner"),
+    ];
+    let result = run_json_detailed(command, &args, 10_000).await;
+    let _ = std::fs::remove_dir_all(&home);
+    match result {
+        Ok(_) => Ok(true),
+        Err(error) if is_unknown_client(&error) => Ok(false),
+        Err(error) => Err(error.message),
+    }
+}
+
+async fn probe_capabilities(command: &TokscaleCommand) -> Result<Vec<String>, String> {
+    let mut supported = probe_help_clients(command).await?;
+    let fork_only = string_array(clientcatalog_rs::port::fork_only_client_ids()?);
+    if fork_only_clients_accepted(command, &fork_only).await? {
+        supported.extend(fork_only);
+    } else {
+        let catpaw = vec![String::from("catpaw")];
+        let others: Vec<String> = fork_only
+            .iter()
+            .filter(|client| client.as_str() != "catpaw")
+            .cloned()
+            .collect();
+        for group in [others, catpaw] {
+            if fork_only_clients_accepted(command, &group).await? {
+                supported.extend(group);
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    Ok(supported
+        .into_iter()
+        .filter(|client| seen.insert(client.clone()))
+        .collect())
+}
+
+async fn run_scan_attempt(
+    command: &TokscaleCommand,
+    filter: &str,
+    flags: &[String],
+    leading_flags: &[String],
+    time_zone: &str,
+    timeout_ms: u64,
+    workspaces: bool,
+) -> Result<Value, crate::tokscale::TokscaleFailure> {
+    let workspace_supported = cached(workspace_support_cache(), &command.identity) != Some(false);
+    let grouping = workspaces && workspace_supported;
+    let args = scan_args(filter, flags, leading_flags, time_zone, grouping, false);
+    match run_json_detailed(command, &args, timeout_ms).await {
+        Ok(json) => Ok(json),
+        Err(error) if grouping && is_unknown_group_by(&error.stderr) => {
+            remember(workspace_support_cache(), &command.identity, false);
+            let args = scan_args(filter, flags, leading_flags, time_zone, false, false);
+            run_json_detailed(command, &args, timeout_ms).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub async fn run_scan(
     command: &TokscaleCommand,
     clients: &str,
@@ -188,21 +369,56 @@ pub async fn run_scan(
     timeout_ms: u64,
     workspaces: bool,
 ) -> Result<Value, String> {
-    let filter = tokscale_client_filter(clients)?;
-    if filter.is_empty() {
-        return Ok(object(&[("entries", Value::Array(vec![]))]));
+    let requested = tokscale_client_filter(clients)?;
+    if requested.is_empty() {
+        return Ok(empty_scan_result(leading_flags));
     }
-    let workspace_supported = cached(workspace_support_cache(), &command.identity) != Some(false);
-    let grouping = workspaces && workspace_supported;
-    let args = scan_args(&filter, flags, leading_flags, time_zone, grouping, false);
-    match run_json_detailed(command, &args, timeout_ms).await {
+    let filter = match cached_capabilities(&command.identity) {
+        Some(Some(supported)) => filter_supported_clients(&requested, &supported)?,
+        _ => requested.clone(),
+    };
+    if filter.is_empty() {
+        return Ok(empty_scan_result(leading_flags));
+    }
+    match run_scan_attempt(
+        command,
+        &filter,
+        flags,
+        leading_flags,
+        time_zone,
+        timeout_ms,
+        workspaces,
+    )
+    .await
+    {
         Ok(json) => Ok(json),
-        Err(error) if grouping && is_unknown_group_by(&error.stderr) => {
-            remember(workspace_support_cache(), &command.identity, false);
-            let args = scan_args(&filter, flags, leading_flags, time_zone, false, false);
-            run_json_detailed(command, &args, timeout_ms)
-                .await
-                .map_err(|error| error.message)
+        Err(error) if is_unknown_client(&error) => {
+            let supported = match probe_capabilities(command).await {
+                Ok(supported) => supported,
+                Err(_) => {
+                    remember_capabilities(&command.identity, None);
+                    return Err(error.message);
+                }
+            };
+            remember_capabilities(&command.identity, Some(supported.clone()));
+            let filtered = filter_supported_clients(&requested, &supported)?;
+            if filtered == requested {
+                return Err(error.message);
+            }
+            if filtered.is_empty() {
+                return Ok(empty_scan_result(leading_flags));
+            }
+            run_scan_attempt(
+                command,
+                &filtered,
+                flags,
+                leading_flags,
+                time_zone,
+                timeout_ms,
+                workspaces,
+            )
+            .await
+            .map_err(|error| error.message)
         }
         Err(error) => Err(error.message),
     }
@@ -388,6 +604,39 @@ printf '{"entries":[]}'
         let json = run_scan(
             &command,
             "claude",
+            &[String::from("--today")],
+            &[],
+            "UTC",
+            1000,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(json, serde_json::json!({"entries": []}));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retries_unknown_clients_with_supported_filter() {
+        let command = fake_tokscale(
+            r#"#!/bin/sh
+case "$*" in
+  *--help*)
+    printf '%s
+' 'Usage: tokscale [OPTIONS]' '' 'Options:' '  -c, --client <CLIENTS>  [possible values: claude, codex]' '  --json'
+    exit 0
+    ;;
+esac
+case "$*" in
+  *catpaw*|*qodercn*) echo 'error: unexpected value for --client' >&2; exit 2;;
+esac
+printf '{"entries":[]}'
+"#,
+            "capability-retry-test",
+        );
+        let json = run_scan(
+            &command,
+            "claude,qodercn",
             &[String::from("--today")],
             &[],
             "UTC",

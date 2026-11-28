@@ -81,6 +81,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "clientcatalog-rs"
+version = "0.1.0"
+dependencies = [
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "clientidentitysplits-rs"
 version = "0.1.0"
 dependencies = [
@@ -1219,6 +1230,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 name = "token-monitor-agent"
 version = "0.1.0"
 dependencies = [
+ "clientcatalog-rs",
  "clientidentitysplits-rs",
  "clienttracking-rs",
  "collectorclock-rs",
@@ -1228,6 +1240,7 @@ dependencies = [
  "reqwest",
  "serde_json",
  "tokio",
+ "tokscalecapabilities-rs",
  "usage-rs",
 ]
 
@@ -1266,6 +1279,18 @@ checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
 dependencies = [
  "rustls",
  "tokio",
+]
+
+[[package]]
+name = "tokscalecapabilities-rs"
+version = "0.1.0"
+dependencies = [
+ "jssemantics",
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
