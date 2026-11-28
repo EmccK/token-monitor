@@ -1,5 +1,11 @@
 use serde_json::{Map, Value};
 
+const MAX_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
+const SYNC_PAYLOAD_MARGIN_BYTES: usize = 16 * 1024;
+const SYNC_PAYLOAD_BUDGET_BYTES: usize = MAX_JSON_BODY_BYTES - SYNC_PAYLOAD_MARGIN_BYTES;
+const LEGACY_SYNC_PAYLOAD_BUDGET_BYTES: usize = 1024 * 1024 - SYNC_PAYLOAD_MARGIN_BYTES;
+const SYNC_HISTORY_COMPONENT_DAYS: i64 = 30;
+
 fn object(entries: &[(&str, Value)]) -> Value {
     let mut out = Map::new();
     for (key, value) in entries {
@@ -21,6 +27,10 @@ fn without_key(value: &Value, omitted: &str) -> Value {
     Value::Object(out)
 }
 
+fn json_bytes(value: &Value) -> usize {
+    serde_json::to_string(value).map_or(0, |body| body.len())
+}
+
 fn strip_session_text(record: Value) -> Result<Value, String> {
     usage_rs::port::strip_session_text_from_device_record(Some(vec![
         record,
@@ -28,13 +38,391 @@ fn strip_session_text(record: Value) -> Result<Value, String> {
     ]))
 }
 
-/// Minimal upload payload for the raw-usage vertical slice. This follows the
-/// wire's privacy and allTime-session rules, but it is not yet the complete
-/// syncPayload reducer with size fitting, history reconciliation or delta ACKs.
-pub fn build_upload_payload(summary: &Value) -> Result<Value, String> {
+fn strip_token_components(value: &Value) -> Value {
+    let Some(object) = value.as_object() else {
+        return value.clone();
+    };
+    let mut out = object.clone();
+    for key in [
+        "cacheReadTokens",
+        "cacheWriteTokens",
+        "outputTokens",
+        "unclassifiedTokens",
+        "tokenComponentsAvailable",
+    ] {
+        out.remove(key);
+    }
+    Value::Object(out)
+}
+
+fn strip_history_row_components(row: &Value) -> Value {
+    let mut stripped = strip_token_components(row);
+    if row.is_object() {
+        for nested in ["perClient", "perModel"] {
+            let mapped = row
+                .get(nested)
+                .and_then(Value::as_object)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .map(|(key, value)| (key.clone(), strip_token_components(value)))
+                        .collect::<Map<_, _>>()
+                })
+                .unwrap_or_default();
+            stripped[nested] = Value::Object(mapped);
+        }
+    }
+    stripped
+}
+
+fn day_key_add_days(key: &str, delta: i64) -> String {
+    let key = key.get(..10).unwrap_or(key);
+    let Ok(date) = jiff::civil::Date::strptime("%Y-%m-%d", key) else {
+        return String::new();
+    };
+    date.checked_add(jiff::Span::new().days(delta))
+        .map(|date| date.to_string())
+        .unwrap_or_default()
+}
+
+fn history_for_sync(history: &Value, period_windows: &Value) -> Value {
+    let Some(daily) = history.get("daily").and_then(Value::as_array) else {
+        return history.clone();
+    };
+    let latest_daily_key = daily.iter().fold(String::new(), |latest, row| {
+        let key = row
+            .get("date")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .get(..10)
+            .unwrap_or("")
+            .to_string();
+        if key > latest { key } else { latest }
+    });
+    let today_key = period_windows
+        .get("today")
+        .and_then(|today| today.get("key"))
+        .and_then(Value::as_str)
+        .unwrap_or(&latest_daily_key)
+        .get(..10)
+        .unwrap_or("")
+        .to_string();
+    let component_start = day_key_add_days(&today_key, -(SYNC_HISTORY_COMPONENT_DAYS - 1));
+    if component_start.is_empty() {
+        return history.clone();
+    }
+    let mut out = history.as_object().cloned().unwrap_or_default();
+    out.insert(
+        String::from("daily"),
+        Value::Array(
+            daily
+                .iter()
+                .map(|row| {
+                    let date = row
+                        .get("date")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .get(..10)
+                        .unwrap_or("");
+                    if date >= component_start.as_str() && date <= today_key.as_str() {
+                        row.clone()
+                    } else {
+                        strip_history_row_components(row)
+                    }
+                })
+                .collect(),
+        ),
+    );
+    Value::Object(out)
+}
+
+fn history_without_token_components(history: &Value) -> Value {
+    let Some(daily) = history.get("daily").and_then(Value::as_array) else {
+        return history.clone();
+    };
+    let mut out = history.as_object().cloned().unwrap_or_default();
+    out.insert(
+        String::from("daily"),
+        Value::Array(daily.iter().map(strip_history_row_components).collect()),
+    );
+    Value::Object(out)
+}
+
+fn history_for_upload(summary: &Value, strip_components: bool) -> Value {
+    let mut history = history_for_sync(
+        summary.get("history").unwrap_or(&Value::Null),
+        summary.get("periodWindows").unwrap_or(&Value::Null),
+    );
+    if strip_components {
+        history = history_without_token_components(&history);
+    }
+    if history
+        .get("dailyTotals")
+        .and_then(Value::as_array)
+        .is_some()
+        && let Some(object) = history.as_object_mut()
+    {
+        object.remove("dailyTotalsOmitted");
+    }
+    history
+}
+
+fn sessions_without_project_metadata(sessions: &Value) -> Value {
+    let Some(entries) = sessions.as_object() else {
+        return sessions.clone();
+    };
+    let mut out = Map::new();
+    for (key, session) in entries {
+        if let Some(object) = session.as_object() {
+            let mut copy = object.clone();
+            for field in ["projectId", "project_id", "projectLabel", "project_label"] {
+                copy.remove(field);
+            }
+            out.insert(key.clone(), Value::Object(copy));
+        } else {
+            out.insert(key.clone(), session.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+fn sessions_without_reasonix(sessions: &Value) -> Result<Value, String> {
+    reasonixsessionguard_rs::port::filter_reasonix_synthetic_sessions(sessions.clone())
+}
+
+fn omit_history_daily_totals(payload: &mut Value) -> bool {
+    let Some(count) = payload
+        .get("history")
+        .and_then(|history| history.get("dailyTotals"))
+        .and_then(Value::as_array)
+        .map(Vec::len)
+    else {
+        return false;
+    };
+    if let Some(history) = payload.get_mut("history").and_then(Value::as_object_mut) {
+        let mut summary = history
+            .get("summary")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        summary.insert(String::from("activeDaysComplete"), Value::Bool(false));
+        history.insert(String::from("summary"), Value::Object(summary));
+        history.insert(String::from("dailyTotalsOmitted"), Value::from(count));
+        history.remove("dailyTotals");
+        return true;
+    }
+    false
+}
+
+#[derive(Clone, Copy, Default)]
+struct BuildOptions {
+    omit_history: bool,
+    omit_daily_totals: bool,
+    omit_all_time_projects: bool,
+    omit_history_token_components: bool,
+    omit_model_throughput: bool,
+}
+
+fn set_session_omission(payload: &mut Value, period_name: &str, omitted: usize) {
+    let mut next = payload
+        .get("sessionDetailsOmitted")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if omitted > 0 {
+        next.insert(period_name.to_string(), Value::from(omitted));
+    } else {
+        next.remove(period_name);
+    }
+    if next.is_empty() {
+        payload
+            .as_object_mut()
+            .unwrap()
+            .remove("sessionDetailsOmitted");
+    } else {
+        payload
+            .as_object_mut()
+            .unwrap()
+            .insert(String::from("sessionDetailsOmitted"), Value::Object(next));
+    }
+}
+
+fn set_period_project_omission(payload: &mut Value, period_name: &str, omitted: usize) {
+    let mut next = payload
+        .get("periodProjectsOmitted")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if omitted > 0 {
+        next.insert(period_name.to_string(), Value::from(omitted));
+    } else {
+        next.remove(period_name);
+    }
+    if next.is_empty() {
+        payload
+            .as_object_mut()
+            .unwrap()
+            .remove("periodProjectsOmitted");
+    } else {
+        payload
+            .as_object_mut()
+            .unwrap()
+            .insert(String::from("periodProjectsOmitted"), Value::Object(next));
+    }
+}
+
+fn timestamp_ms(value: &Value) -> i64 {
+    value
+        .as_str()
+        .and_then(|text| jssemantics::date_constructor_ms(&Value::String(text.to_string())))
+        .unwrap_or(0)
+}
+
+fn session_timestamp(session: &Value) -> i64 {
+    let value = session
+        .get("lastUsedAt")
+        .or_else(|| session.get("startedAt"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    timestamp_ms(&value)
+}
+
+fn recent_session_entries(sessions: &Value) -> Vec<(String, Value)> {
+    let Some(entries) = sessions.as_object() else {
+        return Vec::new();
+    };
+    let mut rows = entries
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<Vec<_>>();
+    rows.sort_by(|(left_key, left), (right_key, right)| {
+        session_timestamp(right)
+            .cmp(&session_timestamp(left))
+            .then_with(|| {
+                let right_tokens = right
+                    .get("totalTokens")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let left_tokens = left
+                    .get("totalTokens")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                right_tokens
+                    .partial_cmp(&left_tokens)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| left_key.cmp(right_key))
+    });
+    rows
+}
+
+fn sessions_object(entries: &[(String, Value)], count: usize) -> Value {
+    Value::Object(
+        entries
+            .iter()
+            .take(count)
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )
+}
+
+fn project_entries(period: &Value) -> usize {
+    period
+        .get("projects")
+        .and_then(Value::as_object)
+        .map_or(0, Map::len)
+}
+
+fn fit_recent_session_entries(
+    payload: &mut Value,
+    period_name: &str,
+    entries: &[(String, Value)],
+    max_bytes: usize,
+) {
+    let mut low = 0;
+    let mut high = entries.len();
+    while low < high {
+        let count = (low + high).div_ceil(2);
+        if let Some(period) = payload.get_mut(period_name).and_then(Value::as_object_mut) {
+            period.insert(String::from("sessions"), sessions_object(entries, count));
+        }
+        set_session_omission(payload, period_name, entries.len() - count);
+        if json_bytes(payload) <= max_bytes {
+            low = count;
+        } else {
+            high = count - 1;
+        }
+    }
+    if let Some(period) = payload.get_mut(period_name).and_then(Value::as_object_mut) {
+        period.insert(String::from("sessions"), sessions_object(entries, low));
+    }
+    set_session_omission(payload, period_name, entries.len() - low);
+}
+
+fn fit_period_sessions(payload: &mut Value, summary: &Value, period_name: &str, max_bytes: usize) {
+    let entries = recent_session_entries(
+        payload
+            .get(period_name)
+            .and_then(|period| period.get("sessions"))
+            .unwrap_or(&Value::Null),
+    );
+    if entries.is_empty() {
+        return;
+    }
+    if summary.get("projectsEnabled").and_then(Value::as_bool) != Some(false)
+        && let Some(projects) = summary
+            .get(period_name)
+            .and_then(|period| period.get("projects"))
+            .filter(|projects| projects.is_object())
+        && let Some(period) = payload.get_mut(period_name).and_then(Value::as_object_mut)
+    {
+        period.insert(String::from("projects"), projects.clone());
+    }
+    fit_recent_session_entries(payload, period_name, &entries, max_bytes);
+    if json_bytes(payload) > max_bytes
+        && project_entries(payload.get(period_name).unwrap_or(&Value::Null)) > 0
+    {
+        let omitted = project_entries(payload.get(period_name).unwrap_or(&Value::Null));
+        if let Some(period) = payload.get_mut(period_name).and_then(Value::as_object_mut) {
+            period.remove("projects");
+        }
+        set_period_project_omission(payload, period_name, omitted);
+        fit_recent_session_entries(payload, period_name, &entries, max_bytes);
+    }
+}
+
+fn build_sync_payload(summary: &Value, options: BuildOptions) -> Result<Value, String> {
+    if !summary.is_object() {
+        return Ok(summary.clone());
+    }
     let mut source = summary.as_object().cloned().unwrap_or_default();
+    let limits =
+        limitscore_rs::port::sync_limits(source.get("limits").cloned().unwrap_or(Value::Null))?;
+    source.insert(String::from("limits"), limits);
     if let Some(all_time) = source.get("allTime").cloned() {
         source.insert(String::from("allTime"), without_key(&all_time, "sessions"));
+    }
+    if let Some(periods) = source.get("periods").cloned() {
+        let mut periods_object = periods.as_object().cloned().unwrap_or_default();
+        if let Some(all_time) = periods_object.get("allTime").cloned() {
+            periods_object.insert(String::from("allTime"), without_key(&all_time, "sessions"));
+        }
+        source.insert(String::from("periods"), Value::Object(periods_object));
+    }
+    if options.omit_history {
+        source.remove("history");
+    }
+    let stripped = strip_session_text(Value::Object(source))?;
+    let mut payload = stripped
+        .as_object()
+        .cloned()
+        .ok_or_else(|| String::from("stripSessionText did not return an object"))?;
+    payload.remove("sessionTitleSyncGeneration");
+    if !options.omit_history && summary.get("history").is_some_and(Value::is_object) {
+        payload.insert(
+            String::from("history"),
+            history_for_upload(summary, options.omit_history_token_components),
+        );
     }
     for key in [
         "nativeSessions",
@@ -43,24 +431,133 @@ pub fn build_upload_payload(summary: &Value) -> Result<Value, String> {
         "nativeRangeWindows",
         "nativeRangeDays",
         "dailySessionPeriods",
-        "codexLocalSessionKeys",
-        "sessionTitleSyncGeneration",
         "allTimeProjectsOmitted",
         "allTimeProjectsIncomplete",
         "sessionDetailsOmitted",
         "periodProjectsOmitted",
+        "codexLocalSessionKeys",
     ] {
-        source.remove(key);
+        payload.remove(key);
     }
-    strip_session_text(Value::Object(source))
+    let projects_enabled = summary.get("projectsEnabled").and_then(Value::as_bool) != Some(false);
+    for period_name in ["today", "month"] {
+        let Some(period) = payload.get(period_name).and_then(Value::as_object).cloned() else {
+            continue;
+        };
+        let mut next = period;
+        next.remove("projects");
+        if let Some(sessions) = next.get("sessions").cloned() {
+            let sessions = sessions_without_reasonix(&sessions)?;
+            if !projects_enabled {
+                next.insert(
+                    String::from("sessions"),
+                    sessions_without_project_metadata(&sessions),
+                );
+            } else {
+                next.insert(String::from("sessions"), sessions);
+            }
+        }
+        payload.insert(period_name.to_string(), Value::Object(next));
+    }
+    if let Some(all_time) = payload.get("allTime").and_then(Value::as_object).cloned() {
+        let mut next = all_time;
+        if !projects_enabled || (options.omit_all_time_projects && next.contains_key("projects")) {
+            next.remove("projects");
+            if options.omit_all_time_projects {
+                payload.insert(String::from("allTimeProjectsOmitted"), Value::Bool(true));
+            }
+        }
+        payload.insert(String::from("allTime"), Value::Object(next));
+    }
+    if options.omit_model_throughput {
+        for period_name in ["today", "month", "allTime"] {
+            if let Some(period) = payload.get_mut(period_name).and_then(Value::as_object_mut) {
+                period.remove("modelThroughput");
+            }
+        }
+    }
+    let mut result = Value::Object(payload);
+    if options.omit_daily_totals {
+        omit_history_daily_totals(&mut result);
+    }
+    Ok(result)
 }
 
-pub async fn post_usage(hub_url: &str, secret: &str, summary: &Value) -> Result<Value, String> {
-    let payload = build_upload_payload(summary)?;
-    let body = serde_json::to_string(&payload).map_err(|error| error.to_string())?;
-    let client = reqwest::Client::new();
+fn any_model_throughput(payload: &Value) -> bool {
+    ["today", "month", "allTime"].iter().any(|period| {
+        payload
+            .get(*period)
+            .and_then(|period| period.get("modelThroughput"))
+            .is_some_and(Value::is_object)
+    })
+}
+
+fn serialize_sync_payload(
+    summary: &Value,
+    max_bytes: usize,
+    mut options: BuildOptions,
+) -> Result<(Value, String), String> {
+    let mut payload = build_sync_payload(summary, options)?;
+    let mut body = serde_json::to_string(&payload).unwrap_or_default();
+    if body.len() > max_bytes
+        && payload
+            .get("history")
+            .and_then(|history| history.get("dailyTotals"))
+            .and_then(Value::as_array)
+            .is_some()
+    {
+        options.omit_daily_totals = true;
+        payload = build_sync_payload(summary, options)?;
+        body = serde_json::to_string(&payload).unwrap_or_default();
+    }
+    if body.len() > max_bytes && any_model_throughput(&payload) {
+        options.omit_model_throughput = true;
+        payload = build_sync_payload(summary, options)?;
+        body = serde_json::to_string(&payload).unwrap_or_default();
+    }
+    if body.len() > max_bytes
+        && payload.get("history").is_some_and(Value::is_object)
+        && !options.omit_history_token_components
+    {
+        options.omit_history_token_components = true;
+        payload = build_sync_payload(summary, options)?;
+        body = serde_json::to_string(&payload).unwrap_or_default();
+    }
+    if !options.omit_all_time_projects
+        && body.len() > max_bytes
+        && project_entries(payload.get("allTime").unwrap_or(&Value::Null)) > 0
+    {
+        options.omit_all_time_projects = true;
+        payload = build_sync_payload(summary, options)?;
+        body = serde_json::to_string(&payload).unwrap_or_default();
+    }
+    if body.len() > max_bytes {
+        for period_name in ["month", "today"] {
+            fit_period_sessions(&mut payload, summary, period_name, max_bytes);
+            body = serde_json::to_string(&payload).unwrap_or_default();
+            if body.len() <= max_bytes {
+                break;
+            }
+        }
+    }
+    Ok((payload, body))
+}
+
+/// Budget-aware upload payload for the current agent shape. History ACK
+/// reconciliation, delta ingest, fixed ranges and title negotiation remain
+/// upload-shell work ahead.
+pub fn build_upload_payload(summary: &Value) -> Result<Value, String> {
+    Ok(serialize_sync_payload(summary, SYNC_PAYLOAD_BUDGET_BYTES, BuildOptions::default())?.0)
+}
+
+async fn post_body(
+    client: &reqwest::Client,
+    url: &str,
+    secret: &str,
+    body: String,
+) -> Result<(reqwest::StatusCode, String), String> {
     let mut request = client
-        .post(format!("{}/api/ingest", hub_url.trim_end_matches('/')))
+        .post(url)
         .header("content-type", "application/json")
         .header("x-token-monitor-response", "minimal")
         .body(body);
@@ -70,6 +567,30 @@ pub async fn post_usage(hub_url: &str, secret: &str, summary: &Value) -> Result<
     let response = request.send().await.map_err(|error| error.to_string())?;
     let status = response.status();
     let text = response.text().await.map_err(|error| error.to_string())?;
+    Ok((status, text))
+}
+
+pub async fn post_usage(hub_url: &str, secret: &str, summary: &Value) -> Result<Value, String> {
+    let url = format!("{}/api/ingest", hub_url.trim_end_matches('/'));
+    let client = reqwest::Client::new();
+    let (_payload, body) =
+        serialize_sync_payload(summary, SYNC_PAYLOAD_BUDGET_BYTES, BuildOptions::default())?;
+    let (mut status, mut text) = post_body(&client, &url, secret, body.clone()).await?;
+    if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+        let (_reduced_payload, reduced) = serialize_sync_payload(
+            summary,
+            LEGACY_SYNC_PAYLOAD_BUDGET_BYTES,
+            BuildOptions {
+                omit_history_token_components: true,
+                omit_all_time_projects: true,
+                omit_model_throughput: true,
+                ..BuildOptions::default()
+            },
+        )?;
+        if reduced != body {
+            (status, text) = post_body(&client, &url, secret, reduced).await?;
+        }
+    }
     if !status.is_success() {
         return Err(format!(
             "Hub responded {}: {}",
@@ -89,12 +610,55 @@ mod tests {
         let summary = serde_json::json!({
             "deviceId": "d",
             "nativeRanges": {"x": 1},
-            "allTime": {"totalTokens": 2, "sessions": {"a": {"title": "secret"}}},
-            "today": {"sessions": {"a": {"title": "secret", "totalTokens": 1}}}
+            "allTime": {"totalTokens": 2, "sessions": {"a": {"title": "secret"}}, "projects": {"repo": {"tokens": 2}}},
+            "today": {"sessions": {"a": {"title": "secret", "totalTokens": 1}}, "projects": {"repo": {"tokens": 1}}},
+            "month": {"sessions": {}, "projects": {"repo": {"tokens": 1}}}
         });
         let payload = build_upload_payload(&summary).unwrap();
         assert!(payload["allTime"].get("sessions").is_none());
+        assert!(payload["allTime"].get("projects").is_some());
+        assert!(payload["today"].get("projects").is_none());
+        assert!(payload["month"].get("projects").is_none());
         assert!(payload.get("nativeRanges").is_none());
         assert!(payload["today"]["sessions"]["a"].get("title").is_none());
+    }
+
+    #[test]
+    fn old_history_rows_strip_token_components() {
+        let summary = serde_json::json!({
+            "periodWindows": {"today": {"key": "2026-11-28"}},
+            "history": {"daily": [
+                {"date":"2026-11-28","tokens":1,"cacheReadTokens":2,"perClient":{"a":{"tokens":1,"cacheReadTokens":2}}},
+                {"date":"2026-10-01","tokens":1,"cacheReadTokens":2,"perClient":{"a":{"tokens":1,"cacheReadTokens":2}}}
+            ]}
+        });
+        let payload = build_upload_payload(&summary).unwrap();
+        assert_eq!(payload["history"]["daily"][0]["cacheReadTokens"], 2);
+        assert!(
+            payload["history"]["daily"][1]
+                .get("cacheReadTokens")
+                .is_none()
+        );
+        assert!(
+            payload["history"]["daily"][1]["perClient"]["a"]
+                .get("cacheReadTokens")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn over_budget_all_time_projects_are_omitted() {
+        let long = "x".repeat(SYNC_PAYLOAD_BUDGET_BYTES + 1024);
+        let summary = serde_json::json!({
+            "deviceId": long,
+            "allTime": {"projects": {"repo": {"tokens": 1}}},
+            "history": {"daily": []}
+        });
+        let payload = build_upload_payload(&summary).unwrap();
+        assert_eq!(
+            payload.get("allTimeProjectsOmitted"),
+            Some(&Value::Bool(true))
+        );
+        assert!(payload["allTime"].get("projects").is_none());
     }
 }
