@@ -15,24 +15,6 @@ fn object() -> Map<String, Value> {
     Map::new()
 }
 
-fn iso_from_ms(ms: i64) -> String {
-    jiff::Timestamp::from_millisecond(ms)
-        .map(|timestamp| {
-            let zoned = timestamp.to_zoned(jiff::tz::TimeZone::UTC);
-            format!(
-                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-                zoned.year(),
-                zoned.month(),
-                zoned.day(),
-                zoned.hour(),
-                zoned.minute(),
-                zoned.second(),
-                zoned.millisecond()
-            )
-        })
-        .unwrap_or_else(|_| String::from("1970-01-01T00:00:00.000Z"))
-}
-
 fn prop<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     value.as_object().and_then(|object| object.get(key))
 }
@@ -48,16 +30,30 @@ fn period_from_report(
     Ok(prop(&bundle, "period").cloned().unwrap_or(Value::Null))
 }
 
+pub struct CollectionState {
+    pub last_activity_days: Value,
+    pub self_sync_throttle: crate::selfsync::SelfSyncThrottle,
+}
+
+impl Default for CollectionState {
+    fn default() -> Self {
+        Self {
+            last_activity_days: serde_json::json!({}),
+            self_sync_throttle: crate::selfsync::SelfSyncThrottle::default(),
+        }
+    }
+}
+
 /// First raw-usage vertical slice. This deliberately does not claim collector
-/// parity: Cursor lifecycle, WSL, source health, session archive and watch
-/// runtime are still shell work ahead.
+/// parity: Cursor lifecycle, WSL, session archive and watch runtime are still
+/// shell work ahead.
 pub async fn collect_raw_usage_once(
     config: &AgentConfig,
     env: &HashMap<String, String>,
     data_dir: &Path,
     hostname: &str,
     include_history: bool,
-    last_activity_days: &mut Value,
+    state: &mut CollectionState,
 ) -> Result<Value, String> {
     let clients = seed_agent_clients(&config.clients, data_dir, !config.dry_run)?;
     if clients.is_empty() {
@@ -79,6 +75,21 @@ pub async fn collect_raw_usage_once(
         .collect();
     let command = tokscale_command(platform, arch, process_env)
         .ok_or_else(|| String::from("tokscale binary or shim was not found"))?;
+    let home = env
+        .get("HOME")
+        .or_else(|| env.get("USERPROFILE"))
+        .cloned()
+        .unwrap_or_default();
+    crate::selfsync::maybe_sync_antigravity(
+        &command,
+        &clients,
+        &home,
+        env,
+        platform,
+        &mut state.self_sync_throttle,
+        config.dry_run,
+    )
+    .await?;
     let collected_ms = collection_clock_ms();
     let today_key = local_today_key(collected_ms)?;
     let period_windows = compute_period_windows(collected_ms)?;
@@ -167,11 +178,6 @@ pub async fn collect_raw_usage_once(
     } else {
         None
     };
-    let home = env
-        .get("HOME")
-        .or_else(|| env.get("USERPROFILE"))
-        .cloned()
-        .unwrap_or_default();
     let source_checks = crate::sources::client_source_checks(&clients, env, &home, platform)?;
     let client_status = collectorstatus_rs::port::derive_client_status(
         serde_json::json!(clients),
@@ -179,18 +185,19 @@ pub async fn collect_raw_usage_once(
         serde_json::json!({"sourceChecks": source_checks.clone()}),
     )?;
     let history_for_activity = history.clone().unwrap_or(Value::Null);
-    *last_activity_days = collectoractivity_rs::port::merge_client_activity_days(
-        last_activity_days.clone(),
+    state.last_activity_days = collectoractivity_rs::port::merge_client_activity_days(
+        state.last_activity_days.clone(),
         history_for_activity,
         today.clone(),
         serde_json::json!(today_key),
     )?;
-    let observed_at = iso_from_ms(collected_ms);
+    let observed_at = crate::runtime::iso_from_ms(collected_ms);
     let client_health = crate::clienthealth::derive_client_health(
         &clients,
         &all_time,
         &source_checks,
-        last_activity_days,
+        &state.last_activity_days,
+        &state.self_sync_throttle.statuses_json(),
         &observed_at,
     )?;
     let mut summary = object();
@@ -211,7 +218,10 @@ pub async fn collect_raw_usage_once(
     if !os_version.is_empty() {
         summary.insert("osVersion".into(), Value::String(os_version));
     }
-    summary.insert("updatedAt".into(), Value::String(iso_from_ms(collected_ms)));
+    summary.insert(
+        "updatedAt".into(),
+        Value::String(crate::runtime::iso_from_ms(collected_ms)),
+    );
     summary.insert(
         "agentVersion".into(),
         Value::String(crate::hostmeta::app_version().into()),

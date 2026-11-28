@@ -1,0 +1,632 @@
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use crate::tokscale::TokscaleCommand;
+
+const SYNC_MIN_INTERVAL_MS: i64 = 300_000;
+const ANTIGRAVITY_SYNC_TIMEOUT_MS: u64 = 30_000;
+const LOCK_MAX_BYTES: u64 = 128;
+// Enough UTF-8 bytes to preserve the 8K UTF-16-code-unit classification window.
+const STDERR_MAX_BYTES: usize = 24 * 1024;
+
+#[derive(Clone, Debug, Default)]
+struct SyncState {
+    last_sync_at: i64,
+    last_sync_failed: bool,
+    attempt_seq: i64,
+    pending_attempt_seq: i64,
+    has_completed_attempt: bool,
+    last_attempt_at: i64,
+    last_success_at: i64,
+    last_failure_code: String,
+    last_failure_stage: String,
+    last_detail_code: String,
+    last_exit_code: Option<i32>,
+}
+
+#[derive(Default)]
+pub struct SelfSyncThrottle {
+    states: HashMap<String, SyncState>,
+}
+
+struct AttemptOutcome {
+    failed: bool,
+    code: String,
+    failure_stage: String,
+    detail_code: String,
+    exit_code: Option<i32>,
+    now_ms: i64,
+}
+
+impl SelfSyncThrottle {
+    fn state_mut(&mut self, kind: &str) -> &mut SyncState {
+        self.states.entry(kind.to_string()).or_default()
+    }
+
+    pub fn claim(&mut self, kind: &str, min_interval_ms: i64, now_ms: i64) -> bool {
+        let state = self.state_mut(kind);
+        let elapsed = now_ms - state.last_sync_at;
+        if elapsed >= 0 && elapsed < min_interval_ms {
+            return false;
+        }
+        state.last_sync_at = now_ms;
+        true
+    }
+
+    pub fn begin_attempt(&mut self, kind: &str, now_ms: i64) -> i64 {
+        let state = self.state_mut(kind);
+        state.attempt_seq += 1;
+        state.pending_attempt_seq = state.attempt_seq;
+        state.last_attempt_at = now_ms;
+        state.attempt_seq
+    }
+
+    fn complete_attempt(&mut self, kind: &str, attempt: i64, outcome: AttemptOutcome) {
+        let state = self.state_mut(kind);
+        if attempt != state.attempt_seq || state.pending_attempt_seq != attempt {
+            return;
+        }
+        state.pending_attempt_seq = 0;
+        state.has_completed_attempt = true;
+        state.last_sync_failed = outcome.failed;
+        if !outcome.failed {
+            state.last_success_at = outcome.now_ms;
+            state.last_failure_code.clear();
+            state.last_failure_stage.clear();
+            state.last_detail_code.clear();
+            state.last_exit_code = None;
+            return;
+        }
+        state.last_failure_code = if matches!(
+            outcome.code.as_str(),
+            "sync-failed" | "sync-timeout" | "sync-spawn-failed" | "sync-exit-error"
+        ) {
+            outcome.code
+        } else {
+            String::from("sync-failed")
+        };
+        state.last_failure_stage = if outcome.failure_stage.is_empty() {
+            String::from("unknown")
+        } else {
+            outcome.failure_stage
+        };
+        state.last_detail_code = if outcome.detail_code.is_empty() {
+            String::from("unknown")
+        } else {
+            outcome.detail_code
+        };
+        state.last_exit_code = outcome.exit_code;
+    }
+
+    pub fn status(&self, kind: &str) -> Value {
+        let Some(state) = self.states.get(kind) else {
+            return json!({
+                "state": "idle",
+                "lastAttemptAt": 0,
+                "lastSuccessAt": 0,
+                "failureCode": "",
+                "failureStage": "",
+                "detailCode": "",
+                "exitCode": Value::Null
+            });
+        };
+        let status = if state.pending_attempt_seq != 0 {
+            "pending"
+        } else if state.has_completed_attempt {
+            if state.last_sync_failed {
+                "failed"
+            } else {
+                "ok"
+            }
+        } else {
+            "idle"
+        };
+        json!({
+            "state": status,
+            "lastAttemptAt": state.last_attempt_at,
+            "lastSuccessAt": state.last_success_at,
+            "failureCode": state.last_failure_code,
+            "failureStage": state.last_failure_stage,
+            "detailCode": state.last_detail_code,
+            "exitCode": state.last_exit_code.map(Value::from).unwrap_or(Value::Null)
+        })
+    }
+
+    pub fn statuses_json(&self) -> Value {
+        let mut object = Map::new();
+        object.insert(String::from("cursor"), self.status("cursor"));
+        object.insert(String::from("antigravity"), self.status("antigravity"));
+        Value::Object(object)
+    }
+}
+
+fn enabled(clients_csv: &str, client: &str) -> bool {
+    clients_csv
+        .split(',')
+        .map(|value| value.trim().to_ascii_lowercase())
+        .collect::<HashSet<_>>()
+        .contains(client)
+}
+
+fn antigravity_data_present(home: &str) -> bool {
+    ["antigravity", "antigravity-ide", "antigravity-backup"]
+        .iter()
+        .any(|name| Path::new(home).join(".gemini").join(name).is_dir())
+}
+
+fn classify_detail(client: &str, text: &str) -> String {
+    clienthealth_rs::port::classify_client_sync_detail_code(json!({
+        "client": client,
+        "text": text
+    }))
+    .ok()
+    .and_then(|value| value.as_str().map(str::to_string))
+    .unwrap_or_else(|| String::from("unknown"))
+}
+
+fn sync_lock_path(
+    home: &str,
+    env: &HashMap<String, String>,
+    platform: &str,
+) -> Result<String, String> {
+    let mut object = Map::new();
+    for (key, value) in env {
+        object.insert(key.clone(), Value::String(value.clone()));
+    }
+    let config = tokscaleconfig_rs::port::tokscale_config_dir(json!({
+        "env": Value::Object(object),
+        "homeDir": home,
+        "platform": platform
+    }))?
+    .as_str()
+    .ok_or_else(|| String::from("tokscaleConfigDir did not return a string"))?
+    .to_string();
+    Ok(Path::new(&config)
+        .join("antigravity-cache")
+        .join("sync.lock")
+        .to_string_lossy()
+        .into_owned())
+}
+
+#[cfg(unix)]
+fn same_file_identity(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file_identity(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    left.len() == right.len()
+        && left
+            .modified()
+            .ok()
+            .zip(right.modified().ok())
+            .is_some_and(|(a, b)| a == b)
+}
+
+fn remove_owned_sync_lock(
+    lock_path: &str,
+    child_pid: u32,
+    child_started_at_ms: i64,
+    now_ms: i64,
+) -> bool {
+    if child_pid == 0 {
+        return false;
+    }
+    let path = Path::new(lock_path);
+    let Ok(first) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !first.file_type().is_file()
+        || first.file_type().is_symlink()
+        || first.len() > LOCK_MAX_BYTES
+    {
+        return false;
+    }
+    let Ok(record) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let mut parts = record.split_whitespace();
+    let recorded_pid = parts.next().and_then(|part| part.parse::<u32>().ok());
+    let recorded_at = parts.next().and_then(|part| part.parse::<i64>().ok());
+    if parts.next().is_some() || recorded_pid != Some(child_pid) {
+        return false;
+    }
+    let Some(recorded_at) = recorded_at else {
+        return false;
+    };
+    let earliest = child_started_at_ms / 1000 - 1;
+    let latest = now_ms / 1000 + 1;
+    if recorded_at < earliest || recorded_at > latest {
+        return false;
+    }
+    let Ok(final_stat) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !same_file_identity(&first, &final_stat) {
+        return false;
+    }
+    if std::fs::read_to_string(path).ok().as_deref() != Some(record.as_str()) {
+        return false;
+    }
+    std::fs::remove_file(path).is_ok()
+}
+
+#[cfg(unix)]
+fn signal_pid(pid: u32, signal: i32) {
+    if pid > 0 && pid <= i32::MAX as u32 {
+        unsafe {
+            libc::kill(pid as i32, signal);
+        }
+    }
+}
+
+async fn terminate_child(child: &mut tokio::process::Child, pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        signal_pid(pid, libc::SIGTERM);
+        if matches!(
+            tokio::time::timeout(std::time::Duration::from_millis(2_000), child.wait()).await,
+            Ok(Ok(_))
+        ) {
+            return true;
+        }
+    }
+    let _ = child.start_kill();
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_millis(5_000), child.wait()).await,
+        Ok(Ok(_))
+    )
+}
+
+struct SyncFailure {
+    code: &'static str,
+    stage: &'static str,
+    detail: String,
+    exit_code: Option<i32>,
+}
+
+async fn run_antigravity_sync_process(
+    command: &TokscaleCommand,
+    timeout_ms: u64,
+    lock_path: &str,
+) -> Result<(), SyncFailure> {
+    use tokio::io::AsyncReadExt;
+
+    let mut process = tokio::process::Command::new(&command.bin);
+    let args = command
+        .prefix_args
+        .iter()
+        .cloned()
+        .chain([String::from("antigravity"), String::from("sync")])
+        .collect::<Vec<_>>();
+    process
+        .args(args)
+        .env_clear()
+        .envs(command.env.iter().map(|(key, value)| (key, value)))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let started_at = crate::runtime::now_ms();
+    let mut child = process.spawn().map_err(|error| SyncFailure {
+        code: "sync-spawn-failed",
+        stage: "spawn",
+        detail: classify_detail("antigravity", &error.to_string()),
+        exit_code: None,
+    })?;
+    let child_pid = child.id().unwrap_or(0);
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        let mut out = Vec::new();
+        if let Some(pipe) = stdout_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut out).await;
+        }
+        out
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut out = Vec::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            let mut chunk = [0_u8; 8192];
+            while let Ok(read) = pipe.read(&mut chunk).await {
+                if read == 0 {
+                    break;
+                }
+                let remaining = STDERR_MAX_BYTES.saturating_sub(out.len());
+                if remaining > 0 {
+                    out.extend_from_slice(&chunk[..read.min(remaining)]);
+                }
+            }
+        }
+        out
+    });
+    let wait_result =
+        tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), child.wait()).await;
+    let (status, timed_out) = match wait_result {
+        Ok(result) => (Some(result.map_err(|error| error.to_string())), false),
+        Err(_) => {
+            let closed = terminate_child(&mut child, child_pid).await;
+            if closed {
+                remove_owned_sync_lock(lock_path, child_pid, started_at, crate::runtime::now_ms());
+            }
+            (None, true)
+        }
+    };
+    let stderr = if timed_out {
+        stderr_task.abort();
+        stdout_task.abort();
+        Vec::new()
+    } else {
+        let stderr = stderr_task.await.ok().unwrap_or_default();
+        let _ = stdout_task.await;
+        stderr
+    };
+    let stderr_text = String::from_utf8_lossy(&stderr).to_string();
+    if timed_out {
+        return Err(SyncFailure {
+            code: "sync-timeout",
+            stage: "timeout",
+            detail: String::from("unknown"),
+            exit_code: None,
+        });
+    }
+    let status = match status.unwrap() {
+        Ok(status) => status,
+        Err(error) => {
+            return Err(SyncFailure {
+                code: "sync-spawn-failed",
+                stage: "spawn",
+                detail: classify_detail("antigravity", &error),
+                exit_code: None,
+            });
+        }
+    };
+    if !status.success() {
+        return Err(SyncFailure {
+            code: "sync-exit-error",
+            stage: "process-exit",
+            detail: classify_detail("antigravity", &stderr_text),
+            exit_code: status.code(),
+        });
+    }
+    Ok(())
+}
+
+/// Run the Antigravity cache sync when this ordinary tick is allowed to.
+/// Cursor intentionally remains outside this first slice: its account-aware
+/// snapshot/lifecycle lane is a separate runtime contract.
+pub async fn maybe_sync_antigravity(
+    command: &TokscaleCommand,
+    clients_csv: &str,
+    home: &str,
+    env: &HashMap<String, String>,
+    platform: &str,
+    throttle: &mut SelfSyncThrottle,
+    dry_run: bool,
+) -> Result<bool, String> {
+    if !enabled(clients_csv, "antigravity") || !antigravity_data_present(home) {
+        return Ok(false);
+    }
+    let now = crate::runtime::now_ms();
+    if !throttle.claim("antigravity", SYNC_MIN_INTERVAL_MS, now) {
+        return Ok(false);
+    }
+    let attempt = throttle.begin_attempt("antigravity", now);
+    let lock_path = sync_lock_path(home, env, platform)?;
+    let result =
+        run_antigravity_sync_process(command, ANTIGRAVITY_SYNC_TIMEOUT_MS, &lock_path).await;
+    let finished_at = crate::runtime::now_ms();
+    match result {
+        Ok(()) => {
+            throttle.complete_attempt(
+                "antigravity",
+                attempt,
+                AttemptOutcome {
+                    failed: false,
+                    code: String::new(),
+                    failure_stage: String::new(),
+                    detail_code: String::new(),
+                    exit_code: None,
+                    now_ms: finished_at,
+                },
+            );
+        }
+        Err(failure) => {
+            if dry_run {
+                eprintln!("antigravity sync failed: {}", failure.code);
+            } else {
+                println!("antigravity sync failed: {}", failure.code);
+            }
+            throttle.complete_attempt(
+                "antigravity",
+                attempt,
+                AttemptOutcome {
+                    failed: true,
+                    code: failure.code.to_string(),
+                    failure_stage: failure.stage.to_string(),
+                    detail_code: failure.detail,
+                    exit_code: failure.exit_code,
+                    now_ms: finished_at,
+                },
+            );
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn throttle_rations_and_reports_success() {
+        let mut throttle = SelfSyncThrottle::default();
+        assert!(throttle.claim("antigravity", 300_000, 1_000_000));
+        let attempt = throttle.begin_attempt("antigravity", 1_000_000);
+        throttle.complete_attempt(
+            "antigravity",
+            attempt,
+            AttemptOutcome {
+                failed: false,
+                code: String::new(),
+                failure_stage: String::new(),
+                detail_code: String::new(),
+                exit_code: None,
+                now_ms: 1_001_000,
+            },
+        );
+        assert!(!throttle.claim("antigravity", 300_000, 1_100_000));
+        assert!(throttle.claim("antigravity", 300_000, 1_301_000));
+        let status = throttle.status("antigravity");
+        assert_eq!(status["state"], "ok");
+        assert_eq!(status["lastAttemptAt"], 1_000_000);
+        assert_eq!(status["lastSuccessAt"], 1_001_000);
+    }
+
+    #[test]
+    fn throttle_records_failure_details() {
+        let mut throttle = SelfSyncThrottle::default();
+        assert!(throttle.claim("antigravity", 300_000, 1_000_000));
+        let attempt = throttle.begin_attempt("antigravity", 1_000_000);
+        throttle.complete_attempt(
+            "antigravity",
+            attempt,
+            AttemptOutcome {
+                failed: true,
+                code: String::from("sync-exit-error"),
+                failure_stage: String::from("process-exit"),
+                detail_code: String::from("rpc-failed"),
+                exit_code: Some(7),
+                now_ms: 1_002_000,
+            },
+        );
+        let status = throttle.status("antigravity");
+        assert_eq!(status["state"], "failed");
+        assert_eq!(status["failureCode"], "sync-exit-error");
+        assert_eq!(status["failureStage"], "process-exit");
+        assert_eq!(status["detailCode"], "rpc-failed");
+        assert_eq!(status["exitCode"], 7);
+    }
+
+    #[cfg(unix)]
+    fn fake_tokscale(script: &str, identity: &str) -> crate::tokscale::TokscaleCommand {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!(
+            "token-monitor-agent-selfsync-{}-{}",
+            identity,
+            std::process::id()
+        ));
+        std::fs::write(&path, script).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        crate::tokscale::TokscaleCommand {
+            bin: path,
+            prefix_args: vec![],
+            env: vec![],
+            identity: identity.into(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_sync_is_rationed_after_success() {
+        let root = std::env::temp_dir().join(format!("tm-selfsync-home-{}", std::process::id()));
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".gemini/antigravity")).unwrap();
+        let count_file = root.join("count");
+        let command = fake_tokscale(
+            format!(
+                "#!/bin/sh\necho sync >> '{}'\nexit 0\n",
+                count_file.display()
+            )
+            .as_str(),
+            "antigravity-success-test",
+        );
+        let env = HashMap::new();
+        let home_text = home.to_string_lossy().into_owned();
+        let mut throttle = SelfSyncThrottle::default();
+        for _ in 0..2 {
+            assert!(
+                maybe_sync_antigravity(
+                    &command,
+                    "antigravity",
+                    &home_text,
+                    &env,
+                    "darwin",
+                    &mut throttle,
+                    true,
+                )
+                .await
+                .unwrap()
+                    || throttle.status("antigravity")["state"] == "ok"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&count_file)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert_eq!(throttle.status("antigravity")["state"], "ok");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_sync_exit_failure_is_recorded() {
+        let root =
+            std::env::temp_dir().join(format!("tm-selfsync-fail-home-{}", std::process::id()));
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".gemini/antigravity")).unwrap();
+        let command = fake_tokscale(
+            "#!/bin/sh\necho 'rpc failed' >&2\nexit 7\n",
+            "antigravity-failure-test",
+        );
+        let env = HashMap::new();
+        let home_text = home.to_string_lossy().into_owned();
+        let mut throttle = SelfSyncThrottle::default();
+        assert!(
+            maybe_sync_antigravity(
+                &command,
+                "antigravity",
+                &home_text,
+                &env,
+                "darwin",
+                &mut throttle,
+                true,
+            )
+            .await
+            .unwrap()
+        );
+        let status = throttle.status("antigravity");
+        assert_eq!(status["state"], "failed");
+        assert_eq!(status["failureCode"], "sync-exit-error");
+        assert_eq!(status["failureStage"], "process-exit");
+        assert_eq!(status["exitCode"], 7);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_kills_child_and_removes_only_owned_lock() {
+        let root = std::env::temp_dir().join(format!("tm-selfsync-lock-{}", std::process::id()));
+        let lock = root.join("sync.lock");
+        std::fs::create_dir_all(&root).unwrap();
+        let command = fake_tokscale(
+            format!(
+                "#!/bin/sh\ntrap '' TERM\nprintf '%s %s' \"$$\" \"$(/bin/date +%s)\" > '{}'\nwhile true; do /bin/sleep 1; done\n",
+                lock.display()
+            )
+            .as_str(),
+            "antigravity-timeout-test",
+        );
+        let result = run_antigravity_sync_process(&command, 500, &lock.to_string_lossy()).await;
+        assert!(result.is_err());
+        assert!(!lock.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

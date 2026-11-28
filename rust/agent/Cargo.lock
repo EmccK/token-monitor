@@ -1485,6 +1485,7 @@ dependencies = [
  "hubdelta-rs",
  "jiff",
  "jssemantics",
+ "libc",
  "limitscore-rs",
  "reasonixpaths-rs",
  "reasonixsessionguard-rs",

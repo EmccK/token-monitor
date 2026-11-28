@@ -40,6 +40,24 @@ impl HistorySchedule {
     }
 }
 
+pub fn iso_from_ms(ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(ms)
+        .map(|timestamp| {
+            let zoned = timestamp.to_zoned(jiff::tz::TimeZone::UTC);
+            format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+                zoned.year(),
+                zoned.month(),
+                zoned.day(),
+                zoned.hour(),
+                zoned.minute(),
+                zoned.second(),
+                zoned.millisecond()
+            )
+        })
+        .unwrap_or_else(|_| String::from("1970-01-01T00:00:00.000Z"))
+}
+
 pub fn now_ms() -> i64 {
     collection_clock_ms()
 }

@@ -41,7 +41,7 @@ async fn collect_and_post(
     hostname: &str,
     uploader: &mut token_monitor_agent::upload::SyncUploader,
     include_history: bool,
-    last_activity_days: &mut serde_json::Value,
+    state: &mut token_monitor_agent::collect::CollectionState,
 ) -> Result<(), String> {
     let summary = token_monitor_agent::collect::collect_raw_usage_once(
         config,
@@ -49,7 +49,7 @@ async fn collect_and_post(
         data_dir,
         hostname,
         include_history,
-        last_activity_days,
+        state,
     )
     .await?;
     uploader
@@ -144,14 +144,14 @@ async fn main() {
     }
     if config.once {
         if config.dry_run {
-            let mut last_activity_days = serde_json::json!({});
+            let mut collection_state = token_monitor_agent::collect::CollectionState::default();
             match token_monitor_agent::collect::collect_raw_usage_once(
                 &config,
                 &env,
                 &data_dir,
                 &hostname(),
                 true,
-                &mut last_activity_days,
+                &mut collection_state,
             )
             .await
             {
@@ -170,7 +170,7 @@ async fn main() {
             }
         }
         let mut uploader = token_monitor_agent::upload::SyncUploader::default();
-        let mut last_activity_days = serde_json::json!({});
+        let mut collection_state = token_monitor_agent::collect::CollectionState::default();
         match collect_and_post(
             &config,
             &env,
@@ -178,7 +178,7 @@ async fn main() {
             &hostname(),
             &mut uploader,
             true,
-            &mut last_activity_days,
+            &mut collection_state,
         )
         .await
         {
@@ -195,7 +195,7 @@ async fn main() {
     let hostname_value = hostname();
     let mut uploader = token_monitor_agent::upload::SyncUploader::default();
     let mut history_schedule = token_monitor_agent::runtime::HistorySchedule::default();
-    let mut last_activity_days = serde_json::json!({});
+    let mut collection_state = token_monitor_agent::collect::CollectionState::default();
     loop {
         let planned = history_schedule.plan(
             token_monitor_agent::runtime::now_ms(),
@@ -213,7 +213,7 @@ async fn main() {
             &hostname_value,
             &mut uploader,
             include_history,
-            &mut last_activity_days,
+            &mut collection_state,
         );
         tokio::pin!(tick);
         tokio::select! {

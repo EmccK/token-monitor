@@ -50,7 +50,7 @@
 | client-source-paths | src/shared/clientSources.js（仅 cherry/antigravity 路径叶子） | 614 | done (gate✓ 24/24；低 cov 是整依赖闭包稀释，非切片遗漏) |
 | watch-policy-core | src/shared/watchPolicy.js（polling 决策 + sqlite sidecar 归因） | 1068 | done (gate✓ 67/67；watch entries/openWatch/FS ignore 规则属 shell) |
 | limits-reset-boundary | src/shared/limits/resetBoundary.js | 88 | done (gate✓ 37/37, cov 100%, fuzz 189/189；Set 经数组观测适配) |
-| self-sync-core | src/shared/selfSyncThrottle.js（纯选择/计时切片） | 393 | done (gate✓ 311/311；throttle/queue 状态机属 shell) |
+| self-sync-core | src/shared/selfSyncThrottle.js（纯选择/计时切片） | 393 | partial (gate✓ 311/311；agent shell 已接 Antigravity 普通 tick 同步；watch queue/manual force/Cursor/cancellation 未接) |
 | collector-core | src/shared/collector.js（env/client filter/history 决策） | 3928 | done (gate✓ 371/371；低 cov 是整依赖闭包稀释，非切片遗漏) |
 | collector-clock | src/shared/collector.js（本地日期键/calendar key/period windows） | 3928 | done (gate✓ 42/42；Date 经 epoch-ms 观测适配，极端年份受 jiff 范围约束) |
 | collector-status | src/shared/collector.js（注入式 source presence/status/wsl preview） | 3928 | done (gate✓ 19/19；sourceChecks 缺失时的 FS 探测属 shell) |
@@ -63,7 +63,7 @@
 
 ### wave 2+ — 状态机/IO/网络(暂不进 napi 单元循环)
 
-orderedSink、deviceState、usageRuntime、deviceRuntime、collector tick 状态机、watcherHost、selfSyncThrottle、sessionUsageArchiveStore、syncPayload、titleSync、limitsRuntime。这些按 rust-anything 既有纪律属于 shell/glue 或异步状态机:用 Rust shell 手写,单元 crate 只承接其中可抽出的纯函数,最终由 agent 行为对照证明。
+orderedSink、deviceState、usageRuntime、deviceRuntime、collector tick 状态机、watcherHost、selfSyncThrottle、sessionUsageArchiveStore、syncPayload、titleSync、limitsRuntime。这些按 rust-anything 既有纪律属于 shell/glue 或异步状态机:用 Rust shell 手写,单元 crate 只承接其中可抽出的纯函数,最终由 agent 行为对照证明。Antigravity 普通 tick self-sync 已按该方式落成首个竖切。
 
 ## 验证策略
 

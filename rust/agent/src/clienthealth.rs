@@ -24,12 +24,13 @@ fn check_exists(check: &Value) -> bool {
     check.get("exists").and_then(Value::as_bool) == Some(true)
 }
 
-fn sync_status_for(client: &str) -> Option<Value> {
+fn sync_status_for(client: &str, sync_statuses: &Value) -> Option<Value> {
     if client != "cursor" && client != "antigravity" {
         return None;
     }
-    // The Rust self-sync lifecycle is not wired yet. This is the same state the
-    // original global throttle reports before its first completed attempt.
+    if let Some(status) = sync_statuses.get(client).filter(|value| value.is_object()) {
+        return Some(status.clone());
+    }
     Some(json!({
         "state": "idle",
         "lastAttemptAt": 0,
@@ -41,14 +42,14 @@ fn sync_status_for(client: &str) -> Option<Value> {
     }))
 }
 
-/// Port-shaped shell assembly of `deriveClientHealth` for the states the Rust
-/// runtime can currently observe. Self-sync timestamps/failures remain absent
-/// until the Cursor/Antigravity lifecycle is ported.
+/// Port-shaped shell assembly of `deriveClientHealth`. Antigravity sync state is
+/// live; Cursor remains idle until its account-aware lifecycle lane is ported.
 pub fn derive_client_health(
     clients_csv: &str,
     all_time_period: &Value,
     source_checks: &Value,
     last_activity_days: &Value,
+    sync_statuses: &Value,
     observed_at: &str,
 ) -> Result<Value, String> {
     let clients = clients_from_csv(clients_csv);
@@ -72,7 +73,7 @@ pub fn derive_client_health(
             .get(&client)
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
-        let sync = sync_status_for(&client);
+        let sync = sync_status_for(&client, sync_statuses);
         let collection_state = sync
             .as_ref()
             .and_then(|value| value.get("state"))
@@ -94,6 +95,33 @@ pub fn derive_client_health(
             "collection": { "state": collection_state },
             "data": { "liveTokens": if live_tokens > 0.0 { live_tokens } else { 0.0 } }
         });
+        if let Some(sync) = sync.as_ref() {
+            for (field, wire) in [
+                ("lastAttemptAt", "lastAttemptAt"),
+                ("lastSuccessAt", "lastSuccessAt"),
+            ] {
+                if let Some(ms) = sync.get(field).and_then(Value::as_i64).filter(|ms| *ms > 0) {
+                    entry["collection"][wire] = Value::String(crate::runtime::iso_from_ms(ms));
+                }
+            }
+            if sync.get("state").and_then(Value::as_str) == Some("failed") {
+                for (field, wire) in [
+                    ("failureStage", "syncFailureStage"),
+                    ("detailCode", "syncDetailCode"),
+                ] {
+                    if let Some(value) = sync
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                    {
+                        entry["collection"][wire] = Value::String(value.to_string());
+                    }
+                }
+                if let Some(exit) = sync.get("exitCode").filter(|value| !value.is_null()) {
+                    entry["collection"]["syncExitCode"] = exit.clone();
+                }
+            }
+        }
         if let Some(activity_day) = last_activity_days.get(&client).and_then(Value::as_str) {
             entry["data"]["lastActivityDay"] = Value::String(activity_day.to_string());
         }
@@ -121,6 +149,17 @@ pub fn derive_client_health(
             let mut codes = Vec::new();
             if !checks.is_empty() && detected.is_empty() {
                 codes.push("source-missing");
+            }
+            if let Some(sync) = sync.as_ref() {
+                if sync.get("detailCode").and_then(Value::as_str) == Some("sync-lock-present") {
+                    codes.push("sync-lock-present");
+                } else if let Some(code) = sync
+                    .get("failureCode")
+                    .and_then(Value::as_str)
+                    .filter(|code| !code.is_empty())
+                {
+                    codes.push(code);
+                }
             }
             if !detected.is_empty() && live_tokens <= 0.0 {
                 codes.push("no-usage-observed");
@@ -159,6 +198,7 @@ mod tests {
             &json!({"clients":{}}),
             &json!({"claude":[{"id":"claude-projects","exists":false},{"id":"claude-transcripts","exists":false}]}),
             &json!({}),
+            &json!({}),
             "2026-01-02T03:04:05.000Z",
         )
         .unwrap();
@@ -183,6 +223,7 @@ mod tests {
             &json!({"clients":{"claude":12}}),
             &json!({"claude":[{"id":"claude-projects","exists":true},{"id":"claude-transcripts","exists":false}]}),
             &json!({"claude":"2026-01-02"}),
+            &json!({}),
             "2026-01-02T03:04:05.000Z",
         )
         .unwrap();
@@ -195,6 +236,43 @@ mod tests {
         assert_eq!(
             health.pointer("/clients/claude/data/lastActivityDay"),
             Some(&json!("2026-01-02"))
+        );
+    }
+
+    #[test]
+    fn failed_self_sync_exposes_collection_failure_details() {
+        let health = derive_client_health(
+            "antigravity",
+            &json!({"clients":{"antigravity":10}}),
+            &json!({"antigravity":[{"id":"tokscale-antigravity-cache","exists":true}]}),
+            &json!({}),
+            &json!({"antigravity":{"state":"failed","lastAttemptAt":1767225276000i64,"lastSuccessAt":0,"failureCode":"sync-exit-error","failureStage":"process-exit","detailCode":"rpc-failed","exitCode":7}}),
+            "2026-01-02T03:04:05.000Z",
+        )
+        .unwrap();
+        assert_eq!(
+            health.pointer("/clients/antigravity/collection/state"),
+            Some(&json!("failed"))
+        );
+        assert_eq!(
+            health.pointer("/clients/antigravity/collection/lastAttemptAt"),
+            Some(&json!("2025-12-31T23:54:36.000Z"))
+        );
+        assert_eq!(
+            health.pointer("/clients/antigravity/collection/syncFailureStage"),
+            Some(&json!("process-exit"))
+        );
+        assert_eq!(
+            health.pointer("/clients/antigravity/collection/syncDetailCode"),
+            Some(&json!("rpc-failed"))
+        );
+        assert_eq!(
+            health.pointer("/clients/antigravity/collection/syncExitCode"),
+            Some(&json!(7))
+        );
+        assert_eq!(
+            health.pointer("/clients/antigravity/diagnostics/0/code"),
+            Some(&json!("sync-exit-error"))
         );
     }
 }
