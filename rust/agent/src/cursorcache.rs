@@ -44,7 +44,7 @@ fn decorated_report(report: &Value, input: &CursorCacheReadInput<'_>) -> Value {
 pub async fn read_cursor_cache_snapshot(
     input: &CursorCacheReadInput<'_>,
 ) -> Result<CursorCacheReadOutput, String> {
-    let windows = full_tick_windows(input.day, input.all_time_since, false, false);
+    let windows = full_tick_windows(input.day, input.all_time_since, true, false);
     let reports = if can_use_window_scan(input.all_time_since) {
         match run_window_scan_cancellable(
             input.command,
@@ -88,6 +88,13 @@ pub async fn read_cursor_cache_snapshot(
     let windows_json = reports.get("windows").cloned().unwrap_or(Value::Null);
     let report =
         |name: &str| decorated_report(windows_json.get(name).unwrap_or(&Value::Null), input);
+    let mut days = serde_json::Map::new();
+    for window in windows.iter().skip(3) {
+        let report = windows_json.get(&window.name).unwrap_or(&Value::Null);
+        if report.get("entries").and_then(Value::as_array).is_some() {
+            days.insert(window.name.clone(), decorated_report(report, input));
+        }
+    }
     let mut graph = Value::Null;
     let mut graph_failed = false;
     let mut graph_error = None;
@@ -114,7 +121,7 @@ pub async fn read_cursor_cache_snapshot(
             month: report("month"),
             all_time: report("allTime"),
             graph,
-            days: None,
+            days: (!days.is_empty()).then_some(Value::Object(days)),
             graph_failed,
         },
         graph_error,
@@ -140,7 +147,7 @@ case "$*" in
   *graph*) printf '%s' '{"contributions":[]}' ; exit 0 ;;
   *--window*)
     case "$*" in *--offline*) ;; *) echo missing offline >&2; exit 9 ;; esac
-    printf '%s' '{"schemaVersion":1,"windows":{"today":{"entries":[]},"month":{"entries":[]},"allTime":{"entries":[]}}}'
+    printf '%s' '{"schemaVersion":1,"windows":{"today":{"entries":[]},"month":{"entries":[]},"allTime":{"entries":[]},"d2026-11-27":{"entries":[{"totalTokens":7}]}}}'
     ;;
   *) echo unexpected args >&2; exit 8 ;;
 esac
@@ -175,7 +182,15 @@ esac
         assert!(read.all_time["entries"].is_array());
         assert!(read.graph["contributions"].is_array());
         assert!(!read.graph_failed);
-        assert!(read.days.is_none());
+        assert_eq!(
+            read.days
+                .as_ref()
+                .and_then(|days| days.get("d2026-11-27"))
+                .and_then(|day| day.get("entries"))
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(1)
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }
