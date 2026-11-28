@@ -604,7 +604,7 @@ async fn run_source_catchup(
     state: &mut CollectionState,
     source_queue: &mut SourceSyncQueue,
     cursor_source: Option<&CursorUsageSource>,
-) {
+) -> Option<(bool, Option<u64>)> {
     if due.iter().any(|client| client == "cursor")
         && let Some(source) = cursor_source
     {
@@ -645,10 +645,12 @@ async fn run_source_catchup(
             }
         }
     }
-    if let Err(error) =
-        collect_watch_and_post(ctx, uploader, due.to_vec(), state, cursor_source).await
-    {
-        eprintln!("Token Monitor agent source-sync catch-up tick failed: {error}");
+    match collect_watch_and_post(ctx, uploader, due.to_vec(), state, cursor_source).await {
+        Ok(result) => Some(result),
+        Err(error) => {
+            eprintln!("Token Monitor agent source-sync catch-up tick failed: {error}");
+            None
+        }
     }
 }
 
@@ -815,6 +817,7 @@ pub async fn run_continuous(
                 match scheduler.fire(false) {
                     WatchFire::Rearm { delay_ms } => debounce_at = Some(timer_at(delay_ms)),
                     WatchFire::Fire { target_clients } => {
+                        let cursor_selected = target_clients.iter().any(|client| client == "cursor");
                         match collect_watch_and_post(
                             &ctx,
                             &mut uploader,
@@ -824,7 +827,8 @@ pub async fn run_continuous(
                         )
                         .await
                         {
-                            Ok((true, _scan_cursor_revision)) => {
+                            Ok((true, scan_cursor_revision)) => {
+                                published_cursor_revision = scan_cursor_revision;
                                 refresh_watch(
                                     &mut watch,
                                     &mut watched_directory_key,
@@ -833,7 +837,11 @@ pub async fn run_continuous(
                                 )
                                 .await
                             }
-                            Ok((false, _scan_cursor_revision)) => {}
+                            Ok((false, scan_cursor_revision)) => {
+                                if cursor_selected {
+                                    published_cursor_revision = scan_cursor_revision;
+                                }
+                            }
                             Err(error) => {
                                 scheduler.note_tick_failure();
                                 eprintln!("Token Monitor agent watch tick failed: {error}");
@@ -853,7 +861,8 @@ pub async fn run_continuous(
                     .as_ref()
                     .map(|active| active.clients.as_str())
                     .unwrap_or(&config.clients);
-                run_source_catchup(
+                let cursor_selected = due.iter().any(|client| client == "cursor");
+                if let Some((used_full_fallback, scan_cursor_revision)) = run_source_catchup(
                     &due,
                     sync_clients,
                     &ctx,
@@ -862,7 +871,11 @@ pub async fn run_continuous(
                     &mut source_queue,
                     cursor_source.as_ref(),
                 )
-                .await;
+                .await
+                    && (used_full_fallback || cursor_selected)
+                {
+                    published_cursor_revision = scan_cursor_revision;
+                }
                 let now = now_ms();
                 source_sync_at = arm_source_timer(&source_queue, &state, now);
             }
