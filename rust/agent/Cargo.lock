@@ -33,6 +33,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "collectorcore-rs"
+version = "0.1.0"
+dependencies = [
+ "jssemantics",
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "convert_case"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -497,6 +509,7 @@ name = "token-monitor-agent"
 version = "0.1.0"
 dependencies = [
  "clientidentitysplits-rs",
+ "collectorcore-rs",
  "jssemantics",
  "serde_json",
  "tokio",

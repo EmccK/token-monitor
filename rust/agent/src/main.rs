@@ -2,6 +2,7 @@ mod config;
 mod paths;
 mod pid;
 mod seed;
+mod tokscale;
 
 use std::collections::HashMap;
 
