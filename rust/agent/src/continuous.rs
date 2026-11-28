@@ -411,9 +411,18 @@ fn build_cursor_source(
                     history_enabled,
                     cancel: Some(&cancel),
                 };
-                read_cursor_cache_snapshot(&input)
-                    .await
-                    .map(|output| output.read)
+                let output = read_cursor_cache_snapshot(&input).await?;
+                if let Some(graph_error) = output.graph_error {
+                    eprintln!("cursor history scan failed: {graph_error}");
+                }
+                let current = current_cursor_context()
+                    .ok_or_else(|| String::from("Cursor snapshot context unavailable"))?;
+                if current != context {
+                    return Err(String::from(
+                        "Cursor snapshot inputs changed during cache scan",
+                    ));
+                }
+                Ok(output.read)
             }) as crate::cursorusagesource::BoxedFuture<_>
         },
     );

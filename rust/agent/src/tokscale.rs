@@ -411,17 +411,17 @@ mod tests {
             };
             run_output_cancellable(&command, &[], 30_000, Some(&call_cancel)).await
         });
+        let mut pid = None;
         for _ in 0..100 {
-            if pid_file.exists() {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(value) = text.trim().parse::<i32>()
+            {
+                pid = Some(value);
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        let pid = std::fs::read_to_string(&pid_file)
-            .unwrap()
-            .trim()
-            .parse::<i32>()
-            .unwrap();
+        let pid = pid.expect("fake tokscale did not write its pid");
         cancel.cancel();
         let failure = task.await.unwrap().unwrap_err();
         assert!(!failure.timed_out);
