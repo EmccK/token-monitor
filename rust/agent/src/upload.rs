@@ -593,6 +593,8 @@ pub struct SyncUploader {
     acknowledged_history: Option<(String, i64)>,
     delta_baseline: Option<DeltaBaseline>,
     fixed_range_key: Option<String>,
+    fixed_range_revision: Option<String>,
+    fixed_range_baseline: Option<Vec<Value>>,
 }
 
 fn now_ms() -> i64 {
@@ -622,6 +624,157 @@ struct PostedUpload {
     text: String,
 }
 
+fn row_key(row: &Value) -> Result<String, String> {
+    fixedrangesync_rs::port::fixed_range_row_key(Some(vec![row.clone()]))?
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| String::from("fixed range row key is not a string"))
+}
+
+fn fixed_range_delta_pages(previous: &[Value], next: &[Value]) -> Result<Vec<Value>, String> {
+    let Some(base) = previous.first() else {
+        return Ok(next.to_vec());
+    };
+    let Some(index) = next.first() else {
+        return Ok(next.to_vec());
+    };
+    let mut out = Vec::new();
+    for page in next {
+        let rows = page
+            .get("rows")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if rows.is_empty() {
+            out.push(page.clone());
+            continue;
+        }
+        let Some(name) = rows[0].get(0).and_then(Value::as_str) else {
+            out.push(page.clone());
+            continue;
+        };
+        let Some(old) = base.get("ranges").and_then(|ranges| ranges.get(name)) else {
+            out.push(page.clone());
+            continue;
+        };
+        let first_page = index
+            .get("ranges")
+            .and_then(|ranges| ranges.get(name))
+            .and_then(|range| range.get("firstPage"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let page_number = page.get("page").and_then(Value::as_u64).unwrap_or(0);
+        let offset = page_number.saturating_sub(first_page);
+        if offset >= old.get("pageCount").and_then(Value::as_u64).unwrap_or(0) {
+            out.push(page.clone());
+            continue;
+        }
+        let base_page = old.get("firstPage").and_then(Value::as_u64).unwrap_or(0) + offset;
+        let Some(base_rows) = previous
+            .get(base_page as usize)
+            .and_then(|entry| entry.get("rows"))
+            .and_then(Value::as_array)
+        else {
+            out.push(page.clone());
+            continue;
+        };
+        let mut old_rows = Vec::new();
+        for row in base_rows {
+            old_rows.push((
+                row_key(row)?,
+                serde_json::to_string(row).map_err(|e| e.to_string())?,
+            ));
+        }
+        let mut upsert = Vec::new();
+        for row in &rows {
+            let key = row_key(row)?;
+            let serialized = serde_json::to_string(row).map_err(|e| e.to_string())?;
+            if let Some(position) = old_rows.iter().position(|(old_key, _)| *old_key == key) {
+                if old_rows[position].1 != serialized {
+                    upsert.push(row.clone());
+                }
+                old_rows.remove(position);
+            } else {
+                upsert.push(row.clone());
+            }
+        }
+        let mut fields = page.as_object().cloned().unwrap_or_default();
+        fields.remove("rows");
+        fields.insert(
+            String::from("delta"),
+            serde_json::json!({
+                "baseRevision": base.get("revision").cloned().unwrap_or(Value::Null),
+                "basePage": base_page,
+                "upsert": upsert,
+                "remove": old_rows.into_iter().map(|(key, _)| key).collect::<Vec<_>>(),
+            }),
+        );
+        let candidate = Value::Object(fields);
+        out.push(if json_bytes(&candidate) < json_bytes(page) {
+            candidate
+        } else {
+            page.clone()
+        });
+    }
+    Ok(out)
+}
+
+fn fixed_range_index_delta(pages: &[Value], previous: &[Value]) -> Result<Vec<Value>, String> {
+    let (Some(base), Some(first)) = (previous.first(), pages.first()) else {
+        return Ok(pages.to_vec());
+    };
+    let Some(ranges) = first.get("ranges").cloned() else {
+        return Ok(pages.to_vec());
+    };
+    let patch = hubdelta_rs::port::stats_patch(
+        base.get("ranges").cloned().unwrap_or(Value::Null),
+        ranges.clone(),
+    )?;
+    let mut fields = first.as_object().cloned().unwrap_or_default();
+    fields.remove("ranges");
+    fields.insert(String::from("indexDelta"), serde_json::json!({"baseRevision": base.get("revision").cloned().unwrap_or(Value::Null),"patch": patch}));
+    let candidate = Value::Object(fields);
+    let result = if patch.as_array().map_or(0, Vec::len) <= 20000
+        && json_bytes(&candidate) < json_bytes(first)
+    {
+        let mut out = vec![candidate];
+        out.extend(pages.iter().skip(1).cloned());
+        out
+    } else {
+        pages.to_vec()
+    };
+    Ok(result)
+}
+
+fn fixed_range_batches(pages: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut batch: Vec<String> = Vec::new();
+    let mut bytes = "{\"pages\":[]}".len();
+    for page in pages {
+        let body = serde_json::to_string(page).unwrap_or_default();
+        let size = body.len();
+        if !batch.is_empty() && bytes + 1 + size > MAX_JSON_BODY_BYTES {
+            out.push(if batch.len() == 1 {
+                batch[0].clone()
+            } else {
+                format!("{{\"pages\":[{}]}}", batch.join(","))
+            });
+            batch.clear();
+            bytes = "{\"pages\":[]}".len();
+        }
+        bytes += size + usize::from(!batch.is_empty());
+        batch.push(body);
+    }
+    if !batch.is_empty() {
+        out.push(if batch.len() == 1 {
+            batch[0].clone()
+        } else {
+            format!("{{\"pages\":[{}]}}", batch.join(","))
+        });
+    }
+    out
+}
+
 fn urlencoding_simple(value: &str) -> String {
     value
         .bytes()
@@ -639,6 +792,8 @@ impl SyncUploader {
         self.acknowledged_history = None;
         self.delta_baseline = None;
         self.fixed_range_key = None;
+        self.fixed_range_revision = None;
+        self.fixed_range_baseline = None;
     }
 
     fn bind(&mut self, url: &str, secret: &str, summary: &Value) {
@@ -711,7 +866,10 @@ impl SyncUploader {
                 .is_some_and(|ack| ack.get("fixedRanges").and_then(Value::as_u64) == Some(1))
             && summary.get("nativeRanges").is_some_and(Value::is_object)
         {
-            if let Err(error) = self.upload_fixed_ranges(url, secret, summary).await {
+            if let Err(error) = self
+                .upload_fixed_ranges(url, secret, summary, ack.as_ref())
+                .await
+            {
                 eprintln!("fixed range upload deferred: {error}");
             }
         }
@@ -814,6 +972,7 @@ impl SyncUploader {
         ingest_url: &str,
         secret: &str,
         summary: &Value,
+        ack: Option<&Value>,
     ) -> Result<(), String> {
         let key = serde_json::to_string(&serde_json::json!([
             summary.get("updatedAt").cloned().unwrap_or(Value::Null),
@@ -824,26 +983,36 @@ impl SyncUploader {
                 .unwrap_or(Value::Null),
         ]))
         .map_err(|error| error.to_string())?;
-        if self.fixed_range_key.as_deref() == Some(key.as_str()) {
+        let ack_revision = ack
+            .and_then(|ack| ack.get("fixedRangeRevision"))
+            .and_then(Value::as_str);
+        if self.fixed_range_key.as_deref() == Some(key.as_str())
+            && (ack_revision.is_none() || ack_revision == self.fixed_range_revision.as_deref())
+        {
             return Ok(());
         }
         let encoded = fixedrangesync_rs::port::encode_fixed_range_snapshot(Some(vec![
             summary.clone(),
-            serde_json::json!({"maxPageBytes": 512 * 1024, "preserveSessionTitles": false}),
+            serde_json::json!({"maxPageBytes":512*1024,"preserveSessionTitles":false}),
         ]))?;
         let ranges = encoded
             .get("ranges")
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        let pages = encoded
+        let encoded_pages = encoded
             .get("pages")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        if ranges.is_empty() || pages.len() > 32 {
+        if ranges.is_empty() || encoded_pages.len() > 32 {
             return Ok(());
         }
+        let rows_pages = if encoded_pages.is_empty() {
+            vec![Value::Array(vec![])]
+        } else {
+            encoded_pages
+        };
         static REVISION_COUNTER: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
         let revision = format!(
@@ -851,8 +1020,61 @@ impl SyncUploader {
             now_ms(),
             REVISION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
+        let total_pages = if rows_pages.len() == 1
+            && rows_pages[0].as_array().is_some_and(|rows| rows.is_empty())
+        {
+            0
+        } else {
+            rows_pages.len()
+        };
+        let mut full = Vec::new();
+        for (page, rows) in rows_pages.iter().enumerate() {
+            let mut body = serde_json::json!({"observedAt":summary.get("updatedAt").cloned().unwrap_or(Value::Null),"revision":revision,"page":page,"rows":rows});
+            if page == 0 {
+                body["ranges"] = Value::Object(ranges.clone());
+                body["totalPages"] = serde_json::json!(total_pages);
+            }
+            full.push(body);
+        }
+        let previous = if ack
+            .and_then(|ack| ack.get("fixedRangeDelta"))
+            .and_then(Value::as_u64)
+            == Some(1)
+        {
+            self.fixed_range_baseline.clone().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let row_pages = fixed_range_delta_pages(&previous, &full)?;
+        let pages = if ack
+            .and_then(|ack| ack.get("fixedRangeIndexDelta"))
+            .and_then(Value::as_u64)
+            == Some(1)
+        {
+            fixed_range_index_delta(&row_pages, &previous)?
+        } else {
+            row_pages
+        };
+        let has_delta = pages
+            .iter()
+            .any(|page| page.get("delta").is_some() || page.get("indexDelta").is_some());
+        let batch = ack
+            .and_then(|ack| ack.get("fixedRangeBatch"))
+            .and_then(Value::as_u64)
+            == Some(1)
+            && has_delta;
+        let bodies = if batch {
+            fixed_range_batches(&pages)
+        } else {
+            pages
+                .iter()
+                .map(serde_json::to_string)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
         let base = ingest_url
-            .trim_end_matches("/api/ingest")
+            .strip_suffix("/api/ingest")
+            .unwrap_or(ingest_url)
             .trim_end_matches('/');
         let device_id = summary
             .get("deviceId")
@@ -867,39 +1089,74 @@ impl SyncUploader {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| error.to_string())?;
-        let total_pages =
-            if pages.len() == 1 && pages[0].as_array().is_some_and(|rows| rows.is_empty()) {
-                0
-            } else {
-                pages.len()
-            };
-        for (page, rows) in pages.iter().enumerate() {
-            let mut body = serde_json::json!({
-                "observedAt": summary.get("updatedAt").cloned().unwrap_or(Value::Null),
-                "revision": revision,
-                "page": page,
-                "rows": rows,
-            });
-            if page == 0 {
-                body["ranges"] = Value::Object(ranges.clone());
-                body["totalPages"] = serde_json::json!(total_pages);
+        let send = |bodies: Vec<String>| {
+            let client = &client;
+            let url = &url;
+            async move {
+                for body in bodies {
+                    let mut request = client
+                        .put(url)
+                        .header("content-type", "application/json")
+                        .body(body);
+                    if !secret.is_empty() {
+                        request = request.header("authorization", format!("Bearer {secret}"));
+                    }
+                    let response = request.send().await.map_err(|error| error.to_string())?;
+                    if response.status().is_success() {
+                        let text = response.text().await.map_err(|error| error.to_string())?;
+                        if serde_json::from_str::<Value>(&text)
+                            .ok()
+                            .and_then(|v| v.get("complete").and_then(Value::as_bool))
+                            == Some(true)
+                        {
+                            return Ok(200u16);
+                        }
+                    } else {
+                        let status = response.status().as_u16();
+                        let _ = response.text().await;
+                        if [400, 404, 405, 409, 413].contains(&status) {
+                            return Ok(status);
+                        }
+                        return Err(format!("Fixed range upload failed ({status})"));
+                    }
+                }
+                Ok(0u16)
             }
-            let mut request = client
-                .put(&url)
-                .header("content-type", "application/json")
-                .body(serde_json::to_string(&body).map_err(|error| error.to_string())?);
-            if !secret.is_empty() {
-                request = request.header("authorization", format!("Bearer {secret}"));
+        };
+        let mut status = send(bodies).await?;
+        if [400, 409, 413].contains(&status) && has_delta {
+            let revision2 = format!(
+                "{}-{}",
+                now_ms(),
+                REVISION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            for page in &mut full {
+                page["revision"] = Value::String(revision2.clone());
             }
-            let response = request.send().await.map_err(|error| error.to_string())?;
-            if !response.status().is_success() {
-                return Err(format!(
-                    "Fixed range upload failed ({})",
-                    response.status().as_u16()
-                ));
-            }
+            let bodies = full
+                .iter()
+                .map(serde_json::to_string)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            status = send(bodies).await?;
         }
-        self.fixed_range_key = Some(key);
+        if status == 200 {
+            self.fixed_range_key = Some(key);
+            self.fixed_range_revision = full
+                .first()
+                .and_then(|page| page.get("revision"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            self.fixed_range_baseline = if ack
+                .and_then(|ack| ack.get("fixedRangeDelta"))
+                .and_then(Value::as_u64)
+                == Some(1)
+            {
+                Some(full)
+            } else {
+                None
+            };
+        }
         Ok(())
     }
 
@@ -988,6 +1245,55 @@ mod tests {
                 .as_array()
                 .is_some_and(|pages| !pages.is_empty())
         );
+    }
+
+    #[test]
+    fn fixed_range_delta_pages_report_changed_and_removed_rows_in_order() {
+        let row = |key: String, tokens| serde_json::json!(["week", "claude", key, {"totalTokens": tokens, "padding": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}]);
+        let mut base_rows = vec![row("a".into(), 1)];
+        let mut next_rows = vec![row("a".to_string(), 3)];
+        for index in 0..20 {
+            base_rows.push(row(format!("keep{index}"), 2));
+            next_rows.push(row(format!("keep{index}"), 2));
+        }
+        for index in 0..20 {
+            base_rows.push(row(format!("gone{index}"), 2));
+        }
+        let previous = vec![
+            serde_json::json!({"revision":"base-rev","ranges":{"week":{"firstPage":0,"pageCount":1}},"rows":base_rows}),
+        ];
+        let next = vec![
+            serde_json::json!({"revision":"next-rev","page":0,"ranges":{"week":{"firstPage":0,"pageCount":1}},"rows":next_rows}),
+        ];
+        let delta = fixed_range_delta_pages(&previous, &next).unwrap();
+        assert_eq!(delta[0]["delta"]["baseRevision"], "base-rev");
+        assert_eq!(delta[0]["delta"]["upsert"].as_array().unwrap().len(), 1);
+        assert_eq!(delta[0]["delta"]["remove"].as_array().unwrap().len(), 20);
+        assert_eq!(
+            delta[0]["delta"]["remove"][0],
+            serde_json::json!("[\"week\",\"claude\",\"gone0\"]")
+        );
+    }
+
+    #[test]
+    fn fixed_range_index_delta_uses_stats_patch_when_smaller() {
+        let mut base_ranges = serde_json::Map::new();
+        let mut next_ranges = serde_json::Map::new();
+        for index in 0..80 {
+            let name = if index == 0 {
+                "week".to_string()
+            } else {
+                format!("2026-10-{:02}", index % 28 + 1)
+            };
+            base_ranges.insert(name.clone(), serde_json::json!({"start":"2026-10-01","end":"2026-10-01","firstPage":index,"pageCount":1}));
+            next_ranges.insert(name, serde_json::json!({"start":"2026-10-01","end":"2026-10-01","firstPage":index,"pageCount":1}));
+        }
+        next_ranges.insert("week".into(), serde_json::json!({"start":"2026-10-01","end":"2026-10-01","firstPage":0,"pageCount":2}));
+        let previous = vec![serde_json::json!({"revision":"base","ranges":base_ranges})];
+        let pages = vec![serde_json::json!({"revision":"next","ranges":next_ranges,"rows":[]})];
+        let out = fixed_range_index_delta(&pages, &previous).unwrap();
+        assert_eq!(out[0]["indexDelta"]["baseRevision"], "base");
+        assert!(out[0].get("ranges").is_none());
     }
 
     #[test]
