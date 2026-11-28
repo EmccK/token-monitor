@@ -49,6 +49,20 @@ struct ActiveWatch {
     primitive: WatchPrimitive,
     setup: Box<WatchSetup>,
     clients: String,
+    directory_key: String,
+}
+
+enum WatchPlan {
+    Ready {
+        clients: String,
+        setup: Box<WatchSetup>,
+    },
+    Disabled,
+    Refused {
+        code: &'static str,
+        message: String,
+    },
+    Failed(String),
 }
 
 struct RuntimeContext<'a> {
@@ -60,19 +74,15 @@ struct RuntimeContext<'a> {
     platform: &'a str,
 }
 
-fn start_watch(ctx: &RuntimeContext<'_>) -> Option<ActiveWatch> {
+fn plan_watch(ctx: &RuntimeContext<'_>) -> WatchPlan {
     if !ctx.config.watch_enabled {
-        println!("Token Monitor agent watch disabled; using interval scans only");
-        return None;
+        return WatchPlan::Disabled;
     }
     let clients = match seed_agent_clients(&ctx.config.clients, ctx.data_dir, !ctx.config.dry_run) {
         Ok(clients) => clients,
-        Err(error) => {
-            eprintln!("Token Monitor agent watch disabled: client seeding failed: {error}");
-            return None;
-        }
+        Err(error) => return WatchPlan::Failed(format!("client seeding failed: {error}")),
     };
-    let outcome = match plan_watch_setup(
+    match plan_watch_setup(
         &clients,
         ctx.env,
         ctx.home,
@@ -81,26 +91,21 @@ fn start_watch(ctx: &RuntimeContext<'_>) -> Option<ActiveWatch> {
         false,
         WATCH_POLLING_ENTRY_LIMIT,
     ) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            eprintln!("Token Monitor agent watch disabled: setup failed: {error}");
-            return None;
-        }
-    };
-    let setup = match outcome {
-        WatchSetupOutcome::Ready(setup) => setup,
-        WatchSetupOutcome::Refused(refusal) => {
-            eprintln!(
-                "Token Monitor agent watch refused ({}): {}; using interval scans only",
-                refusal.code, refusal.message
-            );
-            return None;
-        }
-    };
-    if setup.dirs.is_empty() {
-        println!("No watchable client data directories found; relying on fallback interval only");
-        return None;
+        Ok(WatchSetupOutcome::Ready(setup)) => WatchPlan::Ready { clients, setup },
+        Ok(WatchSetupOutcome::Refused(refusal)) => WatchPlan::Refused {
+            code: refusal.code,
+            message: refusal.message,
+        },
+        Err(error) => WatchPlan::Failed(format!("setup failed: {error}")),
     }
+}
+
+fn watch_directory_key(setup: &WatchSetup) -> String {
+    format!("{:?}|polling={}", setup.dirs, setup.use_polling)
+}
+
+fn install_watch(clients: String, setup: Box<WatchSetup>) -> Option<ActiveWatch> {
+    let directory_key = watch_directory_key(&setup);
     match WatchPrimitive::start(&setup.dirs, setup.policy.entries.clone(), setup.use_polling) {
         Ok(primitive) => {
             println!(
@@ -116,6 +121,7 @@ fn start_watch(ctx: &RuntimeContext<'_>) -> Option<ActiveWatch> {
                 primitive,
                 setup,
                 clients,
+                directory_key,
             })
         }
         Err(error) => {
@@ -125,6 +131,79 @@ fn start_watch(ctx: &RuntimeContext<'_>) -> Option<ActiveWatch> {
             None
         }
     }
+}
+
+/// Re-plan watch roots after full ticks, matching the collector's directory
+/// key behavior. The in-process notify watcher is dropped synchronously before
+/// its replacement opens, so root replacement cannot leave two descriptor sets.
+fn refresh_watch(
+    watch: &mut Option<ActiveWatch>,
+    watched_directory_key: &mut Option<String>,
+    ctx: &RuntimeContext<'_>,
+) {
+    match plan_watch(ctx) {
+        WatchPlan::Disabled => {
+            let key = String::from("disabled");
+            if watched_directory_key.as_deref() != Some(key.as_str()) {
+                println!("Token Monitor agent watch disabled; using interval scans only");
+            }
+            *watch = None;
+            *watched_directory_key = Some(key);
+        }
+        WatchPlan::Failed(error) => {
+            eprintln!("Token Monitor agent watch refresh failed: {error}");
+        }
+        WatchPlan::Refused { code, message } => {
+            let key = format!("refused:{code}");
+            if watched_directory_key.as_deref() != Some(key.as_str()) {
+                if watch.is_some() {
+                    println!(
+                        "Token Monitor agent watch stopped ({code}); using interval scans only"
+                    );
+                }
+                eprintln!("Token Monitor agent watch refused ({code}): {message}");
+            }
+            *watch = None;
+            *watched_directory_key = Some(key);
+        }
+        WatchPlan::Ready { clients, setup } => {
+            let directory_key = watch_directory_key(&setup);
+            if watched_directory_key.as_deref() == Some(directory_key.as_str()) {
+                return;
+            }
+            if setup.dirs.is_empty() {
+                if watch.is_some() {
+                    println!(
+                        "No watchable client data directories remain; relying on fallback interval only"
+                    );
+                } else {
+                    println!(
+                        "No watchable client data directories found; relying on fallback interval only"
+                    );
+                }
+                *watch = None;
+                *watched_directory_key = Some(directory_key);
+                return;
+            }
+            // Drop the old in-process watcher before installing its replacement.
+            *watch = None;
+            if let Some(active) = install_watch(clients, setup) {
+                *watched_directory_key = Some(active.directory_key.clone());
+                *watch = Some(active);
+            } else {
+                // A failed install is not a confirmed directory key: the next
+                // full tick retries the replacement instead of sticking interval-only.
+                *watched_directory_key = None;
+            }
+        }
+    }
+}
+
+fn start_watch(ctx: &RuntimeContext<'_>) -> (Option<ActiveWatch>, Option<String>) {
+    let mut watch = None;
+    let mut watched_directory_key = None;
+    refresh_watch(&mut watch, &mut watched_directory_key, ctx);
+    (watch, watched_directory_key)
 }
 
 fn timer_at(delay_ms: u64) -> Instant {
@@ -343,7 +422,7 @@ pub async fn run_continuous(
         home,
         platform,
     };
-    let mut watch = start_watch(&ctx);
+    let (mut watch, mut watched_directory_key) = start_watch(&ctx);
     let mut uploader = SyncUploader::default();
     let mut history_schedule = HistorySchedule::default();
     let mut state = CollectionState::default();
@@ -377,12 +456,17 @@ pub async fn run_continuous(
                     }
                     Err(error) => eprintln!("Token Monitor agent tick failed: {error}"),
                 }
+                // Root discovery belongs to the collection attempt, not to hub
+                // upload success. Re-plan even when posting failed, as the
+                // original collector rebuilds after its internal full tick.
+                refresh_watch(&mut watch, &mut watched_directory_key, &ctx);
                 next_full_at = Some(timer_at(config.interval_ms.max(1000.0) as u64));
             }
             batch = next_watch_batch(&mut watch) => {
                 let Some((events, errors)) = batch else {
                     eprintln!("Token Monitor agent watcher stopped; using interval scans only");
                     watch = None;
+                    watched_directory_key = None;
                     continue;
                 };
                 for error in errors {
