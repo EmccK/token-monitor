@@ -49,13 +49,14 @@ fn period_from_report(
 }
 
 /// First raw-usage vertical slice. This deliberately does not claim collector
-/// parity: session metadata, Cursor lifecycle, WSL, source health, history and
-/// upload are still shell work ahead.
+/// parity: Cursor lifecycle, WSL, source health, session archive and watch
+/// runtime are still shell work ahead.
 pub async fn collect_raw_usage_once(
     config: &AgentConfig,
     env: &HashMap<String, String>,
     data_dir: &Path,
     hostname: &str,
+    include_history: bool,
 ) -> Result<Value, String> {
     let clients = seed_agent_clients(&config.clients, data_dir, !config.dry_run)?;
     if clients.is_empty() {
@@ -139,7 +140,7 @@ pub async fn collect_raw_usage_once(
         data_dir,
         config.projects_enabled,
     )?;
-    let history = if config.history_enabled {
+    let history = if config.history_enabled && include_history {
         match run_graph_scan(&command, &clients, &time_zone, 60_000).await {
             Ok(graph) => {
                 let parsed = history_rs::port::parse_graph_result(graph)?;
@@ -213,7 +214,10 @@ pub async fn collect_raw_usage_once(
     );
     if let Some(history) = history {
         summary.insert("history".into(), history);
+    } else if !config.history_enabled {
+        summary.insert("history".into(), Value::Null);
     }
+    summary.insert("wslStatus".into(), Value::Null);
     summary.insert("today".into(), today);
     summary.insert("month".into(), month);
     summary.insert("allTime".into(), all_time);

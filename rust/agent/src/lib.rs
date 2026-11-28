@@ -4,6 +4,7 @@ pub mod dotenv;
 pub mod hostmeta;
 pub mod paths;
 pub mod pid;
+pub mod runtime;
 pub mod scan;
 pub mod seed;
 pub mod sessionmeta;

@@ -40,10 +40,16 @@ async fn collect_and_post(
     data_dir: &std::path::Path,
     hostname: &str,
     uploader: &mut token_monitor_agent::upload::SyncUploader,
+    include_history: bool,
 ) -> Result<(), String> {
-    let summary =
-        token_monitor_agent::collect::collect_raw_usage_once(config, env, data_dir, hostname)
-            .await?;
+    let summary = token_monitor_agent::collect::collect_raw_usage_once(
+        config,
+        env,
+        data_dir,
+        hostname,
+        include_history,
+    )
+    .await?;
     uploader
         .post_usage(&config.hub_url, &config.secret, &summary)
         .await?;
@@ -141,6 +147,7 @@ async fn main() {
                 &env,
                 &data_dir,
                 &hostname(),
+                true,
             )
             .await
             {
@@ -159,7 +166,7 @@ async fn main() {
             }
         }
         let mut uploader = token_monitor_agent::upload::SyncUploader::default();
-        match collect_and_post(&config, &env, &data_dir, &hostname(), &mut uploader).await {
+        match collect_and_post(&config, &env, &data_dir, &hostname(), &mut uploader, true).await {
             Ok(()) => return,
             Err(error) => {
                 eprintln!("Token Monitor agent failed: {error}");
@@ -172,13 +179,31 @@ async fn main() {
     // today-only deltas, anchors and ordered self-sync remain unimplemented.
     let hostname_value = hostname();
     let mut uploader = token_monitor_agent::upload::SyncUploader::default();
+    let mut history_schedule = token_monitor_agent::runtime::HistorySchedule::default();
     loop {
-        let tick = collect_and_post(&config, &env, &data_dir, &hostname_value, &mut uploader);
+        let planned = history_schedule.plan(
+            token_monitor_agent::runtime::now_ms(),
+            config.history_interval_ms,
+            config.history_enabled,
+        );
+        let Ok((include_history, today_key)) = planned else {
+            eprintln!("Token Monitor agent tick failed: could not compute history schedule");
+            break;
+        };
+        let tick = collect_and_post(
+            &config,
+            &env,
+            &data_dir,
+            &hostname_value,
+            &mut uploader,
+            include_history,
+        );
         tokio::pin!(tick);
         tokio::select! {
             result = &mut tick => {
-                if let Err(error) = result {
-                    eprintln!("Token Monitor agent tick failed: {error}");
+                match result {
+                    Ok(()) => history_schedule.finish(today_key),
+                    Err(error) => eprintln!("Token Monitor agent tick failed: {error}"),
                 }
             }
             _ = shutdown_signal() => {

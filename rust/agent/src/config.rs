@@ -16,6 +16,7 @@ pub struct AgentConfig {
     pub limits_refresh_ms: f64,
     pub limits_refresh_mode: String,
     pub history_enabled: bool,
+    pub history_interval_ms: f64,
     pub sync_session_titles: bool,
     pub projects_enabled: bool,
     pub session_usage_archive_enabled: bool,
@@ -267,6 +268,14 @@ pub fn config_from(argv: &[String], env: &HashMap<String, String>, hostname: &st
             ),
             true,
         ),
+        history_interval_ms: collectorcore_rs::port::normalize_history_interval_ms(
+            env.get("TOKEN_MONITOR_HISTORY_INTERVAL_MS")
+                .map(|value| serde_json::Value::String(value.clone()))
+                .unwrap_or_else(|| serde_json::json!({"$undefined": true})),
+        )
+        .ok()
+        .and_then(|value| value.as_f64())
+        .unwrap_or(900_000.0),
         sync_session_titles: parse_boolean(
             arg_or_env(
                 &args,
