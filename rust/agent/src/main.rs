@@ -86,14 +86,20 @@ async fn main() {
         std::env::consts::OS
     };
     let data_dir = token_monitor_agent::paths::shared_data_dir(&env, platform, &home);
-    let _pid_guard = match token_monitor_agent::pid::PidFileGuard::register(
-        &token_monitor_agent::paths::pid_file_path(&data_dir),
-    ) {
-        Ok(guard) => guard,
-        Err(error) => {
-            eprintln!("Token Monitor agent failed to write pid file: {error}");
-            std::process::exit(1);
-        }
+    let _pid_guard = if config.dry_run {
+        None
+    } else {
+        Some(
+            match token_monitor_agent::pid::PidFileGuard::register(
+                &token_monitor_agent::paths::pid_file_path(&data_dir),
+            ) {
+                Ok(guard) => guard,
+                Err(error) => {
+                    eprintln!("Token Monitor agent failed to write pid file: {error}");
+                    std::process::exit(1);
+                }
+            },
+        )
     };
     let startup_message = format!(
         "Token Monitor agent device={} hub={} intervalMs={} watch={} projects={} history={} sessionArchive={} limits={}",
