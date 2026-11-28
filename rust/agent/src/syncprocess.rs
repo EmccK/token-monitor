@@ -27,6 +27,7 @@ async fn terminate_child(child: &mut tokio::process::Child, pid: u32) -> bool {
     )
 }
 
+#[derive(Debug)]
 pub struct ProcessCapture {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
