@@ -26,6 +26,56 @@ pub struct WatchEvent {
     pub path: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchFailure {
+    pub message: String,
+    pub descriptor_code: Option<&'static str>,
+}
+
+impl WatchFailure {
+    fn new(message: String, descriptor_code: Option<&'static str>) -> Self {
+        Self {
+            message,
+            descriptor_code,
+        }
+    }
+}
+
+impl std::fmt::Display for WatchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+fn descriptor_code_for_io(error: &std::io::Error) -> Option<&'static str> {
+    #[cfg(unix)]
+    match error.raw_os_error() {
+        // POSIX descriptor/watch budget failures shared by Linux and macOS.
+        Some(23) => return Some("ENFILE"),
+        Some(24) => return Some("EMFILE"),
+        Some(28) => return Some("ENOSPC"),
+        _ => {}
+    }
+    None
+}
+
+pub fn watch_descriptor_error_code(error: &notify::Error) -> Option<&'static str> {
+    match &error.kind {
+        notify::ErrorKind::MaxFilesWatch => Some("ENOSPC"),
+        notify::ErrorKind::Io(error) => descriptor_code_for_io(error),
+        _ => None,
+    }
+}
+
+fn failure_from_notify(error: &notify::Error, context: Option<&Path>) -> WatchFailure {
+    let descriptor_code = watch_descriptor_error_code(error);
+    let message = match context {
+        Some(path) => format!("{}: {error}", path.display()),
+        None => error.to_string(),
+    };
+    WatchFailure::new(message, descriptor_code)
+}
+
 enum Backend {
     Native(RecommendedWatcher),
     Poll(PollWatcher),
@@ -62,7 +112,7 @@ pub struct WatchPrimitive {
     watched_dirs: HashSet<String>,
     expanded_dirs: HashSet<PathBuf>,
     manual_registration: bool,
-    errors: Vec<String>,
+    errors: Vec<WatchFailure>,
 }
 
 fn push_event(
@@ -85,7 +135,7 @@ impl WatchPrimitive {
         dirs: &[String],
         entries: Vec<WatchPolicyEntry>,
         use_polling: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, WatchFailure> {
         let (sender, notify_receiver) = channel();
         let (async_sender, receiver) = unbounded_channel();
         std::thread::spawn(move || {
@@ -99,11 +149,12 @@ impl WatchPrimitive {
         let backend = if use_polling {
             Backend::Poll(
                 PollWatcher::new(sender, config.with_poll_interval(Duration::from_secs(2)))
-                    .map_err(|error| error.to_string())?,
+                    .map_err(|error| failure_from_notify(&error, None))?,
             )
         } else {
             Backend::Native(
-                RecommendedWatcher::new(sender, config).map_err(|error| error.to_string())?,
+                RecommendedWatcher::new(sender, config)
+                    .map_err(|error| failure_from_notify(&error, None))?,
             )
         };
         let manual_registration =
@@ -127,7 +178,7 @@ impl WatchPrimitive {
         watch_path_ignored(&self.entries, &path.to_string_lossy())
     }
 
-    fn register_root(&mut self, root: &Path) -> Result<(), String> {
+    fn register_root(&mut self, root: &Path) -> Result<(), WatchFailure> {
         if self.manual_registration {
             return self.register_tree(root);
         }
@@ -135,12 +186,12 @@ impl WatchPrimitive {
         if self.watched_dirs.insert(key) {
             self.backend
                 .watch(root, true)
-                .map_err(|error| format!("{}: {error}", root.display()))?;
+                .map_err(|error| failure_from_notify(&error, Some(root)))?;
         }
         Ok(())
     }
 
-    fn register_tree(&mut self, root: &Path) -> Result<(), String> {
+    fn register_tree(&mut self, root: &Path) -> Result<(), WatchFailure> {
         let mut pending = vec![root.to_path_buf()];
         while let Some(dir) = pending.pop() {
             if self.ignored(&dir) {
@@ -150,7 +201,7 @@ impl WatchPrimitive {
             if self.watched_dirs.insert(key) {
                 self.backend
                     .watch(&dir, false)
-                    .map_err(|error| format!("{}: {error}", dir.display()))?;
+                    .map_err(|error| failure_from_notify(&error, Some(&dir)))?;
             }
             let Ok(canonical) = std::fs::canonicalize(&dir) else {
                 continue;
@@ -321,7 +372,7 @@ impl WatchPrimitive {
         normalized
     }
 
-    fn drain_notify_events<I>(&mut self, raw_events: I) -> (Vec<WatchEvent>, Vec<String>)
+    fn drain_notify_events<I>(&mut self, raw_events: I) -> (Vec<WatchEvent>, Vec<WatchFailure>)
     where
         I: IntoIterator<Item = Result<Event, notify::Error>>,
     {
@@ -329,13 +380,13 @@ impl WatchPrimitive {
         for raw in raw_events {
             match raw {
                 Ok(event) => events.extend(self.normalize_event(event)),
-                Err(error) => self.errors.push(error.to_string()),
+                Err(error) => self.errors.push(failure_from_notify(&error, None)),
             }
         }
         (events, std::mem::take(&mut self.errors))
     }
 
-    pub fn drain(&mut self) -> (Vec<WatchEvent>, Vec<String>) {
+    pub fn drain(&mut self) -> (Vec<WatchEvent>, Vec<WatchFailure>) {
         let mut raw_events = Vec::new();
         while let Ok(event) = self.receiver.try_recv() {
             raw_events.push(event);
@@ -345,7 +396,7 @@ impl WatchPrimitive {
 
     /// Wait for the next filesystem event batch without polling the Tokio loop.
     /// Events already queued behind the first one are drained into the same batch.
-    pub async fn next_batch(&mut self) -> Option<(Vec<WatchEvent>, Vec<String>)> {
+    pub async fn next_batch(&mut self) -> Option<(Vec<WatchEvent>, Vec<WatchFailure>)> {
         let first = self.receiver.recv().await?;
         let mut raw_events = vec![first];
         while let Ok(event) = self.receiver.try_recv() {
@@ -365,6 +416,23 @@ impl WatchPrimitive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notify_watch_limit_maps_to_descriptor_fallback_code() {
+        let error = notify::Error::new(notify::ErrorKind::MaxFilesWatch);
+        assert_eq!(watch_descriptor_error_code(&error), Some("ENOSPC"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_descriptor_io_errors_keep_original_codes() {
+        let emfile = notify::Error::io(std::io::Error::from_raw_os_error(24));
+        let enfile = notify::Error::io(std::io::Error::from_raw_os_error(23));
+        let enospc = notify::Error::io(std::io::Error::from_raw_os_error(28));
+        assert_eq!(watch_descriptor_error_code(&emfile), Some("EMFILE"));
+        assert_eq!(watch_descriptor_error_code(&enfile), Some("ENFILE"));
+        assert_eq!(watch_descriptor_error_code(&enospc), Some("ENOSPC"));
+    }
     use crate::sources::watch_client_roots;
     use crate::watchpolicy::build_watch_policy;
     use std::collections::HashMap;

@@ -14,7 +14,7 @@ use crate::seed::seed_agent_clients;
 use crate::selfsync::{SourceSyncQueue, maybe_sync_antigravity_source_event};
 use crate::upload::SyncUploader;
 use crate::watchflow::{source_sync_clients_for_path, usage_clients_for_path};
-use crate::watchruntime::{WatchEvent, WatchPrimitive};
+use crate::watchruntime::{WatchEvent, WatchFailure, WatchPrimitive};
 use crate::watchschedule::{WatchFire, WatchScheduler};
 use crate::watchsetup::{
     WATCH_POLLING_ENTRY_LIMIT, WatchSetup, WatchSetupOutcome, plan_watch_setup,
@@ -74,7 +74,7 @@ struct RuntimeContext<'a> {
     platform: &'a str,
 }
 
-fn plan_watch(ctx: &RuntimeContext<'_>) -> WatchPlan {
+fn plan_watch(ctx: &RuntimeContext<'_>, preferred_polling: bool) -> WatchPlan {
     if !ctx.config.watch_enabled {
         return WatchPlan::Disabled;
     }
@@ -87,7 +87,7 @@ fn plan_watch(ctx: &RuntimeContext<'_>) -> WatchPlan {
         ctx.env,
         ctx.home,
         ctx.platform,
-        false,
+        preferred_polling,
         false,
         WATCH_POLLING_ENTRY_LIMIT,
     ) {
@@ -104,33 +104,25 @@ fn watch_directory_key(setup: &WatchSetup) -> String {
     format!("{:?}|polling={}", setup.dirs, setup.use_polling)
 }
 
-fn install_watch(clients: String, setup: Box<WatchSetup>) -> Option<ActiveWatch> {
+fn install_watch(clients: String, setup: Box<WatchSetup>) -> Result<ActiveWatch, WatchFailure> {
     let directory_key = watch_directory_key(&setup);
-    match WatchPrimitive::start(&setup.dirs, setup.policy.entries.clone(), setup.use_polling) {
-        Ok(primitive) => {
-            println!(
-                "Token Monitor agent watching {} root(s){}",
-                setup.dirs.len(),
-                if setup.use_polling {
-                    " using polling"
-                } else {
-                    ""
-                }
-            );
-            Some(ActiveWatch {
-                primitive,
-                setup,
-                clients,
-                directory_key,
-            })
+    let primitive =
+        WatchPrimitive::start(&setup.dirs, setup.policy.entries.clone(), setup.use_polling)?;
+    println!(
+        "Token Monitor agent watching {} root(s){}",
+        setup.dirs.len(),
+        if setup.use_polling {
+            " using polling"
+        } else {
+            ""
         }
-        Err(error) => {
-            eprintln!(
-                "Token Monitor agent watch failed to start: {error}; using interval scans only"
-            );
-            None
-        }
-    }
+    );
+    Ok(ActiveWatch {
+        primitive,
+        setup,
+        clients,
+        directory_key,
+    })
 }
 
 /// Re-plan watch roots after full ticks, matching the collector's directory
@@ -139,9 +131,10 @@ fn install_watch(clients: String, setup: Box<WatchSetup>) -> Option<ActiveWatch>
 fn refresh_watch(
     watch: &mut Option<ActiveWatch>,
     watched_directory_key: &mut Option<String>,
+    preferred_polling: &mut bool,
     ctx: &RuntimeContext<'_>,
 ) {
-    match plan_watch(ctx) {
+    match plan_watch(ctx, *preferred_polling) {
         WatchPlan::Disabled => {
             let key = String::from("disabled");
             if watched_directory_key.as_deref() != Some(key.as_str()) {
@@ -187,23 +180,53 @@ fn refresh_watch(
             }
             // Drop the old in-process watcher before installing its replacement.
             *watch = None;
-            if let Some(active) = install_watch(clients, setup) {
-                *watched_directory_key = Some(active.directory_key.clone());
-                *watch = Some(active);
-            } else {
-                // A failed install is not a confirmed directory key: the next
-                // full tick retries the replacement instead of sticking interval-only.
-                *watched_directory_key = None;
+            let attempted_polling = setup.use_polling;
+            match install_watch(clients, setup) {
+                Ok(active) => {
+                    *watched_directory_key = Some(active.directory_key.clone());
+                    *watch = Some(active);
+                }
+                Err(error) => {
+                    let descriptor_code = error.descriptor_code;
+                    let mut retried_with_polling = false;
+                    if !attempted_polling
+                        && descriptor_code.is_some()
+                        && !crate::watchpolicy::watch_polling_forbidden(ctx.env)
+                    {
+                        println!(
+                            "Native file events unavailable ({}); falling back to 2s polling",
+                            descriptor_code.unwrap_or("ENOSPC")
+                        );
+                        *preferred_polling = true;
+                        retried_with_polling = true;
+                        refresh_watch(watch, watched_directory_key, preferred_polling, ctx);
+                    } else {
+                        eprintln!(
+                            "Token Monitor agent watch failed to start: {error}; using interval scans only"
+                        );
+                    }
+                    // A failed install is not a confirmed directory key: the next
+                    // full tick retries the replacement instead of sticking interval-only.
+                    if watch.is_none() && !retried_with_polling {
+                        *watched_directory_key = None;
+                    }
+                }
             }
         }
     }
 }
 
-fn start_watch(ctx: &RuntimeContext<'_>) -> (Option<ActiveWatch>, Option<String>) {
+fn start_watch(ctx: &RuntimeContext<'_>) -> (Option<ActiveWatch>, Option<String>, bool) {
     let mut watch = None;
     let mut watched_directory_key = None;
-    refresh_watch(&mut watch, &mut watched_directory_key, ctx);
-    (watch, watched_directory_key)
+    let mut preferred_polling = false;
+    refresh_watch(
+        &mut watch,
+        &mut watched_directory_key,
+        &mut preferred_polling,
+        ctx,
+    );
+    (watch, watched_directory_key, preferred_polling)
 }
 
 fn timer_at(delay_ms: u64) -> Instant {
@@ -220,7 +243,7 @@ async fn wait_until(deadline: Option<Instant>) {
 
 async fn next_watch_batch(
     watch: &mut Option<ActiveWatch>,
-) -> Option<(Vec<WatchEvent>, Vec<String>)> {
+) -> Option<(Vec<WatchEvent>, Vec<WatchFailure>)> {
     if let Some(watch) = watch.as_mut() {
         watch.primitive.next_batch().await
     } else {
@@ -422,7 +445,7 @@ pub async fn run_continuous(
         home,
         platform,
     };
-    let (mut watch, mut watched_directory_key) = start_watch(&ctx);
+    let (mut watch, mut watched_directory_key, mut preferred_polling) = start_watch(&ctx);
     let mut uploader = SyncUploader::default();
     let mut history_schedule = HistorySchedule::default();
     let mut state = CollectionState::default();
@@ -459,7 +482,7 @@ pub async fn run_continuous(
                 // Root discovery belongs to the collection attempt, not to hub
                 // upload success. Re-plan even when posting failed, as the
                 // original collector rebuilds after its internal full tick.
-                refresh_watch(&mut watch, &mut watched_directory_key, &ctx);
+                refresh_watch(&mut watch, &mut watched_directory_key, &mut preferred_polling, &ctx);
                 next_full_at = Some(timer_at(config.interval_ms.max(1000.0) as u64));
             }
             batch = next_watch_batch(&mut watch) => {
@@ -469,8 +492,11 @@ pub async fn run_continuous(
                     watched_directory_key = None;
                     continue;
                 };
+                let descriptor_code = errors
+                    .iter()
+                    .find_map(|error| error.descriptor_code);
                 for error in errors {
-                    eprintln!("Token Monitor agent watcher error: {error}");
+                    eprintln!("Token Monitor agent watcher error: {}", error.message);
                 }
                 let Some(active) = watch.as_ref() else { continue };
                 let now = now_ms();
@@ -491,6 +517,23 @@ pub async fn run_continuous(
                 stability_at = stability.next_delay_ms(now).map(|delay| timer_at(delay.max(0) as u64));
                 if !source_queue.is_empty() {
                     source_sync_at = arm_source_timer(&source_queue, &state, now);
+                }
+                if descriptor_code.is_some()
+                    && !active.setup.use_polling
+                    && !crate::watchpolicy::watch_polling_forbidden(ctx.env)
+                {
+                    println!(
+                        "Native file events unavailable ({}); falling back to 2s polling",
+                        descriptor_code.unwrap_or("ENOSPC")
+                    );
+                    preferred_polling = true;
+                    watched_directory_key = None;
+                    refresh_watch(
+                        &mut watch,
+                        &mut watched_directory_key,
+                        &mut preferred_polling,
+                        &ctx,
+                    );
                 }
             }
             _ = wait_until(stability_at) => {
