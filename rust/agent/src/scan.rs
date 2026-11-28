@@ -64,6 +64,54 @@ fn valid_window_day(value: &str) -> bool {
     jiff::civil::Date::new(year as i16, month, day).is_ok()
 }
 
+pub fn day_key_add_days(key: &str, delta: i64) -> Result<String, String> {
+    let date = jiff::civil::Date::strptime("%Y-%m-%d", key)
+        .map_err(|error| format!("invalid day key {key}: {error}"))?;
+    let span = jiff::Span::new().days(delta);
+    let shifted = date
+        .checked_add(span)
+        .map_err(|error| format!("day key arithmetic failed for {key}: {error}"))?;
+    Ok(shifted.to_string())
+}
+
+pub fn native_range_start(
+    name: &str,
+    today_key: &str,
+    week_starts_on: i64,
+) -> Result<String, String> {
+    match name {
+        "yesterday" => day_key_add_days(today_key, -1),
+        "last7" => day_key_add_days(today_key, -6),
+        "last30" => day_key_add_days(today_key, -29),
+        "week" => {
+            let date = jiff::civil::Date::strptime("%Y-%m-%d", today_key)
+                .map_err(|error| format!("invalid day key {today_key}: {error}"))?;
+            let weekday = i64::from(match date.weekday() {
+                jiff::civil::Weekday::Sunday => 0,
+                jiff::civil::Weekday::Monday => 1,
+                jiff::civil::Weekday::Tuesday => 2,
+                jiff::civil::Weekday::Wednesday => 3,
+                jiff::civil::Weekday::Thursday => 4,
+                jiff::civil::Weekday::Friday => 5,
+                jiff::civil::Weekday::Saturday => 6,
+            });
+            day_key_add_days(today_key, -((weekday - week_starts_on + 7) % 7))
+        }
+        _ => Err(format!("unknown native range {name}")),
+    }
+}
+
+pub fn native_range_past_days(today_key: &str, include_month: bool) -> Result<Vec<String>, String> {
+    let count = 29 + i64::from(include_month);
+    (1..=count)
+        .map(|days| day_key_add_days(today_key, -days))
+        .collect()
+}
+
+pub fn native_day_window(key: &str) -> String {
+    format!("d{key}")
+}
+
 pub fn full_tick_windows(
     today_key: &str,
     all_time_since: &str,
@@ -88,19 +136,14 @@ pub fn full_tick_windows(
         },
     ];
     if include_days {
-        let mut date = jiff::civil::Date::strptime("%Y-%m-%d", today_key).ok();
-        for _ in 0..(29 + usize::from(include_month)) {
-            if let Some(day) = date {
-                date = day.checked_sub(jiff::Span::new().days(1)).ok();
-                if let Some(key_date) = date {
-                    let key = key_date.to_string();
-                    windows.push(ScanWindow {
-                        name: format!("d{key}"),
-                        since: key.clone(),
-                        until: key,
-                    });
-                }
-            }
+        for key in native_range_past_days(today_key, include_month)
+            .expect("native range day arithmetic failed")
+        {
+            windows.push(ScanWindow {
+                name: native_day_window(&key),
+                since: key.clone(),
+                until: key,
+            });
         }
     }
     windows
@@ -737,6 +780,35 @@ mod tests {
         assert_eq!(windows.len(), 32);
         assert_eq!(windows[3].name, "d2026-11-26");
         assert_eq!(windows[31].name, "d2026-10-29");
+    }
+
+    #[test]
+    fn native_range_starts_match_calendar_contract() {
+        assert_eq!(
+            native_range_start("yesterday", "2026-11-27", 1).unwrap(),
+            "2026-11-26"
+        );
+        assert_eq!(
+            native_range_start("last7", "2026-11-27", 1).unwrap(),
+            "2026-11-21"
+        );
+        assert_eq!(
+            native_range_start("last30", "2026-11-27", 1).unwrap(),
+            "2026-10-29"
+        );
+        assert_eq!(
+            native_range_start("week", "2026-11-27", 1).unwrap(),
+            "2026-11-23"
+        );
+        assert_eq!(
+            native_range_start("week", "2026-11-23", 1).unwrap(),
+            "2026-11-23"
+        );
+        assert_eq!(
+            native_range_start("week", "2026-11-22", 1).unwrap(),
+            "2026-11-16"
+        );
+        assert!(native_range_start("unknown", "2026-11-27", 1).is_err());
     }
 
     #[test]
