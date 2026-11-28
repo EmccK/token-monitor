@@ -604,6 +604,25 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// `crypto.randomUUID()`: 122 bits of randomness in the RFC 4122 layout, the
+/// revision shape the hub accepts (`^[a-f0-9-]{16,64}$`). Same implementation
+/// as the hub's own upload baselines.
+fn uuid_v4() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("OS entropy for randomUUID");
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
 fn history_key(history: &Value) -> String {
     let body = serde_json::to_string(history).unwrap_or_default();
     format!("{:x}", Sha256::digest(body.as_bytes()))
@@ -865,13 +884,11 @@ impl SyncUploader {
                 .as_ref()
                 .is_some_and(|ack| ack.get("fixedRanges").and_then(Value::as_u64) == Some(1))
             && summary.get("nativeRanges").is_some_and(Value::is_object)
-        {
-            if let Err(error) = self
+            && let Err(error) = self
                 .upload_fixed_ranges(url, secret, summary, ack.as_ref())
                 .await
-            {
-                eprintln!("fixed range upload deferred: {error}");
-            }
+        {
+            eprintln!("fixed range upload deferred: {error}");
         }
         if !posted.status.is_success() {
             return Err(format!(
@@ -1013,13 +1030,7 @@ impl SyncUploader {
         } else {
             encoded_pages
         };
-        static REVISION_COUNTER: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
-        let revision = format!(
-            "{}-{}",
-            now_ms(),
-            REVISION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
+        let revision = uuid_v4();
         let total_pages = if rows_pages.len() == 1
             && rows_pages[0].as_array().is_some_and(|rows| rows.is_empty())
         {
@@ -1125,11 +1136,7 @@ impl SyncUploader {
         };
         let mut status = send(bodies).await?;
         if [400, 409, 413].contains(&status) && has_delta {
-            let revision2 = format!(
-                "{}-{}",
-                now_ms(),
-                REVISION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            );
+            let revision2 = uuid_v4();
             for page in &mut full {
                 page["revision"] = Value::String(revision2.clone());
             }

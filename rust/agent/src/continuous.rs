@@ -698,6 +698,7 @@ async fn collect_watch_and_post(
     Ok((used_full_fallback, revision))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn collect_targeted_or_upgraded_and_post(
     ctx: &RuntimeContext<'_>,
     uploader: &mut SyncUploader,

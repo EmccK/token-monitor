@@ -30,13 +30,12 @@ pub fn seed_agent_clients(
 ) -> Result<String, String> {
     let marker_path = data_dir.join("seeded-client-splits.json");
     let stored = read_json(&marker_path);
-    if let Some(record) = stored.as_ref().filter(|value| value.is_object()) {
-        if record.get("sourceCsv").and_then(Value::as_str) == Some(resolved)
-            && let Some(clients) = record.get("clients").and_then(Value::as_str)
-            && !clients.is_empty()
-        {
-            return Ok(clients.to_string());
-        }
+    if let Some(record) = stored.as_ref().filter(|value| value.is_object())
+        && record.get("sourceCsv").and_then(Value::as_str) == Some(resolved)
+        && let Some(clients) = record.get("clients").and_then(Value::as_str)
+        && !clients.is_empty()
+    {
+        return Ok(clients.to_string());
     }
     let applied: Vec<String> = stored
         .as_ref()

@@ -1079,6 +1079,7 @@ pub async fn collect_watch_usage_once_with_cursor(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn collect_watch_usage_once_with_cursor_and_history(
     config: &AgentConfig,
     env: &HashMap<String, String>,

@@ -41,29 +41,28 @@ fn detect_device_kind(platform: &str) -> &'static str {
         if let Some(text) = run_text(
             "/usr/sbin/system_profiler",
             &["SPHardwareDataType", "-json"],
-        ) {
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
-                let name = json
-                    .get("SPHardwareDataType")
-                    .and_then(serde_json::Value::as_array)
-                    .and_then(|items| items.first())
-                    .and_then(|item| item.get("machine_name"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                if name.to_ascii_lowercase().contains("macbook") {
-                    return "laptop";
-                }
-                if name.to_ascii_lowercase().contains("mac mini") {
-                    return "mini";
-                }
-                if name.to_ascii_lowercase().contains("mac studio")
-                    || name.to_ascii_lowercase().contains("mac pro")
-                {
-                    return "workstation";
-                }
-                if name.to_ascii_lowercase().contains("imac") {
-                    return "desktop";
-                }
+        ) && let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
+        {
+            let name = json
+                .get("SPHardwareDataType")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|items| items.first())
+                .and_then(|item| item.get("machine_name"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if name.to_ascii_lowercase().contains("macbook") {
+                return "laptop";
+            }
+            if name.to_ascii_lowercase().contains("mac mini") {
+                return "mini";
+            }
+            if name.to_ascii_lowercase().contains("mac studio")
+                || name.to_ascii_lowercase().contains("mac pro")
+            {
+                return "workstation";
+            }
+            if name.to_ascii_lowercase().contains("imac") {
+                return "desktop";
             }
         }
         "computer"

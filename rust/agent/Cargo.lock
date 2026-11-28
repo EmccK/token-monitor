@@ -1607,6 +1607,7 @@ dependencies = [
  "dotenvy",
  "dshpaths-rs",
  "fixedrangesync-rs",
+ "getrandom 0.4.3",
  "history-rs",
  "hubdelta-rs",
  "jiff",

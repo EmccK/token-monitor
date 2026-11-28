@@ -371,24 +371,24 @@ pub fn apply_tokscale_session_metadata(
             {
                 continue;
             }
-            if let Some(identity) = identities.get(&workspace_key).and_then(Value::as_object) {
-                if let Some(project_id) = identity.get("projectId").and_then(Value::as_str) {
-                    row.insert(
-                        String::from("projectId"),
-                        Value::String(project_id.to_string()),
-                    );
-                    row.insert(
-                        String::from("projectLabel"),
-                        Value::String(
-                            identity
-                                .get("projectLabel")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string(),
-                        ),
-                    );
-                    projects += 1;
-                }
+            if let Some(identity) = identities.get(&workspace_key).and_then(Value::as_object)
+                && let Some(project_id) = identity.get("projectId").and_then(Value::as_str)
+            {
+                row.insert(
+                    String::from("projectId"),
+                    Value::String(project_id.to_string()),
+                );
+                row.insert(
+                    String::from("projectLabel"),
+                    Value::String(
+                        identity
+                            .get("projectLabel")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    ),
+                );
+                projects += 1;
             }
         }
     }

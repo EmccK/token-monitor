@@ -74,19 +74,6 @@ fn timestamp_ms(value: Option<&Value>) -> f64 {
         .map_or(0.0, |ms| ms as f64)
 }
 
-fn session_has_period_usage(period: &Value, client: &str, session_id: &str) -> bool {
-    if client.is_empty() || session_id.is_empty() {
-        return false;
-    }
-    period
-        .get("sessions")
-        .and_then(|sessions| sessions.get(format!("{client}:{session_id}")))
-        .and_then(|session| session.get("totalTokens"))
-        .and_then(jssemantics::as_number)
-        .unwrap_or(0.0)
-        > 0.0
-}
-
 fn is_reasoning_effort_client(client: &str) -> bool {
     client == "codex" || client == "claude"
 }
@@ -130,12 +117,45 @@ pub fn propagate_today_projects(
     let Some(today_sessions) = today.get("sessions").and_then(Value::as_object) else {
         return;
     };
+    // `sessionHasPeriodUsage` answers whether a session key carries positive
+    // usage. The mutation pass never touches totalTokens, so the answer is
+    // stable for the whole pass: precompute it once per period instead of
+    // cloning the entire period per session, which is quadratic in the number
+    // of sessions. (JS reads the shared object in place; Rust cannot borrow
+    // the period immutably while a session inside it is borrowed mutably.)
+    let usage_keys: HashMap<String, HashSet<String>> = periods
+        .iter()
+        .map(|(name, period)| {
+            let keys = period
+                .get("sessions")
+                .and_then(Value::as_object)
+                .map(|sessions| {
+                    sessions
+                        .iter()
+                        .filter(|(_, session)| {
+                            session
+                                .get("totalTokens")
+                                .and_then(jssemantics::as_number)
+                                .unwrap_or(0.0)
+                                > 0.0
+                        })
+                        .map(|(key, _)| key.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            (name.clone(), keys)
+        })
+        .collect();
     for (key, session) in today_sessions {
         if object(session).is_none() {
             continue;
         }
         for (period_name, period) in periods.iter_mut() {
-            let period_snapshot = period.clone();
+            let usage_positive = |client: &str, session_id: &str| {
+                usage_keys
+                    .get(period_name)
+                    .is_some_and(|keys| keys.contains(&format!("{client}:{session_id}")))
+            };
             let session_key = key.clone();
             let Some(period_sessions) = period
                 .get_mut("sessions")
@@ -202,12 +222,11 @@ pub fn propagate_today_projects(
                     String::from("title"),
                     session.get("title").cloned().unwrap(),
                 );
-            } else if metadata.scan_title_clears.contains(key) {
-                target.remove("title");
-            } else if metadata.invalidated_title_keys.contains(key)
-                && metadata.t3_titles.get(key).is_some_and(|title| {
-                    target.get("title").and_then(Value::as_str) == Some(title.as_str())
-                })
+            } else if metadata.scan_title_clears.contains(key)
+                || (metadata.invalidated_title_keys.contains(key)
+                    && metadata.t3_titles.get(key).is_some_and(|title| {
+                        target.get("title").and_then(Value::as_str) == Some(title.as_str())
+                    }))
             {
                 target.remove("title");
             }
@@ -246,13 +265,9 @@ pub fn propagate_today_projects(
                     truthy_string(target.get("client"))
                 };
                 let target_parent_session_id = truthy_string(target.get("parentSessionId"));
-                let parent_has_usage =
-                    session_has_period_usage(&period_snapshot, &parent_client, &parent_session_id);
-                let target_parent_has_usage = session_has_period_usage(
-                    &period_snapshot,
-                    &target_parent_client,
-                    &target_parent_session_id,
-                );
+                let parent_has_usage = usage_positive(&parent_client, &parent_session_id);
+                let target_parent_has_usage =
+                    usage_positive(&target_parent_client, &target_parent_session_id);
                 let replaces_t3_link = target_t3_parent
                     && !session_t3_parent
                     && ((parent_client == target_parent_client

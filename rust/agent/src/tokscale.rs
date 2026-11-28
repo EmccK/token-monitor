@@ -212,7 +212,7 @@ pub fn parse_json_output(stdout: &str) -> Result<Value, String> {
     }
     Err(format!(
         "Could not parse tokscale JSON output: {}",
-        &text.chars().take(300).collect::<String>()
+        text.chars().take(300).collect::<String>()
     ))
 }
 
@@ -393,7 +393,7 @@ mod tests {
     #[test]
     fn finds_the_development_bundled_binary() {
         let command = tokscale_command("darwin", "arm64", vec![]).unwrap();
-        assert!(command.bin.is_file() || command.bin == PathBuf::from("node"));
+        assert!(command.bin.is_file() || command.bin == *"node");
         assert!(command.identity.starts_with("bundled|") || command.identity.starts_with("shim|"));
     }
 

@@ -42,5 +42,6 @@ sha2 = "0.10"
 libc = "0.2"
 dotenvy = "0.15"
 notify = "9.0.0"
+getrandom = "0.4"
 
 [workspace]

@@ -466,6 +466,7 @@ async fn capabilities_or_probe(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_scan_attempt(
     command: &TokscaleCommand,
     filter: &str,
@@ -512,6 +513,7 @@ pub async fn run_scan(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_scan_cancellable(
     command: &TokscaleCommand,
     clients: &str,
@@ -737,6 +739,7 @@ pub async fn run_serial_scan(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_serial_scan_cancellable(
     command: &TokscaleCommand,
     clients: &str,
