@@ -3,6 +3,7 @@ pub mod collect;
 pub mod config;
 pub mod continuous;
 pub mod cursorlifecycle;
+pub mod cursorsnapshot;
 pub mod cursorsync;
 pub mod dotenv;
 pub mod hostmeta;
