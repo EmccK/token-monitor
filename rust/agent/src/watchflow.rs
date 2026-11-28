@@ -19,6 +19,20 @@ pub fn usage_clients_for_path(setup: &WatchSetup, file_path: &str) -> Vec<String
     )
 }
 
+pub fn is_cursor_desktop_state_write(file_path: &str) -> bool {
+    std::path::Path::new(file_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "state.vscdb" || name == "state.vscdb-wal")
+}
+
+fn parent_dir(path: &str) -> &str {
+    std::path::Path::new(path)
+        .parent()
+        .and_then(|parent| parent.to_str())
+        .unwrap_or("")
+}
+
 /// Attribute one stable filesystem event to self-sync source owners. This is
 /// the original source-root contract; callers decide which owners their sync
 /// runtime actually supports. Antigravity summary catalog files are excluded
@@ -45,9 +59,29 @@ pub fn source_sync_clients_for_path(
         .into_iter()
         .flat_map(|file| [file.clone(), format!("{file}-wal")])
         .collect::<HashSet<_>>();
+    let cursor_roots = setup
+        .self_sync_roots()
+        .iter()
+        .find(|(client, _)| client == "cursor")
+        .map(|(_, roots)| roots.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|root| canonical(&root))
+        .collect::<HashSet<_>>();
     clients
         .into_iter()
-        .filter(|client| client != "antigravity" || !summary_files.contains(&resolved))
+        .filter(|client| {
+            if client == "antigravity" && summary_files.contains(&resolved) {
+                return false;
+            }
+            if client == "cursor"
+                && (!is_cursor_desktop_state_write(&resolved)
+                    || !cursor_roots.contains(parent_dir(&resolved)))
+            {
+                return false;
+            }
+            true
+        })
         .collect()
 }
 
@@ -131,6 +165,46 @@ mod tests {
             "attributed={attributed:?} roots={:?} ignored={} state={state}",
             setup.self_sync_roots(),
             setup.ignore_for_client("antigravity", &state),
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn cursor_desktop_state_write_is_source_sync_signal() {
+        assert!(is_cursor_desktop_state_write("/x/state.vscdb"));
+        assert!(is_cursor_desktop_state_write("/x/state.vscdb-wal"));
+        assert!(!is_cursor_desktop_state_write("/x/state.vscdb-shm"));
+
+        let base = std::env::temp_dir().join(format!("tm-watchflow-cursor-{}", std::process::id()));
+        let home = base.join("home");
+        let platform = if cfg!(target_os = "macos") {
+            "darwin"
+        } else {
+            "linux"
+        };
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let root =
+            crate::sources::cursor_desktop_watch_roots(&home.to_string_lossy(), platform, &env)
+                .into_iter()
+                .next()
+                .unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let setup = setup_for("cursor", &home);
+        let state = std::path::Path::new(&root)
+            .join("state.vscdb")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            source_sync_clients_for_path(&setup, &state, &env, &home.to_string_lossy(), platform)
+                .contains(&String::from("cursor"))
+        );
+        let shm = std::path::Path::new(&root)
+            .join("state.vscdb-shm")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            !source_sync_clients_for_path(&setup, &shm, &env, &home.to_string_lossy(), platform)
+                .contains(&String::from("cursor"))
         );
         let _ = std::fs::remove_dir_all(base);
     }
