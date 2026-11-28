@@ -101,6 +101,35 @@ pub fn native_range_start(
     }
 }
 
+pub fn native_past_ranges_from_days(
+    native_days: &serde_json::Value,
+    today_key: &str,
+    week_starts_on: i64,
+) -> Result<serde_json::Value, String> {
+    let mut starts = serde_json::Map::new();
+    let mut periods = serde_json::Map::new();
+    for name in ["yesterday", "week", "last7", "last30"] {
+        let start = native_range_start(name, today_key, week_starts_on)?;
+        starts.insert(name.to_string(), serde_json::Value::String(start.clone()));
+        let days = native_days
+            .as_object()
+            .map(|days| {
+                days.iter()
+                    .filter(|(key, _)| key.as_str() >= start.as_str())
+                    .map(|(_, period)| period.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        periods.insert(name.to_string(), usage_rs::port::merge_periods(Some(days))?);
+    }
+    Ok(serde_json::json!({
+        "todayKey": today_key,
+        "weekStartsOn": week_starts_on,
+        "starts": starts,
+        "periods": periods,
+    }))
+}
+
 pub fn matching_native_past_ranges(
     saved: &serde_json::Value,
     today_key: &str,
@@ -866,6 +895,20 @@ mod tests {
         let mut missing = saved.clone();
         missing["periods"].as_object_mut().unwrap().remove("last30");
         assert!(matching_native_past_ranges(&missing, "2026-11-27", 1).is_none());
+    }
+
+    #[test]
+    fn native_past_ranges_merge_days_from_their_range_start() {
+        let day =
+            |tokens| serde_json::json!({"entries": [], "totalTokens": tokens, "sessions": {}});
+        let days = serde_json::json!({
+            "d2026-11-26": day(10),
+            "d2026-11-25": day(20),
+            "d2026-11-20": day(40)
+        });
+        let ranges = native_past_ranges_from_days(&days, "2026-11-27", 1).unwrap();
+        assert_eq!(ranges["starts"]["week"], "2026-11-23");
+        assert!(matching_native_past_ranges(&ranges, "2026-11-27", 1).is_some());
     }
 
     #[test]
