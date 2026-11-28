@@ -18,3 +18,4 @@ pub mod watchpolicy;
 pub mod watchruntime;
 pub mod watchschedule;
 pub mod watchsetup;
+pub mod writestability;
