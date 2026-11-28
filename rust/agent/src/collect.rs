@@ -106,6 +106,7 @@ pub struct UsageAnchor {
     pub cursor_snapshot_key: Option<String>,
     pub native_past_ranges: Option<Value>,
     pub pricing_revision: String,
+    pub source_revision: String,
     pub captured_at_ms: i64,
 }
 
@@ -410,6 +411,7 @@ enum CollectionMode<'a> {
 
 pub const WATCH_ANCHOR_UNAVAILABLE: &str = "watch anchor unavailable";
 pub const PRICING_CHANGED_DURING_SCAN: &str = "pricing changed during scan";
+pub const SOURCES_CHANGED_DURING_SCAN: &str = "scan sources changed during scan";
 fn normalize_graph_history(parsed: Value, today_key: &str) -> Result<Value, String> {
     history_rs::port::normalize_history(
         parsed,
@@ -465,10 +467,11 @@ fn anchor_config_fingerprint(
     all_time_since: &str,
     projects_enabled: bool,
     pricing_revision: &str,
+    source_revision: &str,
 ) -> Result<String, String> {
     let normalized = crate::watchdelta::normalize_clients(clients)?.join(",");
     Ok(format!(
-        "{normalized}|{all_time_since}|projects:{}|pricing:{pricing_revision}",
+        "{normalized}|{all_time_since}|projects:{}{source_revision}|pricing:{pricing_revision}",
         if projects_enabled { "on" } else { "off" }
     ))
 }
@@ -500,7 +503,7 @@ fn persist_usage_anchor(
         "today": anchor.today,
         "month": anchor.month,
         "allTime": anchor.all_time,
-        "configFingerprint": anchor_config_fingerprint(clients, all_time_since, projects_enabled, pricing_revision)?,
+        "configFingerprint": anchor_config_fingerprint(clients, all_time_since, projects_enabled, pricing_revision, &anchor.source_revision)?,
         "fullScanAt": crate::runtime::iso_from_ms(anchor.captured_at_ms),
     });
     if let Some(key) = &anchor.cursor_snapshot_key {
@@ -525,6 +528,7 @@ fn trusted_cursor_snapshot_key_with_revision(
     all_time_since: &str,
     projects_enabled: bool,
     pricing_revision: &str,
+    source_revision: &str,
     now_ms: i64,
 ) -> Option<String> {
     let text = std::fs::read_to_string(anchor_path(data_dir)).ok()?;
@@ -545,9 +549,15 @@ fn trusted_cursor_snapshot_key_with_revision(
     }
     if saved.get("configFingerprint").and_then(Value::as_str)
         != Some(
-            anchor_config_fingerprint(clients, all_time_since, projects_enabled, pricing_revision)
-                .ok()?
-                .as_str(),
+            anchor_config_fingerprint(
+                clients,
+                all_time_since,
+                projects_enabled,
+                pricing_revision,
+                source_revision,
+            )
+            .ok()?
+            .as_str(),
         )
     {
         return None;
@@ -566,12 +576,25 @@ pub fn trusted_cursor_snapshot_key(
     env: &HashMap<String, String>,
     now_ms: i64,
 ) -> Option<String> {
+    let home = env
+        .get("HOME")
+        .or_else(|| env.get("USERPROFILE"))
+        .cloned()
+        .unwrap_or_default();
+    let source_revision = crate::sources::scan_source_fingerprint(
+        clients,
+        env,
+        &home,
+        crate::pricing::host_platform(),
+    )
+    .ok()?;
     trusted_cursor_snapshot_key_with_revision(
         data_dir,
         clients,
         all_time_since,
         projects_enabled,
         &pricing_revision(env).ok()?,
+        &source_revision,
         now_ms,
     )
 }
@@ -652,12 +675,14 @@ async fn collect_usage_once(
     let collected_ms = collection_clock_ms();
     let today_key = local_today_key(collected_ms)?;
     let tick_pricing_revision = pricing_revision(env)?;
-    let pricing_changed = state
-        .usage_anchor
-        .as_ref()
-        .is_some_and(|anchor| anchor.pricing_revision != tick_pricing_revision);
+    let tick_source_revision =
+        crate::sources::scan_source_fingerprint(&clients, env, &home, platform)?;
+    let inputs_changed = state.usage_anchor.as_ref().is_some_and(|anchor| {
+        anchor.pricing_revision != tick_pricing_revision
+            || anchor.source_revision != tick_source_revision
+    });
     let period_windows = compute_period_windows(collected_ms)?;
-    let include_history = include_history || (full_scan && pricing_changed);
+    let include_history = include_history || (full_scan && inputs_changed);
     let windows = full_tick_windows(&today_key, &config.all_time_since, true, false);
     let time_zone = prop(&period_windows, "timeZone")
         .and_then(Value::as_str)
@@ -702,6 +727,7 @@ async fn collect_usage_once(
             anchor.date_key == today_key
                 && anchor.calendar_key == calendar_key
                 && anchor.pricing_revision == tick_pricing_revision
+                && anchor.source_revision == tick_source_revision
         });
         let Some(anchor) = anchor else {
             return Err(String::from(WATCH_ANCHOR_UNAVAILABLE));
@@ -759,6 +785,7 @@ async fn collect_usage_once(
             cursor_snapshot_key,
             native_past_ranges: native_past_ranges.clone(),
             pricing_revision: tick_pricing_revision.clone(),
+            source_revision: tick_source_revision.clone(),
             captured_at_ms: collected_ms,
         });
     } else {
@@ -817,6 +844,11 @@ async fn collect_usage_once(
         all_time.clone(),
         serde_json::json!({"sourceChecks": source_checks.clone()}),
     )?;
+    if crate::sources::scan_source_fingerprint(&clients, env, &home, platform)?
+        != tick_source_revision
+    {
+        return Err(String::from(SOURCES_CHANGED_DURING_SCAN));
+    }
     if pricing_revision(env)? != tick_pricing_revision {
         return Err(String::from(PRICING_CHANGED_DURING_SCAN));
     }
@@ -1139,6 +1171,7 @@ print(json.dumps({'entries': entries}))
             cursor_snapshot_key: None,
             native_past_ranges: None,
             pricing_revision: String::from("test-pricing"),
+            source_revision: String::from("test-source"),
             captured_at_ms: 0,
         };
         let job = ScanJob {
@@ -1222,6 +1255,7 @@ print(json.dumps({'entries': entries}))
             cursor_snapshot_key: None,
             native_past_ranges: None,
             pricing_revision: String::from("test-pricing"),
+            source_revision: String::from("test-source"),
             captured_at_ms: 0,
         };
         let job = ScanJob {
@@ -1418,7 +1452,7 @@ print(json.dumps({'schemaVersion': 1, 'windows': windows}))
         std::fs::create_dir_all(&root).unwrap();
         let now = crate::runtime::now_ms();
         let fingerprint =
-            anchor_config_fingerprint("cursor", "2024-01-01", true, "pricing-v1").unwrap();
+            anchor_config_fingerprint("cursor", "2024-01-01", true, "pricing-v1", "").unwrap();
         std::fs::write(
             root.join("collector-anchor.json"),
             serde_json::to_string(&serde_json::json!({
@@ -1438,6 +1472,7 @@ print(json.dumps({'schemaVersion': 1, 'windows': windows}))
                 "2024-01-01",
                 true,
                 "pricing-v1",
+                "",
                 now,
             ),
             Some(String::from("cursor-key"))
@@ -1449,6 +1484,7 @@ print(json.dumps({'schemaVersion': 1, 'windows': windows}))
                 "2024-01-01",
                 true,
                 "pricing-v2",
+                "",
                 now,
             ),
             None

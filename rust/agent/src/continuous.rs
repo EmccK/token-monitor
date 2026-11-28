@@ -6,7 +6,10 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::time::Instant;
 
-use crate::collect::{CollectionState, PRICING_CHANGED_DURING_SCAN, WATCH_ANCHOR_UNAVAILABLE};
+use crate::collect::{
+    CollectionState, PRICING_CHANGED_DURING_SCAN, SOURCES_CHANGED_DURING_SCAN,
+    WATCH_ANCHOR_UNAVAILABLE,
+};
 use crate::config::AgentConfig;
 use crate::cursorcache::{CursorCacheReadInput, read_cursor_cache_snapshot};
 use crate::cursorsnapshot::CursorSnapshotContext;
@@ -484,6 +487,10 @@ enum CursorLaneSync {
     Source { min_interval_ms: i64 },
 }
 
+fn scan_inputs_changed(error: &str) -> bool {
+    error == PRICING_CHANGED_DURING_SCAN || error == SOURCES_CHANGED_DURING_SCAN
+}
+
 fn cursor_selected_for_tick(target_clients: &[String]) -> bool {
     target_clients.is_empty() || target_clients.iter().any(|client| client == "cursor")
 }
@@ -584,7 +591,7 @@ async fn collect_full_and_post(
         )
         .await
         {
-            Err(error) if error == PRICING_CHANGED_DURING_SCAN && !replayed => {
+            Err(error) if scan_inputs_changed(&error) && !replayed => {
                 replayed = true;
                 include_history = true;
                 let replay_context = current_cursor_context(ctx.env);
@@ -678,7 +685,7 @@ async fn collect_targeted_or_upgraded_and_post(
     )
     .await
     {
-        Err(error) if error == PRICING_CHANGED_DURING_SCAN => collect_full_and_post(
+        Err(error) if scan_inputs_changed(&error) => collect_full_and_post(
             ctx,
             uploader,
             true,

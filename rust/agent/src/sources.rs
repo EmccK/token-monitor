@@ -344,7 +344,10 @@ pub(crate) fn antigravity_cli_data_dir(home: &str, env: &HashMap<String, String>
     join(&gemini_home, &["antigravity-cli", "conversations"])
 }
 
-fn discover_antigravity_acp_paths(home: &str, env: &HashMap<String, String>) -> Vec<String> {
+pub(crate) fn discover_antigravity_acp_paths(
+    home: &str,
+    env: &HashMap<String, String>,
+) -> Vec<String> {
     let configured = nonblank(env, "T3CODE_HOME").map(str::to_string);
     let t3_home = configured.unwrap_or_else(|| join(home, &[".t3"]));
     let profiles = join(&t3_home, &["userdata", "providers", "antigravity"]);
@@ -866,6 +869,23 @@ fn senpi_watch_target_paths(home: &str, env: &HashMap<String, String>) -> Vec<St
         .collect()
 }
 
+fn qoder_projects_dir(ts_home: &str, env: &HashMap<String, String>) -> String {
+    join(
+        &nonblank_path(env, "QODER_CONFIG_DIR", join(ts_home, &[".qoder"])),
+        &["projects"],
+    )
+}
+
+fn qodercn_projects_dir(ts_home: &str, env: &HashMap<String, String>) -> String {
+    if let Some(path) = nonblank(env, "TOKEN_MONITOR_QODER_CN_PROJECTS_PATH") {
+        path.to_string()
+    } else if let Some(config) = nonblank(env, "QODERCN_CONFIG_DIR") {
+        join(config, &["projects"])
+    } else {
+        join(ts_home, &[".qoder-cn", "projects"])
+    }
+}
+
 fn catpaw_sources(
     home: &str,
     tokscale_home: &str,
@@ -920,6 +940,58 @@ fn catpaw_sources(
         }
     }
     (roots, db_paths)
+}
+
+pub(crate) fn scan_source_fingerprint(
+    clients_csv: &str,
+    env: &HashMap<String, String>,
+    home: &str,
+    platform: &str,
+) -> Result<String, String> {
+    let enabled = crate::watchdelta::normalize_clients(clients_csv)?
+        .into_iter()
+        .collect::<HashSet<_>>();
+    let mut out = String::new();
+    let needs_tokscale_home =
+        enabled.contains("catpaw") || enabled.contains("qoder") || enabled.contains("qodercn");
+    let ts_home = if needs_tokscale_home {
+        Some(tokscale_home(env, home, platform)?)
+    } else {
+        None
+    };
+    if enabled.contains("qodercn") {
+        out.push_str(&format!(
+            "|qodercnProjects:{}",
+            qodercn_projects_dir(ts_home.as_deref().unwrap_or_default(), env)
+        ));
+    }
+    if enabled.contains("qoder") {
+        out.push_str(&format!(
+            "|qoder:{}",
+            qoder_projects_dir(ts_home.as_deref().unwrap_or_default(), env)
+        ));
+    }
+    if enabled.contains("catpaw") {
+        let ts_home = ts_home.as_deref().unwrap_or_default();
+        let (roots, mut db_paths) = catpaw_sources(home, ts_home, platform, env);
+        db_paths.sort();
+        out.push_str("|catpaw:");
+        out.push_str(
+            &serde_json::to_string(&serde_json::json!({
+                "roots": roots,
+                "dbPaths": db_paths,
+            }))
+            .map_err(|error| error.to_string())?,
+        );
+    }
+    if enabled.contains("antigravity") {
+        let acp_paths = discover_antigravity_acp_paths(home, env);
+        if !acp_paths.is_empty() {
+            out.push_str("|antigravityAcp:");
+            out.push_str(&serde_json::to_string(&acp_paths).map_err(|error| error.to_string())?);
+        }
+    }
+    Ok(out)
 }
 
 fn port_string_array(value: Value) -> Vec<String> {
@@ -1436,22 +1508,11 @@ pub fn client_source_roots(
         "qoder",
         vec![SourceRoot::new(
             "qoder-projects",
-            join(
-                &nonblank_path(env, "QODER_CONFIG_DIR", join(&ts_home, &[".qoder"])),
-                &["projects"],
-            ),
+            qoder_projects_dir(&ts_home, env),
         )],
     );
     if enabled.contains("qodercn") {
-        let projects_override = nonblank(env, "TOKEN_MONITOR_QODER_CN_PROJECTS_PATH");
-        let config = nonblank(env, "QODERCN_CONFIG_DIR");
-        let dir = if let Some(path) = projects_override {
-            path.to_string()
-        } else if let Some(config) = config {
-            join(config, &["projects"])
-        } else {
-            join(&ts_home, &[".qoder-cn", "projects"])
-        };
+        let dir = qodercn_projects_dir(&ts_home, env);
         add_root(
             &mut by_client,
             &enabled,
@@ -2390,5 +2451,40 @@ mod tests {
             .unwrap();
         assert!(!root_exists(state));
         let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn scan_source_fingerprint_tracks_catpaw_and_antigravity_inputs() {
+        let root =
+            std::env::temp_dir().join(format!("tm-source-fingerprint-{}", std::process::id()));
+        let home = root.join("home");
+        let catpaw = home.join("Library/Application Support/catpaw-moon");
+        std::fs::create_dir_all(&catpaw).unwrap();
+        std::fs::write(catpaw.join("catpaw-memory-work.db"), "").unwrap();
+        let acp = home.join(".t3/userdata/providers/antigravity/p1/antigravity-acp/conversations");
+        std::fs::create_dir_all(&acp).unwrap();
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let fingerprint = scan_source_fingerprint(
+            "catpaw,antigravity",
+            &env,
+            &home.to_string_lossy(),
+            "darwin",
+        )
+        .unwrap();
+        assert!(fingerprint.starts_with("|catpaw:{\"roots\":["));
+        assert!(fingerprint.contains("\"dbPaths\":["));
+        assert!(fingerprint.contains("|antigravityAcp:["));
+        assert!(fingerprint.contains("antigravity-acp/conversations"));
+        let qoder =
+            scan_source_fingerprint("qoder,qodercn", &env, &home.to_string_lossy(), "darwin")
+                .unwrap();
+        assert!(qoder.contains("|qodercnProjects:"));
+        assert!(qoder.contains("|qoder:"));
+        assert!(qoder.find("|qodercnProjects:") < qoder.find("|qoder:"));
+        assert_eq!(
+            scan_source_fingerprint("claude", &env, &home.to_string_lossy(), "darwin").unwrap(),
+            ""
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }
