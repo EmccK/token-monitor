@@ -13,6 +13,7 @@ pub mod seed;
 pub mod selfsync;
 pub mod sessionmeta;
 pub mod sources;
+pub mod syncprocess;
 pub mod tokscale;
 pub mod upload;
 pub mod watchdelta;

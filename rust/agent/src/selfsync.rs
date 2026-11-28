@@ -179,16 +179,6 @@ fn antigravity_data_present(home: &str) -> bool {
         .any(|name| Path::new(home).join(".gemini").join(name).is_dir())
 }
 
-fn classify_detail(client: &str, text: &str) -> String {
-    clienthealth_rs::port::classify_client_sync_detail_code(json!({
-        "client": client,
-        "text": text
-    }))
-    .ok()
-    .and_then(|value| value.as_str().map(str::to_string))
-    .unwrap_or_else(|| String::from("unknown"))
-}
-
 fn sync_lock_path(
     home: &str,
     env: &HashMap<String, String>,
@@ -277,33 +267,6 @@ fn remove_owned_sync_lock(
     std::fs::remove_file(path).is_ok()
 }
 
-#[cfg(unix)]
-fn signal_pid(pid: u32, signal: i32) {
-    if pid > 0 && pid <= i32::MAX as u32 {
-        unsafe {
-            libc::kill(pid as i32, signal);
-        }
-    }
-}
-
-async fn terminate_child(child: &mut tokio::process::Child, pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        signal_pid(pid, libc::SIGTERM);
-        if matches!(
-            tokio::time::timeout(std::time::Duration::from_millis(2_000), child.wait()).await,
-            Ok(Ok(_))
-        ) {
-            return true;
-        }
-    }
-    let _ = child.start_kill();
-    matches!(
-        tokio::time::timeout(std::time::Duration::from_millis(5_000), child.wait()).await,
-        Ok(Ok(_))
-    )
-}
-
 /// Per-collector queue of source events whose client cache sync is waiting on
 /// the shared throttle floor. Timer ownership stays in the collector runtime.
 #[derive(Default)]
@@ -370,118 +333,31 @@ impl SourceSyncQueue {
     }
 }
 
-struct SyncFailure {
-    code: &'static str,
-    stage: &'static str,
-    detail: String,
-    exit_code: Option<i32>,
-}
-
 async fn run_antigravity_sync_process(
     command: &TokscaleCommand,
     timeout_ms: u64,
     lock_path: &str,
-) -> Result<(), SyncFailure> {
-    use tokio::io::AsyncReadExt;
-
-    let mut process = tokio::process::Command::new(&command.bin);
-    let args = command
-        .prefix_args
-        .iter()
-        .cloned()
-        .chain([String::from("antigravity"), String::from("sync")])
-        .collect::<Vec<_>>();
-    process
-        .args(args)
-        .env_clear()
-        .envs(command.env.iter().map(|(key, value)| (key, value)))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let started_at = crate::runtime::now_ms();
-    let mut child = process.spawn().map_err(|error| SyncFailure {
-        code: "sync-spawn-failed",
-        stage: "spawn",
-        detail: classify_detail("antigravity", &error.to_string()),
-        exit_code: None,
-    })?;
-    let child_pid = child.id().unwrap_or(0);
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let stdout_task = tokio::spawn(async move {
-        let mut out = Vec::new();
-        if let Some(pipe) = stdout_pipe.as_mut() {
-            let _ = pipe.read_to_end(&mut out).await;
-        }
-        out
-    });
-    let stderr_task = tokio::spawn(async move {
-        let mut out = Vec::new();
-        if let Some(pipe) = stderr_pipe.as_mut() {
-            let mut chunk = [0_u8; 8192];
-            while let Ok(read) = pipe.read(&mut chunk).await {
-                if read == 0 {
-                    break;
-                }
-                let remaining = STDERR_MAX_BYTES.saturating_sub(out.len());
-                if remaining > 0 {
-                    out.extend_from_slice(&chunk[..read.min(remaining)]);
-                }
-            }
-        }
-        out
-    });
-    let wait_result =
-        tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), child.wait()).await;
-    let (status, timed_out) = match wait_result {
-        Ok(result) => (Some(result.map_err(|error| error.to_string())), false),
-        Err(_) => {
-            let closed = terminate_child(&mut child, child_pid).await;
-            if closed {
-                remove_owned_sync_lock(lock_path, child_pid, started_at, crate::runtime::now_ms());
-            }
-            (None, true)
-        }
-    };
-    let stderr = if timed_out {
-        stderr_task.abort();
-        stdout_task.abort();
-        Vec::new()
-    } else {
-        let stderr = stderr_task.await.ok().unwrap_or_default();
-        let _ = stdout_task.await;
-        stderr
-    };
-    let stderr_text = String::from_utf8_lossy(&stderr).to_string();
-    if timed_out {
-        return Err(SyncFailure {
-            code: "sync-timeout",
-            stage: "timeout",
-            detail: String::from("unknown"),
-            exit_code: None,
-        });
+) -> Result<(), crate::syncprocess::ProcessFailure> {
+    let args = [String::from("antigravity"), String::from("sync")];
+    let result = crate::syncprocess::run_tokscale_process_capture(
+        command,
+        "antigravity",
+        &args,
+        timeout_ms,
+        STDERR_MAX_BYTES,
+    )
+    .await;
+    if let Err(failure) = &result
+        && failure.stage == "timeout"
+    {
+        remove_owned_sync_lock(
+            lock_path,
+            failure.child_pid,
+            failure.started_at_ms,
+            crate::runtime::now_ms(),
+        );
     }
-    let status = match status.unwrap() {
-        Ok(status) => status,
-        Err(error) => {
-            return Err(SyncFailure {
-                code: "sync-spawn-failed",
-                stage: "spawn",
-                detail: classify_detail("antigravity", &error),
-                exit_code: None,
-            });
-        }
-    };
-    if !status.success() {
-        return Err(SyncFailure {
-            code: "sync-exit-error",
-            stage: "process-exit",
-            detail: classify_detail("antigravity", &stderr_text),
-            exit_code: status.code(),
-        });
-    }
-    Ok(())
+    result.map(|_| ())
 }
 
 struct AntigravitySyncInput<'a> {
