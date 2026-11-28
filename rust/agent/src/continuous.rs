@@ -286,6 +286,13 @@ async fn post_summary(
     uploader: &mut SyncUploader,
     summary: Value,
 ) -> Result<(), String> {
+    if config.dry_run {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&summary).unwrap_or_else(|_| String::from("{}"))
+        );
+        return Ok(());
+    }
     uploader
         .post_usage(&config.hub_url, &config.secret, &summary)
         .await?;
