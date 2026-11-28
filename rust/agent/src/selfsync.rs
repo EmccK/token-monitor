@@ -484,10 +484,7 @@ async fn run_antigravity_sync_process(
     Ok(())
 }
 
-/// Run the Antigravity cache sync when this ordinary tick is allowed to.
-/// Cursor intentionally remains outside this first slice: its account-aware
-/// snapshot/lifecycle lane is a separate runtime contract.
-pub async fn maybe_sync_antigravity(
+async fn maybe_sync_antigravity_inner(
     command: &TokscaleCommand,
     clients_csv: &str,
     home: &str,
@@ -495,12 +492,13 @@ pub async fn maybe_sync_antigravity(
     platform: &str,
     throttle: &mut SelfSyncThrottle,
     dry_run: bool,
+    min_interval_ms: i64,
 ) -> Result<bool, String> {
     if !enabled(clients_csv, "antigravity") || !antigravity_data_present(home) {
         return Ok(false);
     }
     let now = crate::runtime::now_ms();
-    if !throttle.claim("antigravity", SYNC_MIN_INTERVAL_MS, now) {
+    if !throttle.claim("antigravity", min_interval_ms, now) {
         return Ok(false);
     }
     let attempt = throttle.begin_attempt("antigravity", now);
@@ -544,6 +542,56 @@ pub async fn maybe_sync_antigravity(
         }
     }
     Ok(true)
+}
+
+/// Run the Antigravity cache sync when this ordinary tick is allowed to.
+/// Cursor intentionally remains outside this first slice: its account-aware
+/// snapshot/lifecycle lane is a separate runtime contract.
+pub async fn maybe_sync_antigravity(
+    command: &TokscaleCommand,
+    clients_csv: &str,
+    home: &str,
+    env: &HashMap<String, String>,
+    platform: &str,
+    throttle: &mut SelfSyncThrottle,
+    dry_run: bool,
+) -> Result<bool, String> {
+    maybe_sync_antigravity_inner(
+        command,
+        clients_csv,
+        home,
+        env,
+        platform,
+        throttle,
+        dry_run,
+        SYNC_MIN_INTERVAL_MS,
+    )
+    .await
+}
+
+/// Source-event catch-up uses the shared failure-aware floor: normally ten
+/// seconds, but back to the idle cadence after a failed sync.
+pub async fn maybe_sync_antigravity_source_event(
+    command: &TokscaleCommand,
+    clients_csv: &str,
+    home: &str,
+    env: &HashMap<String, String>,
+    platform: &str,
+    throttle: &mut SelfSyncThrottle,
+    dry_run: bool,
+) -> Result<bool, String> {
+    let floor = throttle.source_floor_ms("antigravity");
+    maybe_sync_antigravity_inner(
+        command,
+        clients_csv,
+        home,
+        env,
+        platform,
+        throttle,
+        dry_run,
+        floor,
+    )
+    .await
 }
 
 #[cfg(test)]
