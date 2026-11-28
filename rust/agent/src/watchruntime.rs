@@ -4,8 +4,9 @@ use notify::{
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::channel;
 use std::time::Duration;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use crate::watchpolicy::{WatchPolicyEntry, watch_path_ignored};
 
@@ -56,7 +57,7 @@ impl Backend {
 /// collector runtime above it.
 pub struct WatchPrimitive {
     backend: Backend,
-    receiver: Receiver<Result<Event, notify::Error>>,
+    receiver: UnboundedReceiver<Result<Event, notify::Error>>,
     entries: Vec<WatchPolicyEntry>,
     watched_dirs: HashSet<String>,
     expanded_dirs: HashSet<PathBuf>,
@@ -85,7 +86,15 @@ impl WatchPrimitive {
         entries: Vec<WatchPolicyEntry>,
         use_polling: bool,
     ) -> Result<Self, String> {
-        let (sender, receiver) = channel();
+        let (sender, notify_receiver) = channel();
+        let (async_sender, receiver) = unbounded_channel();
+        std::thread::spawn(move || {
+            while let Ok(event) = notify_receiver.recv() {
+                if async_sender.send(event).is_err() {
+                    break;
+                }
+            }
+        });
         let config = Config::default().with_event_kinds(EventKindMask::CORE);
         let backend = if use_polling {
             Backend::Poll(
@@ -312,16 +321,37 @@ impl WatchPrimitive {
         normalized
     }
 
-    pub fn drain(&mut self) -> (Vec<WatchEvent>, Vec<String>) {
+    fn drain_notify_events<I>(&mut self, raw_events: I) -> (Vec<WatchEvent>, Vec<String>)
+    where
+        I: IntoIterator<Item = Result<Event, notify::Error>>,
+    {
         let mut events = Vec::new();
-        loop {
-            match self.receiver.try_recv() {
-                Ok(Ok(event)) => events.extend(self.normalize_event(event)),
-                Ok(Err(error)) => self.errors.push(error.to_string()),
-                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+        for raw in raw_events {
+            match raw {
+                Ok(event) => events.extend(self.normalize_event(event)),
+                Err(error) => self.errors.push(error.to_string()),
             }
         }
         (events, std::mem::take(&mut self.errors))
+    }
+
+    pub fn drain(&mut self) -> (Vec<WatchEvent>, Vec<String>) {
+        let mut raw_events = Vec::new();
+        while let Ok(event) = self.receiver.try_recv() {
+            raw_events.push(event);
+        }
+        self.drain_notify_events(raw_events)
+    }
+
+    /// Wait for the next filesystem event batch without polling the Tokio loop.
+    /// Events already queued behind the first one are drained into the same batch.
+    pub async fn next_batch(&mut self) -> Option<(Vec<WatchEvent>, Vec<String>)> {
+        let first = self.receiver.recv().await?;
+        let mut raw_events = vec![first];
+        while let Ok(event) = self.receiver.try_recv() {
+            raw_events.push(event);
+        }
+        Some(self.drain_notify_events(raw_events))
     }
 
     #[cfg(test)]
@@ -362,6 +392,41 @@ mod tests {
         let watched = watcher.watched_dirs();
         assert!(watched.iter().any(|dir| dir.ends_with("session")));
         assert!(!watched.iter().any(|dir| dir.contains("node_modules")));
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn next_batch_waits_for_async_events() {
+        let base = std::env::temp_dir().join(format!("tm-watch-async-{}", std::process::id()));
+        let home = base.join("home");
+        let projects = home.join(".claude/projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let platform = if cfg!(target_os = "macos") {
+            "darwin"
+        } else {
+            "linux"
+        };
+        let roots = watch_client_roots("claude", &env, &home.to_string_lossy(), platform).unwrap();
+        let dirs = roots.get("claude").cloned().unwrap();
+        let entries = build_watch_policy("claude", &env, &home.to_string_lossy(), platform)
+            .unwrap()
+            .entries;
+        let mut watcher = WatchPrimitive::start(&dirs, entries, true).unwrap();
+        let transcript = projects.join("async.jsonl");
+        std::fs::write(&transcript, "{}\n").unwrap();
+        let transcript = transcript.to_string_lossy().into_owned();
+        let batch = tokio::time::timeout(std::time::Duration::from_secs(8), watcher.next_batch())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            batch.0.iter().any(|event| event.path == transcript),
+            "events: {:?}",
+            batch.0
+        );
+        assert!(batch.1.is_empty(), "errors: {:?}", batch.1);
         drop(watcher);
         let _ = std::fs::remove_dir_all(base);
     }
