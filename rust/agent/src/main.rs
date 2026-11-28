@@ -14,6 +14,38 @@ fn hostname() -> String {
         .unwrap_or_else(|| String::from("device"))
 }
 
+async fn collect_and_post(
+    config: &token_monitor_agent::config::AgentConfig,
+    env: &HashMap<String, String>,
+    data_dir: &std::path::Path,
+    hostname: &str,
+) -> Result<(), String> {
+    let summary =
+        token_monitor_agent::collect::collect_raw_usage_once(config, env, data_dir, hostname)
+            .await?;
+    token_monitor_agent::upload::post_usage(&config.hub_url, &config.secret, &summary).await?;
+    println!(
+        "posted {}: today={} month={} allTime={}",
+        summary
+            .get("deviceId")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&config.device_id),
+        summary
+            .pointer("/today/totalTokens")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0),
+        summary
+            .pointer("/month/totalTokens")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0),
+        summary
+            .pointer("/allTime/totalTokens")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0),
+    );
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -68,16 +100,16 @@ async fn main() {
         println!("{startup_message}");
     }
     if config.once {
-        match token_monitor_agent::collect::collect_raw_usage_once(
-            &config,
-            &env,
-            &data_dir,
-            &hostname(),
-        )
-        .await
-        {
-            Ok(summary) => {
-                if config.dry_run {
+        if config.dry_run {
+            match token_monitor_agent::collect::collect_raw_usage_once(
+                &config,
+                &env,
+                &data_dir,
+                &hostname(),
+            )
+            .await
+            {
+                Ok(summary) => {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&summary)
@@ -85,47 +117,34 @@ async fn main() {
                     );
                     return;
                 }
-                match token_monitor_agent::upload::post_usage(
-                    &config.hub_url,
-                    &config.secret,
-                    &summary,
-                )
-                .await
-                {
-                    Ok(_) => {
-                        println!(
-                            "posted {}: today={} month={} allTime={}",
-                            summary
-                                .get("deviceId")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or(&config.device_id),
-                            summary
-                                .pointer("/today/totalTokens")
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(0.0),
-                            summary
-                                .pointer("/month/totalTokens")
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(0.0),
-                            summary
-                                .pointer("/allTime/totalTokens")
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(0.0),
-                        );
-                        return;
-                    }
-                    Err(error) => {
-                        eprintln!("Token Monitor agent upload failed: {error}");
-                        std::process::exit(1);
-                    }
+                Err(error) => {
+                    eprintln!("Token Monitor agent collection failed: {error}");
+                    std::process::exit(1);
                 }
             }
+        }
+        match collect_and_post(&config, &env, &data_dir, &hostname()).await {
+            Ok(()) => return,
             Err(error) => {
-                eprintln!("Token Monitor agent collection failed: {error}");
+                eprintln!("Token Monitor agent failed: {error}");
                 std::process::exit(1);
             }
         }
     }
-    eprintln!("token-monitor-agent collection runtime is not implemented yet");
-    std::process::exit(2);
+
+    // Interim runtime: full scans on the configured interval. Watch-triggered
+    // today-only deltas, anchors and ordered self-sync remain unimplemented.
+    loop {
+        if let Err(error) = collect_and_post(&config, &env, &data_dir, &hostname()).await {
+            eprintln!("Token Monitor agent tick failed: {error}");
+        }
+        let delay = std::time::Duration::from_millis(config.interval_ms.max(1000.0) as u64);
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = tokio::signal::ctrl_c() => {
+                println!("Token Monitor agent stopped");
+                return;
+            }
+        }
+    }
 }
