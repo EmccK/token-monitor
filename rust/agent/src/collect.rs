@@ -689,7 +689,13 @@ async fn collect_usage_once(
             || anchor.source_revision != tick_source_revision
     });
     let period_windows = compute_period_windows(collected_ms)?;
-    let include_history = include_history || (full_scan && inputs_changed);
+    let local_day_rolled_over = state
+        .usage_anchor
+        .as_ref()
+        .is_some_and(|anchor| anchor.date_key != today_key);
+    let include_history = include_history
+        || (full_scan && inputs_changed)
+        || (config.history_enabled && local_day_rolled_over);
     if include_history {
         state.last_history_scan_succeeded = false;
     }
