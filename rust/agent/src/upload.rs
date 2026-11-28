@@ -1451,6 +1451,65 @@ mod tests {
         assert!(page["ranges"]["week"].is_object());
     }
 
+    #[tokio::test]
+    async fn second_fixed_range_upload_uses_delta_after_confirmed_baseline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            let mut first_revision = String::new();
+            for index in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (path, body) = read_http_request(&mut stream);
+                if index == 1 {
+                    first_revision = serde_json::from_str::<Value>(&body).unwrap()["revision"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                }
+                requests.push((path, body));
+                let response = match index {
+                    0 => "{\"ok\":true,\"deviceId\":\"d\",\"fixedRanges\":1,\"fixedRangeDelta\":1,\"fixedRangeBatch\":1,\"fixedRangeIndexDelta\":1}".to_string(),
+                    1 => "{\"complete\":true}".to_string(),
+                    2 => format!("{{\"ok\":true,\"deviceId\":\"d\",\"fixedRanges\":1,\"fixedRangeDelta\":1,\"fixedRangeBatch\":1,\"fixedRangeIndexDelta\":1,\"fixedRangeRevision\":\"{first_revision}\"}}"),
+                    _ => "{\"complete\":true}".to_string(),
+                };
+                write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", response.len(), response).unwrap();
+            }
+            requests
+        });
+        let hub = format!("http://{address}");
+        let mut sessions = serde_json::Map::new();
+        for index in 0..24 {
+            sessions.insert(format!("claude:s{index}"), serde_json::json!({"client":"claude","sessionId":format!("s{index}"),"totalTokens":100,"costUsd":0,"model":"m","date":"2026-11-28","padding":"xxxxxxxxxxxxxxxxxxxxxxxx"}));
+        }
+        let range = |updated: &str| {
+            serde_json::json!({
+                "deviceId":"d", "updatedAt":updated,
+                "today":{"totalTokens":2,"sessions":{}}, "month":{"totalTokens":2,"sessions":{}}, "allTime":{"totalTokens":2,"sessions":{}},
+                "nativeRangeWindows":{"week":{"start":"2026-11-23","end":"2026-11-28"}},
+                "nativeRanges":{"week":{"totalTokens":2400,"clients":{},"projects":{},"sessions":sessions}}
+            })
+        };
+        let mut uploader = SyncUploader::default();
+        uploader
+            .post_usage(&hub, "", &range("2026-11-28T00:00:00.000Z"))
+            .await
+            .unwrap();
+        uploader
+            .post_usage(&hub, "", &range("2026-11-28T00:01:00.000Z"))
+            .await
+            .unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests[2].0, "/api/ingest");
+        assert_eq!(requests[3].0, "/api/fixed-ranges?deviceId=d");
+        let second: Value = serde_json::from_str(&requests[3].1).unwrap();
+        assert!(
+            second.get("delta").is_some() || second.get("indexDelta").is_some(),
+            "expected an incremental fixed-range body: {second}"
+        );
+    }
+
     #[test]
     fn over_budget_all_time_projects_are_omitted() {
         let long = "x".repeat(SYNC_PAYLOAD_BUDGET_BYTES + 1024);
