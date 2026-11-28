@@ -9,13 +9,17 @@ fn canonical(path: &str) -> String {
 
 /// Attribute one stable filesystem event to usage-owning clients. The ignore
 /// decision is per-client even though the physical watcher is shared.
-pub fn usage_clients_for_path(setup: &WatchSetup, file_path: &str) -> Vec<String> {
+pub fn usage_clients_for_path(
+    setup: &WatchSetup,
+    file_path: &str,
+    unlinked_exporter: Option<&str>,
+) -> Vec<String> {
     clients_for_watch_path(
         file_path,
         &setup.attribution_roots,
         |client, path| setup.ignore_for_client(client, path),
         setup.policy.copilot_exporter.as_ref(),
-        None,
+        unlinked_exporter,
     )
 }
 
@@ -40,6 +44,7 @@ fn parent_dir(path: &str) -> &str {
 pub fn source_sync_clients_for_path(
     setup: &WatchSetup,
     file_path: &str,
+    unlinked_exporter: Option<&str>,
     env: &HashMap<String, String>,
     home: &str,
     platform: &str,
@@ -49,7 +54,7 @@ pub fn source_sync_clients_for_path(
         setup.self_sync_roots(),
         |client, path| setup.ignore_for_client(client, path),
         setup.policy.copilot_exporter.as_ref(),
-        None,
+        unlinked_exporter,
     );
     if !clients.iter().any(|client| client == "antigravity") {
         return clients;
@@ -124,7 +129,7 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert_eq!(
-            usage_clients_for_path(&setup, &transcript),
+            usage_clients_for_path(&setup, &transcript, None),
             vec![String::from("claude")]
         );
         let _ = std::fs::remove_dir_all(base);
@@ -151,6 +156,7 @@ mod tests {
             !source_sync_clients_for_path(
                 &setup,
                 &summary,
+                None,
                 &env,
                 &home.to_string_lossy(),
                 platform
@@ -158,8 +164,14 @@ mod tests {
             .contains(&String::from("antigravity"))
         );
         let state = root.join("brain/state.db").to_string_lossy().into_owned();
-        let attributed =
-            source_sync_clients_for_path(&setup, &state, &env, &home.to_string_lossy(), platform);
+        let attributed = source_sync_clients_for_path(
+            &setup,
+            &state,
+            None,
+            &env,
+            &home.to_string_lossy(),
+            platform,
+        );
         assert!(
             attributed.contains(&String::from("antigravity")),
             "attributed={attributed:?} roots={:?} ignored={} state={state}",
@@ -195,16 +207,30 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert!(
-            source_sync_clients_for_path(&setup, &state, &env, &home.to_string_lossy(), platform)
-                .contains(&String::from("cursor"))
+            source_sync_clients_for_path(
+                &setup,
+                &state,
+                None,
+                &env,
+                &home.to_string_lossy(),
+                platform,
+            )
+            .contains(&String::from("cursor"))
         );
         let shm = std::path::Path::new(&root)
             .join("state.vscdb-shm")
             .to_string_lossy()
             .into_owned();
         assert!(
-            !source_sync_clients_for_path(&setup, &shm, &env, &home.to_string_lossy(), platform)
-                .contains(&String::from("cursor"))
+            !source_sync_clients_for_path(
+                &setup,
+                &shm,
+                None,
+                &env,
+                &home.to_string_lossy(),
+                platform,
+            )
+            .contains(&String::from("cursor"))
         );
         let _ = std::fs::remove_dir_all(base);
     }

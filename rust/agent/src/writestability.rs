@@ -20,6 +20,7 @@ fn clone_with_kind(event: &WatchEvent, kind: WatchEventKind) -> WatchEvent {
     WatchEvent {
         kind,
         path: event.path.clone(),
+        unlinked_exporter: event.unlinked_exporter.clone(),
     }
 }
 
@@ -184,6 +185,7 @@ mod tests {
         WatchEvent {
             kind,
             path: path.into(),
+            unlinked_exporter: None,
         }
     }
 

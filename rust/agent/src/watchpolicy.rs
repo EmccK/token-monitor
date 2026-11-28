@@ -118,10 +118,199 @@ pub struct WatchPolicyEntry {
     policy: Policy,
 }
 
+impl WatchPolicyEntry {
+    pub(crate) fn copilot_exporter(&self) -> Option<&CopilotExporterMatcher> {
+        match &self.policy {
+            Policy::CopilotExporter(matcher) => Some(matcher),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WatchPolicy {
     pub entries: Vec<WatchPolicyEntry>,
     pub copilot_exporter: Option<CopilotExporterMatcher>,
+}
+
+const POLICY_KINDS: &[(&str, Policy)] = &[
+    ("claude-source-files", Policy::ClaudeSourceFiles),
+    (
+        "claude-desktop-transcripts",
+        Policy::ClaudeDesktopTranscripts,
+    ),
+    ("codex-archives", Policy::CodexArchives),
+    ("gemini-source-files", Policy::GeminiSourceFiles),
+    ("kilo-db", Policy::KiloDb),
+    ("task-files", Policy::TaskFiles),
+    ("cline-cli-json", Policy::ClineCliJson),
+    ("dsh-session-logs", Policy::DshSessionLogs),
+    ("grok-session-files", Policy::GrokSessionFiles),
+    ("grok-unified-log", Policy::GrokUnifiedLog),
+    ("kiro-sessions", Policy::KiroSessions),
+    ("kiro-cli-db", Policy::KiroCliDb),
+    ("hermes", Policy::Hermes),
+    ("openclaw", Policy::OpenClaw),
+    ("copilot-data", Policy::CopilotData),
+    ("copilot-workspace-storage", Policy::CopilotWorkspaceStorage),
+    (
+        "copilot-empty-window-sessions",
+        Policy::CopilotEmptyWindowSessions,
+    ),
+    ("cursor-desktop-state", Policy::CursorDesktopState),
+    ("antigravity-home", Policy::AntigravityHome),
+    ("reasonix-native", Policy::ReasonixNative),
+    ("prime-sessions", Policy::PrimeSessions),
+    ("prime-artifacts", Policy::PrimeArtifacts),
+    ("commandcode", Policy::CommandCode),
+    ("opencode", Policy::OpenCode),
+    ("mimo-db", Policy::MimoDb),
+    ("junie-events", Policy::JunieEvents),
+    ("opencode-review-jsonl", Policy::OpenCodeReviewJsonl),
+    ("goose-db", Policy::GooseDb),
+    ("cherrystudio-db", Policy::CherryStudioDb),
+    ("catpaw-db", Policy::CatpawDb),
+    ("unsloth-db", Policy::UnslothDb),
+    ("devin-cli-db", Policy::DevinCliDb),
+    ("zcode-db", Policy::ZcodeDb),
+    ("zed-db", Policy::ZedDb),
+    ("codebuddy-logs", Policy::CodeBuddyLogs),
+    ("keep-everything", Policy::KeepEverything),
+];
+
+fn unit_policy_kind(policy: &Policy) -> Option<&'static str> {
+    POLICY_KINDS.iter().find_map(|(kind, candidate)| {
+        if std::mem::discriminant(policy) == std::mem::discriminant(candidate) {
+            Some(*kind)
+        } else {
+            None
+        }
+    })
+}
+
+fn unit_policy(kind: &str) -> Option<Policy> {
+    POLICY_KINDS
+        .iter()
+        .find_map(|(name, policy)| (*name == kind).then(|| policy.clone()))
+}
+
+/// External watcher-worker representation of one policy entry. This is an
+/// explicit wire contract rather than serde on the internal type: the Copilot
+/// matcher contains process-local alias state, which must be rebuilt in the
+/// worker rather than copied.
+pub fn watch_policy_entry_to_wire(entry: &WatchPolicyEntry) -> serde_json::Value {
+    let policy = match &entry.policy {
+        Policy::SenpiTargets(targets) => serde_json::json!({
+            "kind": "senpi-targets",
+            "targets": targets.iter().map(|target| serde_json::json!({
+                "path": target.path,
+                "recursive": target.recursive,
+                "projectChildren": target.project_children,
+            })).collect::<Vec<_>>(),
+        }),
+        Policy::CopilotExporter(matcher) => serde_json::json!({
+            "kind": "copilot-exporter",
+            "canonicalFile": matcher.canonical_file,
+            "canonicalParent": matcher.canonical_parent,
+        }),
+        Policy::AntigravitySummary(name) => serde_json::json!({
+            "kind": "antigravity-summary",
+            "name": name,
+        }),
+        unit => serde_json::json!({
+            "kind": unit_policy_kind(unit).expect("unit watch policy kind missing from wire table"),
+        }),
+    };
+    serde_json::json!({
+        "client": entry.client,
+        "root": entry.root,
+        "prefix": entry.prefix,
+        "policy": policy,
+    })
+}
+
+pub fn watch_policy_entry_from_wire(value: &serde_json::Value) -> Result<WatchPolicyEntry, String> {
+    let object = value
+        .as_object()
+        .ok_or("watch policy entry is not an object")?;
+    let text = |key: &str| -> Result<String, String> {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| format!("watch policy entry missing {key}"))
+    };
+    let policy_value = object
+        .get("policy")
+        .ok_or("watch policy entry missing policy")?;
+    let kind = policy_value
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("watch policy entry policy missing kind")?;
+    let policy = match kind {
+        "senpi-targets" => {
+            let targets = policy_value
+                .get("targets")
+                .and_then(serde_json::Value::as_array)
+                .ok_or("senpi targets are not an array")?
+                .iter()
+                .map(|target| {
+                    Ok(crate::sources::SenpiWatchTarget {
+                        path: target
+                            .get("path")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or("senpi target missing path")?
+                            .to_string(),
+                        recursive: target
+                            .get("recursive")
+                            .and_then(serde_json::Value::as_bool)
+                            .ok_or("senpi target missing recursive")?,
+                        project_children: target
+                            .get("projectChildren")
+                            .and_then(serde_json::Value::as_bool)
+                            .ok_or("senpi target missing projectChildren")?,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Policy::SenpiTargets(targets)
+        }
+        "copilot-exporter" => Policy::CopilotExporter(CopilotExporterMatcher::new(
+            policy_value
+                .get("canonicalFile")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("copilot exporter missing canonicalFile")?
+                .to_string(),
+            policy_value
+                .get("canonicalParent")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("copilot exporter missing canonicalParent")?
+                .to_string(),
+        )),
+        "antigravity-summary" => Policy::AntigravitySummary(
+            policy_value
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("antigravity summary missing name")?
+                .to_string(),
+        ),
+        unit => unit_policy(unit).ok_or_else(|| format!("unknown watch policy kind {unit}"))?,
+    };
+    Ok(WatchPolicyEntry {
+        client: text("client")?,
+        root: text("root")?,
+        prefix: text("prefix")?,
+        policy,
+    })
+}
+
+pub fn watch_policy_entries_to_wire(entries: &[WatchPolicyEntry]) -> Vec<serde_json::Value> {
+    entries.iter().map(watch_policy_entry_to_wire).collect()
+}
+
+pub fn watch_policy_entries_from_wire(
+    values: &[serde_json::Value],
+) -> Result<Vec<WatchPolicyEntry>, String> {
+    values.iter().map(watch_policy_entry_from_wire).collect()
 }
 
 fn descendant_prefix(root: &str) -> String {
@@ -1675,6 +1864,34 @@ mod tests {
     }
 
     #[test]
+    fn unlinked_exporter_identity_attributes_without_parent_alias_state() {
+        let canonical = "/tmp/copilot-export/otel.jsonl";
+        let matcher = CopilotExporterMatcher::new(
+            String::from(canonical),
+            String::from("/tmp/copilot-export"),
+        );
+        let roots = vec![(String::from("copilot"), vec![String::from(canonical)])];
+        let attributed = clients_for_watch_path(
+            "/tmp/copilot-export/alias.jsonl",
+            &roots,
+            |_, _| false,
+            Some(&matcher),
+            Some(canonical),
+        );
+        assert_eq!(attributed, vec![String::from("copilot")]);
+        assert!(
+            clients_for_watch_path(
+                "/tmp/copilot-export/alias.jsonl",
+                &roots,
+                |_, _| false,
+                Some(&matcher),
+                None,
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn copilot_exporter_parent_is_bounded_to_exact_file() {
         let temp = std::env::temp_dir().join(format!("tm-watch-exporter-{}", std::process::id()));
         let home = temp.join("home");
@@ -1820,6 +2037,46 @@ mod tests {
             "/tmp/other/db.sqlite-shm",
             &roots
         ));
+    }
+
+    #[test]
+    fn watch_policy_wire_round_trips_unit_and_stateful_variants() {
+        let entries = vec![
+            WatchPolicyEntry {
+                client: String::from("claude"),
+                root: String::from("/tmp/claude"),
+                prefix: String::from("/tmp/claude/"),
+                policy: Policy::ClaudeSourceFiles,
+            },
+            WatchPolicyEntry {
+                client: String::from("antigravity"),
+                root: String::from("/tmp/ag"),
+                prefix: String::from("/tmp/ag/"),
+                policy: Policy::AntigravitySummary(String::from("summary.json")),
+            },
+            WatchPolicyEntry {
+                client: String::from("senpi"),
+                root: String::from("/tmp/senpi"),
+                prefix: String::from("/tmp/senpi/"),
+                policy: Policy::SenpiTargets(vec![crate::sources::SenpiWatchTarget {
+                    path: String::from("/tmp/senpi/project"),
+                    recursive: true,
+                    project_children: false,
+                }]),
+            },
+            WatchPolicyEntry {
+                client: String::from("copilot"),
+                root: String::from("/tmp/copilot"),
+                prefix: String::from("/tmp/copilot/"),
+                policy: Policy::CopilotExporter(CopilotExporterMatcher::new(
+                    String::from("/tmp/copilot/otel/session.jsonl"),
+                    String::from("/tmp/copilot/otel"),
+                )),
+            },
+        ];
+        let wire = watch_policy_entries_to_wire(&entries);
+        let decoded = watch_policy_entries_from_wire(&wire).unwrap();
+        assert_eq!(watch_policy_entries_to_wire(&decoded), wire);
     }
 
     #[test]

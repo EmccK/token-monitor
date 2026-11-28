@@ -16,7 +16,8 @@ use crate::seed::seed_agent_clients;
 use crate::selfsync::{SourceSyncQueue, maybe_sync_antigravity_source_event};
 use crate::upload::SyncUploader;
 use crate::watchflow::{source_sync_clients_for_path, usage_clients_for_path};
-use crate::watchruntime::{WatchEvent, WatchFailure, WatchPrimitive};
+use crate::watchhost::WatchHost;
+use crate::watchruntime::{WatchEvent, WatchFailure};
 use crate::watchschedule::{WatchFire, WatchScheduler};
 use crate::watchsetup::{
     WATCH_POLLING_ENTRY_LIMIT, WatchSetup, WatchSetupOutcome, plan_watch_setup,
@@ -48,7 +49,7 @@ async fn shutdown_signal() {
 }
 
 struct ActiveWatch {
-    primitive: WatchPrimitive,
+    primitive: WatchHost,
     setup: Box<WatchSetup>,
     clients: String,
     directory_key: String,
@@ -106,10 +107,12 @@ fn watch_directory_key(setup: &WatchSetup) -> String {
     format!("{:?}|polling={}", setup.dirs, setup.use_polling)
 }
 
-fn install_watch(clients: String, setup: Box<WatchSetup>) -> Result<ActiveWatch, WatchFailure> {
+async fn install_watch(
+    clients: String,
+    setup: Box<WatchSetup>,
+) -> Result<ActiveWatch, WatchFailure> {
     let directory_key = watch_directory_key(&setup);
-    let primitive =
-        WatchPrimitive::start(&setup.dirs, setup.policy.entries.clone(), setup.use_polling)?;
+    let primitive = WatchHost::start(&setup).await?;
     println!(
         "Token Monitor agent watching {} root(s){}",
         setup.dirs.len(),
@@ -127,10 +130,18 @@ fn install_watch(clients: String, setup: Box<WatchSetup>) -> Result<ActiveWatch,
     })
 }
 
+async fn close_active_watch(watch: &mut Option<ActiveWatch>) -> bool {
+    let Some(active) = watch.take() else {
+        return true;
+    };
+    active.primitive.terminate().await
+}
+
 /// Re-plan watch roots after full ticks, matching the collector's directory
-/// key behavior. The in-process notify watcher is dropped synchronously before
-/// its replacement opens, so root replacement cannot leave two descriptor sets.
-fn refresh_watch(
+/// key behavior. A process-hosted watcher generation must confirm worker exit
+/// before its replacement opens, so root replacement cannot overlap descriptor
+/// sets. If exit is unconfirmed, no replacement is started.
+async fn refresh_watch(
     watch: &mut Option<ActiveWatch>,
     watched_directory_key: &mut Option<String>,
     preferred_polling: &mut bool,
@@ -142,7 +153,13 @@ fn refresh_watch(
             if watched_directory_key.as_deref() != Some(key.as_str()) {
                 println!("Token Monitor agent watch disabled; using interval scans only");
             }
-            *watch = None;
+            if !close_active_watch(watch).await {
+                eprintln!(
+                    "Token Monitor agent watch worker exit was not confirmed; leaving watcher disabled"
+                );
+                *watched_directory_key = None;
+                return;
+            }
             *watched_directory_key = Some(key);
         }
         WatchPlan::Failed(error) => {
@@ -158,7 +175,13 @@ fn refresh_watch(
                 }
                 eprintln!("Token Monitor agent watch refused ({code}): {message}");
             }
-            *watch = None;
+            if !close_active_watch(watch).await {
+                eprintln!(
+                    "Token Monitor agent watch worker exit was not confirmed; leaving watcher disabled"
+                );
+                *watched_directory_key = None;
+                return;
+            }
             *watched_directory_key = Some(key);
         }
         WatchPlan::Ready { clients, setup } => {
@@ -176,14 +199,26 @@ fn refresh_watch(
                         "No watchable client data directories found; relying on fallback interval only"
                     );
                 }
-                *watch = None;
+                if !close_active_watch(watch).await {
+                    eprintln!(
+                        "Token Monitor agent watch worker exit was not confirmed; leaving watcher disabled"
+                    );
+                    *watched_directory_key = None;
+                    return;
+                }
                 *watched_directory_key = Some(directory_key);
                 return;
             }
-            // Drop the old in-process watcher before installing its replacement.
-            *watch = None;
+            // Confirm the old worker exited before installing its replacement.
+            if !close_active_watch(watch).await {
+                eprintln!(
+                    "Token Monitor agent watch worker exit was not confirmed; replacement deferred"
+                );
+                *watched_directory_key = None;
+                return;
+            }
             let attempted_polling = setup.use_polling;
-            match install_watch(clients, setup) {
+            match install_watch(clients, setup).await {
                 Ok(active) => {
                     *watched_directory_key = Some(active.directory_key.clone());
                     *watch = Some(active);
@@ -201,7 +236,13 @@ fn refresh_watch(
                         );
                         *preferred_polling = true;
                         retried_with_polling = true;
-                        refresh_watch(watch, watched_directory_key, preferred_polling, ctx);
+                        Box::pin(refresh_watch(
+                            watch,
+                            watched_directory_key,
+                            preferred_polling,
+                            ctx,
+                        ))
+                        .await;
                     } else {
                         eprintln!(
                             "Token Monitor agent watch failed to start: {error}; using interval scans only"
@@ -218,7 +259,7 @@ fn refresh_watch(
     }
 }
 
-fn start_watch(ctx: &RuntimeContext<'_>) -> (Option<ActiveWatch>, Option<String>, bool) {
+async fn start_watch(ctx: &RuntimeContext<'_>) -> (Option<ActiveWatch>, Option<String>, bool) {
     let mut watch = None;
     let mut watched_directory_key = None;
     let mut preferred_polling = false;
@@ -227,7 +268,8 @@ fn start_watch(ctx: &RuntimeContext<'_>) -> (Option<ActiveWatch>, Option<String>
         &mut watched_directory_key,
         &mut preferred_polling,
         ctx,
-    );
+    )
+    .await;
     (watch, watched_directory_key, preferred_polling)
 }
 
@@ -525,10 +567,16 @@ fn schedule_stable_events(
         if crate::watchpolicy::is_self_watch_sqlite_sidecar_event(&event.path, &setup.watch_roots) {
             continue;
         }
-        let usage_clients = usage_clients_for_path(setup, &event.path);
-        for client in
-            source_sync_clients_for_path(setup, &event.path, ctx.env, ctx.home, ctx.platform)
-        {
+        let usage_clients =
+            usage_clients_for_path(setup, &event.path, event.unlinked_exporter.as_deref());
+        for client in source_sync_clients_for_path(
+            setup,
+            &event.path,
+            event.unlinked_exporter.as_deref(),
+            ctx.env,
+            ctx.home,
+            ctx.platform,
+        ) {
             if client == "antigravity" || client == "cursor" {
                 source_queue.record(&client);
             }
@@ -623,17 +671,19 @@ pub async fn run_continuous(
         home,
         platform,
     };
-    let (mut watch, mut watched_directory_key, mut preferred_polling) = start_watch(&ctx);
+    let (mut watch, mut watched_directory_key, mut preferred_polling) = start_watch(&ctx).await;
     let mut uploader = SyncUploader::default();
     let mut history_schedule = HistorySchedule::default();
-    let mut state = CollectionState::default();
-    state.cursor_snapshot_key = crate::collect::trusted_cursor_snapshot_key(
-        data_dir,
-        &config.clients,
-        &config.all_time_since,
-        config.projects_enabled,
-        now_ms(),
-    );
+    let mut state = CollectionState {
+        cursor_snapshot_key: crate::collect::trusted_cursor_snapshot_key(
+            data_dir,
+            &config.clients,
+            &config.all_time_since,
+            config.projects_enabled,
+            now_ms(),
+        ),
+        ..CollectionState::default()
+    };
     let cursor_notify = Arc::new(tokio::sync::Notify::new());
     let (cursor_restore_tx, mut cursor_restore_rx) = tokio::sync::mpsc::unbounded_channel();
     let cursor_source = build_cursor_source(
@@ -676,13 +726,13 @@ pub async fn run_continuous(
                 // Root discovery belongs to the collection attempt, not to hub
                 // upload success. Re-plan even when posting failed, as the
                 // original collector rebuilds after its internal full tick.
-                refresh_watch(&mut watch, &mut watched_directory_key, &mut preferred_polling, &ctx);
+                refresh_watch(&mut watch, &mut watched_directory_key, &mut preferred_polling, &ctx).await;
                 next_full_at = Some(timer_at(config.interval_ms.max(1000.0) as u64));
             }
             batch = next_watch_batch(&mut watch) => {
                 let Some((events, errors)) = batch else {
                     eprintln!("Token Monitor agent watcher stopped; using interval scans only");
-                    watch = None;
+                    close_active_watch(&mut watch).await;
                     watched_directory_key = None;
                     continue;
                 };
@@ -727,7 +777,8 @@ pub async fn run_continuous(
                         &mut watched_directory_key,
                         &mut preferred_polling,
                         &ctx,
-                    );
+                    )
+                    .await;
                 }
             }
             _ = wait_until(stability_at) => {
@@ -768,12 +819,15 @@ pub async fn run_continuous(
                         )
                         .await
                         {
-                            Ok(true) => refresh_watch(
-                                &mut watch,
-                                &mut watched_directory_key,
-                                &mut preferred_polling,
-                                &ctx,
-                            ),
+                            Ok(true) => {
+                                refresh_watch(
+                                    &mut watch,
+                                    &mut watched_directory_key,
+                                    &mut preferred_polling,
+                                    &ctx,
+                                )
+                                .await
+                            }
                             Ok(false) => {}
                             Err(error) => {
                                 scheduler.note_tick_failure();
@@ -820,6 +874,7 @@ pub async fn run_continuous(
                     source.stop();
                     source.when_idle().await;
                 }
+                close_active_watch(&mut watch).await;
                 println!("Token Monitor agent stopped");
                 return Ok(());
             }
@@ -899,6 +954,7 @@ mod tests {
             vec![WatchEvent {
                 kind: WatchEventKind::Change,
                 path: state_file,
+                unlinked_exporter: None,
             }],
             &setup,
             &ctx,
@@ -920,6 +976,7 @@ mod tests {
             vec![WatchEvent {
                 kind: WatchEventKind::Change,
                 path: shm,
+                unlinked_exporter: None,
             }],
             &setup,
             &ctx,
@@ -940,6 +997,7 @@ mod tests {
             vec![WatchEvent {
                 kind: WatchEventKind::Change,
                 path: summary,
+                unlinked_exporter: None,
             }],
             &setup,
             &ctx,

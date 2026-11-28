@@ -24,6 +24,7 @@ pub enum WatchEventKind {
 pub struct WatchEvent {
     pub kind: WatchEventKind,
     pub path: String,
+    pub unlinked_exporter: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,9 +125,21 @@ fn push_event(
     if watch_path_ignored(entries, &path.to_string_lossy()) {
         return;
     }
+    let resolved = path.to_string_lossy().into_owned();
+    let unlinked_exporter = (kind == WatchEventKind::Unlink)
+        .then(|| {
+            entries.iter().find_map(|entry| {
+                let exporter = entry.copilot_exporter()?;
+                exporter
+                    .matches(&resolved)
+                    .then(|| exporter.canonical_file().to_string())
+            })
+        })
+        .flatten();
     normalized.push(WatchEvent {
         kind,
-        path: path.to_string_lossy().into_owned(),
+        path: resolved,
+        unlinked_exporter,
     });
 }
 

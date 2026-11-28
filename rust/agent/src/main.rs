@@ -60,6 +60,13 @@ async fn collect_and_post(
 #[tokio::main]
 async fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(String::as_str) == Some(token_monitor_agent::watchhost::WATCH_WORKER_ARG) {
+        if let Err(error) = token_monitor_agent::watchhost::run_worker().await {
+            eprintln!("Token Monitor watch worker failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     token_monitor_agent::dotenv::load_dotenv();
     let env = process_env();
     let config = token_monitor_agent::config::config_from(&argv, &env, &hostname());

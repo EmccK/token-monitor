@@ -9,7 +9,7 @@ name = "token-monitor-agent"
 path = "src/main.rs"
 
 [dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "process", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "process", "signal", "io-util", "io-std"] }
 serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }
 collectorcore-rs = { path = "../collectorcore-rs" }
 clientidentitysplits-rs = { path = "../clientidentitysplits-rs" }
