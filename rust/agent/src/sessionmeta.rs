@@ -96,13 +96,18 @@ fn resolve_lexical(base: &Path, target: &str) -> PathBuf {
 
 fn linked_worktree_root(dir: &Path) -> Option<PathBuf> {
     let git_file = dir.join(".git");
-    if !git_file.is_file() {
-        return Some(dir.to_path_buf());
+    match std::fs::symlink_metadata(&git_file) {
+        Ok(metadata) if !metadata.file_type().is_file() => return Some(dir.to_path_buf()),
+        Ok(_) => {}
+        Err(_) => return None,
     }
     let text = std::fs::read_to_string(&git_file).ok()?;
-    let pointer = text
+    let Some(pointer) = text
         .lines()
-        .find_map(|line| line.strip_prefix("gitdir:").map(str::trim))?;
+        .find_map(|line| line.strip_prefix("gitdir:").map(str::trim))
+    else {
+        return Some(dir.to_path_buf());
+    };
     let git_dir = resolve_lexical(dir, pointer);
     let common_text = std::fs::read_to_string(git_dir.join("commondir")).ok()?;
     let common_raw = common_text.trim();
@@ -420,6 +425,22 @@ mod tests {
         std::fs::write(git_dir.join("commondir"), "../..").unwrap();
         std::fs::write(worktree.join(".git"), "gitdir: ../repo/.git/worktrees/wt").unwrap();
         let identity = project_identity(&worktree.to_string_lossy(), &root.join("data"));
+        assert_eq!(identity["projectLabel"], "repo");
+    }
+
+    #[test]
+    fn deleted_worktree_uses_remembered_repository_root() {
+        let root = std::env::temp_dir().join(format!("tm-worktree-cache-{}", std::process::id()));
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let missing = root.join("deleted-wt");
+        let key = missing.to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            data.join("project-roots.json"),
+            serde_json::json!({ key: root.join("repo").to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+        let identity = project_identity(&missing.to_string_lossy(), &data);
         assert_eq!(identity["projectLabel"], "repo");
     }
 
