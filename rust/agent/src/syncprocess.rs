@@ -32,6 +32,7 @@ pub struct ProcessCapture {
     pub stderr: Vec<u8>,
 }
 
+#[derive(Debug)]
 pub struct ProcessFailure {
     pub code: &'static str,
     pub stage: &'static str,
@@ -41,7 +42,7 @@ pub struct ProcessFailure {
     pub started_at_ms: i64,
 }
 
-fn classify_detail(client: &str, text: &str) -> String {
+pub(crate) fn classify_detail(client: &str, text: &str) -> String {
     clienthealth_rs::port::classify_client_sync_detail_code(serde_json::json!({
         "client": client,
         "text": text
