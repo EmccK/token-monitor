@@ -19,20 +19,46 @@ fn prop<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     value.as_object().and_then(|object| object.get(key))
 }
 
-fn period_from_report(
+fn bundle_from_report(
     report: &Value,
     data_dir: &Path,
     resolve_projects: bool,
 ) -> Result<Value, String> {
     let mut report = report.clone();
     crate::sessionmeta::apply_tokscale_session_metadata(&mut report, resolve_projects, data_dir);
-    let bundle = extract_usage_bundle(report, true)?;
-    Ok(prop(&bundle, "period").cloned().unwrap_or(Value::Null))
+    extract_usage_bundle(report, true)
+}
+
+fn period_from_bundle(bundle: &Value) -> Value {
+    prop(bundle, "period").cloned().unwrap_or(Value::Null)
+}
+
+fn period_from_report(
+    report: &Value,
+    data_dir: &Path,
+    resolve_projects: bool,
+) -> Result<Value, String> {
+    Ok(period_from_bundle(&bundle_from_report(
+        report,
+        data_dir,
+        resolve_projects,
+    )?))
+}
+
+#[derive(Debug, Clone)]
+pub struct UsageAnchor {
+    pub date_key: String,
+    pub calendar_key: String,
+    pub today: Value,
+    pub month: Value,
+    pub all_time: Value,
+    pub today_partitions: Value,
 }
 
 pub struct CollectionState {
     pub last_activity_days: Value,
     pub self_sync_throttle: crate::selfsync::SelfSyncThrottle,
+    pub usage_anchor: Option<UsageAnchor>,
 }
 
 impl Default for CollectionState {
@@ -40,6 +66,7 @@ impl Default for CollectionState {
         Self {
             last_activity_days: serde_json::json!({}),
             self_sync_throttle: crate::selfsync::SelfSyncThrottle::default(),
+            usage_anchor: None,
         }
     }
 }
@@ -137,11 +164,12 @@ pub async fn collect_raw_usage_once(
         .await?
     };
     let windows_json = prop(&reports, "windows").cloned().unwrap_or(Value::Null);
-    let today = period_from_report(
+    let today_bundle = bundle_from_report(
         prop(&windows_json, "today").unwrap_or(&Value::Null),
         data_dir,
         config.projects_enabled,
     )?;
+    let today = period_from_bundle(&today_bundle);
     let month = period_from_report(
         prop(&windows_json, "month").unwrap_or(&Value::Null),
         data_dir,
@@ -152,6 +180,18 @@ pub async fn collect_raw_usage_once(
         data_dir,
         config.projects_enabled,
     )?;
+    let today_partitions = crate::watchdelta::complete_today_partitions(
+        prop(&today_bundle, "byClient").unwrap_or(&Value::Null),
+        &clients,
+    )?;
+    state.usage_anchor = Some(UsageAnchor {
+        date_key: today_key.clone(),
+        calendar_key: crate::scan::collection_calendar_key(collected_ms)?,
+        today: today.clone(),
+        month: month.clone(),
+        all_time: all_time.clone(),
+        today_partitions,
+    });
     let history = if config.history_enabled && include_history {
         match run_graph_scan(&command, &clients, &time_zone, 60_000).await {
             Ok(graph) => {
