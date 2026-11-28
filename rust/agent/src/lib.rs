@@ -15,3 +15,4 @@ pub mod tokscale;
 pub mod upload;
 pub mod watchpolicy;
 pub mod watchruntime;
+pub mod watchschedule;
