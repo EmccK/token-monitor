@@ -610,6 +610,7 @@ pub struct CollectionState {
     pub usage_anchor: Option<UsageAnchor>,
     pub cursor_snapshot_key: Option<String>,
     pub cursor_restart_read_done: bool,
+    pub last_history_scan_succeeded: bool,
 }
 
 impl Default for CollectionState {
@@ -620,6 +621,7 @@ impl Default for CollectionState {
             usage_anchor: None,
             cursor_snapshot_key: None,
             cursor_restart_read_done: false,
+            last_history_scan_succeeded: false,
         }
     }
 }
@@ -688,6 +690,9 @@ async fn collect_usage_once(
     });
     let period_windows = compute_period_windows(collected_ms)?;
     let include_history = include_history || (full_scan && inputs_changed);
+    if include_history {
+        state.last_history_scan_succeeded = false;
+    }
     let windows = full_tick_windows(&today_key, &config.all_time_since, true, false);
     let time_zone = prop(&period_windows, "timeZone")
         .and_then(Value::as_str)
@@ -832,6 +837,7 @@ async fn collect_usage_once(
                     None
                 } else {
                     let normalized = normalize_merged_graphs(&graphs, &today_key)?;
+                    state.last_history_scan_succeeded = true;
                     if history_has_days(&normalized) {
                         Some(normalized)
                     } else {

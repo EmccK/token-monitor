@@ -31,6 +31,7 @@ use crate::writestability::{
 
 const WATCH_MAX_WAIT_MS: f64 = 5000.0;
 const FULL_SCAN_INTERVAL_MS: i64 = 60 * 60 * 1000;
+const HISTORY_ROLLOVER_RETRY_MS: u64 = 60_000;
 
 #[cfg(unix)]
 async fn shutdown_signal() {
@@ -506,6 +507,26 @@ fn full_scan_due(
         || anchor.calendar_key != crate::scan::collection_calendar_key(now_ms)?)
 }
 
+fn settle_rollover_history(
+    pending: &mut bool,
+    retry_at: &mut Option<Instant>,
+    include_history: bool,
+    history_scan_succeeded: bool,
+    retry_attempt: bool,
+    tick_succeeded: bool,
+) {
+    if !*pending {
+        return;
+    }
+    let succeeded = tick_succeeded && (!include_history || history_scan_succeeded);
+    if succeeded || retry_attempt {
+        *pending = false;
+        *retry_at = None;
+    } else if retry_at.is_none() {
+        *retry_at = Some(timer_at(HISTORY_ROLLOVER_RETRY_MS));
+    }
+}
+
 fn scan_inputs_changed(error: &str) -> bool {
     error == PRICING_CHANGED_DURING_SCAN || error == SOURCES_CHANGED_DURING_SCAN
 }
@@ -894,6 +915,8 @@ pub async fn run_continuous(
     let mut cursor_snapshot_refresh_once = false;
     let mut published_cursor_revision: Option<u64> = None;
     let mut last_full_scan_at_ms: Option<i64> = None;
+    let mut rollover_history_pending = false;
+    let mut rollover_retry_at: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -908,11 +931,20 @@ pub async fn run_continuous(
                         continue;
                     }
                 };
+                let previous_history_day = history_schedule.last_day_key().map(str::to_string);
                 let planned = history_schedule.plan(now, config.history_interval_ms, config.history_enabled);
                 let mut completed_full_scan = false;
+                let mut attempted_include_history = false;
+                let mut tick_succeeded = false;
                 match planned {
                     Ok((include_history, today_key)) => {
-                        let include_history = include_history || force_history_once;
+                        if config.history_enabled
+                            && previous_history_day.as_deref().is_some_and(|previous| previous != today_key)
+                        {
+                            rollover_history_pending = true;
+                        }
+                        let include_history = include_history || force_history_once || rollover_history_pending;
+                        attempted_include_history = include_history;
                         force_history_once = false;
                         let lane_sync = if std::mem::take(&mut cursor_snapshot_refresh_once) {
                             CursorLaneSync::Skip
@@ -925,6 +957,7 @@ pub async fn run_continuous(
                                     published_cursor_revision = scan_cursor_revision;
                                     last_full_scan_at_ms = Some(now_ms());
                                     completed_full_scan = true;
+                                    tick_succeeded = true;
                                     history_schedule.finish(today_key);
                                     // A full scan covers all currently coalesced watch work.
                                     scheduler.take_watch_clients(&[]);
@@ -953,6 +986,7 @@ pub async fn run_continuous(
                                         scheduler.take_watch_clients(&[]);
                                         debounce_at = None;
                                     }
+                                    tick_succeeded = true;
                                     history_schedule.finish(today_key);
                                 }
                                 Err(error) => eprintln!("Token Monitor agent tick failed: {error}"),
@@ -961,6 +995,14 @@ pub async fn run_continuous(
                     }
                     Err(error) => eprintln!("Token Monitor agent tick failed: {error}"),
                 }
+                settle_rollover_history(
+                    &mut rollover_history_pending,
+                    &mut rollover_retry_at,
+                    attempted_include_history,
+                    state.last_history_scan_succeeded,
+                    false,
+                    tick_succeeded,
+                );
                 // Root discovery belongs to full scans; anchored today-only
                 // reconciliation deliberately does not rebuild the watcher.
                 if completed_full_scan || full_scan_due {
@@ -1055,11 +1097,13 @@ pub async fn run_continuous(
                         } else {
                             CursorLaneSync::Skip
                         };
+                        let include_history = rollover_history_pending && config.history_enabled;
+                        let mut tick_succeeded = false;
                         match collect_targeted_or_upgraded_and_post(
                             &ctx,
                             &mut uploader,
                             target_clients,
-                            false,
+                            include_history,
                             &mut state,
                             cursor_source.as_ref(),
                             lane_sync,
@@ -1068,6 +1112,7 @@ pub async fn run_continuous(
                         .await
                         {
                             Ok((true, scan_cursor_revision)) => {
+                                tick_succeeded = true;
                                 published_cursor_revision = scan_cursor_revision;
                                 last_full_scan_at_ms = Some(now_ms());
                                 refresh_watch(
@@ -1079,6 +1124,7 @@ pub async fn run_continuous(
                                 .await
                             }
                             Ok((false, scan_cursor_revision)) => {
+                                tick_succeeded = true;
                                 if cursor_selected {
                                     published_cursor_revision = scan_cursor_revision;
                                 }
@@ -1088,8 +1134,56 @@ pub async fn run_continuous(
                                 eprintln!("Token Monitor agent watch tick failed: {error}");
                             }
                         }
+                        settle_rollover_history(
+                            &mut rollover_history_pending,
+                            &mut rollover_retry_at,
+                            include_history,
+                            state.last_history_scan_succeeded,
+                            false,
+                            tick_succeeded,
+                        );
                     }
                 }
+            }
+            _ = wait_until(rollover_retry_at) => {
+                rollover_retry_at = None;
+                if !rollover_history_pending {
+                    continue;
+                }
+                let result = collect_targeted_or_upgraded_and_post(
+                    &ctx,
+                    &mut uploader,
+                    Vec::new(),
+                    true,
+                    &mut state,
+                    cursor_source.as_ref(),
+                    CursorLaneSync::Ordinary,
+                    published_cursor_revision,
+                )
+                .await;
+                if let Ok((used_full_fallback, scan_cursor_revision)) = result {
+                    published_cursor_revision = scan_cursor_revision;
+                    if used_full_fallback {
+                        last_full_scan_at_ms = Some(now_ms());
+                        refresh_watch(
+                            &mut watch,
+                            &mut watched_directory_key,
+                            &mut preferred_polling,
+                            &ctx,
+                        )
+                        .await;
+                    }
+                } else if let Err(error) = result {
+                    eprintln!("Token Monitor agent history rollover retry failed: {error}");
+                }
+                settle_rollover_history(
+                    &mut rollover_history_pending,
+                    &mut rollover_retry_at,
+                    true,
+                    state.last_history_scan_succeeded,
+                    true,
+                    true,
+                );
             }
             _ = wait_until(source_sync_at) => {
                 let now = now_ms();
@@ -1427,5 +1521,22 @@ mod tests {
         assert!(full_scan_due(&state, Some(now - FULL_SCAN_INTERVAL_MS), now).unwrap());
         state.usage_anchor.as_mut().unwrap().date_key = String::from("2000-01-01");
         assert!(full_scan_due(&state, Some(now), now).unwrap());
+    }
+    #[test]
+    fn rollover_history_retry_is_single_shot() {
+        let mut pending = true;
+        let mut retry_at = None;
+        settle_rollover_history(&mut pending, &mut retry_at, true, false, false, true);
+        assert!(pending);
+        assert!(retry_at.is_some());
+        settle_rollover_history(&mut pending, &mut retry_at, true, true, false, true);
+        assert!(!pending);
+        assert!(retry_at.is_none());
+
+        let mut pending = true;
+        let mut retry_at = None;
+        settle_rollover_history(&mut pending, &mut retry_at, true, false, true, false);
+        assert!(!pending);
+        assert!(retry_at.is_none());
     }
 }

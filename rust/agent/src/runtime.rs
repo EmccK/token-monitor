@@ -35,6 +35,10 @@ impl HistorySchedule {
         Ok((include, today_key))
     }
 
+    pub fn last_day_key(&self) -> Option<&str> {
+        self.last_day_key.as_deref()
+    }
+
     pub fn finish(&mut self, today_key: String) {
         self.last_day_key = Some(today_key);
     }
