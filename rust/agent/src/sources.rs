@@ -821,6 +821,18 @@ fn senpi_watch_dirs(home: &str, env: &HashMap<String, String>) -> Vec<String> {
     dirs
 }
 
+fn senpi_watch_target_paths(home: &str, env: &HashMap<String, String>) -> Vec<String> {
+    let topology = senpi_topology(home, env);
+    let mut targets = topology
+        .roots
+        .into_iter()
+        .map(|root| root.dir)
+        .collect::<Vec<_>>();
+    targets.extend(topology.config_files);
+    targets.push(join(home, &[".omo", "agent", "projects"]));
+    targets
+}
+
 fn catpaw_sources(
     home: &str,
     tokscale_home: &str,
@@ -1835,6 +1847,99 @@ pub fn watch_client_roots(
     Ok(roots_by_client)
 }
 
+/// Attribution prefixes corresponding to one already-derived watch-root map.
+/// Exact-file sources are watched by parent but attributed by file path, so an
+/// arbitrary parent cannot make unrelated events target the wrong client.
+pub fn watch_attribution_roots(
+    clients_csv: &str,
+    env: &HashMap<String, String>,
+    home: &str,
+    platform: &str,
+) -> Result<HashMap<String, Vec<String>>, String> {
+    let watch_roots = watch_client_roots(clients_csv, env, home, platform)?;
+    let mut attributed = watch_roots.clone();
+    let ts_home = tokscale_home(env, home, platform)?;
+    if watch_roots.contains_key("senpi") {
+        attributed.insert(
+            String::from("senpi"),
+            senpi_watch_target_paths(&ts_home, env),
+        );
+    }
+    if let Some((exporter_dir, exporter_file)) = copilot_exporter(env)
+        && let Some(copilot_roots) = watch_roots.get("copilot")
+    {
+        let canonical_file = canonical_watch_file_path(&exporter_file, platform);
+        let otel_root = normalize_absolute_lexical(&join(home, &[".copilot", "otel"]));
+        let separator = if platform == "win32" { '\\' } else { '/' };
+        if !canonical_file.starts_with(&format!("{otel_root}{separator}")) {
+            let exporter_dir = normalize_absolute_lexical(&exporter_dir);
+            let roots = client_source_roots(clients_csv, env, home, platform)?;
+            let owned_by_other_source = roots
+                .get("copilot")
+                .into_iter()
+                .flatten()
+                .filter(|root| root.id != "copilot-otel-exporter")
+                .map(|root| normalize_absolute_lexical(&root.dir))
+                .collect::<HashSet<_>>();
+            let mut copilot = copilot_roots
+                .iter()
+                .filter(|root| {
+                    normalize_absolute_lexical(root) != exporter_dir
+                        || owned_by_other_source.contains(&exporter_dir)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            copilot.push(canonical_file);
+            let mut deduped = Vec::new();
+            unique_push(&mut deduped, copilot);
+            attributed.insert(String::from("copilot"), deduped);
+        }
+    }
+    if let Some(antigravity_roots) = watch_roots.get("antigravity") {
+        let canonical_root = |dir: &str| normalize_absolute_lexical(dir);
+        let mut usage_values = antigravity_data_roots(home);
+        usage_values.push(antigravity_cli_data_dir(home, env));
+        usage_values.extend(discover_antigravity_acp_paths(home, env));
+        let usage_roots = usage_values
+            .iter()
+            .map(|dir| canonical_root(dir))
+            .collect::<HashSet<_>>();
+        let summaries = antigravity_summary_candidates(home, env, platform)
+            .into_iter()
+            .map(|file| {
+                let dir = dirname(&file);
+                (file, dir)
+            })
+            .collect::<Vec<_>>();
+        let summary_dirs = summaries
+            .iter()
+            .map(|(_, dir)| dir.clone())
+            .collect::<HashSet<_>>();
+        let watched = antigravity_roots
+            .iter()
+            .map(|dir| canonical_root(dir))
+            .collect::<HashSet<_>>();
+        let mut antigravity = antigravity_roots
+            .iter()
+            .filter(|dir| {
+                let canonical = canonical_root(dir);
+                !summary_dirs.contains(&canonical) || usage_roots.contains(&canonical)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for (file, dir) in summaries {
+            if watched.contains(&dir) {
+                antigravity.push(file.clone());
+                antigravity.push(format!("{file}-wal"));
+            }
+        }
+        let mut deduped = Vec::new();
+        unique_push(&mut deduped, antigravity);
+        attributed.insert(String::from("antigravity"), deduped);
+    }
+    Ok(attributed)
+}
+
 fn copilot_workspace_has_chat_sessions(root: &str) -> bool {
     let Ok(entries) = std::fs::read_dir(root) else {
         return false;
@@ -2115,6 +2220,70 @@ mod tests {
             canonical_watch_file_path("/tmp/a/./b/conversation_summaries.db-wal", "darwin"),
             "/tmp/a/b/conversation_summaries.db-wal"
         );
+    }
+
+    #[test]
+    fn attribution_roots_use_exact_files_for_exporter_and_summaries() {
+        let root = std::env::temp_dir().join(format!("tm-watch-attr-{}", std::process::id()));
+        let home = root.join("home");
+        let project = root.join("project");
+        let exporter_dir = root.join("exporter");
+        let summary = root.join("summary");
+        std::fs::create_dir_all(home.join(".copilot")).unwrap();
+        std::fs::create_dir_all(home.join(".gemini/antigravity")).unwrap();
+        std::fs::create_dir_all(home.join(".senpi/agent/sessions/p1")).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&exporter_dir).unwrap();
+        std::fs::create_dir_all(&summary).unwrap();
+        std::fs::write(
+            home.join(".senpi/agent/sessions/p1/session.jsonl"),
+            format!(
+                "{{\"type\":\"session\",\"cwd\":\"{}\"}}\n",
+                project.display()
+            ),
+        )
+        .unwrap();
+        let exporter = exporter_dir.join("otel.jsonl");
+        let env = HashMap::from([
+            (
+                String::from("COPILOT_OTEL_FILE_EXPORTER_PATH"),
+                exporter.to_string_lossy().into_owned(),
+            ),
+            (
+                String::from("ANTIGRAVITY_HOME"),
+                summary.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let home_text = home.to_string_lossy().into_owned();
+        let attributed =
+            watch_attribution_roots("copilot,antigravity,senpi", &env, &home_text, "darwin")
+                .unwrap();
+        let copilot = &attributed["copilot"];
+        assert!(copilot.contains(&exporter.to_string_lossy().into_owned()));
+        assert!(!copilot.contains(&exporter_dir.to_string_lossy().into_owned()));
+        let summary_file = summary.join("conversation_summaries.db");
+        let antigravity = &attributed["antigravity"];
+        assert!(antigravity.contains(&summary_file.to_string_lossy().into_owned()));
+        assert!(antigravity.contains(&format!("{}-wal", summary_file.to_string_lossy())));
+        assert!(!antigravity.contains(&summary.to_string_lossy().into_owned()));
+        let senpi = &attributed["senpi"];
+        assert!(
+            senpi.contains(
+                &project
+                    .join(".omo/omo.jsonc")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        assert!(
+            senpi.contains(
+                &home
+                    .join(".omo/agent/projects")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
