@@ -21,6 +21,7 @@ history-rs = { path = "../history-rs" }
 selfsynccore-rs = { path = "../selfsynccore-rs" }
 limitscore-rs = { path = "../limitscore-rs" }
 reasonixsessionguard-rs = { path = "../reasonixsessionguard-rs" }
+hubdelta-rs = { path = "../hubdelta-rs" }
 usage-rs = { path = "../usage-rs" }
 jiff = "0.2"
 jssemantics = { path = "../jssemantics" }

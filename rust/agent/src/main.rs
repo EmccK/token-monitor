@@ -19,11 +19,14 @@ async fn collect_and_post(
     env: &HashMap<String, String>,
     data_dir: &std::path::Path,
     hostname: &str,
+    uploader: &mut token_monitor_agent::upload::SyncUploader,
 ) -> Result<(), String> {
     let summary =
         token_monitor_agent::collect::collect_raw_usage_once(config, env, data_dir, hostname)
             .await?;
-    token_monitor_agent::upload::post_usage(&config.hub_url, &config.secret, &summary).await?;
+    uploader
+        .post_usage(&config.hub_url, &config.secret, &summary)
+        .await?;
     println!(
         "posted {}: today={} month={} allTime={}",
         summary
@@ -124,7 +127,8 @@ async fn main() {
                 }
             }
         }
-        match collect_and_post(&config, &env, &data_dir, &hostname()).await {
+        let mut uploader = token_monitor_agent::upload::SyncUploader::default();
+        match collect_and_post(&config, &env, &data_dir, &hostname(), &mut uploader).await {
             Ok(()) => return,
             Err(error) => {
                 eprintln!("Token Monitor agent failed: {error}");
@@ -135,8 +139,11 @@ async fn main() {
 
     // Interim runtime: full scans on the configured interval. Watch-triggered
     // today-only deltas, anchors and ordered self-sync remain unimplemented.
+    let mut uploader = token_monitor_agent::upload::SyncUploader::default();
     loop {
-        if let Err(error) = collect_and_post(&config, &env, &data_dir, &hostname()).await {
+        if let Err(error) =
+            collect_and_post(&config, &env, &data_dir, &hostname(), &mut uploader).await
+        {
             eprintln!("Token Monitor agent tick failed: {error}");
         }
         let delay = std::time::Duration::from_millis(config.interval_ms.max(1000.0) as u64);

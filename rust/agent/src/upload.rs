@@ -1,10 +1,14 @@
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 const MAX_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
 const SYNC_PAYLOAD_MARGIN_BYTES: usize = 16 * 1024;
 const SYNC_PAYLOAD_BUDGET_BYTES: usize = MAX_JSON_BODY_BYTES - SYNC_PAYLOAD_MARGIN_BYTES;
 const LEGACY_SYNC_PAYLOAD_BUDGET_BYTES: usize = 1024 * 1024 - SYNC_PAYLOAD_MARGIN_BYTES;
 const SYNC_HISTORY_COMPONENT_DAYS: i64 = 30;
+const HISTORY_RECONCILE_MS: i64 = 15 * 60 * 1000;
+const UPLOAD_HEADER: &str = "x-token-monitor-upload";
+const UPLOAD_VERSION: &str = "1";
 
 fn object(entries: &[(&str, Value)]) -> Value {
     let mut out = Map::new();
@@ -560,6 +564,7 @@ async fn post_body(
         .post(url)
         .header("content-type", "application/json")
         .header("x-token-monitor-response", "minimal")
+        .header(UPLOAD_HEADER, UPLOAD_VERSION)
         .body(body);
     if !secret.is_empty() {
         request = request.header("authorization", format!("Bearer {secret}"));
@@ -570,40 +575,242 @@ async fn post_body(
     Ok((status, text))
 }
 
-pub async fn post_usage(hub_url: &str, secret: &str, summary: &Value) -> Result<Value, String> {
-    let url = format!("{}/api/ingest", hub_url.trim_end_matches('/'));
-    let client = reqwest::Client::new();
-    let (_payload, body) =
-        serialize_sync_payload(summary, SYNC_PAYLOAD_BUDGET_BYTES, BuildOptions::default())?;
-    let (mut status, mut text) = post_body(&client, &url, secret, body.clone()).await?;
-    if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
-        let (_reduced_payload, reduced) = serialize_sync_payload(
-            summary,
-            LEGACY_SYNC_PAYLOAD_BUDGET_BYTES,
-            BuildOptions {
-                omit_history_token_components: true,
-                omit_all_time_projects: true,
-                omit_model_throughput: true,
-                ..BuildOptions::default()
-            },
-        )?;
-        if reduced != body {
-            (status, text) = post_body(&client, &url, secret, reduced).await?;
+#[derive(Clone)]
+struct DeltaBaseline {
+    revision: String,
+    payload: Value,
+}
+
+#[derive(Default)]
+pub struct SyncUploader {
+    identity: Option<Vec<String>>,
+    acknowledged_history: Option<(String, i64)>,
+    delta_baseline: Option<DeltaBaseline>,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn history_key(history: &Value) -> String {
+    let body = serde_json::to_string(history).unwrap_or_default();
+    format!("{:x}", Sha256::digest(body.as_bytes()))
+}
+
+fn valid_upload_revision(value: Option<&Value>) -> Option<String> {
+    let revision = value?.as_str()?;
+    if !revision.is_empty() && revision.len() <= 128 {
+        Some(revision.to_string())
+    } else {
+        None
+    }
+}
+
+struct PostedUpload {
+    payload: Value,
+    status: reqwest::StatusCode,
+    text: String,
+}
+
+impl SyncUploader {
+    fn reset(&mut self) {
+        self.acknowledged_history = None;
+        self.delta_baseline = None;
+    }
+
+    fn bind(&mut self, url: &str, secret: &str, summary: &Value) {
+        let authorization = if secret.is_empty() {
+            String::new()
+        } else {
+            format!("Bearer {secret}")
+        };
+        let identity = vec![
+            url.to_string(),
+            summary
+                .get("deviceId")
+                .or_else(|| summary.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            authorization,
+            String::new(),
+        ];
+        if self.identity.as_ref() != Some(&identity) {
+            self.reset();
+            self.identity = Some(identity);
         }
     }
-    if !status.is_success() {
-        return Err(format!(
-            "Hub responded {}: {}",
-            status.as_u16(),
-            text.chars().take(300).collect::<String>()
-        ));
+
+    pub async fn post_usage(
+        &mut self,
+        hub_url: &str,
+        secret: &str,
+        summary: &Value,
+    ) -> Result<Value, String> {
+        let url = format!("{}/api/ingest", hub_url.trim_end_matches('/'));
+        self.bind(&url, secret, summary);
+        let result = self.post_usage_inner(&url, secret, summary).await;
+        if result.is_err() {
+            self.reset();
+        }
+        result
     }
-    serde_json::from_str(&text).map_err(|error| error.to_string())
+
+    async fn post_usage_inner(
+        &mut self,
+        url: &str,
+        secret: &str,
+        summary: &Value,
+    ) -> Result<Value, String> {
+        let started_at = now_ms();
+        let mut options = BuildOptions::default();
+        if self.delta_baseline.is_none()
+            && let Some((key, at)) = &self.acknowledged_history
+            && started_at >= *at
+            && started_at - *at < HISTORY_RECONCILE_MS
+            && summary.get("history").is_some_and(Value::is_object)
+            && history_key(&history_for_upload(summary, false)) == *key
+        {
+            options.omit_history = true;
+        }
+        let posted = self
+            .post_serialized(url, secret, summary, options, SYNC_PAYLOAD_BUDGET_BYTES)
+            .await?;
+        let ack = if posted.status.is_success() {
+            serde_json::from_str::<Value>(&posted.text).ok()
+        } else {
+            None
+        };
+        self.remember(&posted, ack.as_ref(), summary, started_at);
+        if !posted.status.is_success() {
+            return Err(format!(
+                "Hub responded {}: {}",
+                posted.status.as_u16(),
+                posted.text.chars().take(300).collect::<String>()
+            ));
+        }
+        Ok(ack.unwrap_or(Value::Null))
+    }
+
+    async fn post_serialized(
+        &mut self,
+        url: &str,
+        secret: &str,
+        summary: &Value,
+        options: BuildOptions,
+        max_bytes: usize,
+    ) -> Result<PostedUpload, String> {
+        let client = reqwest::Client::new();
+        let (payload, body) = serialize_sync_payload(summary, max_bytes, options)?;
+        let (mut status, mut text) = self.send_body(&client, url, secret, &body).await?;
+        let mut final_payload = payload;
+        if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+            let (reduced_payload, reduced) = serialize_sync_payload(
+                summary,
+                LEGACY_SYNC_PAYLOAD_BUDGET_BYTES,
+                BuildOptions {
+                    omit_history_token_components: true,
+                    omit_all_time_projects: true,
+                    omit_model_throughput: true,
+                    ..options
+                },
+            )?;
+            if reduced != body {
+                (status, text) = self.send_body(&client, url, secret, &reduced).await?;
+                final_payload = reduced_payload;
+            }
+        }
+        Ok(PostedUpload {
+            payload: final_payload,
+            status,
+            text,
+        })
+    }
+
+    async fn send_body(
+        &mut self,
+        client: &reqwest::Client,
+        url: &str,
+        secret: &str,
+        body: &str,
+    ) -> Result<(reqwest::StatusCode, String), String> {
+        if let Some(baseline) = self.delta_baseline.clone() {
+            let next: Value = serde_json::from_str(body).map_err(|error| error.to_string())?;
+            let patch = hubdelta_rs::port::stats_patch(baseline.payload.clone(), next)?;
+            let device_id = baseline
+                .payload
+                .get("deviceId")
+                .or_else(|| baseline.payload.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let delta_body = serde_json::to_string(&serde_json::json!({
+                "deviceId": device_id,
+                "baseRevision": baseline.revision,
+                "patch": patch,
+            }))
+            .map_err(|error| error.to_string())?;
+            if delta_body.len() < body.len() {
+                let (status, text) =
+                    post_body(client, &format!("{url}/delta"), secret, delta_body).await?;
+                if ![400, 404, 405, 409, 413].contains(&status.as_u16()) {
+                    return Ok((status, text));
+                }
+                self.delta_baseline = None;
+            }
+        }
+        post_body(client, url, secret, body.to_string()).await
+    }
+
+    fn remember(
+        &mut self,
+        posted: &PostedUpload,
+        ack: Option<&Value>,
+        summary: &Value,
+        started_at: i64,
+    ) {
+        let device_id = summary
+            .get("deviceId")
+            .or_else(|| summary.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let valid = ack.is_some_and(|ack| {
+            ack.get("ok").and_then(Value::as_bool) == Some(true)
+                && ack.get("deviceId").and_then(Value::as_str) == Some(device_id)
+        });
+        if !valid {
+            self.reset();
+            return;
+        }
+        self.delta_baseline = ack
+            .and_then(|ack| ack.get("upload"))
+            .filter(|upload| upload.get("version").and_then(Value::as_u64) == Some(1))
+            .and_then(|upload| valid_upload_revision(upload.get("revision")))
+            .map(|revision| DeltaBaseline {
+                revision,
+                payload: posted.payload.clone(),
+            });
+        if posted
+            .payload
+            .as_object()
+            .is_some_and(|payload| payload.contains_key("history"))
+        {
+            self.acknowledged_history = Some((history_key(&posted.payload["history"]), started_at));
+        }
+    }
+}
+
+pub async fn post_usage(hub_url: &str, secret: &str, summary: &Value) -> Result<Value, String> {
+    let mut uploader = SyncUploader::default();
+    uploader.post_usage(hub_url, secret, summary).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn upload_payload_removes_all_time_sessions_and_local_fields() {
@@ -644,6 +851,92 @@ mod tests {
                 .get("cacheReadTokens")
                 .is_none()
         );
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String) {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+            let read = stream.read(&mut chunk).unwrap();
+            assert!(read > 0, "connection closed before headers");
+            bytes.extend_from_slice(&chunk[..read]);
+        };
+        let head = String::from_utf8(bytes[..header_end].to_vec()).unwrap();
+        let path = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        while bytes.len() < header_end + length {
+            let read = stream.read(&mut chunk).unwrap();
+            assert!(read > 0, "connection closed before body");
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        (
+            path,
+            String::from_utf8(bytes[header_end..header_end + length].to_vec()).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn second_upload_uses_delta_when_smaller() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for revision in ["r1", "r2"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (path, body) = read_http_request(&mut stream);
+                requests.push((path, body));
+                let response = format!(
+                    "{{\"ok\":true,\"deviceId\":\"d\",\"upload\":{{\"version\":1,\"revision\":\"{revision}\"}}}}"
+                );
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    response.len(),
+                    response
+                )
+                .unwrap();
+            }
+            requests
+        });
+        let hub = format!("http://{address}");
+        let padding = "x".repeat(4000);
+        let mut uploader = SyncUploader::default();
+        for tokens in [1, 2] {
+            let summary = serde_json::json!({
+                "deviceId":"d",
+                "updatedAt":"2026-11-28T00:00:00.000Z",
+                "padding":padding,
+                "today":{"totalTokens":tokens,"sessions":{}},
+                "month":{"totalTokens":tokens,"sessions":{}},
+                "allTime":{"totalTokens":tokens,"sessions":{}},
+                "history":{"daily":[],"summary":{"totalTokens":tokens}}
+            });
+            uploader.post_usage(&hub, "", &summary).await.unwrap();
+        }
+        let requests = server.join().unwrap();
+        assert_eq!(requests[0].0, "/api/ingest");
+        assert_eq!(requests[1].0, "/api/ingest/delta");
+        let delta: Value = serde_json::from_str(&requests[1].1).unwrap();
+        assert_eq!(delta["baseRevision"], "r1");
+        assert!(delta["patch"].as_array().unwrap().iter().any(|entry| {
+            entry["op"] == "replace" && entry["path"] == "/today/totalTokens" && entry["value"] == 2
+        }));
     }
 
     #[test]
