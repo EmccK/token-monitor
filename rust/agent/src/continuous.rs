@@ -477,14 +477,49 @@ fn build_cursor_source(
     ))
 }
 
-fn refresh_cursor_lane(source: Option<&CursorUsageSource>, context: Option<CursorSnapshotContext>) {
-    let Some(source) = source else { return };
-    let Some(context) = context else { return };
+async fn fence_cursor_lane_context(
+    source: Option<&CursorUsageSource>,
+    context: Option<&CursorSnapshotContext>,
+) -> Result<(), String> {
+    let (Some(source), Some(context)) = (source, context) else {
+        return Ok(());
+    };
+    if !source.context_matches(context) {
+        source
+            .ensure_context(context.clone())
+            .await
+            .map_err(|_| String::from("Cursor snapshot context waiter dropped"))?
+            .map_err(|error| format!("Cursor snapshot context refresh failed: {error}"))?;
+    }
+    Ok(())
+}
+
+fn queue_cursor_lane_refresh(
+    source: Option<&CursorUsageSource>,
+    context: Option<CursorSnapshotContext>,
+    min_interval_ms: i64,
+) {
+    let (Some(source), Some(context)) = (source, context) else {
+        return;
+    };
     drop(source.refresh(RefreshOptions {
         context: Some(context),
-        min_interval_ms: 300_000,
+        min_interval_ms,
         ..RefreshOptions::default()
     }));
+}
+
+async fn prepare_cursor_lane(
+    source: Option<&CursorUsageSource>,
+    context: Option<CursorSnapshotContext>,
+    snapshot_refresh: bool,
+    min_interval_ms: i64,
+) -> Result<(), String> {
+    fence_cursor_lane_context(source, context.as_ref()).await?;
+    if !snapshot_refresh {
+        queue_cursor_lane_refresh(source, context, min_interval_ms);
+    }
+    Ok(())
 }
 
 async fn collect_full_and_post(
@@ -493,16 +528,21 @@ async fn collect_full_and_post(
     include_history: bool,
     state: &mut CollectionState,
     cursor_source: Option<&CursorUsageSource>,
+    cursor_snapshot_refresh: bool,
 ) -> Result<Option<u64>, String> {
-    refresh_cursor_lane(cursor_source, current_cursor_context(ctx.env));
+    let context = current_cursor_context(ctx.env);
+    fence_cursor_lane_context(cursor_source, context.as_ref()).await?;
     if let Some(source) = cursor_source
         && state.cursor_snapshot_key.is_some()
         && !state.cursor_restart_read_done
         && source.snapshot_revision() == 0
-        && let Some(context) = current_cursor_context(ctx.env)
+        && let Some(context) = context.clone()
     {
         let _ = source.read_cache(context).await;
         state.cursor_restart_read_done = true;
+    }
+    if !cursor_snapshot_refresh {
+        queue_cursor_lane_refresh(cursor_source, context, 300_000);
     }
     let snapshot = cursor_source.map(CursorUsageSource::snapshot);
     let summary = crate::collect::collect_raw_usage_once_with_cursor(
@@ -526,8 +566,15 @@ async fn collect_watch_and_post(
     target_clients: Vec<String>,
     state: &mut CollectionState,
     cursor_source: Option<&CursorUsageSource>,
+    cursor_snapshot_refresh: bool,
 ) -> Result<(bool, Option<u64>), String> {
-    refresh_cursor_lane(cursor_source, current_cursor_context(ctx.env));
+    prepare_cursor_lane(
+        cursor_source,
+        current_cursor_context(ctx.env),
+        cursor_snapshot_refresh,
+        300_000,
+    )
+    .await?;
     let snapshot = cursor_source.map(CursorUsageSource::snapshot);
     let mut used_full_fallback = false;
     let summary = match crate::collect::collect_watch_usage_once_with_cursor(
@@ -614,15 +661,20 @@ async fn run_source_catchup(
     source_queue: &mut SourceSyncQueue,
     cursor_source: Option<&CursorUsageSource>,
 ) -> Option<(bool, Option<u64>)> {
-    if due.iter().any(|client| client == "cursor")
-        && let Some(source) = cursor_source
-    {
-        drop(source.refresh(RefreshOptions {
-            context: current_cursor_context(ctx.env),
-            source: true,
-            min_interval_ms: state.self_sync_throttle.source_floor_ms("cursor"),
-            ..RefreshOptions::default()
-        }));
+    if due.iter().any(|client| client == "cursor") {
+        let context = current_cursor_context(ctx.env);
+        if let Err(error) = fence_cursor_lane_context(cursor_source, context.as_ref()).await {
+            eprintln!("Token Monitor agent Cursor refresh failed: {error}");
+            return None;
+        }
+        if let Some(source) = cursor_source {
+            drop(source.refresh(RefreshOptions {
+                context,
+                source: true,
+                min_interval_ms: state.self_sync_throttle.source_floor_ms("cursor"),
+                ..RefreshOptions::default()
+            }));
+        }
     }
     if due.iter().any(|client| client == "antigravity") {
         let env_pairs = ctx.env.clone().into_iter().collect::<Vec<_>>();
@@ -654,7 +706,7 @@ async fn run_source_catchup(
             }
         }
     }
-    match collect_watch_and_post(ctx, uploader, due.to_vec(), state, cursor_source).await {
+    match collect_watch_and_post(ctx, uploader, due.to_vec(), state, cursor_source, false).await {
         Ok(result) => Some(result),
         Err(error) => {
             eprintln!("Token Monitor agent source-sync catch-up tick failed: {error}");
@@ -716,6 +768,7 @@ pub async fn run_continuous(
     let mut stability_at: Option<Instant> = None;
     let mut source_sync_at: Option<Instant> = None;
     let mut force_history_once = false;
+    let mut cursor_snapshot_refresh_once = false;
     let mut published_cursor_revision: Option<u64> = None;
 
     loop {
@@ -727,7 +780,7 @@ pub async fn run_continuous(
                     Ok((include_history, today_key)) => {
                         let include_history = include_history || force_history_once;
                             force_history_once = false;
-                            match collect_full_and_post(&ctx, &mut uploader, include_history, &mut state, cursor_source.as_ref()).await {
+                            match collect_full_and_post(&ctx, &mut uploader, include_history, &mut state, cursor_source.as_ref(), std::mem::take(&mut cursor_snapshot_refresh_once)).await {
                             Ok(scan_cursor_revision) => {
                                 published_cursor_revision = scan_cursor_revision;
                                 history_schedule.finish(today_key);
@@ -834,6 +887,7 @@ pub async fn run_continuous(
                             target_clients,
                             &mut state,
                             cursor_source.as_ref(),
+                            false,
                         )
                         .await
                         {
@@ -902,6 +956,7 @@ pub async fn run_continuous(
                 }
                 if changed {
                     force_history_once = true;
+                    cursor_snapshot_refresh_once = true;
                     next_full_at = Some(Instant::now());
                 } else {
                     match collect_watch_and_post(
@@ -910,6 +965,7 @@ pub async fn run_continuous(
                         vec![String::from("cursor")],
                         &mut state,
                         cursor_source.as_ref(),
+                        true,
                     )
                     .await
                     {
@@ -986,6 +1042,97 @@ mod tests {
             home,
             platform,
         }
+    }
+
+    fn lane_context(day: &str) -> CursorSnapshotContext {
+        CursorSnapshotContext {
+            day: day.to_string(),
+            pricing: String::from("pricing-test"),
+            calendar: String::from("UTC|gregory"),
+        }
+    }
+
+    fn lane_read(tokens: i64) -> crate::cursorsnapshot::CursorSnapshotRead {
+        crate::cursorsnapshot::CursorSnapshotRead {
+            today: serde_json::json!({ "entries": [{ "totalTokens": tokens }] }),
+            month: serde_json::json!({ "entries": [] }),
+            all_time: serde_json::json!({ "entries": [] }),
+            graph: serde_json::Value::Null,
+            days: None,
+            graph_failed: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn cursor_prepare_waits_for_context_and_snapshot_refresh_skips_sync() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reads = Arc::new(AtomicUsize::new(0));
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let reads_fn = reads.clone();
+        let syncs_fn = syncs.clone();
+        let source = CursorUsageSource::new(
+            lane_context("2026-11-27"),
+            Arc::new(move |_, _| {
+                let reads = reads_fn.clone();
+                Box::pin(async move {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    Ok(lane_read(1))
+                })
+            }),
+            Arc::new(move |_| {
+                let syncs = syncs_fn.clone();
+                Box::pin(async move {
+                    syncs.fetch_add(1, Ordering::SeqCst);
+                    true
+                })
+            }),
+            Arc::new(|_, _| {}),
+            Arc::new(|_| {}),
+            Arc::new(|| {}),
+        );
+        prepare_cursor_lane(
+            Some(&source),
+            Some(lane_context("2026-11-28")),
+            true,
+            300_000,
+        )
+        .await
+        .unwrap();
+        source.when_idle().await;
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(syncs.load(Ordering::SeqCst), 0);
+        assert!(source.context_matches(&lane_context("2026-11-28")));
+    }
+
+    #[tokio::test]
+    async fn cursor_prepare_normal_tick_refreshes_sync_after_context_fence() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let syncs_fn = syncs.clone();
+        let source = CursorUsageSource::new(
+            lane_context("2026-11-27"),
+            Arc::new(|_, _| Box::pin(async { Ok(lane_read(1)) })),
+            Arc::new(move |_| {
+                let syncs = syncs_fn.clone();
+                Box::pin(async move {
+                    syncs.fetch_add(1, Ordering::SeqCst);
+                    true
+                })
+            }),
+            Arc::new(|_, _| {}),
+            Arc::new(|_| {}),
+            Arc::new(|| {}),
+        );
+        prepare_cursor_lane(
+            Some(&source),
+            Some(lane_context("2026-11-28")),
+            false,
+            300_000,
+        )
+        .await
+        .unwrap();
+        source.when_idle().await;
+        assert_eq!(syncs.load(Ordering::SeqCst), 1);
     }
 
     #[test]
