@@ -1405,6 +1405,52 @@ mod tests {
         }));
     }
 
+    #[tokio::test]
+    async fn fixed_range_ack_triggers_page_upload_after_ingest() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (path, body) = read_http_request(&mut stream);
+                requests.push((path, body));
+                let response = if index == 0 {
+                    "{\"ok\":true,\"deviceId\":\"d\",\"fixedRanges\":1,\"fixedRangeDelta\":1,\"fixedRangeBatch\":1,\"fixedRangeIndexDelta\":1}".to_string()
+                } else {
+                    "{\"complete\":true}".to_string()
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    response.len(),
+                    response
+                )
+                .unwrap();
+            }
+            requests
+        });
+        let hub = format!("http://{address}");
+        let summary = serde_json::json!({
+            "deviceId":"d",
+            "updatedAt":"2026-11-28T00:00:00.000Z",
+            "today":{"totalTokens":2,"sessions":{}},
+            "month":{"totalTokens":2,"sessions":{}},
+            "allTime":{"totalTokens":2,"sessions":{}},
+            "nativeRangeWindows":{"week":{"start":"2026-11-23","end":"2026-11-28"}},
+            "nativeRanges":{"week":{"totalTokens":2,"clients":{},"projects":{},"sessions":{"claude:s":{"client":"claude","sessionId":"s","totalTokens":2,"costUsd":0,"model":"m","date":"2026-11-28"}}}}
+        });
+        let mut uploader = SyncUploader::default();
+        uploader.post_usage(&hub, "", &summary).await.unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests[0].0, "/api/ingest");
+        assert_eq!(requests[1].0, "/api/fixed-ranges?deviceId=d");
+        let page: Value = serde_json::from_str(&requests[1].1).unwrap();
+        assert!(page.get("revision").is_some());
+        assert_eq!(page["totalPages"], 1);
+        assert!(page["ranges"]["week"].is_object());
+    }
+
     #[test]
     fn over_budget_all_time_projects_are_omitted() {
         let long = "x".repeat(SYNC_PAYLOAD_BUDGET_BYTES + 1024);
