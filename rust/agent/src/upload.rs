@@ -548,8 +548,8 @@ fn serialize_sync_payload(
 }
 
 /// Budget-aware upload payload for the current agent shape. History ACK
-/// reconciliation, delta ingest, fixed ranges and title negotiation remain
-/// upload-shell work ahead.
+/// reconciliation and delta ingest are implemented for the current shape;
+/// fixed ranges and title negotiation remain upload-shell work ahead.
 pub fn build_upload_payload(summary: &Value) -> Result<Value, String> {
     Ok(serialize_sync_payload(summary, SYNC_PAYLOAD_BUDGET_BYTES, BuildOptions::default())?.0)
 }
@@ -703,7 +703,10 @@ impl SyncUploader {
         options: BuildOptions,
         max_bytes: usize,
     ) -> Result<PostedUpload, String> {
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| error.to_string())?;
         let (payload, body) = serialize_sync_payload(summary, max_bytes, options)?;
         let (mut status, mut text) = self.send_body(&client, url, secret, &body).await?;
         let mut final_payload = payload;

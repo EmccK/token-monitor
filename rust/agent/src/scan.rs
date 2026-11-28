@@ -364,12 +364,12 @@ async fn run_scan_attempt(
 ) -> Result<Value, crate::tokscale::TokscaleFailure> {
     let workspace_supported = cached(workspace_support_cache(), &command.identity) != Some(false);
     let grouping = workspaces && workspace_supported;
-    let args = scan_args(filter, flags, leading_flags, time_zone, grouping, false);
+    let args = scan_args(filter, flags, leading_flags, time_zone, grouping, true);
     match run_json_detailed(command, &args, timeout_ms).await {
         Ok(json) => Ok(json),
         Err(error) if grouping && is_unknown_group_by(&error.stderr) => {
             remember(workspace_support_cache(), &command.identity, false);
-            let args = scan_args(filter, flags, leading_flags, time_zone, false, false);
+            let args = scan_args(filter, flags, leading_flags, time_zone, false, true);
             run_json_detailed(command, &args, timeout_ms).await
         }
         Err(error) => Err(error),
@@ -442,6 +442,7 @@ async fn run_graph_attempt(
     timeout_ms: u64,
 ) -> Result<Value, crate::tokscale::TokscaleFailure> {
     let args = vec![
+        String::from("--offline"),
         String::from("graph"),
         String::from("--bucket-timezone"),
         time_zone.to_string(),
@@ -524,6 +525,19 @@ pub async fn run_window_scan(
                 return Err(String::from(
                     "tokscale --window output has an unsupported shape",
                 ));
+            }
+            for window in windows.iter().take(3) {
+                if !json
+                    .get("windows")
+                    .and_then(|reports| reports.get(&window.name))
+                    .and_then(|report| report.get("entries"))
+                    .is_some_and(Value::is_array)
+                {
+                    return Err(format!(
+                        "tokscale --window output is missing the {} window",
+                        window.name
+                    ));
+                }
             }
             Ok(Some(json))
         }
@@ -626,6 +640,8 @@ mod tests {
                 "--today"
             ]
         );
+        let offline_args = scan_args("claude", &[], &[], "UTC", false, true);
+        assert_eq!(offline_args[0], "--offline");
     }
 
     #[test]
