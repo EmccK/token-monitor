@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::oneshot;
 
+use crate::cancellation::CancellationToken;
 use crate::cursorlifecycle::CursorLifecycle;
 use crate::cursorsnapshot::{
     CursorSnapshot, CursorSnapshotContext, CursorSnapshotRead, PublishOutcome,
@@ -67,6 +68,7 @@ struct LaneState {
     sync_scheduled: bool,
     completion_waiters: Vec<oneshot::Sender<bool>>,
     context_waiters: Vec<ContextWaiter>,
+    active_cancel: Option<CancellationToken>,
 }
 
 struct Shared {
@@ -107,6 +109,7 @@ impl CursorUsageSource {
                     sync_scheduled: false,
                     completion_waiters: Vec::new(),
                     context_waiters: Vec::new(),
+                    active_cancel: None,
                 }),
                 lifecycle: CursorLifecycle::default(),
                 read,
@@ -143,6 +146,9 @@ impl CursorUsageSource {
                 && state.snapshot.request_context(context)
             {
                 state.read_pending = true;
+                if let Some(cancel) = &state.active_cancel {
+                    cancel.cancel();
+                }
             }
             state.force_pending |= options.force;
             state.sync_pending |=
@@ -211,6 +217,9 @@ impl CursorUsageSource {
     pub fn stop(&self) {
         let mut state = self.shared.state.lock().unwrap();
         state.stopped = true;
+        if let Some(cancel) = &state.active_cancel {
+            cancel.cancel();
+        }
         for waiter in state.completion_waiters.drain(..) {
             let _ = waiter.send(false);
         }
@@ -224,6 +233,7 @@ impl CursorUsageSource {
 
 struct Iteration {
     current: CursorSnapshotContext,
+    cancel: CancellationToken,
     force: bool,
     wants_sync: bool,
     sync_options: RefreshOptions,
@@ -240,8 +250,11 @@ fn take_iteration(state: &mut LaneState) -> Iteration {
     let sync_options = state.pending_sync.take().unwrap_or_default();
     let needs_read = !state.initialized || state.read_pending || state.snapshot.graph_failed;
     state.read_pending = false;
+    let cancel = CancellationToken::default();
+    state.active_cancel = Some(cancel.clone());
     Iteration {
         current: state.snapshot.desired_context().clone(),
+        cancel,
         force,
         wants_sync,
         sync_options,
@@ -268,13 +281,22 @@ fn finish_context_waiters(
     }
 }
 
-async fn publish_read(shared: &Shared, current: &CursorSnapshotContext) -> Result<(), String> {
+const ITERATION_CANCELLED: &str = "cursor usage iteration cancelled";
+
+async fn publish_read(
+    shared: &Shared,
+    current: &CursorSnapshotContext,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
     let read = shared.lifecycle.with(|| {
         let read = shared.read.clone();
         let current = current.clone();
         async move { read(current).await }
     });
-    let read = read.await?;
+    let read = tokio::select! {
+        _ = cancel.cancelled() => return Err(String::from(ITERATION_CANCELLED)),
+        result = read => result?,
+    };
     let outcome = {
         let mut state = shared.state.lock().unwrap();
         let outcome = state.snapshot.publish_read(current, read);
@@ -302,9 +324,13 @@ async fn run_lane(shared: Arc<Shared>) {
             take_iteration(&mut state)
         };
         if iteration.needs_read
-            && let Err(error) = publish_read(&shared, &iteration.current).await
+            && let Err(error) = publish_read(&shared, &iteration.current, &iteration.cancel).await
         {
             let mut state = shared.state.lock().unwrap();
+            if error == ITERATION_CANCELLED {
+                drop(state);
+                continue;
+            }
             state.initialized = false;
             finish_context_waiters(&mut state, &iteration.current, Some(&error));
             drop(state);
@@ -313,7 +339,7 @@ async fn run_lane(shared: Arc<Shared>) {
             break;
         }
         if iteration.wants_sync {
-            let attempted = (shared.sync)(SyncRequest {
+            let sync = (shared.sync)(SyncRequest {
                 force: iteration.force,
                 source: iteration.sync_options.source,
                 min_interval_ms: if iteration.force {
@@ -322,14 +348,21 @@ async fn run_lane(shared: Arc<Shared>) {
                     iteration.sync_options.min_interval_ms
                 },
                 timeout_ms: iteration.sync_options.timeout_ms,
-            })
-            .await;
+            });
+            let attempted = tokio::select! {
+                _ = iteration.cancel.cancelled() => None,
+                attempted = sync => Some(attempted),
+            };
             shared.state.lock().unwrap().sync_scheduled = false;
+            let Some(attempted) = attempted else {
+                continue;
+            };
             if !attempted && iteration.sync_options.source {
                 (shared.on_source_not_attempted)();
             }
             if (attempted || iteration.force)
-                && let Err(error) = publish_read(&shared, &iteration.current).await
+                && let Err(error) =
+                    publish_read(&shared, &iteration.current, &iteration.cancel).await
             {
                 let mut state = shared.state.lock().unwrap();
                 state.initialized = false;
@@ -350,6 +383,7 @@ async fn run_lane(shared: Arc<Shared>) {
     }
     let mut state = shared.state.lock().unwrap();
     state.active = false;
+    state.active_cancel = None;
     state.pending_sync = None;
     for waiter in state.completion_waiters.drain(..) {
         let _ = waiter.send(successful);
@@ -540,5 +574,41 @@ mod tests {
         let before = reads.load(Ordering::SeqCst);
         assert_eq!(source.ensure_context(context()).await.unwrap(), Ok(()));
         assert_eq!(reads.load(Ordering::SeqCst), before);
+    }
+    #[tokio::test]
+    async fn context_change_cancellation_drops_obsolete_read() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_fn = calls.clone();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let entered = Arc::new(Mutex::new(Some(entered_tx)));
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        let source = source(
+            Arc::new(move |_| {
+                let calls = calls_fn.clone();
+                let entered = entered.clone();
+                Box::pin(async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        if let Some(tx) = entered.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        std::future::pending::<()>().await;
+                        Err(String::from("obsolete read unexpectedly completed"))
+                    } else {
+                        Ok(read_result(1))
+                    }
+                })
+            }),
+            Arc::new(|_| Box::pin(async { false })),
+            changes,
+        );
+        drop(source.read_cache(context()));
+        entered_rx.await.unwrap();
+        let next = CursorSnapshotContext {
+            pricing: String::from("pricing-v2"),
+            ..context()
+        };
+        assert_eq!(source.ensure_context(next).await.unwrap(), Ok(()));
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+        assert_eq!(source.snapshot_revision(), 1);
     }
 }
