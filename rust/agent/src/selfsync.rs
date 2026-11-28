@@ -1,6 +1,7 @@
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use crate::tokscale::TokscaleCommand;
 
@@ -29,9 +30,9 @@ struct SyncState {
     last_exit_code: Option<i32>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SelfSyncThrottle {
-    states: HashMap<String, SyncState>,
+    states: Arc<Mutex<HashMap<String, SyncState>>>,
 }
 
 struct AttemptOutcome {
@@ -44,12 +45,9 @@ struct AttemptOutcome {
 }
 
 impl SelfSyncThrottle {
-    fn state_mut(&mut self, kind: &str) -> &mut SyncState {
-        self.states.entry(kind.to_string()).or_default()
-    }
-
-    pub fn claim(&mut self, kind: &str, min_interval_ms: i64, now_ms: i64) -> bool {
-        let state = self.state_mut(kind);
+    pub fn claim(&self, kind: &str, min_interval_ms: i64, now_ms: i64) -> bool {
+        let mut states = self.states.lock().unwrap();
+        let state = states.entry(kind.to_string()).or_default();
         let elapsed = now_ms - state.last_sync_at;
         if elapsed >= 0 && elapsed < min_interval_ms {
             return false;
@@ -60,7 +58,8 @@ impl SelfSyncThrottle {
     }
 
     pub fn ms_until_due(&self, kind: &str, min_interval_ms: i64, now_ms: i64) -> i64 {
-        let Some(state) = self.states.get(kind) else {
+        let states = self.states.lock().unwrap();
+        let Some(state) = states.get(kind) else {
             return 0;
         };
         let elapsed = now_ms - state.last_sync_at;
@@ -73,6 +72,8 @@ impl SelfSyncThrottle {
     pub fn source_floor_ms(&self, kind: &str) -> i64 {
         if self
             .states
+            .lock()
+            .unwrap()
             .get(kind)
             .is_some_and(|state| state.last_sync_failed)
         {
@@ -82,8 +83,9 @@ impl SelfSyncThrottle {
         }
     }
 
-    pub fn begin_attempt(&mut self, kind: &str, now_ms: i64) -> i64 {
-        let state = self.state_mut(kind);
+    pub fn begin_attempt(&self, kind: &str, now_ms: i64) -> i64 {
+        let mut states = self.states.lock().unwrap();
+        let state = states.entry(kind.to_string()).or_default();
         state.attempt_seq += 1;
         state.pending_attempt_seq = state.attempt_seq;
         state.attempt_previous_sync_at = state
@@ -95,8 +97,9 @@ impl SelfSyncThrottle {
         state.attempt_seq
     }
 
-    pub fn cancel_attempt(&mut self, kind: &str, attempt: i64) -> bool {
-        let state = self.state_mut(kind);
+    pub fn cancel_attempt(&self, kind: &str, attempt: i64) -> bool {
+        let mut states = self.states.lock().unwrap();
+        let state = states.entry(kind.to_string()).or_default();
         if attempt != state.attempt_seq || state.pending_attempt_seq != attempt {
             return false;
         }
@@ -107,8 +110,9 @@ impl SelfSyncThrottle {
         true
     }
 
-    fn complete_attempt(&mut self, kind: &str, attempt: i64, outcome: AttemptOutcome) {
-        let state = self.state_mut(kind);
+    fn complete_attempt(&self, kind: &str, attempt: i64, outcome: AttemptOutcome) {
+        let mut states = self.states.lock().unwrap();
+        let state = states.entry(kind.to_string()).or_default();
         if attempt != state.attempt_seq || state.pending_attempt_seq != attempt {
             return;
         }
@@ -145,7 +149,8 @@ impl SelfSyncThrottle {
     }
 
     pub fn status(&self, kind: &str) -> Value {
-        let Some(state) = self.states.get(kind) else {
+        let states = self.states.lock().unwrap();
+        let Some(state) = states.get(kind) else {
             return json!({
                 "state": "idle",
                 "lastAttemptAt": 0,
@@ -392,7 +397,7 @@ struct AntigravitySyncInput<'a> {
 
 async fn maybe_sync_antigravity_inner(
     input: &AntigravitySyncInput<'_>,
-    throttle: &mut SelfSyncThrottle,
+    throttle: &SelfSyncThrottle,
     min_interval_ms: i64,
 ) -> Result<bool, String> {
     if !enabled(input.clients_csv, "antigravity") || !antigravity_data_present(input.home) {
@@ -454,7 +459,7 @@ pub async fn maybe_sync_antigravity(
     home: &str,
     env: &HashMap<String, String>,
     platform: &str,
-    throttle: &mut SelfSyncThrottle,
+    throttle: &SelfSyncThrottle,
     dry_run: bool,
 ) -> Result<bool, String> {
     maybe_sync_antigravity_inner(
@@ -480,7 +485,7 @@ pub async fn maybe_sync_antigravity_source_event(
     home: &str,
     env: &HashMap<String, String>,
     platform: &str,
-    throttle: &mut SelfSyncThrottle,
+    throttle: &SelfSyncThrottle,
     dry_run: bool,
 ) -> Result<bool, String> {
     let floor = throttle.source_floor_ms("antigravity");
@@ -509,7 +514,7 @@ struct CursorSyncInput<'a> {
 
 async fn maybe_sync_cursor_inner(
     input: &CursorSyncInput<'_>,
-    throttle: &mut SelfSyncThrottle,
+    throttle: &SelfSyncThrottle,
     min_interval_ms: i64,
 ) -> Result<bool, String> {
     if !enabled(input.clients_csv, "cursor") {
@@ -577,7 +582,7 @@ pub async fn maybe_sync_cursor(
     command: &TokscaleCommand,
     clients_csv: &str,
     lifecycle: &crate::cursorlifecycle::CursorLifecycle,
-    throttle: &mut SelfSyncThrottle,
+    throttle: &SelfSyncThrottle,
     dry_run: bool,
 ) -> Result<bool, String> {
     maybe_sync_cursor_inner(
@@ -602,7 +607,7 @@ pub async fn maybe_sync_cursor_cancellable(
     lifecycle: &crate::cursorlifecycle::CursorLifecycle,
     cancel: &crate::cancellation::CancellationToken,
     min_interval_ms: i64,
-    throttle: &mut SelfSyncThrottle,
+    throttle: &SelfSyncThrottle,
     dry_run: bool,
 ) -> Result<bool, String> {
     maybe_sync_cursor_inner(
@@ -625,7 +630,7 @@ pub async fn maybe_sync_cursor_source_event(
     command: &TokscaleCommand,
     clients_csv: &str,
     lifecycle: &crate::cursorlifecycle::CursorLifecycle,
-    throttle: &mut SelfSyncThrottle,
+    throttle: &SelfSyncThrottle,
     dry_run: bool,
 ) -> Result<bool, String> {
     let floor = throttle.source_floor_ms("cursor");
@@ -649,7 +654,7 @@ mod tests {
 
     #[test]
     fn throttle_rations_and_reports_success() {
-        let mut throttle = SelfSyncThrottle::default();
+        let throttle = SelfSyncThrottle::default();
         assert!(throttle.claim("antigravity", 300_000, 1_000_000));
         let attempt = throttle.begin_attempt("antigravity", 1_000_000);
         throttle.complete_attempt(
@@ -674,7 +679,7 @@ mod tests {
 
     #[test]
     fn throttle_records_failure_details() {
-        let mut throttle = SelfSyncThrottle::default();
+        let throttle = SelfSyncThrottle::default();
         assert!(throttle.claim("antigravity", 300_000, 1_000_000));
         let attempt = throttle.begin_attempt("antigravity", 1_000_000);
         throttle.complete_attempt(
@@ -697,7 +702,7 @@ mod tests {
         assert_eq!(status["exitCode"], 7);
     }
 
-    fn failed_attempt(throttle: &mut SelfSyncThrottle, now_ms: i64) {
+    fn failed_attempt(throttle: &SelfSyncThrottle, now_ms: i64) {
         assert!(throttle.claim("antigravity", 300_000, now_ms));
         let attempt = throttle.begin_attempt("antigravity", now_ms);
         throttle.complete_attempt(
@@ -716,7 +721,7 @@ mod tests {
 
     #[test]
     fn source_sync_queue_waits_out_short_floor() {
-        let mut throttle = SelfSyncThrottle::default();
+        let throttle = SelfSyncThrottle::default();
         assert!(throttle.claim("antigravity", 300_000, 1_000_000));
         let mut queue = SourceSyncQueue::default();
         queue.record("antigravity");
@@ -732,8 +737,8 @@ mod tests {
 
     #[test]
     fn failed_sync_raises_source_floor_to_idle_cadence() {
-        let mut throttle = SelfSyncThrottle::default();
-        failed_attempt(&mut throttle, 1_000_000);
+        let throttle = SelfSyncThrottle::default();
+        failed_attempt(&throttle, 1_000_000);
         let mut queue = SourceSyncQueue::default();
         queue.record("antigravity");
         assert_eq!(queue.next_delay_ms(&throttle, 1_010_000), Some(290_000));
@@ -759,7 +764,7 @@ mod tests {
 
     #[test]
     fn cancelled_attempt_restores_claim_and_reporting_state() {
-        let mut throttle = SelfSyncThrottle::default();
+        let throttle = SelfSyncThrottle::default();
         assert!(throttle.claim("cursor", 300_000, 1_000_000));
         let attempt = throttle.begin_attempt("cursor", 1_000_100);
         assert!(throttle.cancel_attempt("cursor", attempt));
@@ -805,7 +810,7 @@ mod tests {
         );
         let env = HashMap::new();
         let home_text = home.to_string_lossy().into_owned();
-        let mut throttle = SelfSyncThrottle::default();
+        let throttle = SelfSyncThrottle::default();
         for _ in 0..2 {
             assert!(
                 maybe_sync_antigravity(
@@ -814,7 +819,7 @@ mod tests {
                     &home_text,
                     &env,
                     "darwin",
-                    &mut throttle,
+                    &throttle,
                     true,
                 )
                 .await
@@ -846,7 +851,7 @@ mod tests {
         );
         let env = HashMap::new();
         let home_text = home.to_string_lossy().into_owned();
-        let mut throttle = SelfSyncThrottle::default();
+        let throttle = SelfSyncThrottle::default();
         assert!(
             maybe_sync_antigravity(
                 &command,
@@ -854,7 +859,7 @@ mod tests {
                 &home_text,
                 &env,
                 "darwin",
-                &mut throttle,
+                &throttle,
                 true,
             )
             .await
@@ -886,10 +891,10 @@ printf '%s' '{{\"synced\":true,\"rows\":1}}'
             "cursor-success-test",
         );
         let lifecycle = crate::cursorlifecycle::CursorLifecycle::default();
-        let mut throttle = SelfSyncThrottle::default();
+        let throttle = SelfSyncThrottle::default();
         for _ in 0..2 {
             assert!(
-                maybe_sync_cursor(&command, "cursor", &lifecycle, &mut throttle, true)
+                maybe_sync_cursor(&command, "cursor", &lifecycle, &throttle, true)
                     .await
                     .unwrap()
                     || throttle.status("cursor")["state"] == "ok"
@@ -917,9 +922,9 @@ exit 7
             "cursor-failure-test",
         );
         let lifecycle = crate::cursorlifecycle::CursorLifecycle::default();
-        let mut throttle = SelfSyncThrottle::default();
+        let throttle = SelfSyncThrottle::default();
         assert!(
-            maybe_sync_cursor(&command, "cursor", &lifecycle, &mut throttle, true)
+            maybe_sync_cursor(&command, "cursor", &lifecycle, &throttle, true)
                 .await
                 .unwrap()
         );

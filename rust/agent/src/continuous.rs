@@ -415,7 +415,7 @@ async fn run_source_catchup(
                 ctx.home,
                 ctx.env,
                 ctx.platform,
-                &mut state.self_sync_throttle,
+                &state.self_sync_throttle,
                 ctx.config.dry_run,
             )
             .await

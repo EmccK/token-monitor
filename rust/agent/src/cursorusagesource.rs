@@ -140,6 +140,10 @@ impl CursorUsageSource {
         }
     }
 
+    pub fn snapshot(&self) -> CursorSnapshot {
+        self.shared.state.lock().unwrap().snapshot.clone()
+    }
+
     pub fn snapshot_revision(&self) -> u64 {
         self.shared.state.lock().unwrap().snapshot.revision
     }

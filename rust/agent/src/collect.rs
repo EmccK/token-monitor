@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::config::AgentConfig;
+use crate::cursorsnapshot::CursorSnapshot;
 use crate::scan::{
     can_use_window_scan, collection_clock_ms, compute_period_windows, extract_usage_bundle,
     full_tick_windows, local_today_key, run_graph_scan, run_scan, run_serial_scan, run_window_scan,
@@ -29,18 +30,69 @@ fn bundle_from_report(
     extract_usage_bundle(report, true)
 }
 
+fn merge_usage_bundles(native: &Value, remote: &Value) -> Result<Value, String> {
+    let period = usage_rs::port::merge_periods(Some(vec![
+        prop(native, "period").cloned().unwrap_or(Value::Null),
+        prop(remote, "period").cloned().unwrap_or(Value::Null),
+    ]))?;
+    let mut by_client = prop(native, "byClient")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(remote_clients) = prop(remote, "byClient").and_then(Value::as_object) {
+        for (client, remote_period) in remote_clients {
+            if let Some(existing) = by_client.get(client).cloned() {
+                by_client.insert(
+                    client.clone(),
+                    usage_rs::port::merge_periods(Some(vec![existing, remote_period.clone()]))?,
+                );
+            } else {
+                by_client.insert(client.clone(), remote_period.clone());
+            }
+        }
+    }
+    Ok(serde_json::json!({
+        "period": period,
+        "byClient": Value::Object(by_client),
+    }))
+}
+
+fn bundle_from_report_with_cursor(
+    report: &Value,
+    data_dir: &Path,
+    resolve_projects: bool,
+    cursor_report: Option<&Value>,
+) -> Result<Value, String> {
+    let native = bundle_from_report(report, data_dir, resolve_projects)?;
+    let Some(cursor_report) = cursor_report else {
+        return Ok(native);
+    };
+    let remote = bundle_from_report(cursor_report, data_dir, resolve_projects)?;
+    merge_usage_bundles(&native, &remote)
+}
+
+fn without_cursor(clients: &str) -> Result<String, String> {
+    Ok(crate::watchdelta::normalize_clients(clients)?
+        .into_iter()
+        .filter(|client| client != "cursor")
+        .collect::<Vec<_>>()
+        .join(","))
+}
+
+fn snapshot_period<'a>(snapshot: Option<&'a CursorSnapshot>, period: &str) -> Option<&'a Value> {
+    let snapshot = snapshot?;
+    match period {
+        "today" => Some(&snapshot.today),
+        "month" => Some(&snapshot.month),
+        "allTime" => Some(&snapshot.all_time),
+        _ => None,
+    }
+}
+
 fn normalized_period_from_bundle(bundle: &Value) -> Result<Value, String> {
     usage_rs::port::normalize_period(Some(vec![
         prop(bundle, "period").cloned().unwrap_or(Value::Null),
     ]))
-}
-
-fn period_from_report(
-    report: &Value,
-    data_dir: &Path,
-    resolve_projects: bool,
-) -> Result<Value, String> {
-    normalized_period_from_bundle(&bundle_from_report(report, data_dir, resolve_projects)?)
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +110,8 @@ type NativePeriods = (Value, Value, Value, Value);
 struct ScanJob<'a> {
     command: &'a crate::tokscale::TokscaleCommand,
     clients: &'a str,
+    scan_clients: &'a str,
+    cursor_snapshot: Option<&'a CursorSnapshot>,
     time_zone: &'a str,
     timeout_ms: u64,
     workspaces: bool,
@@ -73,7 +127,7 @@ async fn scan_full_periods(
     let reports = if can_use_window_scan(all_time_since) {
         match run_window_scan(
             job.command,
-            job.clients,
+            job.scan_clients,
             windows,
             job.time_zone,
             all_time_timeout_ms,
@@ -85,7 +139,7 @@ async fn scan_full_periods(
             None => {
                 run_serial_scan(
                     job.command,
-                    job.clients,
+                    job.scan_clients,
                     all_time_since,
                     job.time_zone,
                     job.timeout_ms,
@@ -98,7 +152,7 @@ async fn scan_full_periods(
     } else {
         run_serial_scan(
             job.command,
-            job.clients,
+            job.scan_clients,
             all_time_since,
             job.time_zone,
             job.timeout_ms,
@@ -108,22 +162,25 @@ async fn scan_full_periods(
         .await?
     };
     let windows_json = prop(&reports, "windows").cloned().unwrap_or(Value::Null);
-    let today_bundle = bundle_from_report(
+    let today_bundle = bundle_from_report_with_cursor(
         prop(&windows_json, "today").unwrap_or(&Value::Null),
         job.data_dir,
         job.workspaces,
+        snapshot_period(job.cursor_snapshot, "today"),
     )?;
     let today = normalized_period_from_bundle(&today_bundle)?;
-    let month = period_from_report(
+    let month = normalized_period_from_bundle(&bundle_from_report_with_cursor(
         prop(&windows_json, "month").unwrap_or(&Value::Null),
         job.data_dir,
         job.workspaces,
-    )?;
-    let all_time = period_from_report(
+        snapshot_period(job.cursor_snapshot, "month"),
+    )?)?;
+    let all_time = normalized_period_from_bundle(&bundle_from_report_with_cursor(
         prop(&windows_json, "allTime").unwrap_or(&Value::Null),
         job.data_dir,
         job.workspaces,
-    )?;
+        snapshot_period(job.cursor_snapshot, "allTime"),
+    )?)?;
     let today_partitions = crate::watchdelta::complete_today_partitions(
         prop(&today_bundle, "byClient").unwrap_or(&Value::Null),
         job.clients,
@@ -154,10 +211,17 @@ async fn scan_watch_periods(
     anchor: &UsageAnchor,
 ) -> Result<NativePeriods, String> {
     let target_requested = !target_clients.is_empty();
+    let cursor_selected = job.cursor_snapshot.is_some()
+        && (!target_requested || target_clients.iter().any(|client| client == "cursor"));
     let scan_clients = if target_requested {
         target_clients.join(",")
     } else {
-        job.clients.to_string()
+        job.scan_clients.to_string()
+    };
+    let scan_clients = if job.cursor_snapshot.is_some() {
+        without_cursor(&scan_clients)?
+    } else {
+        scan_clients
     };
     let today_report = run_scan(
         job.command,
@@ -169,7 +233,16 @@ async fn scan_watch_periods(
         job.workspaces,
     )
     .await?;
-    let today_bundle = bundle_from_report(&today_report, job.data_dir, job.workspaces)?;
+    let today_bundle = bundle_from_report_with_cursor(
+        &today_report,
+        job.data_dir,
+        job.workspaces,
+        if cursor_selected {
+            snapshot_period(job.cursor_snapshot, "today")
+        } else {
+            None
+        },
+    )?;
     let mut fresh_partitions = prop(&today_bundle, "byClient")
         .and_then(Value::as_object)
         .cloned()
@@ -262,6 +335,55 @@ enum CollectionMode<'a> {
 }
 
 pub const WATCH_ANCHOR_UNAVAILABLE: &str = "watch anchor unavailable";
+fn normalize_graph_history(parsed: Value, today_key: &str) -> Result<Value, String> {
+    history_rs::port::normalize_history(
+        parsed,
+        serde_json::json!({"capDays": 370, "todayKey": today_key}),
+    )
+}
+
+fn history_has_days(history: &Value) -> bool {
+    history
+        .get("daily")
+        .and_then(Value::as_array)
+        .is_some_and(|days| !days.is_empty())
+        || history
+            .get("monthly")
+            .and_then(Value::as_array)
+            .is_some_and(|months| !months.is_empty())
+}
+
+fn normalize_merged_graphs(graphs: &[Value], today_key: &str) -> Result<Value, String> {
+    if graphs.len() == 1 {
+        return normalize_graph_history(
+            history_rs::port::parse_graph_result(graphs[0].clone())?,
+            today_key,
+        );
+    }
+    let parsed = graphs
+        .iter()
+        .cloned()
+        .map(history_rs::port::parse_graph_result)
+        .collect::<Result<Vec<_>, _>>()?;
+    let daily_inputs = parsed
+        .iter()
+        .map(|graph| {
+            serde_json::json!({
+                "daily": graph.get("contributions").cloned().unwrap_or(Value::Array(vec![]))
+            })
+        })
+        .collect::<Vec<_>>();
+    let contributions = history_rs::port::merge_daily_maps(Value::Array(daily_inputs))?;
+    let mut input = serde_json::json!({ "contributions": contributions });
+    if let Some(time_metrics) = parsed
+        .first()
+        .and_then(|graph| graph.get("timeMetrics"))
+        .filter(|value| !value.is_null())
+    {
+        input["timeMetrics"] = time_metrics.clone();
+    }
+    normalize_graph_history(input, today_key)
+}
 
 pub struct CollectionState {
     pub last_activity_days: Value,
@@ -286,6 +408,7 @@ async fn collect_usage_once(
     hostname: &str,
     mode: CollectionMode<'_>,
     state: &mut CollectionState,
+    cursor_snapshot: Option<&CursorSnapshot>,
 ) -> Result<Value, String> {
     let include_history = matches!(
         mode,
@@ -327,7 +450,7 @@ async fn collect_usage_once(
         &home,
         env,
         platform,
-        &mut state.self_sync_throttle,
+        &state.self_sync_throttle,
         config.dry_run,
     )
     .await?;
@@ -340,9 +463,21 @@ async fn collect_usage_once(
         .map(str::to_string)
         .unwrap_or_else(system_time_zone);
     let timeout_ms = config.command_timeout_ms.max(1.0) as u64;
+    let cursor_lane = cursor_snapshot.is_some()
+        && crate::watchdelta::normalize_clients(&clients)?
+            .iter()
+            .any(|client| client == "cursor");
+    let scan_clients = if cursor_lane {
+        without_cursor(&clients)?
+    } else {
+        clients.clone()
+    };
+    let active_cursor_snapshot = if cursor_lane { cursor_snapshot } else { None };
     let scan_job = ScanJob {
         command: &command,
         clients: &clients,
+        scan_clients: &scan_clients,
+        cursor_snapshot: active_cursor_snapshot,
         time_zone: &time_zone,
         timeout_ms,
         workspaces: config.projects_enabled,
@@ -392,26 +527,47 @@ async fn collect_usage_once(
         committed_anchor_partitions = Some(today_partitions);
     }
     let history = if config.history_enabled && include_history {
-        match run_graph_scan(&command, &clients, &time_zone, 60_000).await {
-            Ok(graph) => {
-                let parsed = history_rs::port::parse_graph_result(graph)?;
-                let normalized = history_rs::port::normalize_history(
-                    parsed,
-                    serde_json::json!({"capDays": 370, "todayKey": today_key}),
-                )?;
-                let has_days = normalized
-                    .get("daily")
-                    .and_then(Value::as_array)
-                    .is_some_and(|days| !days.is_empty())
-                    || normalized
-                        .get("monthly")
-                        .and_then(Value::as_array)
-                        .is_some_and(|months| !months.is_empty());
-                if has_days { Some(normalized) } else { None }
-            }
-            Err(error) => {
-                eprintln!("tokscale graph failed: {error}");
+        if active_cursor_snapshot
+            .is_some_and(|snapshot| snapshot.revision == 0 || snapshot.graph_failed)
+        {
+            None
+        } else {
+            let graph_clients = if active_cursor_snapshot.is_some() {
+                scan_clients.as_str()
+            } else {
+                clients.as_str()
+            };
+            let native_graph = if graph_clients.is_empty() {
                 None
+            } else {
+                match run_graph_scan(&command, graph_clients, &time_zone, 60_000).await {
+                    Ok(graph) => Some(graph),
+                    Err(error) => {
+                        eprintln!("tokscale graph failed: {error}");
+                        None
+                    }
+                }
+            };
+            let native_failed = !graph_clients.is_empty() && native_graph.is_none();
+            if native_failed {
+                None
+            } else {
+                let mut graphs = native_graph.into_iter().collect::<Vec<_>>();
+                if let Some(snapshot) = active_cursor_snapshot
+                    && !snapshot.graph.is_null()
+                {
+                    graphs.push(snapshot.graph.clone());
+                }
+                if graphs.is_empty() {
+                    None
+                } else {
+                    let normalized = normalize_merged_graphs(&graphs, &today_key)?;
+                    if history_has_days(&normalized) {
+                        Some(normalized)
+                    } else {
+                        None
+                    }
+                }
             }
         }
     } else {
@@ -521,6 +677,27 @@ pub async fn collect_raw_usage_once(
     include_history: bool,
     state: &mut CollectionState,
 ) -> Result<Value, String> {
+    collect_raw_usage_once_with_cursor(
+        config,
+        env,
+        data_dir,
+        hostname,
+        include_history,
+        state,
+        None,
+    )
+    .await
+}
+
+pub async fn collect_raw_usage_once_with_cursor(
+    config: &AgentConfig,
+    env: &HashMap<String, String>,
+    data_dir: &Path,
+    hostname: &str,
+    include_history: bool,
+    state: &mut CollectionState,
+    cursor_snapshot: Option<&CursorSnapshot>,
+) -> Result<Value, String> {
     collect_usage_once(
         config,
         env,
@@ -528,6 +705,7 @@ pub async fn collect_raw_usage_once(
         hostname,
         CollectionMode::Full { include_history },
         state,
+        cursor_snapshot,
     )
     .await
 }
@@ -540,6 +718,27 @@ pub async fn collect_watch_usage_once(
     target_clients: &[String],
     state: &mut CollectionState,
 ) -> Result<Value, String> {
+    collect_watch_usage_once_with_cursor(
+        config,
+        env,
+        data_dir,
+        hostname,
+        target_clients,
+        state,
+        None,
+    )
+    .await
+}
+
+pub async fn collect_watch_usage_once_with_cursor(
+    config: &AgentConfig,
+    env: &HashMap<String, String>,
+    data_dir: &Path,
+    hostname: &str,
+    target_clients: &[String],
+    state: &mut CollectionState,
+    cursor_snapshot: Option<&CursorSnapshot>,
+) -> Result<Value, String> {
     collect_usage_once(
         config,
         env,
@@ -547,6 +746,7 @@ pub async fn collect_watch_usage_once(
         hostname,
         CollectionMode::Watch { target_clients },
         state,
+        cursor_snapshot,
     )
     .await
 }
@@ -656,6 +856,8 @@ print(json.dumps({'entries': entries}))
         let job = ScanJob {
             command: &command,
             clients: "claude,codex",
+            scan_clients: "claude,codex",
+            cursor_snapshot: None,
             time_zone: "UTC",
             timeout_ms: 5_000,
             workspaces: false,
@@ -725,6 +927,8 @@ print(json.dumps({'entries': entries}))
         let job = ScanJob {
             command: &command,
             clients: "claude,codex",
+            scan_clients: "claude,codex",
+            cursor_snapshot: None,
             time_zone: "UTC",
             timeout_ms: 5_000,
             workspaces: false,
