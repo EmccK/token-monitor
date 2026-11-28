@@ -476,6 +476,7 @@ pub struct CollectionState {
     pub self_sync_throttle: crate::selfsync::SelfSyncThrottle,
     pub usage_anchor: Option<UsageAnchor>,
     pub cursor_snapshot_key: Option<String>,
+    pub cursor_restart_read_done: bool,
 }
 
 impl Default for CollectionState {
@@ -485,6 +486,7 @@ impl Default for CollectionState {
             self_sync_throttle: crate::selfsync::SelfSyncThrottle::default(),
             usage_anchor: None,
             cursor_snapshot_key: None,
+            cursor_restart_read_done: false,
         }
     }
 }
@@ -1067,5 +1069,79 @@ print(json.dumps({'entries': entries}))
         assert_eq!(finalized["month"]["projects"]["repo"]["tokens"], 3);
         let unchanged = finalize_summary(finalized.clone(), false).unwrap();
         assert_eq!(unchanged, finalized);
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn full_scan_excludes_cursor_and_merges_snapshot_periods() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-cursor-merge-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let args_file = root.join("args");
+        let command = fake_tokscale(
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+clients = ''
+for index, arg in enumerate(sys.argv):
+    if arg == '--client' and index + 1 < len(sys.argv):
+        clients = sys.argv[index + 1]
+open('{}', 'w').write(clients)
+def row(client, tokens, session):
+    return {{'client': client, 'sessionId': session, 'totalTokens': tokens, 'costUsd': 0, 'model': 'm', 'date': '2026-11-28'}}
+entries = [row('claude', 10, 'c')] if clients == 'claude' else []
+report = {{'entries': entries}}
+print(json.dumps({{'schemaVersion': 1, 'windows': {{'today': report, 'month': report, 'allTime': report}}}}))
+"#,
+                args_file.display()
+            ),
+            "cursor-merge-test",
+        );
+        let mut snapshot = CursorSnapshot::empty(crate::cursorsnapshot::CursorSnapshotContext {
+            day: String::from("2026-11-28"),
+            pricing: String::from("default"),
+            calendar: String::from("UTC|gregory"),
+        });
+        snapshot.revision = 1;
+        for report in [
+            &mut snapshot.today,
+            &mut snapshot.month,
+            &mut snapshot.all_time,
+        ] {
+            *report = serde_json::json!({"entries": [{
+                "client":"cursor",
+                "sessionId":"cursor-session",
+                "totalTokens":7,
+                "costUsd":0,
+                "model":"cursor-auto",
+                "date":"2026-11-28"
+            }]});
+        }
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let job = ScanJob {
+            command: &command,
+            clients: "claude,cursor",
+            scan_clients: "claude",
+            cursor_snapshot: Some(&snapshot),
+            time_zone: "UTC",
+            timeout_ms: 5_000,
+            workspaces: false,
+            data_dir: &data_dir,
+        };
+        let windows = crate::scan::full_tick_windows("2026-11-28", "2024-01-01", false, false);
+        let (today, month, all_time, partitions) =
+            scan_full_periods(&job, &windows, "2024-01-01", 5_000)
+                .await
+                .unwrap();
+        assert_eq!(std::fs::read_to_string(&args_file).unwrap(), "claude");
+        for period in [today, month, all_time] {
+            assert_eq!(period["totalTokens"], 17);
+            assert_eq!(period["clients"]["claude"], 10);
+            assert_eq!(period["clients"]["cursor"], 7);
+        }
+        assert_eq!(partitions["cursor"]["totalTokens"], 7);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

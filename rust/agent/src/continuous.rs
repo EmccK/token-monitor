@@ -447,6 +447,15 @@ async fn collect_full_and_post(
     cursor_source: Option<&CursorUsageSource>,
 ) -> Result<(), String> {
     refresh_cursor_lane(cursor_source);
+    if let Some(source) = cursor_source
+        && state.cursor_snapshot_key.is_some()
+        && !state.cursor_restart_read_done
+        && source.snapshot_revision() == 0
+        && let Some(context) = current_cursor_context()
+    {
+        let _ = source.read_cache(context).await;
+        state.cursor_restart_read_done = true;
+    }
     let snapshot = cursor_source.map(CursorUsageSource::snapshot);
     let summary = crate::collect::collect_raw_usage_once_with_cursor(
         ctx.config,
