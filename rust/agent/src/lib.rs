@@ -5,3 +5,4 @@ pub mod pid;
 pub mod scan;
 pub mod seed;
 pub mod tokscale;
+pub mod upload;

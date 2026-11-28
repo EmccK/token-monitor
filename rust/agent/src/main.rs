@@ -67,7 +67,7 @@ async fn main() {
     } else {
         println!("{startup_message}");
     }
-    if config.once && config.dry_run {
+    if config.once {
         match token_monitor_agent::collect::collect_raw_usage_once(
             &config,
             &env,
@@ -77,11 +77,48 @@ async fn main() {
         .await
         {
             Ok(summary) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&summary).unwrap_or_else(|_| String::from("{}"))
-                );
-                return;
+                if config.dry_run {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&summary)
+                            .unwrap_or_else(|_| String::from("{}"))
+                    );
+                    return;
+                }
+                match token_monitor_agent::upload::post_usage(
+                    &config.hub_url,
+                    &config.secret,
+                    &summary,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        println!(
+                            "posted {}: today={} month={} allTime={}",
+                            summary
+                                .get("deviceId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(&config.device_id),
+                            summary
+                                .pointer("/today/totalTokens")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0),
+                            summary
+                                .pointer("/month/totalTokens")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0),
+                            summary
+                                .pointer("/allTime/totalTokens")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0),
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        eprintln!("Token Monitor agent upload failed: {error}");
+                        std::process::exit(1);
+                    }
+                }
             }
             Err(error) => {
                 eprintln!("Token Monitor agent collection failed: {error}");
