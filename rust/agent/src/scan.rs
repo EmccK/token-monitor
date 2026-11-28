@@ -337,6 +337,22 @@ async fn probe_capabilities(command: &TokscaleCommand) -> Result<Vec<String>, St
         .collect())
 }
 
+async fn capabilities_or_probe(command: &TokscaleCommand) -> Option<Vec<String>> {
+    if let Some(cached) = cached_capabilities(&command.identity) {
+        return cached;
+    }
+    match probe_capabilities(command).await {
+        Ok(supported) => {
+            remember_capabilities(&command.identity, Some(supported.clone()));
+            Some(supported)
+        }
+        Err(_) => {
+            remember_capabilities(&command.identity, None);
+            None
+        }
+    }
+}
+
 async fn run_scan_attempt(
     command: &TokscaleCommand,
     filter: &str,
@@ -393,14 +409,9 @@ pub async fn run_scan(
     {
         Ok(json) => Ok(json),
         Err(error) if is_unknown_client(&error) => {
-            let supported = match probe_capabilities(command).await {
-                Ok(supported) => supported,
-                Err(_) => {
-                    remember_capabilities(&command.identity, None);
-                    return Err(error.message);
-                }
+            let Some(supported) = capabilities_or_probe(command).await else {
+                return Err(error.message);
             };
-            remember_capabilities(&command.identity, Some(supported.clone()));
             let filtered = filter_supported_clients(&requested, &supported)?;
             if filtered == requested {
                 return Err(error.message);
@@ -461,14 +472,9 @@ pub async fn run_graph_scan(
     match run_graph_attempt(command, &filter, time_zone, timeout_ms).await {
         Ok(json) => Ok(json),
         Err(error) if is_unknown_client(&error) => {
-            let supported = match probe_capabilities(command).await {
-                Ok(supported) => supported,
-                Err(_) => {
-                    remember_capabilities(&command.identity, None);
-                    return Err(error.message);
-                }
+            let Some(supported) = capabilities_or_probe(command).await else {
+                return Err(error.message);
             };
-            remember_capabilities(&command.identity, Some(supported.clone()));
             let filtered = filter_supported_clients(&requested, &supported)?;
             if filtered == requested {
                 return Err(error.message);
@@ -711,6 +717,51 @@ printf '{"entries":[]}'
         .await
         .unwrap();
         assert_eq!(json, serde_json::json!({"entries": []}));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_capability_probe_is_cached_per_binary() {
+        let count_file = std::env::temp_dir().join(format!(
+            "token-monitor-agent-probe-count-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&count_file);
+        let command = fake_tokscale(
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  *--help*)
+    echo probe >> '{}'
+    echo 'help unavailable' >&2
+    exit 1
+    ;;
+esac
+echo 'error: unexpected value for --client' >&2
+exit 2
+"#,
+                count_file.display()
+            )
+            .as_str(),
+            "capability-failure-cache-test",
+        );
+        for _ in 0..2 {
+            assert!(
+                run_scan(
+                    &command,
+                    "qodercn",
+                    &[String::from("--today")],
+                    &[],
+                    "UTC",
+                    1000,
+                    true,
+                )
+                .await
+                .is_err()
+            );
+        }
+        let probes = std::fs::read_to_string(&count_file).unwrap_or_default();
+        assert_eq!(probes.lines().count(), 1);
     }
 
     #[cfg(unix)]
