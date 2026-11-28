@@ -611,6 +611,7 @@ pub struct CollectionState {
     pub cursor_snapshot_key: Option<String>,
     pub cursor_restart_read_done: bool,
     pub last_history_scan_succeeded: bool,
+    pub last_rollover_history_detected: bool,
 }
 
 impl Default for CollectionState {
@@ -622,6 +623,7 @@ impl Default for CollectionState {
             cursor_snapshot_key: None,
             cursor_restart_read_done: false,
             last_history_scan_succeeded: false,
+            last_rollover_history_detected: false,
         }
     }
 }
@@ -693,6 +695,7 @@ async fn collect_usage_once(
         .usage_anchor
         .as_ref()
         .is_some_and(|anchor| anchor.date_key != today_key);
+    state.last_rollover_history_detected = config.history_enabled && local_day_rolled_over;
     let include_history = include_history
         || (full_scan && inputs_changed)
         || (config.history_enabled && local_day_rolled_over);

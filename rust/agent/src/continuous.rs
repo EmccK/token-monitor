@@ -527,6 +527,12 @@ fn settle_rollover_history(
     }
 }
 
+fn note_rollover_detection(state: &CollectionState, pending: &mut bool, history_enabled: bool) {
+    if history_enabled && state.last_rollover_history_detected {
+        *pending = true;
+    }
+}
+
 fn scan_inputs_changed(error: &str) -> bool {
     error == PRICING_CHANGED_DURING_SCAN || error == SOURCES_CHANGED_DURING_SCAN
 }
@@ -996,6 +1002,7 @@ pub async fn run_continuous(
                     }
                     Err(error) => eprintln!("Token Monitor agent tick failed: {error}"),
                 }
+                note_rollover_detection(&state, &mut rollover_history_pending, config.history_enabled);
                 settle_rollover_history(
                     &mut rollover_history_pending,
                     &mut rollover_retry_at,
@@ -1135,6 +1142,7 @@ pub async fn run_continuous(
                                 eprintln!("Token Monitor agent watch tick failed: {error}");
                             }
                         }
+                        note_rollover_detection(&state, &mut rollover_history_pending, config.history_enabled);
                         settle_rollover_history(
                             &mut rollover_history_pending,
                             &mut rollover_retry_at,
@@ -1177,6 +1185,7 @@ pub async fn run_continuous(
                 } else if let Err(error) = result {
                     eprintln!("Token Monitor agent history rollover retry failed: {error}");
                 }
+                note_rollover_detection(&state, &mut rollover_history_pending, config.history_enabled);
                 settle_rollover_history(
                     &mut rollover_history_pending,
                     &mut rollover_retry_at,
@@ -1223,6 +1232,7 @@ pub async fn run_continuous(
                         last_full_scan_at_ms = Some(now_ms());
                     }
                 }
+                note_rollover_detection(&state, &mut rollover_history_pending, config.history_enabled);
                 settle_rollover_history(
                     &mut rollover_history_pending,
                     &mut rollover_retry_at,
@@ -1282,6 +1292,7 @@ pub async fn run_continuous(
                         }
                         Err(error) => eprintln!("Token Monitor agent cursor cache tick failed: {error}"),
                     }
+                    note_rollover_detection(&state, &mut rollover_history_pending, config.history_enabled);
                     settle_rollover_history(
                         &mut rollover_history_pending,
                         &mut rollover_retry_at,
