@@ -25,3 +25,4 @@ worker/node_modules/
 worker/.dev.vars
 devlog/
 /devices.json
+target/
