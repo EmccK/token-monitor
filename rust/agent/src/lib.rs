@@ -4,6 +4,7 @@ pub mod collect;
 pub mod config;
 pub mod continuous;
 pub mod cursorcache;
+pub mod cursorintegration;
 pub mod cursorlifecycle;
 pub mod cursorsnapshot;
 pub mod cursorsync;

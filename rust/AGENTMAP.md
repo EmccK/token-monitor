@@ -58,7 +58,7 @@
 | tokscale-client-mapping | src/shared/tokscaleClientMapping.js | 73 | wave 0 |
 | client-sources | src/shared/clientSources.js | 614 | partial(agent shell 已接 root 表、watch roots 与 attribution roots 派生；event predicates/openWatch 未接) |
 | client-source-observations | src/shared/clientSourceObservations.js | 101 | partial(stat-only probing/clientStatus/clientHealth 已接；visible diagnostics/WSL 未接) |
-| watch-policy | src/shared/watchPolicy.js | 1068 | partial(watch-policy-core 已过 gate；agent shell 已接 roots/attribution、ignore lanes、recursive fallback、exporter、notify primitive、openWatch 启动边界、write stability、debounce/maxWait scheduler、targeted exact-delta runtime、Antigravity source-sync catch-up 与 full-tick root rebuild 与 descriptor-exhaustion sticky polling fallback；watcher host 进程隔离已接；Cursor snapshot lane/context fence/publication revision 语义已接；account identity/desktop discovery 与 manual force 属 Electron 控制面，不列为 headless agent 缺口) |
+| watch-policy | src/shared/watchPolicy.js | 1068 | partial(watch-policy-core 已过 gate；agent shell 已接 roots/attribution、ignore lanes、recursive fallback、exporter、notify primitive、openWatch 启动边界、write stability、debounce/maxWait scheduler、targeted exact-delta runtime、Antigravity source-sync catch-up 与 full-tick root rebuild 与 descriptor-exhaustion sticky polling fallback；watcher host 进程隔离已接；Cursor snapshot lane、warm-anchor startup trust、restart adoption 与 tick publication fence 已接；refreshClient/manual force、Cursor usageEvents legacy session index、真实 auth/account lifecycle 仍未接，account identity/desktop discovery 属 Electron 控制面) |
 | collector-pure | src/shared/collector.js 导出纯函数切片 | 3928 | partial(core/clock/status/activity 已过 gate；native-range/anchor/health 组合切片待拆) |
 
 ### wave 2+ — 状态机/IO/网络(暂不进 napi 单元循环)

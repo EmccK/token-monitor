@@ -9,7 +9,8 @@ use tokio::time::Instant;
 use crate::collect::{CollectionState, PRICING_CHANGED_DURING_SCAN, SOURCES_CHANGED_DURING_SCAN};
 use crate::config::AgentConfig;
 use crate::cursorcache::{CursorCacheReadInput, read_cursor_cache_snapshot};
-use crate::cursorsnapshot::CursorSnapshotContext;
+use crate::cursorintegration::CursorIntegrationState;
+use crate::cursorsnapshot::{CursorSnapshot, CursorSnapshotContext};
 use crate::cursorusagesource::{CursorUsageSource, FailureCallback, MinIntervalMs, RefreshOptions};
 use crate::runtime::now_ms;
 use crate::seed::seed_agent_clients;
@@ -353,11 +354,25 @@ fn current_cursor_context(env: &HashMap<String, String>) -> Option<CursorSnapsho
     })
 }
 
+fn handle_cursor_publication(
+    changed: bool,
+    publication: &crate::cursorusagesource::CursorChangePublication,
+    integration: &CursorIntegrationState,
+    changed_notify: &tokio::sync::mpsc::UnboundedSender<bool>,
+) {
+    let adopted =
+        integration.adopt_trusted_snapshot(publication.revision, publication.usage_key.as_deref());
+    if integration.restart_read_active() {
+        return;
+    }
+    let _ = changed_notify.send(changed && !adopted);
+}
+
 fn build_cursor_source(
     ctx: &RuntimeContext<'_>,
     throttle: crate::selfsync::SelfSyncThrottle,
     changed_notify: tokio::sync::mpsc::UnboundedSender<bool>,
-    restart_key: Option<String>,
+    integration: Arc<CursorIntegrationState>,
 ) -> Option<CursorUsageSource> {
     if !crate::watchdelta::normalize_clients(&ctx.config.clients)
         .ok()?
@@ -447,21 +462,12 @@ fn build_cursor_source(
         }) as crate::cursorusagesource::BoxedFuture<_>
     });
     let context = current_cursor_context(ctx.env)?;
-    let restart_key = Arc::new(std::sync::Mutex::new(restart_key));
     Some(CursorUsageSource::new_with_lifecycle(
         context,
         read,
         sync,
-        Arc::new(move |changed, usage_key| {
-            let mut expected = restart_key.lock().unwrap();
-            let restart_match =
-                expected.as_deref().is_some() && expected.as_deref() == usage_key.as_deref();
-            if expected.is_some() {
-                *expected = None;
-            }
-            if !(changed && restart_match) {
-                let _ = changed_notify.send(changed);
-            }
+        Arc::new(move |changed, publication| {
+            handle_cursor_publication(changed, &publication, &integration, &changed_notify);
         }),
         Arc::new(|error| eprintln!("cursor cache scan failed: {error}")),
         lifecycle,
@@ -545,121 +551,130 @@ fn queue_cursor_lane_refresh(
     }));
 }
 
-async fn prepare_cursor_lane(
+struct CursorPreScan {
+    snapshot: Option<CursorSnapshot>,
+    unpublished: bool,
+}
+
+/// `runTick`'s Cursor pre-scan: fence context, wait for the restart cache read,
+/// queue the non-blocking lane refresh, then decide whether this tick must be
+/// upgraded. The snapshot is captured before queueing because the JS lane only
+/// starts on a later microtask; letting Rust's spawned lane publish first would
+/// make this tick use a newer snapshot than the JS collector would.
+async fn prepare_cursor_run_tick(
+    source: Option<&CursorUsageSource>,
+    env: &HashMap<String, String>,
+    lane_plan: CursorLanePlan,
+    integration: &Arc<CursorIntegrationState>,
+) -> Result<CursorPreScan, String> {
+    prepare_cursor_run_tick_for_context(source, current_cursor_context(env), lane_plan, integration)
+        .await
+}
+
+async fn prepare_cursor_run_tick_for_context(
     source: Option<&CursorUsageSource>,
     context: Option<CursorSnapshotContext>,
     lane_plan: CursorLanePlan,
-) -> Result<(), String> {
+    integration: &Arc<CursorIntegrationState>,
+) -> Result<CursorPreScan, String> {
     fence_cursor_lane_context(source, context.as_ref()).await?;
-    queue_cursor_lane_refresh(source, context, lane_plan);
-    Ok(())
+    if let (Some(source), Some(context)) = (source, context.as_ref())
+        && let Some(guard) =
+            CursorIntegrationState::begin_restart_read(integration, source.snapshot_revision())
+    {
+        // Restart-read failure is deliberately swallowed. Revision zero then
+        // remains unpublished below, so this tick degrades to full+history
+        // and the next tick naturally retries the read.
+        let _ = source.read_cache(context.clone()).await;
+        drop(guard);
+    }
+    let snapshot = source.map(CursorUsageSource::snapshot);
+    let unpublished = snapshot
+        .as_ref()
+        .is_some_and(|snapshot| integration.is_unpublished(snapshot.revision));
+    queue_cursor_lane_refresh(source, context.clone(), lane_plan);
+    Ok(CursorPreScan {
+        snapshot,
+        unpublished,
+    })
+}
+
+/// `performTick`'s context/publication fence. The first scan in a runTick uses
+/// the pinned pre-refresh snapshot when no fresh context wait was necessary;
+/// later input replays pass no pin and therefore observe whatever complete
+/// snapshot the lane has published by then, as the JS collector does.
+async fn cursor_scan_input(
+    source: Option<&CursorUsageSource>,
+    env: &HashMap<String, String>,
+    integration: &CursorIntegrationState,
+    pinned_snapshot: Option<CursorSnapshot>,
+) -> Result<(Option<CursorSnapshot>, bool), String> {
+    let context = current_cursor_context(env);
+    let needs_context_wait = matches!(
+        (source, context.as_ref()),
+        (Some(source), Some(context)) if !source.context_matches(context)
+    );
+    fence_cursor_lane_context(source, context.as_ref()).await?;
+    let snapshot = if needs_context_wait {
+        source.map(CursorUsageSource::snapshot)
+    } else {
+        pinned_snapshot.or_else(|| source.map(CursorUsageSource::snapshot))
+    };
+    let unpublished = snapshot
+        .as_ref()
+        .is_some_and(|snapshot| integration.is_unpublished(snapshot.revision));
+    Ok((snapshot, unpublished))
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn collect_full_and_post(
+async fn scan_once_and_post(
     ctx: &RuntimeContext<'_>,
     uploader: &mut SyncUploader,
-    force_history: bool,
     state: &mut CollectionState,
     cursor_source: Option<&CursorUsageSource>,
-    lane_plan: CursorLanePlan,
-    published_cursor_revision: Option<u64>,
-) -> Result<Option<u64>, String> {
-    let context = current_cursor_context(ctx.env);
-    fence_cursor_lane_context(cursor_source, context.as_ref()).await?;
-    if let Some(source) = cursor_source
-        && state.cursor_snapshot_key.is_some()
-        && !state.cursor_restart_read_done
-        && source.snapshot_revision() == 0
-        && let Some(context) = context.clone()
-    {
-        let _ = source.read_cache(context).await;
-        state.cursor_restart_read_done = true;
-    }
-    queue_cursor_lane_refresh(cursor_source, context, lane_plan);
-    let cursor_revision_unpublished = cursor_source
-        .is_some_and(|source| Some(source.snapshot_revision()) != published_cursor_revision);
-    let snapshot = cursor_source.map(CursorUsageSource::snapshot);
-    let run = crate::collect::collect_raw_usage_run_with_cursor(
-        ctx.config,
+    request: &TickRequest,
+    pinned_snapshot: Option<CursorSnapshot>,
+) -> Result<bool, String> {
+    let (snapshot, cursor_unpublished) = cursor_scan_input(
+        cursor_source,
         ctx.env,
-        ctx.data_dir,
-        ctx.hostname,
-        force_history || cursor_revision_unpublished,
-        state,
-        snapshot.as_ref(),
+        &state.cursor_integration,
+        pinned_snapshot,
     )
     .await?;
-    let revision = snapshot.as_ref().map(|snapshot| snapshot.revision);
-    post_summary(ctx.config, uploader, run.summary).await?;
-    Ok(revision)
-}
-
-async fn collect_watch_and_post(
-    ctx: &RuntimeContext<'_>,
-    uploader: &mut SyncUploader,
-    target_clients: Vec<String>,
-    force_history: bool,
-    state: &mut CollectionState,
-    cursor_source: Option<&CursorUsageSource>,
-    lane_plan: CursorLanePlan,
-) -> Result<(bool, Option<u64>), String> {
-    prepare_cursor_lane(cursor_source, current_cursor_context(ctx.env), lane_plan).await?;
-    let snapshot = cursor_source.map(CursorUsageSource::snapshot);
-    let run = crate::collect::collect_watch_usage_run_with_cursor_and_history(
-        ctx.config,
-        ctx.env,
-        ctx.data_dir,
-        ctx.hostname,
-        &target_clients,
-        force_history,
-        state,
-        snapshot.as_ref(),
-    )
-    .await?;
+    let force_history = request.force_history || cursor_unpublished;
+    let use_warm_today_scan = request.today_only && !cursor_unpublished;
+    let run = if use_warm_today_scan {
+        crate::collect::collect_watch_usage_run_with_cursor_and_history(
+            ctx.config,
+            ctx.env,
+            ctx.data_dir,
+            ctx.hostname,
+            &request.target_clients,
+            force_history,
+            state,
+            snapshot.as_ref(),
+        )
+        .await?
+    } else {
+        crate::collect::collect_raw_usage_run_with_cursor(
+            ctx.config,
+            ctx.env,
+            ctx.data_dir,
+            ctx.hostname,
+            force_history,
+            state,
+            snapshot.as_ref(),
+        )
+        .await?
+    };
     let revision = snapshot.as_ref().map(|snapshot| snapshot.revision);
     let used_full_scan = run.used_full_scan;
     post_summary(ctx.config, uploader, run.summary).await?;
-    Ok((used_full_scan, revision))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn collect_targeted_or_upgraded_and_post(
-    ctx: &RuntimeContext<'_>,
-    uploader: &mut SyncUploader,
-    target_clients: Vec<String>,
-    force_history: bool,
-    state: &mut CollectionState,
-    cursor_source: Option<&CursorUsageSource>,
-    lane_plan: CursorLanePlan,
-    published_cursor_revision: Option<u64>,
-) -> Result<(bool, Option<u64>), String> {
-    fence_cursor_lane_context(cursor_source, current_cursor_context(ctx.env).as_ref()).await?;
-    let snapshot_revision_unpublished = cursor_source
-        .is_some_and(|source| Some(source.snapshot_revision()) != published_cursor_revision);
-    if snapshot_revision_unpublished {
-        return collect_full_and_post(
-            ctx,
-            uploader,
-            true,
-            state,
-            cursor_source,
-            lane_plan,
-            published_cursor_revision,
-        )
-        .await
-        .map(|revision| (true, revision));
+    if let Some(revision) = revision {
+        state.cursor_integration.publish(revision);
     }
-    collect_watch_and_post(
-        ctx,
-        uploader,
-        target_clients,
-        force_history,
-        state,
-        cursor_source,
-        lane_plan,
-    )
-    .await
+    Ok(used_full_scan)
 }
 
 fn schedule_stable_events(
@@ -735,8 +750,6 @@ struct TickOutcome {
     input_changed: bool,
     input_replay_used: bool,
     used_full_scan: bool,
-    scan_cursor_revision: Option<u64>,
-    published_cursor_revision: Option<u64>,
     include_history: bool,
     history_scan_succeeded: bool,
     rollover_detected: bool,
@@ -831,49 +844,11 @@ async fn sync_antigravity_for_tick(ctx: &RuntimeContext<'_>, state: &CollectionS
     }
 }
 
-async fn scan_and_post_for_tick(
-    ctx: &RuntimeContext<'_>,
-    uploader: &mut SyncUploader,
-    state: &mut CollectionState,
-    cursor_source: Option<&CursorUsageSource>,
-    published_cursor_revision: Option<u64>,
-    request: &TickRequest,
-    cursor_restore: &tokio::sync::mpsc::UnboundedSender<()>,
-) -> Result<(bool, Option<u64>), String> {
-    let lane_plan = lane_plan_for_tick(request, state, cursor_restore);
-    if request.today_only {
-        collect_targeted_or_upgraded_and_post(
-            ctx,
-            uploader,
-            request.target_clients.clone(),
-            request.force_history,
-            state,
-            cursor_source,
-            lane_plan,
-            published_cursor_revision,
-        )
-        .await
-    } else {
-        collect_full_and_post(
-            ctx,
-            uploader,
-            request.force_history,
-            state,
-            cursor_source,
-            lane_plan,
-            published_cursor_revision,
-        )
-        .await
-        .map(|revision| (true, revision))
-    }
-}
-
 async fn execute_tick(
     ctx: &RuntimeContext<'_>,
     uploader: &mut SyncUploader,
     state: &mut CollectionState,
     cursor_source: Option<&CursorUsageSource>,
-    published_cursor_revision: &mut Option<u64>,
     execution: TickExecution,
     cursor_restore: &tokio::sync::mpsc::UnboundedSender<()>,
 ) -> TickOutcome {
@@ -884,32 +859,46 @@ async fn execute_tick(
     );
     let consumed_source_clients = self_sync_clients(consumed_selection.as_ref());
     let mut failed_source_clients = Vec::new();
-    if self_sync_selected(request.source_self_sync.as_ref(), "antigravity")
-        && sync_antigravity_for_tick(ctx, state).await
-    {
-        failed_source_clients.push(String::from("antigravity"));
-    }
-
     let mut input_replay_allowed = execution.input_replay_allowed;
     let mut input_replay_used = false;
-    let result = loop {
-        let result = scan_and_post_for_tick(
-            ctx,
-            uploader,
-            state,
-            cursor_source,
-            *published_cursor_revision,
-            &request,
-            cursor_restore,
-        )
-        .await;
-        match result {
-            Err(error) if scan_inputs_changed(&error) && input_replay_allowed => {
-                input_replay_used = true;
-                input_replay_allowed = false;
-                request = request.input_replay();
+
+    let lane_plan = lane_plan_for_tick(&request, state, cursor_restore);
+    let pre_scan =
+        prepare_cursor_run_tick(cursor_source, ctx.env, lane_plan, &state.cursor_integration).await;
+
+    let result = match pre_scan {
+        Err(error) => Err(error),
+        Ok(pre_scan) => {
+            if pre_scan.unpublished {
+                request.today_only = false;
+                request.target_clients.clear();
+                request.force_history = true;
             }
-            result => break result,
+            if self_sync_selected(request.source_self_sync.as_ref(), "antigravity")
+                && sync_antigravity_for_tick(ctx, state).await
+            {
+                failed_source_clients.push(String::from("antigravity"));
+            }
+            let mut pinned_snapshot = pre_scan.snapshot;
+            loop {
+                let result = scan_once_and_post(
+                    ctx,
+                    uploader,
+                    state,
+                    cursor_source,
+                    &request,
+                    pinned_snapshot.take(),
+                )
+                .await;
+                match result {
+                    Err(error) if scan_inputs_changed(&error) && input_replay_allowed => {
+                        input_replay_used = true;
+                        input_replay_allowed = false;
+                        request = request.input_replay();
+                    }
+                    result => break result,
+                }
+            }
         }
     };
 
@@ -919,8 +908,6 @@ async fn execute_tick(
         input_changed: false,
         input_replay_used,
         used_full_scan: !request.today_only,
-        scan_cursor_revision: None,
-        published_cursor_revision: *published_cursor_revision,
         include_history: state.last_include_history,
         history_scan_succeeded: state.last_history_scan_succeeded,
         rollover_detected: state.last_rollover_history_detected,
@@ -933,14 +920,9 @@ async fn execute_tick(
         failed_source_clients,
     };
     match result {
-        Ok((used_full_scan, revision)) => {
+        Ok(used_full_scan) => {
             outcome.posted = true;
             outcome.used_full_scan = used_full_scan;
-            outcome.scan_cursor_revision = revision;
-            if outcome.used_full_scan || tick_cursor_selected(&request) {
-                *published_cursor_revision = revision;
-            }
-            outcome.published_cursor_revision = *published_cursor_revision;
             outcome.anchor_keys = state
                 .usage_anchor
                 .as_ref()
@@ -979,7 +961,6 @@ fn spawn_tick_worker(
     let (outcome_sender, outcomes) = tokio::sync::mpsc::unbounded_channel::<TickOutcome>();
     let task = tokio::spawn(async move {
         let mut uploader = SyncUploader::default();
-        let mut published_cursor_revision = None;
         while let Some(execution) = receiver.recv().await {
             let ctx = owned.borrowed();
             let outcome = execute_tick(
@@ -987,7 +968,6 @@ fn spawn_tick_worker(
                 &mut uploader,
                 &mut state,
                 cursor_source.as_ref(),
-                &mut published_cursor_revision,
                 execution,
                 &cursor_restore,
             )
@@ -1103,15 +1083,37 @@ pub async fn run_continuous(
         platform,
     };
     let (mut watch, mut watched_directory_key, mut preferred_polling) = start_watch(&ctx).await;
-    let mut state = CollectionState {
-        cursor_snapshot_key: crate::collect::trusted_cursor_snapshot_key(
+    let startup_now_ms = now_ms();
+    let mut worker_config = config.clone();
+    if let Ok(seeded_clients) = seed_agent_clients(&config.clients, data_dir, !config.dry_run) {
+        worker_config.clients = seeded_clients;
+    }
+    let warm_anchor = if !config.once && !config.dry_run {
+        crate::collect::trusted_usage_anchor(
             data_dir,
-            &config.clients,
+            &worker_config.clients,
             &config.all_time_since,
             config.projects_enabled,
             env,
-            now_ms(),
-        ),
+            startup_now_ms,
+        )
+    } else {
+        None
+    };
+    let initial_last_full_scan_at_ms = warm_anchor
+        .as_ref()
+        .and_then(|anchor| (anchor.captured_at_ms > 0).then_some(anchor.captured_at_ms));
+    let initial_anchor_keys = warm_anchor
+        .as_ref()
+        .map(|anchor| (anchor.date_key.clone(), anchor.calendar_key.clone()));
+    let cursor_integration = Arc::new(CursorIntegrationState::new(
+        warm_anchor
+            .as_ref()
+            .and_then(|anchor| anchor.cursor_snapshot_key.clone()),
+    ));
+    let mut state = CollectionState {
+        usage_anchor: warm_anchor,
+        cursor_integration: cursor_integration.clone(),
         ..CollectionState::default()
     };
     let throttle = state.self_sync_throttle.clone();
@@ -1121,12 +1123,8 @@ pub async fn run_continuous(
         &ctx,
         throttle.clone(),
         cursor_notify.clone(),
-        state.cursor_snapshot_key.clone(),
+        cursor_integration.clone(),
     );
-    let mut worker_config = config.clone();
-    if let Ok(seeded_clients) = seed_agent_clients(&config.clients, data_dir, !config.dry_run) {
-        worker_config.clients = seeded_clients;
-    }
     crate::collect::initialize_runtime_input_revisions(
         &mut state,
         &worker_config.clients,
@@ -1160,9 +1158,8 @@ pub async fn run_continuous(
     let mut stability_at: Option<Instant> = None;
     let mut source_sync_at: Option<Instant> = None;
     let mut source_timer_busy_retry = false;
-    let mut published_cursor_revision: Option<u64> = None;
-    let mut last_full_scan_at_ms: Option<i64> = None;
-    let mut anchor_keys: Option<(String, String)> = None;
+    let mut last_full_scan_at_ms = initial_last_full_scan_at_ms;
+    let mut anchor_keys = initial_anchor_keys;
     let mut rollover_history_pending = false;
     let mut rollover_retry_at: Option<Instant> = None;
 
@@ -1173,7 +1170,6 @@ pub async fn run_continuous(
                     return Err(String::from("tick worker stopped unexpectedly"));
                 };
                 let next_execution = tick_scheduler.finish(outcome.input_replay_used);
-                published_cursor_revision = outcome.published_cursor_revision;
                 anchor_keys = outcome.anchor_keys.clone();
                 if outcome.posted {
                     if outcome.used_full_scan {
@@ -1366,11 +1362,8 @@ pub async fn run_continuous(
             }
             publication = cursor_notify_rx.recv() => {
                 let Some(changed) = publication else { continue };
-                let unpublished = cursor_source
-                    .as_ref()
-                    .is_some_and(|source| Some(source.snapshot_revision()) != published_cursor_revision);
                 let mut request = TickRequest::new("cursor-cache");
-                if changed || unpublished {
+                if changed {
                     request.today_only = false;
                     request.force_history = true;
                 } else {
@@ -1484,13 +1477,14 @@ mod tests {
             Arc::new(|_, _| {}),
             Arc::new(|_| {}),
         );
-        prepare_cursor_lane(
+        prepare_cursor_run_tick_for_context(
             Some(&source),
             Some(lane_context("2026-11-28")),
             CursorLanePlan {
                 sync: CursorLaneSync::Skip,
                 on_failure: None,
             },
+            &Arc::new(CursorIntegrationState::default()),
         )
         .await
         .unwrap();
@@ -1498,6 +1492,337 @@ mod tests {
         assert_eq!(reads.load(Ordering::SeqCst), 1);
         assert_eq!(syncs.load(Ordering::SeqCst), 0);
         assert!(source.context_matches(&lane_context("2026-11-28")));
+    }
+
+    fn restart_key_for_read(
+        context: &CursorSnapshotContext,
+        read: crate::cursorsnapshot::CursorSnapshotRead,
+    ) -> String {
+        let mut snapshot = CursorSnapshot::empty(context.clone());
+        snapshot.publish_read(context, read);
+        crate::cursorsnapshot::snapshot_usage_key(&snapshot).unwrap()
+    }
+
+    #[tokio::test]
+    async fn restart_read_adopts_matching_cache_and_keeps_tick_warm() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let context = lane_context("2026-11-28");
+        let trusted_key = restart_key_for_read(&context, lane_read(1));
+        let integration = Arc::new(CursorIntegrationState::new(Some(trusted_key)));
+        let (changed_notify, mut changed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let syncs_fn = syncs.clone();
+        let callback_integration = integration.clone();
+        let source = CursorUsageSource::new(
+            context.clone(),
+            Arc::new(|_, _| Box::pin(async { Ok(lane_read(1)) })),
+            Arc::new(move |_| {
+                let syncs = syncs_fn.clone();
+                Box::pin(async move {
+                    syncs.fetch_add(1, Ordering::SeqCst);
+                    Ok(crate::cursorusagesource::SyncOutcome::Completed)
+                })
+            }),
+            Arc::new(move |changed, publication| {
+                handle_cursor_publication(
+                    changed,
+                    &publication,
+                    &callback_integration,
+                    &changed_notify,
+                );
+            }),
+            Arc::new(|_| {}),
+        );
+
+        let pre_scan = prepare_cursor_run_tick_for_context(
+            Some(&source),
+            Some(context),
+            CursorLanePlan {
+                sync: CursorLaneSync::Ordinary,
+                on_failure: None,
+            },
+            &integration,
+        )
+        .await
+        .unwrap();
+
+        assert!(!pre_scan.unpublished);
+        assert_eq!(
+            pre_scan.snapshot.as_ref().map(|snapshot| snapshot.revision),
+            Some(1)
+        );
+        assert_eq!(integration.published_revision(), Some(1));
+        assert!(
+            changed_rx.try_recv().is_err(),
+            "the restart-read publication itself stays behind the barrier"
+        );
+        source.when_idle().await;
+        assert_eq!(syncs.load(Ordering::SeqCst), 1);
+        assert_eq!(changed_rx.try_recv().ok(), Some(false));
+    }
+
+    #[tokio::test]
+    async fn adopted_restart_snapshot_leaves_first_warm_tick_today_only() {
+        let root =
+            std::env::temp_dir().join(format!("tm-restart-warm-tick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let config = crate::config::config_from(
+            &[
+                String::from("--clients"),
+                String::from("cursor"),
+                String::from("--dry-run"),
+                String::from("--history"),
+                String::from("0"),
+            ],
+            &env,
+            "test-host",
+        );
+        let platform = if cfg!(target_os = "macos") {
+            "darwin"
+        } else if cfg!(target_os = "windows") {
+            "win32"
+        } else {
+            "linux"
+        };
+        let home_str = home.to_string_lossy();
+        let ctx = test_context(&config, &env, &data_dir, &home_str, platform);
+        let context = current_cursor_context(&env).unwrap();
+        let trusted_key = restart_key_for_read(&context, lane_read(1));
+        let integration = Arc::new(CursorIntegrationState::new(Some(trusted_key.clone())));
+        let (changed_notify, _changed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let callback_integration = integration.clone();
+        let source = CursorUsageSource::new(
+            context.clone(),
+            Arc::new(|_, _| Box::pin(async { Ok(lane_read(1)) })),
+            Arc::new(|_| Box::pin(async { Ok(crate::cursorusagesource::SyncOutcome::Completed) })),
+            Arc::new(move |changed, publication| {
+                handle_cursor_publication(
+                    changed,
+                    &publication,
+                    &callback_integration,
+                    &changed_notify,
+                );
+            }),
+            Arc::new(|_| {}),
+        );
+        let now = crate::runtime::now_ms();
+        let empty = crate::watchdelta::empty_period().unwrap();
+        let mut state = CollectionState {
+            usage_anchor: Some(crate::collect::UsageAnchor {
+                date_key: crate::scan::local_today_key(now).unwrap(),
+                calendar_key: crate::scan::collection_calendar_key(now).unwrap(),
+                today: empty.clone(),
+                month: empty.clone(),
+                all_time: empty,
+                today_partitions: Value::Null,
+                cursor_snapshot_key: Some(trusted_key),
+                native_past_ranges: None,
+                pricing_revision: String::from("test-pricing"),
+                source_revision: String::from("test-source"),
+                captured_at_ms: now,
+            }),
+            cursor_integration: integration.clone(),
+            ..CollectionState::default()
+        };
+        crate::collect::initialize_runtime_input_revisions(
+            &mut state,
+            &config.clients,
+            &env,
+            &home.to_string_lossy(),
+        )
+        .unwrap();
+        let mut request = TickRequest::new("interval");
+        request.today_only = true;
+        let (restore_tx, _restore_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut uploader = SyncUploader::default();
+
+        let outcome = execute_tick(
+            &ctx,
+            &mut uploader,
+            &mut state,
+            Some(&source),
+            TickExecution {
+                request,
+                input_replay_allowed: true,
+            },
+            &restore_tx,
+        )
+        .await;
+
+        assert!(outcome.posted, "tick failed: {:?}", outcome.error);
+        assert!(
+            !outcome.used_full_scan,
+            "matching restart cache must not force the warm tick full"
+        );
+        assert!(outcome.request.today_only);
+        assert_eq!(integration.published_revision(), Some(1));
+        source.when_idle().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn context_fence_adopts_matching_cache_before_the_tick_fence() {
+        let initial_context = lane_context("2026-11-27");
+        let context = lane_context("2026-11-28");
+        let trusted_key = restart_key_for_read(&context, lane_read(1));
+        let integration = Arc::new(CursorIntegrationState::new(Some(trusted_key)));
+        let (changed_notify, _changed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let callback_integration = integration.clone();
+        let source = CursorUsageSource::new(
+            initial_context,
+            Arc::new(|_, _| Box::pin(async { Ok(lane_read(1)) })),
+            Arc::new(|_| Box::pin(async { Ok(crate::cursorusagesource::SyncOutcome::Completed) })),
+            Arc::new(move |changed, publication| {
+                handle_cursor_publication(
+                    changed,
+                    &publication,
+                    &callback_integration,
+                    &changed_notify,
+                );
+            }),
+            Arc::new(|_| {}),
+        );
+
+        let pre_scan = prepare_cursor_run_tick_for_context(
+            Some(&source),
+            Some(context),
+            CursorLanePlan {
+                sync: CursorLaneSync::Skip,
+                on_failure: None,
+            },
+            &integration,
+        )
+        .await
+        .unwrap();
+
+        assert!(!pre_scan.unpublished);
+        assert_eq!(integration.published_revision(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn restart_read_with_mismatched_key_leaves_tick_unpublished() {
+        let context = lane_context("2026-11-28");
+        let integration = Arc::new(CursorIntegrationState::new(Some(String::from("other-key"))));
+        let (changed_notify, mut changed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let callback_integration = integration.clone();
+        let source = CursorUsageSource::new(
+            context.clone(),
+            Arc::new(|_, _| Box::pin(async { Ok(lane_read(1)) })),
+            Arc::new(|_| Box::pin(async { Ok(crate::cursorusagesource::SyncOutcome::Completed) })),
+            Arc::new(move |changed, publication| {
+                handle_cursor_publication(
+                    changed,
+                    &publication,
+                    &callback_integration,
+                    &changed_notify,
+                );
+            }),
+            Arc::new(|_| {}),
+        );
+
+        let pre_scan = prepare_cursor_run_tick_for_context(
+            Some(&source),
+            Some(context),
+            CursorLanePlan {
+                sync: CursorLaneSync::Skip,
+                on_failure: None,
+            },
+            &integration,
+        )
+        .await
+        .unwrap();
+
+        assert!(pre_scan.unpublished);
+        assert_eq!(integration.published_revision(), None);
+        assert!(changed_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_restart_read_is_retried_by_the_next_prepare() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let context = lane_context("2026-11-28");
+        let trusted_key = restart_key_for_read(&context, lane_read(1));
+        let integration = Arc::new(CursorIntegrationState::new(Some(trusted_key)));
+        let (changed_notify, _changed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let callback_integration = integration.clone();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads_fn = reads.clone();
+        let source = CursorUsageSource::new(
+            context.clone(),
+            Arc::new(move |_, _| {
+                let reads = reads_fn.clone();
+                Box::pin(async move {
+                    if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err(String::from("read failed"))
+                    } else {
+                        Ok(lane_read(1))
+                    }
+                })
+            }),
+            Arc::new(|_| Box::pin(async { Ok(crate::cursorusagesource::SyncOutcome::Completed) })),
+            Arc::new(move |changed, publication| {
+                handle_cursor_publication(
+                    changed,
+                    &publication,
+                    &callback_integration,
+                    &changed_notify,
+                );
+            }),
+            Arc::new(|_| {}),
+        );
+        let plan = CursorLanePlan {
+            sync: CursorLaneSync::Skip,
+            on_failure: None,
+        };
+
+        let first = prepare_cursor_run_tick_for_context(
+            Some(&source),
+            Some(context.clone()),
+            plan.clone(),
+            &integration,
+        )
+        .await
+        .unwrap();
+        assert!(first.unpublished);
+        assert!(!integration.restart_read_active());
+        assert_eq!(integration.published_revision(), None);
+
+        let second =
+            prepare_cursor_run_tick_for_context(Some(&source), Some(context), plan, &integration)
+                .await
+                .unwrap();
+        assert!(!second.unpublished);
+        assert_eq!(integration.published_revision(), Some(1));
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn restart_read_barrier_suppresses_every_publication_notification() {
+        let integration = Arc::new(CursorIntegrationState::new(Some(String::from("trusted"))));
+        let guard = CursorIntegrationState::begin_restart_read(&integration, 0).unwrap();
+        let (changed_notify, mut changed_rx) = tokio::sync::mpsc::unbounded_channel();
+        for (changed, key) in [
+            (true, Some("trusted")),
+            (true, Some("other")),
+            (false, Some("other")),
+        ] {
+            handle_cursor_publication(
+                changed,
+                &crate::cursorusagesource::CursorChangePublication {
+                    revision: 1,
+                    usage_key: key.map(str::to_string),
+                },
+                &integration,
+                &changed_notify,
+            );
+        }
+        assert!(changed_rx.try_recv().is_err());
+        drop(guard);
     }
 
     #[tokio::test]
@@ -1518,13 +1843,14 @@ mod tests {
             Arc::new(|_, _| {}),
             Arc::new(|_| {}),
         );
-        prepare_cursor_lane(
+        prepare_cursor_run_tick_for_context(
             Some(&source),
             Some(lane_context("2026-11-28")),
             CursorLanePlan {
                 sync: CursorLaneSync::Ordinary,
                 on_failure: None,
             },
+            &Arc::new(CursorIntegrationState::default()),
         )
         .await
         .unwrap();

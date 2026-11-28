@@ -20,7 +20,17 @@ type ReadFn = Arc<
         + Sync,
 >;
 type SyncFn = Arc<dyn Fn(SyncRequest) -> BoxedFuture<Result<SyncOutcome, String>> + Send + Sync>;
-type ChangeFn = Arc<dyn Fn(bool, Option<String>) + Send + Sync>;
+
+/// Publication facts the collector integration needs at the moment a complete
+/// offline read is published. Revision numbers are process-local, while the
+/// usage key is the restart-stable content fingerprint.
+#[derive(Clone, Debug)]
+pub struct CursorChangePublication {
+    pub revision: u64,
+    pub usage_key: Option<String>,
+}
+
+type ChangeFn = Arc<dyn Fn(bool, CursorChangePublication) + Send + Sync>;
 type ErrorFn = Arc<dyn Fn(String) + Send + Sync>;
 pub type FailureCallback = Arc<dyn Fn(&'static str) + Send + Sync>;
 type MinIntervalFn = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -484,12 +494,11 @@ fn take_iteration(state: &mut LaneState, shutdown: &CancellationToken) -> Iterat
     }
 }
 
-fn finish_context_waiters(
-    state: &mut LaneState,
+fn send_context_waiters(
+    waiters: Vec<ContextWaiter>,
     current: &CursorSnapshotContext,
     error: Option<&str>,
 ) {
-    let waiters = std::mem::take(&mut state.context_waiters);
     for waiter in waiters {
         if let Some(error) = error {
             let _ = waiter.sender.send(Err(error.to_string()));
@@ -501,6 +510,15 @@ fn finish_context_waiters(
                 .send(Err(String::from("Cursor snapshot context superseded")));
         }
     }
+}
+
+fn finish_context_waiters(
+    state: &mut LaneState,
+    current: &CursorSnapshotContext,
+    error: Option<&str>,
+) {
+    let waiters = std::mem::take(&mut state.context_waiters);
+    send_context_waiters(waiters, current, error);
 }
 
 const ITERATION_CANCELLED: &str = "cursor usage iteration cancelled";
@@ -530,23 +548,37 @@ async fn publish_read(
         return Err(String::from(ITERATION_CANCELLED));
     }
     let read = result?;
-    let (outcome, usage_key) = {
+    let (outcome, publication, waiters) = {
         let mut state = shared.state.lock().unwrap();
         let outcome = state.snapshot.publish_read(current, read);
-        let usage_key = if matches!(outcome, PublishOutcome::Published { .. }) {
-            crate::cursorsnapshot::snapshot_usage_key(&state.snapshot)
+        let publication = if matches!(outcome, PublishOutcome::Published { .. }) {
+            Some(CursorChangePublication {
+                revision: state.snapshot.revision,
+                usage_key: crate::cursorsnapshot::snapshot_usage_key(&state.snapshot),
+            })
         } else {
             None
         };
-        if matches!(outcome, PublishOutcome::Published { .. }) {
+        let waiters = if matches!(outcome, PublishOutcome::Published { .. }) {
             state.initialized = true;
             state.read_pending = false;
-            finish_context_waiters(&mut state, current, None);
-        }
-        (outcome, usage_key)
+            std::mem::take(&mut state.context_waiters)
+        } else {
+            Vec::new()
+        };
+        (outcome, publication, waiters)
     };
     match outcome {
-        PublishOutcome::Published { changed } => (shared.on_change)(changed, usage_key),
+        PublishOutcome::Published { changed } => {
+            // Resolve waiters only after the publication callback. The JS lane
+            // resolves the promise first in source order, but its continuation
+            // cannot run until the synchronous onChange callback has finished;
+            // Rust oneshot wakeups can run immediately on another worker thread,
+            // so the callback must happen before the send to preserve that
+            // observable ordering.
+            (shared.on_change)(changed, publication.expect("published snapshot metadata"));
+            send_context_waiters(waiters, current, None);
+        }
         PublishOutcome::ContextSuperseded => {}
     }
     Ok(())

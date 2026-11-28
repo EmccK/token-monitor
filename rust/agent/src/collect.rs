@@ -319,8 +319,16 @@ async fn scan_watch_periods(
     };
     let all_targets_missing =
         !missing_targets.is_empty() && missing_targets.len() == target_clients.len();
-    let Some(anchor_partitions) = anchor.today_partitions.as_object() else {
-        return Err(String::from("watch anchor partitions are not an object"));
+    let empty_anchor_partitions = serde_json::Map::new();
+    let anchor_partitions = if target_requested {
+        anchor
+            .today_partitions
+            .as_object()
+            .ok_or_else(|| String::from("watch anchor partitions are not an object"))?
+    } else {
+        // Restarted collectors deliberately restore no partitions. An
+        // all-client warm tick rebuilds the complete set from its fresh scan.
+        &empty_anchor_partitions
     };
     let mut unsafe_targeted = fresh_partitions
         .get(crate::watchdelta::UNATTRIBUTED_USAGE_CLIENT)
@@ -529,9 +537,30 @@ fn persist_usage_anchor(
     .map_err(|error| error.to_string())
 }
 
-/// Read only the Cursor restart key. Rust currently starts continuous mode with
-/// a full scan, so the broader warm-anchor reuse is intentionally not claimed.
-fn trusted_cursor_snapshot_key_with_revision(
+fn json_truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(Value::Number(value)) => value.as_f64().is_some_and(|number| number != 0.0),
+        Some(Value::String(value)) => !value.is_empty(),
+        Some(Value::Array(_) | Value::Object(_)) => true,
+    }
+}
+
+fn catalog_projects_rejects_anchor(saved: &Value) -> bool {
+    let Some(catalog) = saved.get("catalogProjects") else {
+        return false;
+    };
+    let key_count = match catalog {
+        Value::Object(entries) => entries.len(),
+        Value::Array(entries) => entries.len(),
+        Value::String(text) => text.len(),
+        _ => 0,
+    };
+    key_count > 0 && !json_truthy(catalog.get("today"))
+}
+
+fn trusted_usage_anchor_with_revision(
     data_dir: &Path,
     clients: &str,
     all_time_since: &str,
@@ -539,13 +568,22 @@ fn trusted_cursor_snapshot_key_with_revision(
     pricing_revision: &str,
     source_revision: &str,
     now_ms: i64,
-) -> Option<String> {
+) -> Option<UsageAnchor> {
     let text = std::fs::read_to_string(anchor_path(data_dir)).ok()?;
     let saved: Value = serde_json::from_str(&text).ok()?;
-    if saved.get("dateKey")?.as_str()? != local_today_key(now_ms).ok()? {
+    let date_key = saved.get("dateKey")?.as_str()?;
+    if date_key != local_today_key(now_ms).ok()? {
         return None;
     }
-    if saved.get("calendarKey")?.as_str()? != crate::scan::collection_calendar_key(now_ms).ok()? {
+    let calendar_key = saved.get("calendarKey")?.as_str()?;
+    if calendar_key != crate::scan::collection_calendar_key(now_ms).ok()? {
+        return None;
+    }
+    if !json_truthy(saved.get("today"))
+        || !json_truthy(saved.get("month"))
+        || !json_truthy(saved.get("allTime"))
+        || catalog_projects_rejects_anchor(&saved)
+    {
         return None;
     }
     if crate::watchdelta::normalize_clients(clients)
@@ -571,20 +609,44 @@ fn trusted_cursor_snapshot_key_with_revision(
     {
         return None;
     }
-    saved
-        .get("cursorSnapshotKey")
+    let captured_at_ms = saved
+        .get("fullScanAt")
         .and_then(Value::as_str)
-        .map(str::to_string)
+        .and_then(jssemantics::parse_lenient_date_ms)
+        .filter(|captured| *captured <= now_ms)
+        .unwrap_or(0);
+    Some(UsageAnchor {
+        date_key: date_key.to_string(),
+        calendar_key: calendar_key.to_string(),
+        today: saved.get("today").cloned()?,
+        month: saved.get("month").cloned()?,
+        all_time: saved.get("allTime").cloned()?,
+        // Per-client partitions are deliberately rebuilt by the first anchored
+        // all-client tick after restart; they may have changed while the agent
+        // was down. `null` is therefore the correct restored in-memory shape.
+        today_partitions: Value::Null,
+        cursor_snapshot_key: saved
+            .get("cursorSnapshotKey")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        native_past_ranges: saved
+            .get("nativePastRanges")
+            .filter(|ranges| ranges.is_object())
+            .cloned(),
+        pricing_revision: pricing_revision.to_string(),
+        source_revision: source_revision.to_string(),
+        captured_at_ms,
+    })
 }
 
-pub fn trusted_cursor_snapshot_key(
+pub fn trusted_usage_anchor(
     data_dir: &Path,
     clients: &str,
     all_time_since: &str,
     projects_enabled: bool,
     env: &HashMap<String, String>,
     now_ms: i64,
-) -> Option<String> {
+) -> Option<UsageAnchor> {
     let home = env
         .get("HOME")
         .or_else(|| env.get("USERPROFILE"))
@@ -597,7 +659,7 @@ pub fn trusted_cursor_snapshot_key(
         crate::pricing::host_platform(),
     )
     .ok()?;
-    trusted_cursor_snapshot_key_with_revision(
+    trusted_usage_anchor_with_revision(
         data_dir,
         clients,
         all_time_since,
@@ -612,8 +674,7 @@ pub struct CollectionState {
     pub last_activity_days: Value,
     pub self_sync_throttle: crate::selfsync::SelfSyncThrottle,
     pub usage_anchor: Option<UsageAnchor>,
-    pub cursor_snapshot_key: Option<String>,
-    pub cursor_restart_read_done: bool,
+    pub cursor_integration: std::sync::Arc<crate::cursorintegration::CursorIntegrationState>,
     pub history_execution: crate::runtime::HistoryExecutionState,
     pub last_include_history: bool,
     pub last_history_scan_succeeded: bool,
@@ -626,14 +687,20 @@ impl Default for CollectionState {
             last_activity_days: serde_json::json!({}),
             self_sync_throttle: crate::selfsync::SelfSyncThrottle::default(),
             usage_anchor: None,
-            cursor_snapshot_key: None,
-            cursor_restart_read_done: false,
+            cursor_integration: std::sync::Arc::new(
+                crate::cursorintegration::CursorIntegrationState::default(),
+            ),
             history_execution: crate::runtime::HistoryExecutionState::default(),
             last_include_history: false,
             last_history_scan_succeeded: false,
             last_rollover_history_detected: false,
         }
     }
+}
+
+fn clear_input_invalidated_anchor(state: &mut CollectionState) {
+    state.usage_anchor = None;
+    state.cursor_integration.clear_trusted_snapshot_key();
 }
 
 pub(crate) fn runtime_input_revisions(
@@ -748,8 +815,7 @@ async fn collect_usage_once_with_command(
         &tick_source_revision,
     )?;
     if history_plan.inputs_invalidated {
-        state.usage_anchor = None;
-        state.cursor_snapshot_key = None;
+        clear_input_invalidated_anchor(state);
     }
     state.last_rollover_history_detected =
         config.history_enabled && history_plan.local_day_rolled_over;
@@ -1045,7 +1111,9 @@ async fn collect_usage_once_with_command(
         ) {
             eprintln!("collector anchor write failed: {error}");
         }
-        state.cursor_snapshot_key = anchor.cursor_snapshot_key.clone();
+        state
+            .cursor_integration
+            .set_trusted_snapshot_key(anchor.cursor_snapshot_key.clone());
         state.usage_anchor = Some(anchor);
     } else if let Some(today_partitions) = committed_anchor_partitions
         && let Some(anchor) = state.usage_anchor.as_mut()
@@ -1438,6 +1506,62 @@ print(json.dumps({'entries': entries}))
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restarted_all_client_watch_scan_rebuilds_missing_anchor_partitions() {
+        let command = fake_tokscale(
+            r#"#!/usr/bin/env python3
+import json
+entries = [
+    {'client': 'claude', 'sessionId': 'c', 'totalTokens': 15, 'costUsd': 0, 'model': 'm', 'date': '2026-11-28'},
+    {'client': 'codex', 'sessionId': 'x', 'totalTokens': 20, 'costUsd': 0, 'model': 'm', 'date': '2026-11-28'}
+]
+print(json.dumps({'entries': entries}))
+"#,
+            "restarted-all-client-watch-test",
+        );
+        let data_dir = std::env::temp_dir().join(format!(
+            "token-monitor-agent-restarted-watch-data-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let baseline_entries = serde_json::json!([
+            {"client":"claude","sessionId":"c","totalTokens":10,"costUsd":0,"model":"m","date":"2026-11-28"},
+            {"client":"codex","sessionId":"x","totalTokens":20,"costUsd":0,"model":"m","date":"2026-11-28"}
+        ]);
+        let anchor = UsageAnchor {
+            date_key: String::from("2026-11-28"),
+            calendar_key: String::from("unused-in-helper"),
+            today: usage_period(baseline_entries.clone()).unwrap(),
+            month: usage_period(baseline_entries.clone()).unwrap(),
+            all_time: usage_period(baseline_entries).unwrap(),
+            today_partitions: Value::Null,
+            cursor_snapshot_key: None,
+            native_past_ranges: None,
+            pricing_revision: String::from("test-pricing"),
+            source_revision: String::from("test-source"),
+            captured_at_ms: 0,
+        };
+        let job = ScanJob {
+            command: &command,
+            clients: "claude,codex",
+            scan_clients: "claude,codex",
+            cursor_snapshot: None,
+            time_zone: "UTC",
+            timeout_ms: 5_000,
+            workspaces: false,
+            data_dir: &data_dir,
+        };
+        let NativePeriods {
+            today,
+            today_partitions: partitions,
+            ..
+        } = scan_watch_periods(&job, &[], &anchor).await.unwrap();
+        assert_eq!(today["totalTokens"], 35);
+        assert_eq!(partitions["claude"]["totalTokens"], 15);
+        assert_eq!(partitions["codex"]["totalTokens"], 20);
+    }
+
     #[test]
     fn projects_enabled_summary_gets_project_rollup() {
         let summary = serde_json::json!({
@@ -1611,13 +1735,16 @@ print(json.dumps({'schemaVersion': 1, 'windows': windows}))
                 "calendarKey": crate::scan::collection_calendar_key(now).unwrap(),
                 "cursorAutoModelVersion": 1,
                 "configFingerprint": fingerprint,
+                "today": {},
+                "month": {},
+                "allTime": {},
                 "cursorSnapshotKey": "cursor-key"
             }))
             .unwrap(),
         )
         .unwrap();
         assert_eq!(
-            trusted_cursor_snapshot_key_with_revision(
+            trusted_usage_anchor_with_revision(
                 &root,
                 "cursor",
                 "2024-01-01",
@@ -1625,11 +1752,12 @@ print(json.dumps({'schemaVersion': 1, 'windows': windows}))
                 "pricing-v1",
                 "",
                 now,
-            ),
+            )
+            .and_then(|anchor| anchor.cursor_snapshot_key),
             Some(String::from("cursor-key"))
         );
         assert_eq!(
-            trusted_cursor_snapshot_key_with_revision(
+            trusted_usage_anchor_with_revision(
                 &root,
                 "cursor",
                 "2024-01-01",
@@ -1637,10 +1765,211 @@ print(json.dumps({'schemaVersion': 1, 'windows': windows}))
                 "pricing-v2",
                 "",
                 now,
-            ),
+            )
+            .and_then(|anchor| anchor.cursor_snapshot_key),
             None
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn write_trusted_anchor_fixture(
+        root: &Path,
+        fingerprint: &str,
+        date_key: &str,
+        calendar_key: &str,
+        overrides: Value,
+    ) {
+        let mut saved = serde_json::json!({
+            "dateKey": date_key,
+            "calendarKey": calendar_key,
+            "cursorAutoModelVersion": 1,
+            "configFingerprint": fingerprint,
+            "today": {"entries": [{"client":"cursor","totalTokens":7}]},
+            "month": {"entries": [{"client":"cursor","totalTokens":8}]},
+            "allTime": {"entries": [{"client":"cursor","totalTokens":9}]},
+            "todayPartitions": {"cursor": {"totalTokens": 7}},
+            "cursorSnapshotKey": "cursor-key",
+            "nativePastRanges": {"cursor": {"days": {}}},
+            "fullScanAt": "2000-01-01T00:00:00.000Z"
+        });
+        if let (Some(saved_object), Some(overrides_object)) =
+            (saved.as_object_mut(), overrides.as_object())
+        {
+            for (key, value) in overrides_object {
+                saved_object.insert(key.clone(), value.clone());
+            }
+        }
+        std::fs::write(
+            root.join("collector-anchor.json"),
+            serde_json::to_string(&saved).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn trusted_usage_anchor_loads_periods_and_invalid_capture_only_forces_full_scan() {
+        let root = std::env::temp_dir().join(format!("tm-warm-anchor-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let now = crate::runtime::now_ms();
+        let date_key = local_today_key(now).unwrap();
+        let calendar_key = crate::scan::collection_calendar_key(now).unwrap();
+        let fingerprint =
+            anchor_config_fingerprint("cursor", "2024-01-01", true, "pricing-v1", "").unwrap();
+        write_trusted_anchor_fixture(
+            &root,
+            &fingerprint,
+            &date_key,
+            &calendar_key,
+            serde_json::json!({}),
+        );
+
+        let anchor = trusted_usage_anchor_with_revision(
+            &root,
+            "cursor",
+            "2024-01-01",
+            true,
+            "pricing-v1",
+            "",
+            now,
+        )
+        .unwrap();
+        assert_eq!(anchor.today["entries"][0]["totalTokens"], 7);
+        assert_eq!(anchor.month["entries"][0]["totalTokens"], 8);
+        assert_eq!(anchor.all_time["entries"][0]["totalTokens"], 9);
+        assert!(anchor.today_partitions.is_null());
+        assert!(anchor.captured_at_ms > 0);
+        assert_eq!(anchor.cursor_snapshot_key.as_deref(), Some("cursor-key"));
+        assert!(anchor.native_past_ranges.is_some());
+
+        write_trusted_anchor_fixture(
+            &root,
+            &fingerprint,
+            &date_key,
+            &calendar_key,
+            serde_json::json!({"fullScanAt": "not a date"}),
+        );
+        let anchor = trusted_usage_anchor_with_revision(
+            &root,
+            "cursor",
+            "2024-01-01",
+            true,
+            "pricing-v1",
+            "",
+            now,
+        )
+        .unwrap();
+        assert_eq!(anchor.captured_at_ms, 0);
+        assert_eq!(anchor.today["entries"][0]["totalTokens"], 7);
+        assert!(anchor.today_partitions.is_null());
+
+        write_trusted_anchor_fixture(
+            &root,
+            &fingerprint,
+            &date_key,
+            &calendar_key,
+            serde_json::json!({"fullScanAt": "2999-01-01T00:00:00.000Z"}),
+        );
+        let anchor = trusted_usage_anchor_with_revision(
+            &root,
+            "cursor",
+            "2024-01-01",
+            true,
+            "pricing-v1",
+            "",
+            now,
+        )
+        .unwrap();
+        assert_eq!(anchor.captured_at_ms, 0);
+        assert_eq!(anchor.month["entries"][0]["totalTokens"], 8);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn trusted_usage_anchor_rejects_input_date_calendar_and_shape_mismatches() {
+        let root =
+            std::env::temp_dir().join(format!("tm-warm-anchor-reject-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let now = crate::runtime::now_ms();
+        let date_key = local_today_key(now).unwrap();
+        let calendar_key = crate::scan::collection_calendar_key(now).unwrap();
+        let fingerprint =
+            anchor_config_fingerprint("cursor", "2024-01-01", true, "pricing-v1", "").unwrap();
+        let load = |pricing: &str| {
+            trusted_usage_anchor_with_revision(
+                &root,
+                "cursor",
+                "2024-01-01",
+                true,
+                pricing,
+                "",
+                now,
+            )
+        };
+
+        write_trusted_anchor_fixture(
+            &root,
+            &fingerprint,
+            &date_key,
+            &calendar_key,
+            serde_json::json!({}),
+        );
+        assert!(load("pricing-v1").is_some());
+        assert!(load("pricing-v2").is_none());
+
+        let yesterday = crate::scan::day_key_add_days(&date_key, -1).unwrap();
+        write_trusted_anchor_fixture(
+            &root,
+            &fingerprint,
+            &yesterday,
+            &calendar_key,
+            serde_json::json!({}),
+        );
+        assert!(load("pricing-v1").is_none());
+
+        write_trusted_anchor_fixture(
+            &root,
+            &fingerprint,
+            &date_key,
+            "wrong-calendar",
+            serde_json::json!({}),
+        );
+        assert!(load("pricing-v1").is_none());
+
+        for overrides in [
+            serde_json::json!({"today": null}),
+            serde_json::json!({"catalogProjects": {"month": {}}}),
+            serde_json::json!({"cursorAutoModelVersion": 2}),
+        ] {
+            write_trusted_anchor_fixture(&root, &fingerprint, &date_key, &calendar_key, overrides);
+            assert!(load("pricing-v1").is_none());
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn input_invalidation_clears_anchor_and_shared_trusted_key() {
+        let mut state = CollectionState::default();
+        state
+            .cursor_integration
+            .set_trusted_snapshot_key(Some(String::from("cursor-key")));
+        state.usage_anchor = Some(UsageAnchor {
+            date_key: String::from("2026-11-28"),
+            calendar_key: String::from("UTC|gregory"),
+            today: serde_json::json!({}),
+            month: serde_json::json!({}),
+            all_time: serde_json::json!({}),
+            today_partitions: Value::Null,
+            cursor_snapshot_key: Some(String::from("cursor-key")),
+            native_past_ranges: None,
+            pricing_revision: String::from("pricing"),
+            source_revision: String::from("source"),
+            captured_at_ms: 1,
+        });
+        clear_input_invalidated_anchor(&mut state);
+        assert!(state.usage_anchor.is_none());
+        assert_eq!(state.cursor_integration.trusted_snapshot_key(), None);
     }
 
     #[cfg(unix)]
