@@ -4,5 +4,6 @@ pub mod paths;
 pub mod pid;
 pub mod scan;
 pub mod seed;
+pub mod sessionmeta;
 pub mod tokscale;
 pub mod upload;

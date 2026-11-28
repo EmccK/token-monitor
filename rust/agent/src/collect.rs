@@ -37,8 +37,14 @@ fn prop<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     value.as_object().and_then(|object| object.get(key))
 }
 
-fn period_from_report(report: &Value) -> Result<Value, String> {
-    let bundle = extract_usage_bundle(report.clone(), true)?;
+fn period_from_report(
+    report: &Value,
+    data_dir: &Path,
+    resolve_projects: bool,
+) -> Result<Value, String> {
+    let mut report = report.clone();
+    crate::sessionmeta::apply_tokscale_session_metadata(&mut report, resolve_projects, data_dir);
+    let bundle = extract_usage_bundle(report, true)?;
     Ok(prop(&bundle, "period").cloned().unwrap_or(Value::Null))
 }
 
@@ -118,9 +124,21 @@ pub async fn collect_raw_usage_once(
         .await?
     };
     let windows_json = prop(&reports, "windows").cloned().unwrap_or(Value::Null);
-    let today = period_from_report(prop(&windows_json, "today").unwrap_or(&Value::Null))?;
-    let month = period_from_report(prop(&windows_json, "month").unwrap_or(&Value::Null))?;
-    let all_time = period_from_report(prop(&windows_json, "allTime").unwrap_or(&Value::Null))?;
+    let today = period_from_report(
+        prop(&windows_json, "today").unwrap_or(&Value::Null),
+        data_dir,
+        config.projects_enabled,
+    )?;
+    let month = period_from_report(
+        prop(&windows_json, "month").unwrap_or(&Value::Null),
+        data_dir,
+        config.projects_enabled,
+    )?;
+    let all_time = period_from_report(
+        prop(&windows_json, "allTime").unwrap_or(&Value::Null),
+        data_dir,
+        config.projects_enabled,
+    )?;
     let history = if config.history_enabled {
         match run_graph_scan(&command, &clients, &time_zone, 60_000).await {
             Ok(graph) => {
@@ -184,5 +202,31 @@ pub async fn collect_raw_usage_once(
     summary.insert("today".into(), today);
     summary.insert("month".into(), month);
     summary.insert("allTime".into(), all_time);
-    Ok(Value::Object(summary))
+    finalize_summary(Value::Object(summary), config.projects_enabled)
+}
+
+fn finalize_summary(summary: Value, projects_enabled: bool) -> Result<Value, String> {
+    if projects_enabled {
+        usage_rs::port::apply_project_rollups(Some(vec![summary]))
+    } else {
+        Ok(summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projects_enabled_summary_gets_project_rollup() {
+        let summary = serde_json::json!({
+            "month": {"sessions": {"claude:s": {
+                "client": "claude", "sessionId": "s", "projectId": "p", "projectLabel": "Repo", "totalTokens": 3
+            }}}
+        });
+        let finalized = finalize_summary(summary, true).unwrap();
+        assert_eq!(finalized["month"]["projects"]["repo"]["tokens"], 3);
+        let unchanged = finalize_summary(finalized.clone(), false).unwrap();
+        assert_eq!(unchanged, finalized);
+    }
 }
