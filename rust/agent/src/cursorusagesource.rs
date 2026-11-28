@@ -189,6 +189,25 @@ impl CursorUsageSource {
         rx
     }
 
+    pub fn context_matches(&self, context: &CursorSnapshotContext) -> bool {
+        self.shared.state.lock().unwrap().snapshot.context == *context
+    }
+
+    /// Wait only when the published snapshot belongs to another context. Unlike
+    /// read_cache, a matching snapshot is already sufficient and does not cause
+    /// another offline scan.
+    pub fn ensure_context(
+        &self,
+        context: CursorSnapshotContext,
+    ) -> oneshot::Receiver<Result<(), String>> {
+        if self.context_matches(&context) {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(()));
+            return rx;
+        }
+        self.read_cache(context)
+    }
+
     pub fn stop(&self) {
         let mut state = self.shared.state.lock().unwrap();
         state.stopped = true;
@@ -500,5 +519,26 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(restored.load(Ordering::SeqCst), 1);
+    }
+    #[tokio::test]
+    async fn ensure_context_reuses_matching_snapshot() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads_fn = reads.clone();
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        let source = source(
+            Arc::new(move |_| {
+                let reads = reads_fn.clone();
+                Box::pin(async move {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    Ok(read_result(1))
+                })
+            }),
+            Arc::new(|_| Box::pin(async { true })),
+            changes,
+        );
+        assert!(source.refresh(RefreshOptions::default()).await.unwrap());
+        let before = reads.load(Ordering::SeqCst);
+        assert_eq!(source.ensure_context(context()).await.unwrap(), Ok(()));
+        assert_eq!(reads.load(Ordering::SeqCst), before);
     }
 }
