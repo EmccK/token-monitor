@@ -391,12 +391,21 @@ fn anchor_config_fingerprint(
     clients: &str,
     all_time_since: &str,
     projects_enabled: bool,
+    pricing_revision: &str,
 ) -> Result<String, String> {
     let normalized = crate::watchdelta::normalize_clients(clients)?.join(",");
     Ok(format!(
-        "{normalized}|{all_time_since}|projects:{}|pricing:default",
+        "{normalized}|{all_time_since}|projects:{}|pricing:{pricing_revision}",
         if projects_enabled { "on" } else { "off" }
     ))
+}
+
+fn pricing_revision(env: &HashMap<String, String>) -> Result<String, String> {
+    crate::pricing::pricing_fingerprint(
+        env.clone().into_iter().collect(),
+        crate::pricing::host_platform(),
+        crate::pricing::host_arch(),
+    )
 }
 
 fn anchor_path(data_dir: &Path) -> std::path::PathBuf {
@@ -409,6 +418,7 @@ fn persist_usage_anchor(
     clients: &str,
     all_time_since: &str,
     projects_enabled: bool,
+    pricing_revision: &str,
 ) -> Result<(), String> {
     let mut record = serde_json::json!({
         "dateKey": anchor.date_key,
@@ -417,7 +427,7 @@ fn persist_usage_anchor(
         "today": anchor.today,
         "month": anchor.month,
         "allTime": anchor.all_time,
-        "configFingerprint": anchor_config_fingerprint(clients, all_time_since, projects_enabled)?,
+        "configFingerprint": anchor_config_fingerprint(clients, all_time_since, projects_enabled, pricing_revision)?,
         "fullScanAt": crate::runtime::iso_from_ms(anchor.captured_at_ms),
     });
     if let Some(key) = &anchor.cursor_snapshot_key {
@@ -433,11 +443,12 @@ fn persist_usage_anchor(
 
 /// Read only the Cursor restart key. Rust currently starts continuous mode with
 /// a full scan, so the broader warm-anchor reuse is intentionally not claimed.
-pub fn trusted_cursor_snapshot_key(
+fn trusted_cursor_snapshot_key_with_revision(
     data_dir: &Path,
     clients: &str,
     all_time_since: &str,
     projects_enabled: bool,
+    pricing_revision: &str,
     now_ms: i64,
 ) -> Option<String> {
     let text = std::fs::read_to_string(anchor_path(data_dir)).ok()?;
@@ -458,7 +469,7 @@ pub fn trusted_cursor_snapshot_key(
     }
     if saved.get("configFingerprint").and_then(Value::as_str)
         != Some(
-            anchor_config_fingerprint(clients, all_time_since, projects_enabled)
+            anchor_config_fingerprint(clients, all_time_since, projects_enabled, pricing_revision)
                 .ok()?
                 .as_str(),
         )
@@ -469,6 +480,24 @@ pub fn trusted_cursor_snapshot_key(
         .get("cursorSnapshotKey")
         .and_then(Value::as_str)
         .map(str::to_string)
+}
+
+pub fn trusted_cursor_snapshot_key(
+    data_dir: &Path,
+    clients: &str,
+    all_time_since: &str,
+    projects_enabled: bool,
+    env: &HashMap<String, String>,
+    now_ms: i64,
+) -> Option<String> {
+    trusted_cursor_snapshot_key_with_revision(
+        data_dir,
+        clients,
+        all_time_since,
+        projects_enabled,
+        &pricing_revision(env).ok()?,
+        now_ms,
+    )
 }
 
 pub struct CollectionState {
@@ -751,14 +780,20 @@ async fn collect_usage_once(
     summary.insert("allTime".into(), all_time);
     let finalized = finalize_summary(Value::Object(summary), config.projects_enabled)?;
     if let Some(anchor) = committed_anchor {
-        if let Err(error) = persist_usage_anchor(
-            data_dir,
-            &anchor,
-            &clients,
-            &config.all_time_since,
-            config.projects_enabled,
-        ) {
-            eprintln!("collector anchor write failed: {error}");
+        match pricing_revision(env) {
+            Ok(revision) => {
+                if let Err(error) = persist_usage_anchor(
+                    data_dir,
+                    &anchor,
+                    &clients,
+                    &config.all_time_since,
+                    config.projects_enabled,
+                    &revision,
+                ) {
+                    eprintln!("collector anchor write failed: {error}");
+                }
+            }
+            Err(error) => eprintln!("collector anchor pricing fingerprint failed: {error}"),
         }
         state.cursor_snapshot_key = anchor.cursor_snapshot_key.clone();
         state.usage_anchor = Some(anchor);
@@ -1142,6 +1177,50 @@ print(json.dumps({{'schemaVersion': 1, 'windows': {{'today': report, 'month': re
             assert_eq!(period["clients"]["cursor"], 7);
         }
         assert_eq!(partitions["cursor"]["totalTokens"], 7);
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn cursor_restart_key_requires_current_pricing_revision() {
+        let root =
+            std::env::temp_dir().join(format!("tm-cursor-anchor-pricing-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let now = crate::runtime::now_ms();
+        let fingerprint =
+            anchor_config_fingerprint("cursor", "2024-01-01", true, "pricing-v1").unwrap();
+        std::fs::write(
+            root.join("collector-anchor.json"),
+            serde_json::to_string(&serde_json::json!({
+                "dateKey": local_today_key(now).unwrap(),
+                "calendarKey": crate::scan::collection_calendar_key(now).unwrap(),
+                "cursorAutoModelVersion": 1,
+                "configFingerprint": fingerprint,
+                "cursorSnapshotKey": "cursor-key"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            trusted_cursor_snapshot_key_with_revision(
+                &root,
+                "cursor",
+                "2024-01-01",
+                true,
+                "pricing-v1",
+                now,
+            ),
+            Some(String::from("cursor-key"))
+        );
+        assert_eq!(
+            trusted_cursor_snapshot_key_with_revision(
+                &root,
+                "cursor",
+                "2024-01-01",
+                true,
+                "pricing-v2",
+                now,
+            ),
+            None
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

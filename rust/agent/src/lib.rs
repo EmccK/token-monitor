@@ -12,6 +12,7 @@ pub mod dotenv;
 pub mod hostmeta;
 pub mod paths;
 pub mod pid;
+pub mod pricing;
 pub mod runtime;
 pub mod scan;
 pub mod seed;

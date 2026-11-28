@@ -344,11 +344,16 @@ async fn post_summary(
     Ok(())
 }
 
-fn current_cursor_context() -> Option<CursorSnapshotContext> {
+fn current_cursor_context(env: &HashMap<String, String>) -> Option<CursorSnapshotContext> {
     let now = now_ms();
     Some(CursorSnapshotContext {
         day: crate::scan::local_today_key(now).ok()?,
-        pricing: String::from("default"),
+        pricing: crate::pricing::pricing_fingerprint(
+            env.clone().into_iter().collect(),
+            crate::pricing::host_platform(),
+            crate::pricing::host_arch(),
+        )
+        .ok()?,
         calendar: crate::scan::collection_calendar_key(now).ok()?,
     })
 }
@@ -367,16 +372,8 @@ fn build_cursor_source(
     {
         return None;
     }
-    let platform = match std::env::consts::OS {
-        "macos" => "darwin",
-        "windows" => "win32",
-        other => other,
-    };
-    let arch = match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        "x86_64" => "x64",
-        other => other,
-    };
+    let platform = crate::pricing::host_platform();
+    let arch = crate::pricing::host_arch();
     let env_pairs = ctx.env.clone().into_iter().collect::<Vec<_>>();
     let command = crate::tokscale::tokscale_command(platform, arch, env_pairs)?;
     let data_dir = ctx.data_dir.to_path_buf();
@@ -386,10 +383,12 @@ fn build_cursor_source(
     let workspaces = ctx.config.projects_enabled;
     let history_enabled = ctx.config.history_enabled;
     let read_command = command.clone();
+    let read_env = ctx.env.clone();
     let read = Arc::new(
         move |context: CursorSnapshotContext, cancel: crate::cancellation::CancellationToken| {
             let command = read_command.clone();
             let data_dir = data_dir.clone();
+            let env = read_env.clone();
             let all_time_since = all_time_since.clone();
             Box::pin(async move {
                 let time_zone = context
@@ -415,7 +414,7 @@ fn build_cursor_source(
                 if let Some(graph_error) = output.graph_error {
                     eprintln!("cursor history scan failed: {graph_error}");
                 }
-                let current = current_cursor_context()
+                let current = current_cursor_context(&env)
                     .ok_or_else(|| String::from("Cursor snapshot context unavailable"))?;
                 if current != context {
                     return Err(String::from(
@@ -441,16 +440,19 @@ fn build_cursor_source(
                 &command,
                 &clients,
                 &lifecycle,
-                &request.cancel,
-                request.min_interval_ms,
-                &throttle,
-                dry_run,
+                crate::selfsync::CursorSyncControl {
+                    cancel: &request.cancel,
+                    min_interval_ms: request.min_interval_ms,
+                    timeout_ms: request.timeout_ms,
+                    throttle: &throttle,
+                    dry_run,
+                },
             )
             .await
             .unwrap_or(false)
         }) as crate::cursorusagesource::BoxedFuture<_>
     });
-    let context = current_cursor_context()?;
+    let context = current_cursor_context(ctx.env)?;
     let restart_key = Arc::new(std::sync::Mutex::new(restart_key));
     Some(CursorUsageSource::new_with_lifecycle(
         context,
@@ -475,11 +477,9 @@ fn build_cursor_source(
     ))
 }
 
-fn refresh_cursor_lane(source: Option<&CursorUsageSource>) {
+fn refresh_cursor_lane(source: Option<&CursorUsageSource>, context: Option<CursorSnapshotContext>) {
     let Some(source) = source else { return };
-    let Some(context) = current_cursor_context() else {
-        return;
-    };
+    let Some(context) = context else { return };
     drop(source.refresh(RefreshOptions {
         context: Some(context),
         min_interval_ms: 300_000,
@@ -494,12 +494,12 @@ async fn collect_full_and_post(
     state: &mut CollectionState,
     cursor_source: Option<&CursorUsageSource>,
 ) -> Result<Option<u64>, String> {
-    refresh_cursor_lane(cursor_source);
+    refresh_cursor_lane(cursor_source, current_cursor_context(ctx.env));
     if let Some(source) = cursor_source
         && state.cursor_snapshot_key.is_some()
         && !state.cursor_restart_read_done
         && source.snapshot_revision() == 0
-        && let Some(context) = current_cursor_context()
+        && let Some(context) = current_cursor_context(ctx.env)
     {
         let _ = source.read_cache(context).await;
         state.cursor_restart_read_done = true;
@@ -527,7 +527,7 @@ async fn collect_watch_and_post(
     state: &mut CollectionState,
     cursor_source: Option<&CursorUsageSource>,
 ) -> Result<(bool, Option<u64>), String> {
-    refresh_cursor_lane(cursor_source);
+    refresh_cursor_lane(cursor_source, current_cursor_context(ctx.env));
     let snapshot = cursor_source.map(CursorUsageSource::snapshot);
     let mut used_full_fallback = false;
     let summary = match crate::collect::collect_watch_usage_once_with_cursor(
@@ -618,7 +618,7 @@ async fn run_source_catchup(
         && let Some(source) = cursor_source
     {
         drop(source.refresh(RefreshOptions {
-            context: current_cursor_context(),
+            context: current_cursor_context(ctx.env),
             source: true,
             min_interval_ms: state.self_sync_throttle.source_floor_ms("cursor"),
             ..RefreshOptions::default()
@@ -691,6 +691,7 @@ pub async fn run_continuous(
             &config.clients,
             &config.all_time_since,
             config.projects_enabled,
+            env,
             now_ms(),
         ),
         ..CollectionState::default()

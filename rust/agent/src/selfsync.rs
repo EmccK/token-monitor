@@ -509,6 +509,7 @@ struct CursorSyncInput<'a> {
     clients_csv: &'a str,
     lifecycle: &'a crate::cursorlifecycle::CursorLifecycle,
     cancel: Option<&'a crate::cancellation::CancellationToken>,
+    timeout_ms: u64,
     dry_run: bool,
 }
 
@@ -528,7 +529,7 @@ async fn maybe_sync_cursor_inner(
     let result = crate::cursorsync::run_cursor_sync_cancellable(
         input.command,
         input.lifecycle,
-        crate::cursorsync::CURSOR_BACKGROUND_SYNC_TIMEOUT_MS,
+        input.timeout_ms,
         input.cancel,
     )
     .await;
@@ -591,6 +592,7 @@ pub async fn maybe_sync_cursor(
             clients_csv,
             lifecycle,
             cancel: None,
+            timeout_ms: crate::cursorsync::CURSOR_BACKGROUND_SYNC_TIMEOUT_MS,
             dry_run,
         },
         throttle,
@@ -599,33 +601,37 @@ pub async fn maybe_sync_cursor(
     .await
 }
 
-/// Cancellable Cursor sync entry used by the usage snapshot lane. Source-event
-/// runtime wiring remains deferred until the lane is integrated.
+pub struct CursorSyncControl<'a> {
+    pub cancel: &'a crate::cancellation::CancellationToken,
+    pub min_interval_ms: i64,
+    pub timeout_ms: u64,
+    pub throttle: &'a SelfSyncThrottle,
+    pub dry_run: bool,
+}
+
+/// Cancellable Cursor sync entry used by the usage snapshot lane.
 pub async fn maybe_sync_cursor_cancellable(
     command: &TokscaleCommand,
     clients_csv: &str,
     lifecycle: &crate::cursorlifecycle::CursorLifecycle,
-    cancel: &crate::cancellation::CancellationToken,
-    min_interval_ms: i64,
-    throttle: &SelfSyncThrottle,
-    dry_run: bool,
+    control: CursorSyncControl<'_>,
 ) -> Result<bool, String> {
     maybe_sync_cursor_inner(
         &CursorSyncInput {
             command,
             clients_csv,
             lifecycle,
-            cancel: Some(cancel),
-            dry_run,
+            cancel: Some(control.cancel),
+            timeout_ms: control.timeout_ms,
+            dry_run: control.dry_run,
         },
-        throttle,
-        min_interval_ms,
+        control.throttle,
+        control.min_interval_ms,
     )
     .await
 }
 
-/// Source-event catch-up uses the shared failure-aware floor. Runtime wiring
-/// is deliberately deferred until the Cursor usage snapshot lane exists.
+/// Source-event catch-up uses the shared failure-aware floor.
 pub async fn maybe_sync_cursor_source_event(
     command: &TokscaleCommand,
     clients_csv: &str,
@@ -640,6 +646,7 @@ pub async fn maybe_sync_cursor_source_event(
             clients_csv,
             lifecycle,
             cancel: None,
+            timeout_ms: crate::cursorsync::CURSOR_BACKGROUND_SYNC_TIMEOUT_MS,
             dry_run,
         },
         throttle,

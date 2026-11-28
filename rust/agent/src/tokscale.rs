@@ -9,6 +9,13 @@ pub struct TokscaleCommand {
     pub identity: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedTokscaleBinary {
+    pub source: String,
+    pub path: PathBuf,
+    pub version: Option<String>,
+}
+
 fn binary_name(platform: &str) -> &'static str {
     if platform == "win32" {
         "tokscale.exe"
@@ -63,18 +70,35 @@ fn repo_roots() -> Vec<PathBuf> {
     roots
 }
 
-fn locate_bundled_binary(platform: &str, arch: &str) -> Option<(PathBuf, String)> {
+fn locate_bundled_binary(platform: &str, arch: &str) -> Option<ResolvedTokscaleBinary> {
     for root in repo_roots() {
         for package in package_candidates(platform, arch) {
             let package_dir = root.join(package);
             let package_json = package_dir.join("package.json");
-            let bin = package_dir.join("bin").join(binary_name(platform));
-            if bin.is_file() {
-                return Some((bin, package_json_version(&package_json)));
+            let path = package_dir.join("bin").join(binary_name(platform));
+            if path.is_file() {
+                return Some(ResolvedTokscaleBinary {
+                    source: String::from("bundled"),
+                    path,
+                    version: Some(package_json_version(&package_json)),
+                });
             }
         }
     }
     None
+}
+
+pub(crate) fn resolve_platform_binary(
+    platform: &str,
+    arch: &str,
+) -> Option<ResolvedTokscaleBinary> {
+    locate_bundled_binary(platform, arch).or_else(|| {
+        locate_shim().map(|path| ResolvedTokscaleBinary {
+            source: String::from("shim"),
+            path,
+            version: None,
+        })
+    })
 }
 
 fn locate_shim() -> Option<PathBuf> {
@@ -127,21 +151,27 @@ pub fn tokscale_command(
     env: Vec<(String, String)>,
 ) -> Option<TokscaleCommand> {
     let env = tokscale_env_with_blanks_dropped(env, platform);
-    if let Some((bin, version)) = locate_bundled_binary(platform, arch) {
+    let resolved = resolve_platform_binary(platform, arch)?;
+    let identity = format!(
+        "{}|{}|{}|",
+        resolved.source,
+        resolved.path.display(),
+        resolved.version.as_deref().unwrap_or("")
+    );
+    if resolved.source != "shim" {
         return Some(TokscaleCommand {
-            identity: format!("bundled|{}|{version}|", bin.display()),
-            bin,
+            identity,
+            bin: resolved.path,
             prefix_args: vec![],
             env,
         });
     }
-    let shim = locate_shim()?;
     let mut shim_env = env;
     shim_env.push((String::from("ELECTRON_RUN_AS_NODE"), String::from("1")));
     Some(TokscaleCommand {
-        identity: format!("shim|{}||", shim.display()),
+        identity,
         bin: PathBuf::from("node"),
-        prefix_args: vec![shim.display().to_string()],
+        prefix_args: vec![resolved.path.display().to_string()],
         env: shim_env,
     })
 }

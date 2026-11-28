@@ -73,6 +73,7 @@ struct LaneState {
     force_pending: bool,
     sync_pending: bool,
     bootstrap_sync: bool,
+    base_options: Option<RefreshOptions>,
     pending_sync: Option<RefreshOptions>,
     sync_scheduled: bool,
     completion_waiters: Vec<oneshot::Sender<bool>>,
@@ -143,6 +144,7 @@ impl CursorUsageSource {
                     force_pending: false,
                     sync_pending: false,
                     bootstrap_sync: false,
+                    base_options: None,
                     pending_sync: None,
                     sync_scheduled: false,
                     completion_waiters: Vec::new(),
@@ -194,15 +196,21 @@ impl CursorUsageSource {
                 }
             }
             state.force_pending |= options.force;
-            state.sync_pending |=
-                options.source || options.force || (!options.read_only && !state.sync_scheduled);
-            if options.source || options.force || !options.read_only {
+            let queued_sync = state.active
+                && (options.force
+                    || options.source
+                    || (!options.read_only && !state.sync_scheduled));
+            if queued_sync {
+                state.sync_pending = true;
                 state.pending_sync = Some(options.clone());
+                state.sync_scheduled = true;
             }
             state.completion_waiters.push(tx);
             if !state.active {
                 state.active = true;
                 state.bootstrap_sync = !options.read_only;
+                state.base_options = Some(options.clone());
+                state.sync_scheduled = !options.read_only;
                 spawn = true;
             }
         }
@@ -306,7 +314,11 @@ fn take_iteration(state: &mut LaneState) -> Iteration {
     state.sync_pending = false;
     state.sync_scheduled = wants_sync;
     state.bootstrap_sync = false;
-    let sync_options = state.pending_sync.take().unwrap_or_default();
+    let sync_options = state
+        .pending_sync
+        .take()
+        .or_else(|| state.base_options.clone())
+        .unwrap_or_default();
     let needs_read = !state.initialized || state.read_pending || state.snapshot.graph_failed;
     state.read_pending = false;
     let cancel = CancellationToken::default();
@@ -394,27 +406,42 @@ async fn run_lane(shared: Arc<Shared>) {
         let iteration = {
             let mut state = shared.state.lock().unwrap();
             if state.stopped {
-                break;
+                state.active = false;
+                state.active_cancel = None;
+                state.base_options = None;
+                state.pending_sync = None;
+                for waiter in state.completion_waiters.drain(..) {
+                    let _ = waiter.send(false);
+                }
+                drop(state);
+                shared.idle_notify.notify_waiters();
+                return;
             }
             take_iteration(&mut state)
         };
+
+        let mut cancelled = false;
+        let mut failed = false;
         if iteration.needs_read
             && let Err(error) = publish_read(&shared, &iteration.current, &iteration.cancel).await
         {
-            let mut state = shared.state.lock().unwrap();
             if error == ITERATION_CANCELLED {
+                cancelled = true;
+                let mut state = shared.state.lock().unwrap();
                 requeue_cancelled_sync(&mut state, &iteration);
-                drop(state);
-                continue;
+            } else {
+                failed = true;
+                successful = false;
+                {
+                    let mut state = shared.state.lock().unwrap();
+                    state.initialized = false;
+                    finish_context_waiters(&mut state, &iteration.current, Some(&error));
+                }
+                (shared.on_error)(error);
             }
-            state.initialized = false;
-            finish_context_waiters(&mut state, &iteration.current, Some(&error));
-            drop(state);
-            (shared.on_error)(error);
-            successful = false;
-            break;
         }
-        if iteration.wants_sync {
+
+        if !cancelled && !failed && iteration.wants_sync {
             let sync = (shared.sync)(SyncRequest {
                 force: iteration.force,
                 source: iteration.sync_options.source,
@@ -427,46 +454,57 @@ async fn run_lane(shared: Arc<Shared>) {
                 cancel: iteration.cancel.clone(),
             });
             let attempted = sync.await;
-            shared.state.lock().unwrap().sync_scheduled = false;
             if iteration.cancel.is_cancelled() {
                 let mut state = shared.state.lock().unwrap();
                 requeue_cancelled_sync(&mut state, &iteration);
-                drop(state);
-                continue;
-            }
-            if !attempted && iteration.sync_options.source {
-                (shared.on_source_not_attempted)();
-            }
-            if (attempted || iteration.force)
-                && let Err(error) =
-                    publish_read(&shared, &iteration.current, &iteration.cancel).await
-            {
-                let mut state = shared.state.lock().unwrap();
-                state.initialized = false;
-                finish_context_waiters(&mut state, &iteration.current, Some(&error));
-                drop(state);
-                (shared.on_error)(error);
-                successful = false;
-                break;
+            } else {
+                if !attempted && iteration.sync_options.source {
+                    (shared.on_source_not_attempted)();
+                }
+                if (attempted || iteration.force)
+                    && let Err(error) =
+                        publish_read(&shared, &iteration.current, &iteration.cancel).await
+                {
+                    if error == ITERATION_CANCELLED {
+                        let mut state = shared.state.lock().unwrap();
+                        requeue_cancelled_sync(&mut state, &iteration);
+                    } else {
+                        successful = false;
+                        {
+                            let mut state = shared.state.lock().unwrap();
+                            state.initialized = false;
+                            finish_context_waiters(&mut state, &iteration.current, Some(&error));
+                        }
+                        (shared.on_error)(error);
+                    }
+                }
             }
         }
-        let more = {
-            let state = shared.state.lock().unwrap();
-            !state.stopped && (state.force_pending || state.sync_pending || state.read_pending)
+
+        let finished = {
+            let mut state = shared.state.lock().unwrap();
+            state.sync_scheduled = false;
+            state.active_cancel = None;
+            let more =
+                !state.stopped && (state.force_pending || state.sync_pending || state.read_pending);
+            if more {
+                false
+            } else {
+                state.active = false;
+                state.base_options = None;
+                state.pending_sync = None;
+                let result = if state.stopped { false } else { successful };
+                for waiter in state.completion_waiters.drain(..) {
+                    let _ = waiter.send(result);
+                }
+                true
+            }
         };
-        if !more {
-            break;
+        if finished {
+            shared.idle_notify.notify_waiters();
+            return;
         }
     }
-    let mut state = shared.state.lock().unwrap();
-    state.active = false;
-    state.active_cancel = None;
-    state.pending_sync = None;
-    for waiter in state.completion_waiters.drain(..) {
-        let _ = waiter.send(successful);
-    }
-    drop(state);
-    shared.idle_notify.notify_waiters();
 }
 
 #[cfg(test)]
@@ -742,6 +780,75 @@ mod tests {
         assert!(completed.await.unwrap());
         assert_eq!(syncs.load(Ordering::SeqCst), 2);
     }
+    #[tokio::test]
+    async fn cancelled_post_sync_read_requeues_sync_without_error() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let errors = Arc::new(AtomicUsize::new(0));
+        let reads_fn = reads.clone();
+        let syncs_fn = syncs.clone();
+        let errors_fn = errors.clone();
+        let (post_entered_tx, post_entered_rx) = oneshot::channel();
+        let post_entered = Arc::new(Mutex::new(Some(post_entered_tx)));
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        let source = CursorUsageSource::new(
+            context(),
+            Arc::new(move |_, cancel| {
+                let reads = reads_fn.clone();
+                let post_entered = post_entered.clone();
+                Box::pin(async move {
+                    if reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                        if let Some(tx) = post_entered.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        cancel.cancelled().await;
+                        Err(String::from("obsolete post-sync read"))
+                    } else {
+                        Ok(read_result(1))
+                    }
+                })
+            }),
+            Arc::new(move |_| {
+                let syncs = syncs_fn.clone();
+                Box::pin(async move {
+                    syncs.fetch_add(1, Ordering::SeqCst);
+                    true
+                })
+            }),
+            Arc::new(move |changed, _| changes.lock().unwrap().push(changed)),
+            Arc::new(move |_| {
+                errors_fn.fetch_add(1, Ordering::SeqCst);
+            }),
+            Arc::new(|| {}),
+        );
+        assert!(
+            source
+                .refresh(RefreshOptions {
+                    read_only: true,
+                    ..RefreshOptions::default()
+                })
+                .await
+                .unwrap()
+        );
+        drop(source.refresh(RefreshOptions {
+            source: true,
+            ..RefreshOptions::default()
+        }));
+        post_entered_rx.await.unwrap();
+        let next = CursorSnapshotContext {
+            pricing: String::from("pricing-v2"),
+            ..context()
+        };
+        let completed = source.refresh(RefreshOptions {
+            context: Some(next),
+            read_only: true,
+            ..RefreshOptions::default()
+        });
+        assert!(completed.await.unwrap());
+        assert_eq!(syncs.load(Ordering::SeqCst), 2);
+        assert_eq!(errors.load(Ordering::SeqCst), 0);
+    }
+
     #[tokio::test]
     async fn when_idle_waits_for_active_lane_generation() {
         let (entered_tx, entered_rx) = oneshot::channel();
