@@ -174,11 +174,11 @@ impl CursorUsageSource {
             });
             state.read_pending = true;
         }
-        let _ = self.refresh(RefreshOptions {
+        drop(self.refresh(RefreshOptions {
             context: Some(context),
             read_only: true,
             ..RefreshOptions::default()
-        });
+        }));
         rx
     }
 
