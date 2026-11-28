@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Debug, Clone)]
 enum Policy {
     ClaudeSourceFiles,
+    ClaudeDesktopTranscripts,
     CodexArchives,
     GeminiSourceFiles,
     KiloDb,
@@ -103,7 +104,8 @@ fn source_name(kind: &Policy, name: &str) -> bool {
         .contains(&name),
         Policy::JunieEvents => name == "events.jsonl",
         Policy::OpenCodeReviewJsonl => name.ends_with(".jsonl"),
-        Policy::CodexArchives
+        Policy::ClaudeDesktopTranscripts
+        | Policy::CodexArchives
         | Policy::KiloDb
         | Policy::GrokUnifiedLog
         | Policy::KiroSessions
@@ -516,12 +518,92 @@ fn copilot_exporter_matches(
     configured.is_none() && reported.is_none() && Some(resolved.to_string()) == observed
 }
 
+fn ancestor_by_dirname(path: &str, count: usize) -> String {
+    let mut current = Path::new(path).to_path_buf();
+    for _ in 0..count {
+        current = current.parent().map(Path::to_path_buf).unwrap_or(current);
+    }
+    current.to_string_lossy().into_owned()
+}
+
+fn desktop_transcript_missing_ignores(
+    marker: Option<usize>,
+    parts_len: usize,
+    resolved: &str,
+) -> bool {
+    if marker.is_none() || parts_len <= marker.unwrap() + 2 {
+        return false;
+    }
+    !resolved.ends_with(".jsonl")
+}
+
+fn claude_desktop_transcript_ignores(parts: &[String], resolved: &str) -> bool {
+    let marker = parts.iter().position(|part| part == ".claude");
+    let discovery_len = marker.unwrap_or(parts.len());
+    if prune_dependency_trees(&parts[..discovery_len]) {
+        return true;
+    }
+    if let Some(marker) = marker
+        && parts.len() > marker + 1
+        && !["projects", "transcripts"].contains(&parts[marker + 1].as_str())
+    {
+        return true;
+    }
+
+    let root = ancestor_by_dirname(resolved, parts.len());
+    let mut current = root;
+    for (index, part) in parts.iter().enumerate() {
+        current = Path::new(&current)
+            .join(part)
+            .to_string_lossy()
+            .into_owned();
+        let mut stat = match std::fs::symlink_metadata(&current) {
+            Ok(stat) => stat,
+            Err(_) => return desktop_transcript_missing_ignores(marker, parts.len(), resolved),
+        };
+        let lane_root = marker.is_some_and(|marker| index == marker + 1);
+        let transcript_file =
+            marker.is_some_and(|marker| index == parts.len() - 1 && index > marker + 1);
+        if stat.file_type().is_symlink() {
+            if !lane_root && !transcript_file {
+                return true;
+            }
+            match std::fs::metadata(&current) {
+                Ok(target) => stat = target,
+                Err(error) => {
+                    let missing = matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    );
+                    return !missing || (!lane_root && !resolved.ends_with(".jsonl"));
+                }
+            }
+            if if lane_root {
+                !stat.is_dir()
+            } else {
+                !stat.is_file()
+            } {
+                return true;
+            }
+        }
+        if index < parts.len() - 1 || !transcript_file {
+            if !stat.is_dir() {
+                return true;
+            }
+        } else if !stat.is_dir() && (!stat.is_file() || !resolved.ends_with(".jsonl")) {
+            return true;
+        }
+    }
+    false
+}
+
 fn policy_ignores(policy: &Policy, parts: &[String], resolved: &str) -> bool {
     match policy {
         Policy::CodexArchives => Path::new(resolved)
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.ends_with(".jsonl.zst")),
+        Policy::ClaudeDesktopTranscripts => claude_desktop_transcript_ignores(parts, resolved),
         Policy::KiloDb => direct_kilo_db(parts),
         Policy::GrokUnifiedLog => {
             let name = parts.first().map(String::as_str).unwrap_or("");
@@ -758,6 +840,20 @@ pub fn watch_policy_entries(
             Policy::Hermes,
         );
     }
+    bound(
+        &mut entries,
+        &mut claimed,
+        "claude",
+        source_dirs("claude", &["claude-desktop-transcripts"])
+            .into_iter()
+            .filter(|dir| {
+                std::fs::metadata(dir)
+                    .map(|stat| stat.is_dir())
+                    .unwrap_or(false)
+            })
+            .collect(),
+        Policy::ClaudeDesktopTranscripts,
+    );
     if let Some(dirs) = candidates.get("openclaw") {
         bound(
             &mut entries,
@@ -1358,6 +1454,55 @@ mod tests {
         let entries = watch_policy_entries("copilot", &env, &home_text, "darwin").unwrap();
         let parent = home.join(".copilot/otel").to_string_lossy().into_owned();
         assert!(!entries.iter().any(|entry| entry.root == parent));
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn claude_desktop_transcript_lane_prunes_noise_but_keeps_links_and_missing_jsonl() {
+        let temp = std::env::temp_dir().join(format!("tm-watch-desktop-{}", std::process::id()));
+        let home = temp.join("home");
+        let root = home.join("Library/Application Support/Claude/local-agent-mode-sessions");
+        let projects = root.join("session/.claude/projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::write(projects.join("a.jsonl"), "").unwrap();
+        std::fs::write(projects.join("noise.txt"), "").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&projects, root.join("session/.claude/transcripts"))
+                .unwrap();
+            std::os::unix::fs::symlink(projects.join("a.jsonl"), projects.join("link.jsonl"))
+                .unwrap();
+        }
+        let home_text = home.to_string_lossy().into_owned();
+        let entries =
+            watch_policy_entries("claude", &HashMap::new(), &home_text, "darwin").unwrap();
+        assert!(!watch_path_ignored(
+            &entries,
+            &projects.join("a.jsonl").to_string_lossy()
+        ));
+        assert!(watch_path_ignored(
+            &entries,
+            &projects.join("noise.txt").to_string_lossy()
+        ));
+        assert!(!watch_path_ignored(
+            &entries,
+            &projects.join("missing.jsonl").to_string_lossy()
+        ));
+        assert!(watch_path_ignored(
+            &entries,
+            &projects.join("missing.txt").to_string_lossy()
+        ));
+        #[cfg(unix)]
+        {
+            assert!(!watch_path_ignored(
+                &entries,
+                &projects.join("link.jsonl").to_string_lossy()
+            ));
+            assert!(!watch_path_ignored(
+                &entries,
+                &root.join("session/.claude/transcripts").to_string_lossy()
+            ));
+        }
         let _ = std::fs::remove_dir_all(temp);
     }
 
