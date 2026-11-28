@@ -708,16 +708,21 @@ fn arm_source_timer(
         .map(|delay| timer_at(delay.max(0) as u64))
 }
 
+struct SourceCatchupInput<'a> {
+    due: &'a [String],
+    clients_csv: &'a str,
+    published_cursor_revision: Option<u64>,
+}
+
 async fn run_source_catchup(
-    due: &[String],
-    clients_csv: &str,
+    input: SourceCatchupInput<'_>,
     ctx: &RuntimeContext<'_>,
     uploader: &mut SyncUploader,
     state: &mut CollectionState,
     source_queue: &mut SourceSyncQueue,
     cursor_source: Option<&CursorUsageSource>,
-    published_cursor_revision: Option<u64>,
 ) -> Option<(bool, Option<u64>)> {
+    let due = input.due;
     if due.iter().any(|client| client == "antigravity") {
         let env_pairs = ctx.env.clone().into_iter().collect::<Vec<_>>();
         let arch = match std::env::consts::ARCH {
@@ -728,7 +733,7 @@ async fn run_source_catchup(
         if let Some(command) = crate::tokscale::tokscale_command(ctx.platform, arch, env_pairs) {
             match maybe_sync_antigravity_source_event(
                 &command,
-                clients_csv,
+                input.clients_csv,
                 ctx.home,
                 ctx.env,
                 ctx.platform,
@@ -762,7 +767,7 @@ async fn run_source_catchup(
         state,
         cursor_source,
         lane_sync,
-        published_cursor_revision,
+        input.published_cursor_revision,
     )
     .await
     {
@@ -997,14 +1002,16 @@ pub async fn run_continuous(
                     .unwrap_or(&config.clients);
                 let cursor_selected = due.iter().any(|client| client == "cursor");
                 if let Some((used_full_fallback, scan_cursor_revision)) = run_source_catchup(
-                    &due,
-                    sync_clients,
+                    SourceCatchupInput {
+                        due: &due,
+                        clients_csv: sync_clients,
+                        published_cursor_revision,
+                    },
                     &ctx,
                     &mut uploader,
                     &mut state,
                     &mut source_queue,
                     cursor_source.as_ref(),
-                    published_cursor_revision,
                 )
                 .await
                     && (used_full_fallback || cursor_selected)
