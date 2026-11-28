@@ -826,6 +826,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "limitproviders-rs"
+version = "0.1.0"
+dependencies = [
+ "jssemantics",
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "limitscore-rs"
 version = "0.1.0"
 dependencies = [
@@ -1486,6 +1498,7 @@ dependencies = [
  "jiff",
  "jssemantics",
  "libc",
+ "limitproviders-rs",
  "limitscore-rs",
  "reasonixpaths-rs",
  "reasonixsessionguard-rs",

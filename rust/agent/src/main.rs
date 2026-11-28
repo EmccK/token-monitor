@@ -123,10 +123,15 @@ async fn main() {
             "off"
         },
         if config.limits_enabled {
-            if config.limits_refresh_mode == "adaptive" {
-                ":adaptive".to_string()
+            let providers = if config.limit_providers.is_empty() {
+                "none"
             } else {
-                format!(":{}ms", config.limits_refresh_ms)
+                &config.limit_providers
+            };
+            if config.limits_refresh_mode == "adaptive" {
+                format!("{providers}:adaptive")
+            } else {
+                format!("{providers}:{}ms", config.limits_refresh_ms)
             }
         } else {
             String::from("off")

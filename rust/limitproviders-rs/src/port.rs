@@ -43,6 +43,11 @@ const IDS: [&str; 35] = [
     "thirdparty",
 ];
 
+/// Catalog ids for shells implementing provider-selection configuration.
+pub fn catalog_ids() -> &'static [&'static str] {
+    &IDS
+}
+
 /// Client ids that map to a differently-named provider (`LIMIT_PROVIDER_BY_CLIENT`).
 fn provider_by_client(client: &str) -> Option<&'static str> {
     Some(match client {

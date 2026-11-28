@@ -13,6 +13,7 @@ pub struct AgentConfig {
     pub command_timeout_ms: f64,
     pub all_time_timeout_ms: f64,
     pub limits_enabled: bool,
+    pub limit_providers: String,
     pub limits_refresh_ms: f64,
     pub limits_refresh_mode: String,
     pub history_enabled: bool,
@@ -136,6 +137,24 @@ fn finite_positive_number(value: Option<&str>) -> Option<f64> {
         .filter(|number| number.is_finite() && *number > 0.0)
 }
 
+fn parse_limit_providers(value: Option<&str>) -> String {
+    let ids = limitproviders_rs::port::catalog_ids();
+    let mut seen = std::collections::HashSet::new();
+    let mut providers = Vec::new();
+    match value {
+        None => return ids.join(","),
+        Some(raw) => {
+            for item in raw.split(',') {
+                let provider = item.trim().to_lowercase();
+                if ids.contains(&provider.as_str()) && seen.insert(provider.clone()) {
+                    providers.push(provider);
+                }
+            }
+        }
+    }
+    providers.join(",")
+}
+
 fn clamp_timer_delay_ms(value: serde_json::Value, fallback_ms: f64) -> f64 {
     selfsynccore_rs::port::clamp_timer_delay_ms(value, serde_json::Value::from(fallback_ms))
         .ok()
@@ -247,6 +266,12 @@ pub fn config_from(argv: &[String], env: &HashMap<String, String>, hostname: &st
             ),
             true,
         ),
+        limit_providers: parse_limit_providers(arg_or_env(
+            &args,
+            &["limitProviders"],
+            env,
+            "TOKEN_MONITOR_LIMIT_PROVIDERS",
+        )),
         limits_refresh_ms: normalize_limits_refresh_ms(arg_or_env(
             &args,
             &["limitsRefreshMs"],
@@ -423,5 +448,25 @@ mod tests {
         env.insert("TOKEN_MONITOR_ALL_TIME_TIMEOUT_MS".into(), "900000".into());
         let config = config_from(&["--timeoutMs".into(), "600000".into()], &env, "host");
         assert_eq!(config.all_time_timeout_ms, 900_000.0);
+    }
+
+    #[test]
+    fn limit_providers_preserve_input_order_and_explicit_empty() {
+        let config = config_from(
+            &[
+                "--limitProviders".into(),
+                "codex,bogus,claude,codex,droid".into(),
+            ],
+            &HashMap::new(),
+            "host",
+        );
+        assert_eq!(config.limit_providers, "codex,claude");
+        let env = env(&[("TOKEN_MONITOR_LIMIT_PROVIDERS", "")]);
+        assert_eq!(config_from(&[], &env, "host").limit_providers, "");
+        assert!(
+            config_from(&[], &HashMap::new(), "host")
+                .limit_providers
+                .starts_with("claude,codex,opencode")
+        );
     }
 }

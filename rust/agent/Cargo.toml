@@ -30,6 +30,7 @@ collectorclock-rs = { path = "../collectorclock-rs" }
 history-rs = { path = "../history-rs" }
 selfsynccore-rs = { path = "../selfsynccore-rs" }
 limitscore-rs = { path = "../limitscore-rs" }
+limitproviders-rs = { path = "../limitproviders-rs" }
 reasonixsessionguard-rs = { path = "../reasonixsessionguard-rs" }
 hubdelta-rs = { path = "../hubdelta-rs" }
 usage-rs = { path = "../usage-rs" }
