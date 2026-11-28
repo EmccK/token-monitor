@@ -1,7 +1,7 @@
 use serde_json::{Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::tokscale::{TokscaleCommand, run_json_detailed, run_output};
+use crate::tokscale::{TokscaleCommand, run_json_detailed_cancellable, run_output_cancellable};
 
 pub const TOKSCALE_SESSION_GROUP_BY: &str = "client,session,model";
 pub const TOKSCALE_WORKSPACE_GROUP_BY: &str = "client,workspace,session,model";
@@ -257,9 +257,12 @@ fn string_array(value: Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-async fn probe_help_clients(command: &TokscaleCommand) -> Result<Vec<String>, String> {
+async fn probe_help_clients(
+    command: &TokscaleCommand,
+    cancel: Option<&crate::cancellation::CancellationToken>,
+) -> Result<Vec<String>, String> {
     let args = [String::from("--help")];
-    let output = run_output(command, &args, 10_000)
+    let output = run_output_cancellable(command, &args, 10_000, cancel)
         .await
         .map_err(|error| error.message)?;
     if !output.status.success() {
@@ -284,6 +287,7 @@ async fn probe_help_clients(command: &TokscaleCommand) -> Result<Vec<String>, St
 async fn fork_only_clients_accepted(
     command: &TokscaleCommand,
     clients: &[String],
+    cancel: Option<&crate::cancellation::CancellationToken>,
 ) -> Result<bool, String> {
     if clients.is_empty() {
         return Ok(false);
@@ -303,7 +307,7 @@ async fn fork_only_clients_accepted(
         home.display().to_string(),
         String::from("--no-spinner"),
     ];
-    let result = run_json_detailed(command, &args, 10_000).await;
+    let result = run_json_detailed_cancellable(command, &args, 10_000, cancel).await;
     let _ = std::fs::remove_dir_all(&home);
     match result {
         Ok(_) => Ok(true),
@@ -312,10 +316,13 @@ async fn fork_only_clients_accepted(
     }
 }
 
-async fn probe_capabilities(command: &TokscaleCommand) -> Result<Vec<String>, String> {
-    let mut supported = probe_help_clients(command).await?;
+async fn probe_capabilities(
+    command: &TokscaleCommand,
+    cancel: Option<&crate::cancellation::CancellationToken>,
+) -> Result<Vec<String>, String> {
+    let mut supported = probe_help_clients(command, cancel).await?;
     let fork_only = string_array(clientcatalog_rs::port::fork_only_client_ids()?);
-    if fork_only_clients_accepted(command, &fork_only).await? {
+    if fork_only_clients_accepted(command, &fork_only, cancel).await? {
         supported.extend(fork_only);
     } else {
         let catpaw = vec![String::from("catpaw")];
@@ -325,7 +332,7 @@ async fn probe_capabilities(command: &TokscaleCommand) -> Result<Vec<String>, St
             .cloned()
             .collect();
         for group in [others, catpaw] {
-            if fork_only_clients_accepted(command, &group).await? {
+            if fork_only_clients_accepted(command, &group, cancel).await? {
                 supported.extend(group);
             }
         }
@@ -337,11 +344,14 @@ async fn probe_capabilities(command: &TokscaleCommand) -> Result<Vec<String>, St
         .collect())
 }
 
-async fn capabilities_or_probe(command: &TokscaleCommand) -> Option<Vec<String>> {
+async fn capabilities_or_probe(
+    command: &TokscaleCommand,
+    cancel: Option<&crate::cancellation::CancellationToken>,
+) -> Option<Vec<String>> {
     if let Some(cached) = cached_capabilities(&command.identity) {
         return cached;
     }
-    match probe_capabilities(command).await {
+    match probe_capabilities(command, cancel).await {
         Ok(supported) => {
             remember_capabilities(&command.identity, Some(supported.clone()));
             Some(supported)
@@ -361,16 +371,17 @@ async fn run_scan_attempt(
     time_zone: &str,
     timeout_ms: u64,
     workspaces: bool,
+    cancel: Option<&crate::cancellation::CancellationToken>,
 ) -> Result<Value, crate::tokscale::TokscaleFailure> {
     let workspace_supported = cached(workspace_support_cache(), &command.identity) != Some(false);
     let grouping = workspaces && workspace_supported;
     let args = scan_args(filter, flags, leading_flags, time_zone, grouping, true);
-    match run_json_detailed(command, &args, timeout_ms).await {
+    match run_json_detailed_cancellable(command, &args, timeout_ms, cancel).await {
         Ok(json) => Ok(json),
         Err(error) if grouping && is_unknown_group_by(&error.stderr) => {
             remember(workspace_support_cache(), &command.identity, false);
             let args = scan_args(filter, flags, leading_flags, time_zone, false, true);
-            run_json_detailed(command, &args, timeout_ms).await
+            run_json_detailed_cancellable(command, &args, timeout_ms, cancel).await
         }
         Err(error) => Err(error),
     }
@@ -384,6 +395,29 @@ pub async fn run_scan(
     time_zone: &str,
     timeout_ms: u64,
     workspaces: bool,
+) -> Result<Value, String> {
+    run_scan_cancellable(
+        command,
+        clients,
+        flags,
+        leading_flags,
+        time_zone,
+        timeout_ms,
+        workspaces,
+        None,
+    )
+    .await
+}
+
+pub async fn run_scan_cancellable(
+    command: &TokscaleCommand,
+    clients: &str,
+    flags: &[String],
+    leading_flags: &[String],
+    time_zone: &str,
+    timeout_ms: u64,
+    workspaces: bool,
+    cancel: Option<&crate::cancellation::CancellationToken>,
 ) -> Result<Value, String> {
     let requested = tokscale_client_filter(clients)?;
     if requested.is_empty() {
@@ -404,12 +438,13 @@ pub async fn run_scan(
         time_zone,
         timeout_ms,
         workspaces,
+        cancel,
     )
     .await
     {
         Ok(json) => Ok(json),
         Err(error) if is_unknown_client(&error) => {
-            let Some(supported) = capabilities_or_probe(command).await else {
+            let Some(supported) = capabilities_or_probe(command, cancel).await else {
                 return Err(error.message);
             };
             let filtered = filter_supported_clients(&requested, &supported)?;
@@ -427,6 +462,7 @@ pub async fn run_scan(
                 time_zone,
                 timeout_ms,
                 workspaces,
+                cancel,
             )
             .await
             .map_err(|error| error.message)
@@ -440,6 +476,7 @@ async fn run_graph_attempt(
     filter: &str,
     time_zone: &str,
     timeout_ms: u64,
+    cancel: Option<&crate::cancellation::CancellationToken>,
 ) -> Result<Value, crate::tokscale::TokscaleFailure> {
     let args = vec![
         String::from("--offline"),
@@ -450,7 +487,7 @@ async fn run_graph_attempt(
         filter.to_string(),
         String::from("--no-spinner"),
     ];
-    run_json_detailed(command, &args, timeout_ms).await
+    run_json_detailed_cancellable(command, &args, timeout_ms, cancel).await
 }
 
 pub async fn run_graph_scan(
@@ -458,6 +495,16 @@ pub async fn run_graph_scan(
     clients: &str,
     time_zone: &str,
     timeout_ms: u64,
+) -> Result<Value, String> {
+    run_graph_scan_cancellable(command, clients, time_zone, timeout_ms, None).await
+}
+
+pub async fn run_graph_scan_cancellable(
+    command: &TokscaleCommand,
+    clients: &str,
+    time_zone: &str,
+    timeout_ms: u64,
+    cancel: Option<&crate::cancellation::CancellationToken>,
 ) -> Result<Value, String> {
     let requested = tokscale_client_filter(clients)?;
     if requested.is_empty() {
@@ -470,10 +517,10 @@ pub async fn run_graph_scan(
     if filter.is_empty() {
         return Ok(object(&[("contributions", Value::Array(vec![]))]));
     }
-    match run_graph_attempt(command, &filter, time_zone, timeout_ms).await {
+    match run_graph_attempt(command, &filter, time_zone, timeout_ms, cancel).await {
         Ok(json) => Ok(json),
         Err(error) if is_unknown_client(&error) => {
-            let Some(supported) = capabilities_or_probe(command).await else {
+            let Some(supported) = capabilities_or_probe(command, cancel).await else {
                 return Err(error.message);
             };
             let filtered = filter_supported_clients(&requested, &supported)?;
@@ -483,7 +530,7 @@ pub async fn run_graph_scan(
             if filtered.is_empty() {
                 return Ok(object(&[("contributions", Value::Array(vec![]))]));
             }
-            run_graph_attempt(command, &filtered, time_zone, timeout_ms)
+            run_graph_attempt(command, &filtered, time_zone, timeout_ms, cancel)
                 .await
                 .map_err(|error| error.message)
         }
@@ -499,6 +546,21 @@ pub async fn run_window_scan(
     timeout_ms: u64,
     workspaces: bool,
 ) -> Result<Option<Value>, String> {
+    run_window_scan_cancellable(
+        command, clients, windows, time_zone, timeout_ms, workspaces, None,
+    )
+    .await
+}
+
+pub async fn run_window_scan_cancellable(
+    command: &TokscaleCommand,
+    clients: &str,
+    windows: &[ScanWindow],
+    time_zone: &str,
+    timeout_ms: u64,
+    workspaces: bool,
+    cancel: Option<&crate::cancellation::CancellationToken>,
+) -> Result<Option<Value>, String> {
     if cached(window_support_cache(), &command.identity) == Some(false) {
         return Ok(None);
     }
@@ -507,7 +569,7 @@ pub async fn run_window_scan(
         leading.push("--window".into());
         leading.push(format!("{}:{}:{}", window.name, window.since, window.until));
     }
-    match run_scan(
+    match run_scan_cancellable(
         command,
         clients,
         &[],
@@ -515,6 +577,7 @@ pub async fn run_window_scan(
         time_zone,
         timeout_ms,
         workspaces,
+        cancel,
     )
     .await
     {
@@ -558,6 +621,29 @@ pub async fn run_serial_scan(
     all_time_timeout_ms: u64,
     workspaces: bool,
 ) -> Result<Value, String> {
+    run_serial_scan_cancellable(
+        command,
+        clients,
+        all_time_since,
+        time_zone,
+        timeout_ms,
+        all_time_timeout_ms,
+        workspaces,
+        None,
+    )
+    .await
+}
+
+pub async fn run_serial_scan_cancellable(
+    command: &TokscaleCommand,
+    clients: &str,
+    all_time_since: &str,
+    time_zone: &str,
+    timeout_ms: u64,
+    all_time_timeout_ms: u64,
+    workspaces: bool,
+    cancel: Option<&crate::cancellation::CancellationToken>,
+) -> Result<Value, String> {
     let mut windows_json = Map::new();
     for (name, flags) in [
         ("today", vec![String::from("--today")]),
@@ -567,7 +653,7 @@ pub async fn run_serial_scan(
             vec![String::from("--since"), all_time_since.to_string()],
         ),
     ] {
-        let report = run_scan(
+        let report = run_scan_cancellable(
             command,
             clients,
             &flags,
@@ -579,6 +665,7 @@ pub async fn run_serial_scan(
                 timeout_ms
             },
             workspaces,
+            cancel,
         )
         .await?;
         windows_json.insert(name.to_string(), report);

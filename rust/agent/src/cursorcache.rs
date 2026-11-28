@@ -4,7 +4,8 @@ use serde_json::Value;
 
 use crate::cursorsnapshot::CursorSnapshotRead;
 use crate::scan::{
-    can_use_window_scan, full_tick_windows, run_graph_scan, run_serial_scan, run_window_scan,
+    can_use_window_scan, full_tick_windows, run_graph_scan_cancellable,
+    run_serial_scan_cancellable, run_window_scan_cancellable,
 };
 use crate::tokscale::TokscaleCommand;
 
@@ -24,6 +25,7 @@ pub struct CursorCacheReadInput<'a> {
     pub history_timeout_ms: u64,
     pub workspaces: bool,
     pub history_enabled: bool,
+    pub cancel: Option<&'a crate::cancellation::CancellationToken>,
 }
 
 fn decorated_report(report: &Value, input: &CursorCacheReadInput<'_>) -> Value {
@@ -44,19 +46,20 @@ pub async fn read_cursor_cache_snapshot(
 ) -> Result<CursorCacheReadOutput, String> {
     let windows = full_tick_windows(input.day, input.all_time_since, false, false);
     let reports = if can_use_window_scan(input.all_time_since) {
-        match run_window_scan(
+        match run_window_scan_cancellable(
             input.command,
             "cursor",
             &windows,
             input.time_zone,
             input.all_time_timeout_ms,
             input.workspaces,
+            input.cancel,
         )
         .await?
         {
             Some(reports) => reports,
             None => {
-                run_serial_scan(
+                run_serial_scan_cancellable(
                     input.command,
                     "cursor",
                     input.all_time_since,
@@ -64,12 +67,13 @@ pub async fn read_cursor_cache_snapshot(
                     input.timeout_ms,
                     input.all_time_timeout_ms,
                     input.workspaces,
+                    input.cancel,
                 )
                 .await?
             }
         }
     } else {
-        run_serial_scan(
+        run_serial_scan_cancellable(
             input.command,
             "cursor",
             input.all_time_since,
@@ -77,6 +81,7 @@ pub async fn read_cursor_cache_snapshot(
             input.timeout_ms,
             input.all_time_timeout_ms,
             input.workspaces,
+            input.cancel,
         )
         .await?
     };
@@ -87,11 +92,12 @@ pub async fn read_cursor_cache_snapshot(
     let mut graph_failed = false;
     let mut graph_error = None;
     if input.history_enabled {
-        match run_graph_scan(
+        match run_graph_scan_cancellable(
             input.command,
             "cursor",
             input.time_zone,
             input.history_timeout_ms,
+            input.cancel,
         )
         .await
         {
@@ -161,6 +167,7 @@ esac
             history_timeout_ms: 5_000,
             workspaces: false,
             history_enabled: true,
+            cancel: None,
         };
         let read = read_cursor_cache_snapshot(&input).await.unwrap().read;
         assert!(read.today["entries"].is_array());

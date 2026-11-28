@@ -12,7 +12,12 @@ use crate::cursorsnapshot::{
 
 pub type BoxedFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 type ReadFn = Arc<
-    dyn Fn(CursorSnapshotContext) -> BoxedFuture<Result<CursorSnapshotRead, String>> + Send + Sync,
+    dyn Fn(
+            CursorSnapshotContext,
+            CancellationToken,
+        ) -> BoxedFuture<Result<CursorSnapshotRead, String>>
+        + Send
+        + Sync,
 >;
 type SyncFn = Arc<dyn Fn(SyncRequest) -> BoxedFuture<bool> + Send + Sync>;
 type ChangeFn = Arc<dyn Fn(bool) + Send + Sync>;
@@ -321,12 +326,14 @@ async fn publish_read(
     let read = shared.lifecycle.with(|| {
         let read = shared.read.clone();
         let current = current.clone();
-        async move { read(current).await }
+        let cancel = cancel.clone();
+        async move { read(current, cancel).await }
     });
-    let read = tokio::select! {
-        _ = cancel.cancelled() => return Err(String::from(ITERATION_CANCELLED)),
-        result = read => result?,
-    };
+    let result = read.await;
+    if cancel.is_cancelled() {
+        return Err(String::from(ITERATION_CANCELLED));
+    }
+    let read = result?;
     let outcome = {
         let mut state = shared.state.lock().unwrap();
         let outcome = state.snapshot.publish_read(current, read);
@@ -476,7 +483,7 @@ mod tests {
         let sync_calls = calls.clone();
         let changes = Arc::new(Mutex::new(Vec::new()));
         let source = source(
-            Arc::new(move |_| {
+            Arc::new(move |_, _| {
                 let calls = read_calls.clone();
                 Box::pin(async move {
                     calls.lock().unwrap().push("read");
@@ -505,7 +512,7 @@ mod tests {
         let syncs_fn = syncs.clone();
         let changes = Arc::new(Mutex::new(Vec::new()));
         let source = source(
-            Arc::new(|_| Box::pin(async { Ok(read_result(1)) })),
+            Arc::new(|_, _| Box::pin(async { Ok(read_result(1)) })),
             Arc::new(move |_| {
                 let syncs = syncs_fn.clone();
                 Box::pin(async move {
@@ -531,7 +538,7 @@ mod tests {
         let release = Arc::new(Mutex::new(Some(release_rx)));
         let changes = Arc::new(Mutex::new(Vec::new()));
         let source = source(
-            Arc::new(|_| Box::pin(async { Ok(read_result(1)) })),
+            Arc::new(|_, _| Box::pin(async { Ok(read_result(1)) })),
             Arc::new(move |_| {
                 let syncs = syncs_fn.clone();
                 let entered = entered.clone();
@@ -563,7 +570,7 @@ mod tests {
     async fn read_failure_marks_lane_unsuccessful_and_rejects_waiter() {
         let changes = Arc::new(Mutex::new(Vec::new()));
         let source = source(
-            Arc::new(|_| Box::pin(async { Err(String::from("scan failed")) })),
+            Arc::new(|_, _| Box::pin(async { Err(String::from("scan failed")) })),
             Arc::new(|_| Box::pin(async { true })),
             changes,
         );
@@ -578,7 +585,7 @@ mod tests {
         let changes = Arc::new(Mutex::new(Vec::new()));
         let source = CursorUsageSource::new(
             context(),
-            Arc::new(|_| Box::pin(async { Ok(read_result(1)) })),
+            Arc::new(|_, _| Box::pin(async { Ok(read_result(1)) })),
             Arc::new(|_| Box::pin(async { false })),
             Arc::new(move |changed| changes.lock().unwrap().push(changed)),
             Arc::new(|_| {}),
@@ -603,7 +610,7 @@ mod tests {
         let reads_fn = reads.clone();
         let changes = Arc::new(Mutex::new(Vec::new()));
         let source = source(
-            Arc::new(move |_| {
+            Arc::new(move |_, _| {
                 let reads = reads_fn.clone();
                 Box::pin(async move {
                     reads.fetch_add(1, Ordering::SeqCst);
@@ -626,7 +633,7 @@ mod tests {
         let entered = Arc::new(Mutex::new(Some(entered_tx)));
         let changes = Arc::new(Mutex::new(Vec::new()));
         let source = source(
-            Arc::new(move |_| {
+            Arc::new(move |_, _cancel| {
                 let calls = calls_fn.clone();
                 let entered = entered.clone();
                 Box::pin(async move {
@@ -634,8 +641,8 @@ mod tests {
                         if let Some(tx) = entered.lock().unwrap().take() {
                             let _ = tx.send(());
                         }
-                        std::future::pending::<()>().await;
-                        Err(String::from("obsolete read unexpectedly completed"))
+                        _cancel.cancelled().await;
+                        Err(String::from("obsolete read cancelled"))
                     } else {
                         Ok(read_result(1))
                     }
@@ -662,7 +669,7 @@ mod tests {
         let entered = Arc::new(Mutex::new(Some(entered_tx)));
         let changes = Arc::new(Mutex::new(Vec::new()));
         let source = source(
-            Arc::new(|_| Box::pin(async { Ok(read_result(1)) })),
+            Arc::new(|_, _| Box::pin(async { Ok(read_result(1)) })),
             Arc::new(move |request| {
                 let syncs = syncs_fn.clone();
                 let entered = entered.clone();
@@ -714,7 +721,7 @@ mod tests {
         let release = Arc::new(Mutex::new(Some(release_rx)));
         let changes = Arc::new(Mutex::new(Vec::new()));
         let source = source(
-            Arc::new(move |_| {
+            Arc::new(move |_, _| {
                 let entered = entered.clone();
                 let release = release.clone();
                 Box::pin(async move {
