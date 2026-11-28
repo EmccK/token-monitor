@@ -1775,6 +1775,35 @@ pub fn client_watch_candidates(
     Ok(by_client)
 }
 
+/// External native roots whose writes can request a self-sync. This excludes
+/// tokscale's own cache directories and Antigravity's parse-local CLI store.
+pub fn self_sync_source_roots(
+    clients_csv: &str,
+    env: &HashMap<String, String>,
+    home: &str,
+    platform: &str,
+) -> HashMap<String, Vec<String>> {
+    let enabled: HashSet<String> = clients_csv
+        .split(',')
+        .map(|client| client.trim().to_ascii_lowercase())
+        .filter(|client| !client.is_empty())
+        .collect();
+    let mut out = HashMap::new();
+    if enabled.contains("cursor") {
+        let roots = existing_dirs(cursor_desktop_watch_roots(home, platform, env));
+        if !roots.is_empty() {
+            out.insert(String::from("cursor"), roots);
+        }
+    }
+    if enabled.contains("antigravity") {
+        let roots = existing_dirs(antigravity_data_roots(home));
+        if !roots.is_empty() {
+            out.insert(String::from("antigravity"), roots);
+        }
+    }
+    out
+}
+
 /// Existing watch roots for one collection tick. Headless agent options do not
 /// expose structured custom scan paths, so self-sync cache roots are excluded
 /// and only external provider sources are added back, matching the original
@@ -1803,20 +1832,13 @@ pub fn watch_client_roots(
             roots_by_client.insert(client, existing);
         }
     }
-    if enabled.contains("cursor") {
-        let cursor_roots = existing_dirs(cursor_desktop_watch_roots(home, platform, env));
-        if !cursor_roots.is_empty() {
-            unique_push(
-                roots_by_client.entry(String::from("cursor")).or_default(),
-                cursor_roots,
-            );
-        }
+    for (client, dirs) in self_sync_source_roots(clients_csv, env, home, platform) {
+        unique_push(roots_by_client.entry(client).or_default(), dirs);
     }
     if enabled.contains("antigravity") {
         let antigravity = roots_by_client
             .entry(String::from("antigravity"))
             .or_default();
-        unique_push(antigravity, existing_dirs(antigravity_data_roots(home)));
         let cli_dir = antigravity_cli_data_dir(home, env);
         if is_dir(&cli_dir) {
             unique_push(antigravity, [cli_dir]);
@@ -2220,6 +2242,36 @@ mod tests {
             canonical_watch_file_path("/tmp/a/./b/conversation_summaries.db-wal", "darwin"),
             "/tmp/a/b/conversation_summaries.db-wal"
         );
+    }
+
+    #[test]
+    fn self_sync_sources_include_only_external_native_roots() {
+        let root = std::env::temp_dir().join(format!("tm-selfsync-roots-{}", std::process::id()));
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join("Library/Application Support/Cursor/User/globalStorage"))
+            .unwrap();
+        std::fs::create_dir_all(home.join(".config/tokscale/cursor-cache")).unwrap();
+        std::fs::create_dir_all(home.join(".gemini/antigravity")).unwrap();
+        std::fs::create_dir_all(home.join(".gemini/antigravity-cli/conversations")).unwrap();
+        let home_text = home.to_string_lossy().into_owned();
+        let roots = self_sync_source_roots("cursor,antigravity", &env(), &home_text, "darwin");
+        assert_eq!(
+            roots["cursor"],
+            vec![
+                home.join("Library/Application Support/Cursor/User/globalStorage")
+                    .to_string_lossy()
+                    .into_owned()
+            ]
+        );
+        assert_eq!(
+            roots["antigravity"],
+            vec![
+                home.join(".gemini/antigravity")
+                    .to_string_lossy()
+                    .into_owned()
+            ]
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
