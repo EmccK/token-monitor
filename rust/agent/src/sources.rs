@@ -51,7 +51,7 @@ fn dirname(path: &str) -> String {
         .unwrap_or_default()
 }
 
-fn normalize_absolute_lexical(path: &str) -> String {
+pub(crate) fn normalize_absolute_lexical(path: &str) -> String {
     let input = Path::new(path);
     let absolute = if input.is_absolute() {
         input.to_path_buf()

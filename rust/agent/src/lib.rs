@@ -13,3 +13,4 @@ pub mod sessionmeta;
 pub mod sources;
 pub mod tokscale;
 pub mod upload;
+pub mod watchpolicy;
