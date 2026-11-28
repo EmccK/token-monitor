@@ -50,7 +50,7 @@
 | client-source-paths | src/shared/clientSources.js（仅 cherry/antigravity 路径叶子） | 614 | done (gate✓ 24/24；低 cov 是整依赖闭包稀释，非切片遗漏) |
 | watch-policy-core | src/shared/watchPolicy.js（polling 决策 + sqlite sidecar 归因） | 1068 | done (gate✓ 67/67；watch entries/openWatch/FS ignore 规则属 shell) |
 | limits-reset-boundary | src/shared/limits/resetBoundary.js | 88 | done (gate✓ 37/37, cov 100%, fuzz 189/189；Set 经数组观测适配) |
-| self-sync-core | src/shared/selfSyncThrottle.js（纯选择/计时切片） | 393 | partial (gate✓ 311/311；agent shell 已接 Antigravity 普通 tick 同步与 self-sync source roots 派生；watch queue/manual force/Cursor/cancellation 未接) |
+| self-sync-core | src/shared/selfSyncThrottle.js（纯选择/计时切片） | 393 | partial (gate✓ 311/311；agent shell 已接 Antigravity 普通 tick 同步、source roots 派生、source-event queue/10 秒 floor 与失败恢复；manual force/Cursor/cancellation 未接) |
 | collector-core | src/shared/collector.js（env/client filter/history 决策） | 3928 | done (gate✓ 371/371；低 cov 是整依赖闭包稀释，非切片遗漏) |
 | collector-clock | src/shared/collector.js（本地日期键/calendar key/period windows） | 3928 | done (gate✓ 42/42；Date 经 epoch-ms 观测适配，极端年份受 jiff 范围约束) |
 | collector-status | src/shared/collector.js（注入式 source presence/status/wsl preview） | 3928 | done (gate✓ 19/19；sourceChecks 缺失时的 FS 探测属 shell) |
@@ -58,7 +58,7 @@
 | tokscale-client-mapping | src/shared/tokscaleClientMapping.js | 73 | wave 0 |
 | client-sources | src/shared/clientSources.js | 614 | partial(agent shell 已接 root 表、watch roots 与 attribution roots 派生；event predicates/openWatch 未接) |
 | client-source-observations | src/shared/clientSourceObservations.js | 101 | partial(stat-only probing/clientStatus/clientHealth 已接；visible diagnostics/WSL 未接) |
-| watch-policy | src/shared/watchPolicy.js | 1068 | partial(watch-policy-core 已过 gate；agent shell 已接 roots/attribution 派生与 ignore lanes、recursive fallback、exporter、event predicate 纯层与 notify filesystem primitive 已接；扫描执行/openWatch 边界未接；watch scheduler/source-sync queue/anchor delta 纯层已接，full-scan anchor 已捕获，targeted exact-delta 能力已接但未启用，openWatch 启动边界已接，write stability 纯层已接) |
+| watch-policy | src/shared/watchPolicy.js | 1068 | partial(watch-policy-core 已过 gate；agent shell 已接 roots/attribution、ignore lanes、recursive fallback、exporter、notify primitive、openWatch 启动边界、write stability、debounce/maxWait scheduler、targeted exact-delta runtime 与 Antigravity source-sync catch-up；watcher host 隔离/fallback、session activity sources 与 Cursor lifecycle 未接) |
 | collector-pure | src/shared/collector.js 导出纯函数切片 | 3928 | partial(core/clock/status/activity 已过 gate；native-range/anchor/health 组合切片待拆) |
 
 ### wave 2+ — 状态机/IO/网络(暂不进 napi 单元循环)

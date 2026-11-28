@@ -14,6 +14,7 @@ pub struct WatchRefusal {
 
 pub struct WatchSetup {
     pub dirs: Vec<String>,
+    pub watch_roots: Vec<(String, Vec<String>)>,
     pub policy: WatchPolicy,
     pub attribution_roots: Vec<(String, Vec<String>)>,
     self_sync_roots: Vec<(String, Vec<String>)>,
@@ -116,6 +117,7 @@ pub fn plan_watch_setup(
     }
     Ok(WatchSetupOutcome::Ready(Box::new(WatchSetup {
         dirs,
+        watch_roots,
         policy,
         attribution_roots,
         self_sync_roots,

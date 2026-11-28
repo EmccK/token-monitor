@@ -4,26 +4,6 @@ fn process_env() -> HashMap<String, String> {
     std::env::vars().collect()
 }
 
-#[cfg(unix)]
-async fn shutdown_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut sigint = signal(SignalKind::interrupt()).expect("installing SIGINT handler");
-    let mut sigterm = signal(SignalKind::terminate()).expect("installing SIGTERM handler");
-    let mut sighup = signal(SignalKind::hangup()).expect("installing SIGHUP handler");
-    tokio::select! {
-        _ = sigint.recv() => {}
-        _ = sigterm.recv() => {}
-        _ = sighup.recv() => {}
-    }
-}
-
-#[cfg(not(unix))]
-async fn shutdown_signal() {
-    tokio::signal::ctrl_c()
-        .await
-        .expect("installing Ctrl-C handler");
-}
-
 fn hostname() -> String {
     std::process::Command::new("hostname")
         .output()
@@ -195,51 +175,17 @@ async fn main() {
         }
     }
 
-    // Interim runtime: full scans on the configured interval. Watch-triggered
-    // today-only deltas, anchors and ordered self-sync remain unimplemented.
-    let hostname_value = hostname();
-    let mut uploader = token_monitor_agent::upload::SyncUploader::default();
-    let mut history_schedule = token_monitor_agent::runtime::HistorySchedule::default();
-    let mut collection_state = token_monitor_agent::collect::CollectionState::default();
-    loop {
-        let planned = history_schedule.plan(
-            token_monitor_agent::runtime::now_ms(),
-            config.history_interval_ms,
-            config.history_enabled,
-        );
-        let Ok((include_history, today_key)) = planned else {
-            eprintln!("Token Monitor agent tick failed: could not compute history schedule");
-            break;
-        };
-        let tick = collect_and_post(
-            &config,
-            &env,
-            &data_dir,
-            &hostname_value,
-            &mut uploader,
-            include_history,
-            &mut collection_state,
-        );
-        tokio::pin!(tick);
-        tokio::select! {
-            result = &mut tick => {
-                match result {
-                    Ok(()) => history_schedule.finish(today_key),
-                    Err(error) => eprintln!("Token Monitor agent tick failed: {error}"),
-                }
-            }
-            _ = shutdown_signal() => {
-                println!("Token Monitor agent stopped");
-                return;
-            }
-        }
-        let delay = std::time::Duration::from_millis(config.interval_ms.max(1000.0) as u64);
-        tokio::select! {
-            _ = tokio::time::sleep(delay) => {}
-            _ = shutdown_signal() => {
-                println!("Token Monitor agent stopped");
-                return;
-            }
-        }
+    if let Err(error) = token_monitor_agent::continuous::run_continuous(
+        &config,
+        &env,
+        &data_dir,
+        &hostname(),
+        &home,
+        platform,
+    )
+    .await
+    {
+        eprintln!("Token Monitor agent failed: {error}");
+        std::process::exit(1);
     }
 }

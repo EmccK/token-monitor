@@ -261,6 +261,8 @@ enum CollectionMode<'a> {
     Watch { target_clients: &'a [String] },
 }
 
+pub const WATCH_ANCHOR_UNAVAILABLE: &str = "watch anchor unavailable";
+
 pub struct CollectionState {
     pub last_activity_days: Value,
     pub self_sync_throttle: crate::selfsync::SelfSyncThrottle,
@@ -365,7 +367,7 @@ async fn collect_usage_once(
             .clone()
             .filter(|anchor| anchor.date_key == today_key && anchor.calendar_key == calendar_key);
         let Some(anchor) = anchor else {
-            return Err(String::from("watch anchor unavailable"));
+            return Err(String::from(WATCH_ANCHOR_UNAVAILABLE));
         };
         let target_clients = if crate::watchdelta::can_target_today_partitions(
             &anchor.today_partitions,

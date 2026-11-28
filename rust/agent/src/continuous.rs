@@ -1,0 +1,610 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::time::Instant;
+
+use crate::collect::{
+    CollectionState, WATCH_ANCHOR_UNAVAILABLE, collect_raw_usage_once, collect_watch_usage_once,
+};
+use crate::config::AgentConfig;
+use crate::runtime::{HistorySchedule, now_ms};
+use crate::seed::seed_agent_clients;
+use crate::selfsync::{SourceSyncQueue, maybe_sync_antigravity_source_event};
+use crate::upload::SyncUploader;
+use crate::watchflow::{source_sync_clients_for_path, usage_clients_for_path};
+use crate::watchruntime::{WatchEvent, WatchPrimitive};
+use crate::watchschedule::{WatchFire, WatchScheduler};
+use crate::watchsetup::{
+    WATCH_POLLING_ENTRY_LIMIT, WatchSetup, WatchSetupOutcome, plan_watch_setup,
+};
+use crate::writestability::{
+    WRITE_STABILITY_POLL_INTERVAL_MS, WRITE_STABILITY_THRESHOLD_MS, WriteStability,
+};
+
+const WATCH_MAX_WAIT_MS: f64 = 5000.0;
+
+#[cfg(unix)]
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut sigint = signal(SignalKind::interrupt()).expect("installing SIGINT handler");
+    let mut sigterm = signal(SignalKind::terminate()).expect("installing SIGTERM handler");
+    let mut sighup = signal(SignalKind::hangup()).expect("installing SIGHUP handler");
+    tokio::select! {
+        _ = sigint.recv() => {}
+        _ = sigterm.recv() => {}
+        _ = sighup.recv() => {}
+    }
+}
+
+#[cfg(not(unix))]
+async fn shutdown_signal() {
+    tokio::signal::ctrl_c()
+        .await
+        .expect("installing Ctrl-C handler");
+}
+
+struct ActiveWatch {
+    primitive: WatchPrimitive,
+    setup: Box<WatchSetup>,
+    clients: String,
+}
+
+struct RuntimeContext<'a> {
+    config: &'a AgentConfig,
+    env: &'a HashMap<String, String>,
+    data_dir: &'a Path,
+    hostname: &'a str,
+    home: &'a str,
+    platform: &'a str,
+}
+
+fn start_watch(ctx: &RuntimeContext<'_>) -> Option<ActiveWatch> {
+    if !ctx.config.watch_enabled {
+        println!("Token Monitor agent watch disabled; using interval scans only");
+        return None;
+    }
+    let clients = match seed_agent_clients(&ctx.config.clients, ctx.data_dir, !ctx.config.dry_run) {
+        Ok(clients) => clients,
+        Err(error) => {
+            eprintln!("Token Monitor agent watch disabled: client seeding failed: {error}");
+            return None;
+        }
+    };
+    let outcome = match plan_watch_setup(
+        &clients,
+        ctx.env,
+        ctx.home,
+        ctx.platform,
+        false,
+        false,
+        WATCH_POLLING_ENTRY_LIMIT,
+    ) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            eprintln!("Token Monitor agent watch disabled: setup failed: {error}");
+            return None;
+        }
+    };
+    let setup = match outcome {
+        WatchSetupOutcome::Ready(setup) => setup,
+        WatchSetupOutcome::Refused(refusal) => {
+            eprintln!(
+                "Token Monitor agent watch refused ({}): {}; using interval scans only",
+                refusal.code, refusal.message
+            );
+            return None;
+        }
+    };
+    if setup.dirs.is_empty() {
+        println!("No watchable client data directories found; relying on fallback interval only");
+        return None;
+    }
+    match WatchPrimitive::start(&setup.dirs, setup.policy.entries.clone(), setup.use_polling) {
+        Ok(primitive) => {
+            println!(
+                "Token Monitor agent watching {} root(s){}",
+                setup.dirs.len(),
+                if setup.use_polling {
+                    " using polling"
+                } else {
+                    ""
+                }
+            );
+            Some(ActiveWatch {
+                primitive,
+                setup,
+                clients,
+            })
+        }
+        Err(error) => {
+            eprintln!(
+                "Token Monitor agent watch failed to start: {error}; using interval scans only"
+            );
+            None
+        }
+    }
+}
+
+fn timer_at(delay_ms: u64) -> Instant {
+    Instant::now() + Duration::from_millis(delay_ms.max(1))
+}
+
+async fn wait_until(deadline: Option<Instant>) {
+    if let Some(deadline) = deadline {
+        tokio::time::sleep_until(deadline).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn next_watch_batch(
+    watch: &mut Option<ActiveWatch>,
+) -> Option<(Vec<WatchEvent>, Vec<String>)> {
+    if let Some(watch) = watch.as_mut() {
+        watch.primitive.next_batch().await
+    } else {
+        std::future::pending().await
+    }
+}
+
+fn file_size(path: &str) -> Result<Option<u64>, String> {
+    match std::fs::metadata(PathBuf::from(path)) {
+        Ok(metadata) => Ok(Some(metadata.len())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn post_log(config: &AgentConfig, summary: &Value) {
+    println!(
+        "posted {}: today={} month={} allTime={}",
+        summary
+            .get("deviceId")
+            .and_then(|value| value.as_str())
+            .unwrap_or(&config.device_id),
+        summary
+            .pointer("/today/totalTokens")
+            .and_then(|value| value.as_f64())
+            .unwrap_or(0.0),
+        summary
+            .pointer("/month/totalTokens")
+            .and_then(|value| value.as_f64())
+            .unwrap_or(0.0),
+        summary
+            .pointer("/allTime/totalTokens")
+            .and_then(|value| value.as_f64())
+            .unwrap_or(0.0),
+    );
+}
+
+async fn post_summary(
+    config: &AgentConfig,
+    uploader: &mut SyncUploader,
+    summary: Value,
+) -> Result<(), String> {
+    uploader
+        .post_usage(&config.hub_url, &config.secret, &summary)
+        .await?;
+    post_log(config, &summary);
+    Ok(())
+}
+
+async fn collect_full_and_post(
+    ctx: &RuntimeContext<'_>,
+    uploader: &mut SyncUploader,
+    include_history: bool,
+    state: &mut CollectionState,
+) -> Result<(), String> {
+    let summary = collect_raw_usage_once(
+        ctx.config,
+        ctx.env,
+        ctx.data_dir,
+        ctx.hostname,
+        include_history,
+        state,
+    )
+    .await?;
+    post_summary(ctx.config, uploader, summary).await
+}
+
+async fn collect_watch_and_post(
+    ctx: &RuntimeContext<'_>,
+    uploader: &mut SyncUploader,
+    target_clients: Vec<String>,
+    state: &mut CollectionState,
+) -> Result<(), String> {
+    let summary = match collect_watch_usage_once(
+        ctx.config,
+        ctx.env,
+        ctx.data_dir,
+        ctx.hostname,
+        &target_clients,
+        state,
+    )
+    .await
+    {
+        Ok(summary) => summary,
+        Err(error) if error == WATCH_ANCHOR_UNAVAILABLE => {
+            println!("watch anchor unavailable; falling back to a full scan");
+            collect_raw_usage_once(
+                ctx.config,
+                ctx.env,
+                ctx.data_dir,
+                ctx.hostname,
+                false,
+                state,
+            )
+            .await?
+        }
+        Err(error) => return Err(error),
+    };
+    post_summary(ctx.config, uploader, summary).await
+}
+
+fn schedule_stable_events(
+    events: Vec<WatchEvent>,
+    setup: &WatchSetup,
+    ctx: &RuntimeContext<'_>,
+    scheduler: &mut WatchScheduler,
+    source_queue: &mut SourceSyncQueue,
+    now: i64,
+) -> Option<u64> {
+    let mut debounce_delay = None;
+    for event in events {
+        if crate::watchpolicy::is_self_watch_sqlite_sidecar_event(&event.path, &setup.watch_roots) {
+            continue;
+        }
+        let usage_clients = usage_clients_for_path(setup, &event.path);
+        for client in
+            source_sync_clients_for_path(setup, &event.path, ctx.env, ctx.home, ctx.platform)
+        {
+            // Cursor's account-aware lifecycle lane is not yet part of the Rust
+            // runtime. Recording it here would consume events without a sync actor.
+            if client == "antigravity" {
+                source_queue.record(&client);
+            }
+        }
+        debounce_delay = Some(scheduler.schedule_event(&usage_clients, now, false));
+    }
+    debounce_delay
+}
+
+fn arm_source_timer(
+    source_queue: &SourceSyncQueue,
+    state: &CollectionState,
+    now: i64,
+) -> Option<Instant> {
+    source_queue
+        .next_delay_ms(&state.self_sync_throttle, now)
+        .map(|delay| timer_at(delay.max(0) as u64))
+}
+
+async fn run_source_catchup(
+    due: &[String],
+    clients_csv: &str,
+    ctx: &RuntimeContext<'_>,
+    uploader: &mut SyncUploader,
+    state: &mut CollectionState,
+    source_queue: &mut SourceSyncQueue,
+) {
+    if due.iter().any(|client| client == "antigravity") {
+        let env_pairs = ctx.env.clone().into_iter().collect::<Vec<_>>();
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            "x86_64" => "x64",
+            other => other,
+        };
+        if let Some(command) = crate::tokscale::tokscale_command(ctx.platform, arch, env_pairs) {
+            match maybe_sync_antigravity_source_event(
+                &command,
+                clients_csv,
+                ctx.home,
+                ctx.env,
+                ctx.platform,
+                &mut state.self_sync_throttle,
+                ctx.config.dry_run,
+            )
+            .await
+            {
+                Ok(true) if state.self_sync_throttle.status("antigravity")["state"] == "failed" => {
+                    source_queue.restore(due, "antigravity");
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    source_queue.restore(due, "antigravity");
+                    eprintln!("Token Monitor agent Antigravity source sync failed: {error}");
+                }
+            }
+        }
+    }
+    if let Err(error) = collect_watch_and_post(ctx, uploader, due.to_vec(), state).await {
+        eprintln!("Token Monitor agent source-sync catch-up tick failed: {error}");
+    }
+}
+
+/// Continuous headless runtime. Full interval scans remain the authoritative
+/// anchor; stable native source events trigger today-only scans while a queue
+/// performs self-sync catch-up behind its shared floor.
+pub async fn run_continuous(
+    config: &AgentConfig,
+    env: &HashMap<String, String>,
+    data_dir: &Path,
+    hostname: &str,
+    home: &str,
+    platform: &str,
+) -> Result<(), String> {
+    let ctx = RuntimeContext {
+        config,
+        env,
+        data_dir,
+        hostname,
+        home,
+        platform,
+    };
+    let mut watch = start_watch(&ctx);
+    let mut uploader = SyncUploader::default();
+    let mut history_schedule = HistorySchedule::default();
+    let mut state = CollectionState::default();
+    let mut scheduler = WatchScheduler::new(config.watch_debounce_ms, WATCH_MAX_WAIT_MS);
+    let mut stability = WriteStability::new(
+        WRITE_STABILITY_THRESHOLD_MS,
+        WRITE_STABILITY_POLL_INTERVAL_MS,
+    );
+    let mut source_queue = SourceSyncQueue::default();
+    let mut next_full_at = Some(Instant::now());
+    let mut debounce_at: Option<Instant> = None;
+    let mut stability_at: Option<Instant> = None;
+    let mut source_sync_at: Option<Instant> = None;
+
+    loop {
+        tokio::select! {
+            _ = wait_until(next_full_at) => {
+                let now = now_ms();
+                let planned = history_schedule.plan(now, config.history_interval_ms, config.history_enabled);
+                match planned {
+                    Ok((include_history, today_key)) => {
+                        match collect_full_and_post(&ctx, &mut uploader, include_history, &mut state).await {
+                            Ok(()) => {
+                                history_schedule.finish(today_key);
+                                // A full scan covers all currently coalesced watch work.
+                                scheduler.take_watch_clients(&[]);
+                                debounce_at = None;
+                            }
+                            Err(error) => eprintln!("Token Monitor agent tick failed: {error}"),
+                        }
+                    }
+                    Err(error) => eprintln!("Token Monitor agent tick failed: {error}"),
+                }
+                next_full_at = Some(timer_at(config.interval_ms.max(1000.0) as u64));
+            }
+            batch = next_watch_batch(&mut watch) => {
+                let Some((events, errors)) = batch else {
+                    eprintln!("Token Monitor agent watcher stopped; using interval scans only");
+                    watch = None;
+                    continue;
+                };
+                for error in errors {
+                    eprintln!("Token Monitor agent watcher error: {error}");
+                }
+                let Some(active) = watch.as_ref() else { continue };
+                let now = now_ms();
+                let mut ready = Vec::new();
+                for event in events {
+                    ready.extend(stability.observe(event, now));
+                }
+                if let Some(delay) = schedule_stable_events(
+                    ready,
+                    &active.setup,
+                    &ctx,
+                    &mut scheduler,
+                    &mut source_queue,
+                    now,
+                ) {
+                    debounce_at = Some(timer_at(delay));
+                }
+                stability_at = stability.next_delay_ms(now).map(|delay| timer_at(delay.max(0) as u64));
+                if !source_queue.is_empty() {
+                    source_sync_at = arm_source_timer(&source_queue, &state, now);
+                }
+            }
+            _ = wait_until(stability_at) => {
+                stability_at = None;
+                if watch.is_none() { continue }
+                let now = now_ms();
+                let (ready, errors) = stability.process_due(now, file_size);
+                for error in errors {
+                    eprintln!("Token Monitor agent write-stability check failed: {error}");
+                }
+                let active = watch.as_ref().expect("watch checked above");
+                if let Some(delay) = schedule_stable_events(
+                    ready,
+                    &active.setup,
+                    &ctx,
+                    &mut scheduler,
+                    &mut source_queue,
+                    now,
+                ) {
+                    debounce_at = Some(timer_at(delay));
+                }
+                stability_at = stability.next_delay_ms(now).map(|delay| timer_at(delay.max(0) as u64));
+                if !source_queue.is_empty() {
+                    source_sync_at = arm_source_timer(&source_queue, &state, now);
+                }
+            }
+            _ = wait_until(debounce_at) => {
+                debounce_at = None;
+                match scheduler.fire(false) {
+                    WatchFire::Rearm { delay_ms } => debounce_at = Some(timer_at(delay_ms)),
+                    WatchFire::Fire { target_clients } => {
+                        if let Err(error) = collect_watch_and_post(
+                            &ctx,
+                            &mut uploader,
+                            target_clients,
+                            &mut state,
+                        )
+                        .await
+                        {
+                            scheduler.note_tick_failure();
+                            eprintln!("Token Monitor agent watch tick failed: {error}");
+                        }
+                    }
+                }
+            }
+            _ = wait_until(source_sync_at) => {
+                let now = now_ms();
+                let due = source_queue.take_due(&state.self_sync_throttle, now);
+                if due.is_empty() {
+                    source_sync_at = arm_source_timer(&source_queue, &state, now);
+                    continue;
+                }
+                let sync_clients = watch
+                    .as_ref()
+                    .map(|active| active.clients.as_str())
+                    .unwrap_or(&config.clients);
+                run_source_catchup(
+                    &due,
+                    sync_clients,
+                    &ctx,
+                    &mut uploader,
+                    &mut state,
+                    &mut source_queue,
+                )
+                .await;
+                let now = now_ms();
+                source_sync_at = arm_source_timer(&source_queue, &state, now);
+            }
+            _ = shutdown_signal() => {
+                println!("Token Monitor agent stopped");
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::watchruntime::WatchEventKind;
+    use crate::watchsetup::{WATCH_POLLING_ENTRY_LIMIT, WatchSetupOutcome, plan_watch_setup};
+
+    fn setup_for(clients: &str, home: &Path) -> Box<WatchSetup> {
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let outcome = plan_watch_setup(
+            clients,
+            &env,
+            &home.to_string_lossy(),
+            if cfg!(target_os = "macos") {
+                "darwin"
+            } else {
+                "linux"
+            },
+            true,
+            false,
+            WATCH_POLLING_ENTRY_LIMIT,
+        )
+        .unwrap();
+        let WatchSetupOutcome::Ready(setup) = outcome else {
+            panic!("expected ready watch setup");
+        };
+        setup
+    }
+
+    fn test_context<'a>(
+        config: &'a AgentConfig,
+        env: &'a HashMap<String, String>,
+        data_dir: &'a Path,
+        home: &'a str,
+        platform: &'a str,
+    ) -> RuntimeContext<'a> {
+        RuntimeContext {
+            config,
+            env,
+            data_dir,
+            hostname: "test-host",
+            home,
+            platform,
+        }
+    }
+
+    #[test]
+    fn stable_events_feed_usage_debounce_and_source_queue() {
+        let base = std::env::temp_dir().join(format!("tm-continuous-flow-{}", std::process::id()));
+        let home = base.join("home");
+        let antigravity = home.join(".gemini/antigravity");
+        std::fs::create_dir_all(&antigravity).unwrap();
+        let setup = setup_for("antigravity", &home);
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let platform = if cfg!(target_os = "macos") {
+            "darwin"
+        } else {
+            "linux"
+        };
+        let config = crate::config::config_from(&[], &HashMap::new(), "test-device");
+        let data_dir = base.join("data");
+        let home_text = home.to_string_lossy().into_owned();
+        let ctx = test_context(&config, &env, &data_dir, &home_text, platform);
+        let mut scheduler = WatchScheduler::new(1500.0, WATCH_MAX_WAIT_MS);
+        let mut queue = SourceSyncQueue::default();
+        let state_file = antigravity
+            .join("brain/state.db")
+            .to_string_lossy()
+            .into_owned();
+        let delay = schedule_stable_events(
+            vec![WatchEvent {
+                kind: WatchEventKind::Change,
+                path: state_file,
+            }],
+            &setup,
+            &ctx,
+            &mut scheduler,
+            &mut queue,
+            1_000,
+        );
+        assert_eq!(delay, Some(1500));
+        assert!(!queue.is_empty());
+        assert!(matches!(scheduler.fire(false), WatchFire::Fire { .. }));
+
+        let mut scheduler = WatchScheduler::new(1500.0, WATCH_MAX_WAIT_MS);
+        let mut queue = SourceSyncQueue::default();
+        let shm = antigravity
+            .join("brain/state.db-shm")
+            .to_string_lossy()
+            .into_owned();
+        let delay = schedule_stable_events(
+            vec![WatchEvent {
+                kind: WatchEventKind::Change,
+                path: shm,
+            }],
+            &setup,
+            &ctx,
+            &mut scheduler,
+            &mut queue,
+            1_000,
+        );
+        assert_eq!(delay, None);
+        assert!(queue.is_empty());
+
+        let mut scheduler = WatchScheduler::new(1500.0, WATCH_MAX_WAIT_MS);
+        let mut queue = SourceSyncQueue::default();
+        let summary = antigravity
+            .join("conversation_summaries.db")
+            .to_string_lossy()
+            .into_owned();
+        let delay = schedule_stable_events(
+            vec![WatchEvent {
+                kind: WatchEventKind::Change,
+                path: summary,
+            }],
+            &setup,
+            &ctx,
+            &mut scheduler,
+            &mut queue,
+            1_000,
+        );
+        assert_eq!(delay, Some(1500));
+        assert!(queue.is_empty());
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
