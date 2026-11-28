@@ -63,6 +63,7 @@ struct LaneState {
     sync_pending: bool,
     bootstrap_sync: bool,
     pending_sync: Option<RefreshOptions>,
+    sync_scheduled: bool,
     completion_waiters: Vec<oneshot::Sender<bool>>,
     context_waiters: Vec<ContextWaiter>,
 }
@@ -100,6 +101,7 @@ impl CursorUsageSource {
                     sync_pending: false,
                     bootstrap_sync: false,
                     pending_sync: None,
+                    sync_scheduled: false,
                     completion_waiters: Vec::new(),
                     context_waiters: Vec::new(),
                 }),
@@ -139,7 +141,8 @@ impl CursorUsageSource {
                 state.read_pending = true;
             }
             state.force_pending |= options.force;
-            state.sync_pending |= options.source || !options.read_only;
+            state.sync_pending |=
+                options.source || options.force || (!options.read_only && !state.sync_scheduled);
             if options.source || options.force || !options.read_only {
                 state.pending_sync = Some(options.clone());
             }
@@ -209,6 +212,7 @@ fn take_iteration(state: &mut LaneState) -> Iteration {
     state.force_pending = false;
     let wants_sync = force || state.sync_pending || state.bootstrap_sync;
     state.sync_pending = false;
+    state.sync_scheduled = wants_sync;
     state.bootstrap_sync = false;
     let sync_options = state.pending_sync.take().unwrap_or_default();
     let needs_read = !state.initialized || state.read_pending || state.snapshot.graph_failed;
@@ -297,6 +301,7 @@ async fn run_lane(shared: Arc<Shared>) {
                 timeout_ms: iteration.sync_options.timeout_ms,
             })
             .await;
+            shared.state.lock().unwrap().sync_scheduled = false;
             if (attempted || iteration.force)
                 && let Err(error) = publish_read(&shared, &iteration.current).await
             {
@@ -410,6 +415,44 @@ mod tests {
         assert_eq!(waiter.await.unwrap(), Ok(()));
         assert_eq!(syncs.load(Ordering::SeqCst), 0);
         assert_eq!(source.snapshot_revision(), 1);
+    }
+
+    #[tokio::test]
+    async fn ordinary_refresh_during_scheduled_sync_does_not_duplicate_it() {
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let syncs_fn = syncs.clone();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let entered = Arc::new(Mutex::new(Some(entered_tx)));
+        let release = Arc::new(Mutex::new(Some(release_rx)));
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        let source = source(
+            Arc::new(|_| Box::pin(async { Ok(read_result(1)) })),
+            Arc::new(move |_| {
+                let syncs = syncs_fn.clone();
+                let entered = entered.clone();
+                let release = release.clone();
+                Box::pin(async move {
+                    syncs.fetch_add(1, Ordering::SeqCst);
+                    let entered_tx = entered.lock().unwrap().take();
+                    if let Some(tx) = entered_tx {
+                        let _ = tx.send(());
+                        let release_rx = release.lock().unwrap().take();
+                        if let Some(rx) = release_rx {
+                            let _ = rx.await;
+                        }
+                    }
+                    true
+                })
+            }),
+            changes,
+        );
+        let first = source.refresh(RefreshOptions::default());
+        entered_rx.await.unwrap();
+        drop(source.refresh(RefreshOptions::default()));
+        let _ = release_tx.send(());
+        assert!(first.await.unwrap());
+        assert_eq!(syncs.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
