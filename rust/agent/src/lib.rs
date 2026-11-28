@@ -1,3 +1,4 @@
+pub mod collect;
 pub mod config;
 pub mod paths;
 pub mod pid;

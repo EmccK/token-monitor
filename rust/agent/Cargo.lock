@@ -42,6 +42,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "clienttracking-rs"
+version = "0.1.0"
+dependencies = [
+ "jssemantics",
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "collectorclock-rs"
 version = "0.1.0"
 dependencies = [
@@ -560,6 +572,7 @@ name = "token-monitor-agent"
 version = "0.1.0"
 dependencies = [
  "clientidentitysplits-rs",
+ "clienttracking-rs",
  "collectorclock-rs",
  "collectorcore-rs",
  "jiff",

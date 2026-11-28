@@ -39,7 +39,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    println!(
+    let startup_message = format!(
         "Token Monitor agent device={} hub={} intervalMs={} watch={} projects={} history={} sessionArchive={} limits={}",
         config.device_id,
         config.hub_url,
@@ -62,6 +62,33 @@ async fn main() {
             String::from("off")
         }
     );
+    if config.dry_run {
+        eprintln!("{startup_message}");
+    } else {
+        println!("{startup_message}");
+    }
+    if config.once && config.dry_run {
+        match token_monitor_agent::collect::collect_raw_usage_once(
+            &config,
+            &env,
+            &data_dir,
+            &hostname(),
+        )
+        .await
+        {
+            Ok(summary) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_else(|_| String::from("{}"))
+                );
+                return;
+            }
+            Err(error) => {
+                eprintln!("Token Monitor agent collection failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     eprintln!("token-monitor-agent collection runtime is not implemented yet");
     std::process::exit(2);
 }

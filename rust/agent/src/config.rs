@@ -146,9 +146,17 @@ pub fn config_from(argv: &[String], env: &HashMap<String, String>, hostname: &st
     )
     .map(String::from)
     .unwrap_or_else(|| default_device_id(hostname));
-    let clients = arg_or_env(&args, &["clients"], env, "TOKEN_MONITOR_CLIENTS")
-        .unwrap_or("")
-        .to_string();
+    let clients_input = arg_or_env(&args, &["clients"], env, "TOKEN_MONITOR_CLIENTS").map_or_else(
+        || serde_json::json!({"$undefined": true}),
+        |value| serde_json::Value::String(value.to_string()),
+    );
+    let clients = clienttracking_rs::port::clients_csv_for_setting(
+        clients_input,
+        serde_json::json!({"$undefined": true}),
+    )
+    .ok()
+    .and_then(|value| value.as_str().map(str::to_string))
+    .unwrap_or_default();
     let interval_ms = number(
         arg_or_env(
             &args,

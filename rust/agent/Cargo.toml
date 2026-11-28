@@ -13,6 +13,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "proce
 serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }
 collectorcore-rs = { path = "../collectorcore-rs" }
 clientidentitysplits-rs = { path = "../clientidentitysplits-rs" }
+clienttracking-rs = { path = "../clienttracking-rs" }
 collectorclock-rs = { path = "../collectorclock-rs" }
 usage-rs = { path = "../usage-rs" }
 jiff = "0.2"

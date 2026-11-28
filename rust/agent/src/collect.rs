@@ -1,0 +1,132 @@
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::config::AgentConfig;
+use crate::scan::{
+    can_use_window_scan, collection_clock_ms, compute_period_windows, extract_usage_bundle,
+    full_tick_windows, local_today_key, run_window_scan, system_time_zone,
+};
+use crate::seed::seed_agent_clients;
+use crate::tokscale::tokscale_command;
+
+fn object() -> Map<String, Value> {
+    Map::new()
+}
+
+fn iso_from_ms(ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(ms)
+        .map(|timestamp| {
+            let zoned = timestamp.to_zoned(jiff::tz::TimeZone::UTC);
+            format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+                zoned.year(),
+                zoned.month(),
+                zoned.day(),
+                zoned.hour(),
+                zoned.minute(),
+                zoned.second(),
+                zoned.millisecond()
+            )
+        })
+        .unwrap_or_else(|_| String::from("1970-01-01T00:00:00.000Z"))
+}
+
+fn prop<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    value.as_object().and_then(|object| object.get(key))
+}
+
+fn period_from_report(report: &Value) -> Result<Value, String> {
+    let bundle = extract_usage_bundle(report.clone(), true)?;
+    Ok(prop(&bundle, "period").cloned().unwrap_or(Value::Null))
+}
+
+/// First raw-usage vertical slice. This deliberately does not claim collector
+/// parity: session metadata, Cursor lifecycle, WSL, source health, history and
+/// upload are still shell work ahead.
+pub async fn collect_raw_usage_once(
+    config: &AgentConfig,
+    env: &HashMap<String, String>,
+    data_dir: &Path,
+    hostname: &str,
+) -> Result<Value, String> {
+    let clients = seed_agent_clients(&config.clients, data_dir, !config.dry_run)?;
+    if clients.is_empty() {
+        return Err(String::from("no tracked clients configured"));
+    }
+    let platform = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        other => other,
+    };
+    let process_env: Vec<(String, String)> = env
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let command = tokscale_command(platform, arch, process_env)
+        .ok_or_else(|| String::from("tokscale binary or shim was not found"))?;
+    let collected_ms = collection_clock_ms();
+    let today_key = local_today_key(collected_ms)?;
+    let period_windows = compute_period_windows(collected_ms)?;
+    if !can_use_window_scan(&config.all_time_since) {
+        return Err(String::from("serial scan fallback is not implemented yet"));
+    }
+    let windows = full_tick_windows(&today_key, &config.all_time_since, false, false);
+    let time_zone = prop(&period_windows, "timeZone")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(system_time_zone);
+    let reports = run_window_scan(
+        &command,
+        &clients,
+        &windows,
+        &time_zone,
+        config.command_timeout_ms.max(1.0) as u64,
+        config.projects_enabled,
+    )
+    .await?;
+    let windows_json = prop(&reports, "windows").cloned().unwrap_or(Value::Null);
+    let today = period_from_report(prop(&windows_json, "today").unwrap_or(&Value::Null))?;
+    let month = period_from_report(prop(&windows_json, "month").unwrap_or(&Value::Null))?;
+    let all_time = period_from_report(prop(&windows_json, "allTime").unwrap_or(&Value::Null))?;
+    let mut summary = object();
+    summary.insert("deviceId".into(), Value::String(config.device_id.clone()));
+    summary.insert("hostname".into(), Value::String(hostname.to_string()));
+    summary.insert(
+        "platform".into(),
+        Value::String(format!("{platform}-{arch}")),
+    );
+    summary.insert("updatedAt".into(), Value::String(iso_from_ms(collected_ms)));
+    summary.insert(
+        "agentRuntime".into(),
+        Value::String("headless-agent".into()),
+    );
+    summary.insert(
+        "projectsEnabled".into(),
+        Value::Bool(config.projects_enabled),
+    );
+    summary.insert(
+        "trackedClients".into(),
+        Value::Array(
+            clients
+                .split(',')
+                .filter(|client| !client.is_empty())
+                .map(|client| Value::String(client.into()))
+                .collect(),
+        ),
+    );
+    summary.insert("periodWindows".into(), period_windows);
+    summary.insert(
+        "historyAvailable".into(),
+        Value::Bool(config.history_enabled),
+    );
+    summary.insert("today".into(), today);
+    summary.insert("month".into(), month);
+    summary.insert("allTime".into(), all_time);
+    Ok(Value::Object(summary))
+}
