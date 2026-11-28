@@ -316,6 +316,7 @@ fn build_cursor_source(
     throttle: crate::selfsync::SelfSyncThrottle,
     changed_notify: Arc<tokio::sync::Notify>,
     restore_source: tokio::sync::mpsc::UnboundedSender<()>,
+    restart_key: Option<String>,
 ) -> Option<CursorUsageSource> {
     if !crate::watchdelta::normalize_clients(&ctx.config.clients)
         .ok()?
@@ -399,12 +400,22 @@ fn build_cursor_source(
         }) as crate::cursorusagesource::BoxedFuture<_>
     });
     let context = current_cursor_context()?;
+    let restart_key = Arc::new(std::sync::Mutex::new(restart_key));
     Some(CursorUsageSource::new_with_lifecycle(
         context,
         read,
         sync,
-        Arc::new(move |changed| {
-            if changed {
+        Arc::new(move |changed, usage_key| {
+            if !changed {
+                return;
+            }
+            let mut expected = restart_key.lock().unwrap();
+            let restart_match =
+                expected.as_deref().is_some() && expected.as_deref() == usage_key.as_deref();
+            if expected.is_some() {
+                *expected = None;
+            }
+            if !restart_match {
                 changed_notify.notify_one();
             }
         }),
@@ -607,6 +618,13 @@ pub async fn run_continuous(
     let mut uploader = SyncUploader::default();
     let mut history_schedule = HistorySchedule::default();
     let mut state = CollectionState::default();
+    state.cursor_snapshot_key = crate::collect::trusted_cursor_snapshot_key(
+        data_dir,
+        &config.clients,
+        &config.all_time_since,
+        config.projects_enabled,
+        now_ms(),
+    );
     let cursor_notify = Arc::new(tokio::sync::Notify::new());
     let (cursor_restore_tx, mut cursor_restore_rx) = tokio::sync::mpsc::unbounded_channel();
     let cursor_source = build_cursor_source(
@@ -614,6 +632,7 @@ pub async fn run_continuous(
         state.self_sync_throttle.clone(),
         cursor_notify.clone(),
         cursor_restore_tx,
+        state.cursor_snapshot_key.clone(),
     );
     let mut scheduler = WatchScheduler::new(config.watch_debounce_ms, WATCH_MAX_WAIT_MS);
     let mut stability = WriteStability::new(

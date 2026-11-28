@@ -103,6 +103,8 @@ pub struct UsageAnchor {
     pub month: Value,
     pub all_time: Value,
     pub today_partitions: Value,
+    pub cursor_snapshot_key: Option<String>,
+    pub captured_at_ms: i64,
 }
 
 type NativePeriods = (Value, Value, Value, Value);
@@ -385,10 +387,95 @@ fn normalize_merged_graphs(graphs: &[Value], today_key: &str) -> Result<Value, S
     normalize_graph_history(input, today_key)
 }
 
+fn anchor_config_fingerprint(
+    clients: &str,
+    all_time_since: &str,
+    projects_enabled: bool,
+) -> Result<String, String> {
+    let normalized = crate::watchdelta::normalize_clients(clients)?.join(",");
+    Ok(format!(
+        "{normalized}|{all_time_since}|projects:{}|pricing:default",
+        if projects_enabled { "on" } else { "off" }
+    ))
+}
+
+fn anchor_path(data_dir: &Path) -> std::path::PathBuf {
+    data_dir.join("collector-anchor.json")
+}
+
+fn persist_usage_anchor(
+    data_dir: &Path,
+    anchor: &UsageAnchor,
+    clients: &str,
+    all_time_since: &str,
+    projects_enabled: bool,
+) -> Result<(), String> {
+    let mut record = serde_json::json!({
+        "dateKey": anchor.date_key,
+        "calendarKey": anchor.calendar_key,
+        "cursorAutoModelVersion": 1,
+        "today": anchor.today,
+        "month": anchor.month,
+        "allTime": anchor.all_time,
+        "configFingerprint": anchor_config_fingerprint(clients, all_time_since, projects_enabled)?,
+        "fullScanAt": crate::runtime::iso_from_ms(anchor.captured_at_ms),
+    });
+    if let Some(key) = &anchor.cursor_snapshot_key {
+        record["cursorSnapshotKey"] = Value::String(key.clone());
+    }
+    std::fs::create_dir_all(data_dir).map_err(|error| error.to_string())?;
+    std::fs::write(
+        anchor_path(data_dir),
+        serde_json::to_string(&record).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Read only the Cursor restart key. Rust currently starts continuous mode with
+/// a full scan, so the broader warm-anchor reuse is intentionally not claimed.
+pub fn trusted_cursor_snapshot_key(
+    data_dir: &Path,
+    clients: &str,
+    all_time_since: &str,
+    projects_enabled: bool,
+    now_ms: i64,
+) -> Option<String> {
+    let text = std::fs::read_to_string(anchor_path(data_dir)).ok()?;
+    let saved: Value = serde_json::from_str(&text).ok()?;
+    if saved.get("dateKey")?.as_str()? != local_today_key(now_ms).ok()? {
+        return None;
+    }
+    if saved.get("calendarKey")?.as_str()? != crate::scan::collection_calendar_key(now_ms).ok()? {
+        return None;
+    }
+    if crate::watchdelta::normalize_clients(clients)
+        .ok()?
+        .iter()
+        .any(|client| client == "cursor")
+        && saved.get("cursorAutoModelVersion").and_then(Value::as_i64) != Some(1)
+    {
+        return None;
+    }
+    if saved.get("configFingerprint").and_then(Value::as_str)
+        != Some(
+            anchor_config_fingerprint(clients, all_time_since, projects_enabled)
+                .ok()?
+                .as_str(),
+        )
+    {
+        return None;
+    }
+    saved
+        .get("cursorSnapshotKey")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
 pub struct CollectionState {
     pub last_activity_days: Value,
     pub self_sync_throttle: crate::selfsync::SelfSyncThrottle,
     pub usage_anchor: Option<UsageAnchor>,
+    pub cursor_snapshot_key: Option<String>,
 }
 
 impl Default for CollectionState {
@@ -397,6 +484,7 @@ impl Default for CollectionState {
             last_activity_days: serde_json::json!({}),
             self_sync_throttle: crate::selfsync::SelfSyncThrottle::default(),
             usage_anchor: None,
+            cursor_snapshot_key: None,
         }
     }
 }
@@ -515,6 +603,8 @@ async fn collect_usage_once(
         scan_watch_periods(&scan_job, &target_clients, &anchor).await?
     };
     if full_scan {
+        let cursor_snapshot_key =
+            active_cursor_snapshot.and_then(crate::cursorsnapshot::snapshot_usage_key);
         committed_anchor = Some(UsageAnchor {
             date_key: today_key.clone(),
             calendar_key: crate::scan::collection_calendar_key(collected_ms)?,
@@ -522,6 +612,8 @@ async fn collect_usage_once(
             month: month.clone(),
             all_time: all_time.clone(),
             today_partitions,
+            cursor_snapshot_key,
+            captured_at_ms: collected_ms,
         });
     } else {
         committed_anchor_partitions = Some(today_partitions);
@@ -657,6 +749,16 @@ async fn collect_usage_once(
     summary.insert("allTime".into(), all_time);
     let finalized = finalize_summary(Value::Object(summary), config.projects_enabled)?;
     if let Some(anchor) = committed_anchor {
+        if let Err(error) = persist_usage_anchor(
+            data_dir,
+            &anchor,
+            &clients,
+            &config.all_time_since,
+            config.projects_enabled,
+        ) {
+            eprintln!("collector anchor write failed: {error}");
+        }
+        state.cursor_snapshot_key = anchor.cursor_snapshot_key.clone();
         state.usage_anchor = Some(anchor);
     } else if let Some(today_partitions) = committed_anchor_partitions
         && let Some(anchor) = state.usage_anchor.as_mut()
@@ -852,6 +954,8 @@ print(json.dumps({'entries': entries}))
             month: usage_period(month_entries.clone()).unwrap(),
             all_time: usage_period(month_entries).unwrap(),
             today_partitions: usage_partitions(baseline_entries).unwrap(),
+            cursor_snapshot_key: None,
+            captured_at_ms: 0,
         };
         let job = ScanJob {
             command: &command,
@@ -923,6 +1027,8 @@ print(json.dumps({'entries': entries}))
             month: usage_period(baseline_entries.clone()).unwrap(),
             all_time: usage_period(baseline_entries.clone()).unwrap(),
             today_partitions: usage_partitions(baseline_entries).unwrap(),
+            cursor_snapshot_key: None,
+            captured_at_ms: 0,
         };
         let job = ScanJob {
             command: &command,

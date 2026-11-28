@@ -20,7 +20,7 @@ type ReadFn = Arc<
         + Sync,
 >;
 type SyncFn = Arc<dyn Fn(SyncRequest) -> BoxedFuture<bool> + Send + Sync>;
-type ChangeFn = Arc<dyn Fn(bool) + Send + Sync>;
+type ChangeFn = Arc<dyn Fn(bool, Option<String>) + Send + Sync>;
 type ErrorFn = Arc<dyn Fn(String) + Send + Sync>;
 type SourceRestoreFn = Arc<dyn Fn() + Send + Sync>;
 
@@ -358,17 +358,22 @@ async fn publish_read(
         return Err(String::from(ITERATION_CANCELLED));
     }
     let read = result?;
-    let outcome = {
+    let (outcome, usage_key) = {
         let mut state = shared.state.lock().unwrap();
         let outcome = state.snapshot.publish_read(current, read);
+        let usage_key = if matches!(outcome, PublishOutcome::Published { .. }) {
+            crate::cursorsnapshot::snapshot_usage_key(&state.snapshot)
+        } else {
+            None
+        };
         if matches!(outcome, PublishOutcome::Published { .. }) {
             state.initialized = true;
             finish_context_waiters(&mut state, current, None);
         }
-        outcome
+        (outcome, usage_key)
     };
     match outcome {
-        PublishOutcome::Published { changed } => (shared.on_change)(changed),
+        PublishOutcome::Published { changed } => (shared.on_change)(changed, usage_key),
         PublishOutcome::ContextSuperseded => {}
     }
     Ok(())
@@ -494,7 +499,7 @@ mod tests {
             context(),
             read,
             sync,
-            Arc::new(move |changed| changes.lock().unwrap().push(changed)),
+            Arc::new(move |changed, _| changes.lock().unwrap().push(changed)),
             Arc::new(|_| {}),
             Arc::new(|| {}),
         )
@@ -611,7 +616,7 @@ mod tests {
             context(),
             Arc::new(|_, _| Box::pin(async { Ok(read_result(1)) })),
             Arc::new(|_| Box::pin(async { false })),
-            Arc::new(move |changed| changes.lock().unwrap().push(changed)),
+            Arc::new(move |changed, _| changes.lock().unwrap().push(changed)),
             Arc::new(|_| {}),
             Arc::new(move || {
                 restored_fn.fetch_add(1, Ordering::SeqCst);
