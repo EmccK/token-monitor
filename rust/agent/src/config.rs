@@ -11,6 +11,7 @@ pub struct AgentConfig {
     pub clients: String,
     pub all_time_since: String,
     pub command_timeout_ms: f64,
+    pub all_time_timeout_ms: f64,
     pub limits_enabled: bool,
     pub limits_refresh_ms: f64,
     pub limits_refresh_mode: String,
@@ -128,6 +129,19 @@ fn default_device_id(hostname: &str) -> String {
     }
 }
 
+fn finite_positive_number(value: Option<&str>) -> Option<f64> {
+    value
+        .and_then(|text| jssemantics::string_to_number(text).into())
+        .filter(|number| number.is_finite() && *number > 0.0)
+}
+
+fn clamp_timer_delay_ms(value: serde_json::Value, fallback_ms: f64) -> f64 {
+    selfsynccore_rs::port::clamp_timer_delay_ms(value, serde_json::Value::from(fallback_ms))
+        .ok()
+        .and_then(|value| value.as_f64())
+        .unwrap_or(fallback_ms)
+}
+
 pub fn config_from(argv: &[String], env: &HashMap<String, String>, hostname: &str) -> AgentConfig {
     let args = parse_args(argv);
     let hub_url = arg_or_env(&args, &["hub", "hubUrl"], env, "TOKEN_MONITOR_HUB_URL")
@@ -176,6 +190,27 @@ pub fn config_from(argv: &[String], env: &HashMap<String, String>, hostname: &st
         ),
         120_000.0,
     );
+    let explicit_all_time =
+        finite_positive_number(args.get("allTimeTimeoutMs").map(String::as_str));
+    let env_all_time = env
+        .get("TOKEN_MONITOR_ALL_TIME_TIMEOUT_MS")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty());
+    let legacy_all_time = if args.contains_key("timeoutMs")
+        || env.contains_key("TOKEN_MONITOR_TOKSCALE_TIMEOUT_MS")
+    {
+        Some(command_timeout_ms)
+    } else {
+        None
+    };
+    let all_time_input = explicit_all_time
+        .map(serde_json::Value::from)
+        .or_else(|| env_all_time.map(|value| serde_json::Value::String(value.to_string())))
+        .or_else(|| legacy_all_time.map(serde_json::Value::from))
+        .unwrap_or_else(|| serde_json::json!({"$undefined": true}));
+    let command_fallback =
+        clamp_timer_delay_ms(serde_json::Value::from(command_timeout_ms), 120_000.0).max(300_000.0);
+    let all_time_timeout_ms = clamp_timer_delay_ms(all_time_input, command_fallback);
     AgentConfig {
         hub_url,
         secret,
@@ -201,6 +236,7 @@ pub fn config_from(argv: &[String], env: &HashMap<String, String>, hostname: &st
         .unwrap_or("2024-01-01")
         .to_string(),
         command_timeout_ms,
+        all_time_timeout_ms,
         limits_enabled: parse_boolean(
             arg_or_env(
                 &args,
@@ -356,5 +392,27 @@ mod tests {
         );
         assert_eq!(config.limits_refresh_mode, "adaptive");
         assert!(!config.watch_enabled);
+    }
+    #[test]
+    fn all_time_timeout_defaults_to_five_minutes() {
+        let env = HashMap::new();
+        let config = config_from(&[], &env, "host");
+        assert_eq!(config.all_time_timeout_ms, 300_000.0);
+    }
+
+    #[test]
+    fn explicit_command_timeout_becomes_legacy_all_time_timeout() {
+        let env = HashMap::new();
+        let config = config_from(&["--timeoutMs".into(), "600000".into()], &env, "host");
+        assert_eq!(config.command_timeout_ms, 600_000.0);
+        assert_eq!(config.all_time_timeout_ms, 600_000.0);
+    }
+
+    #[test]
+    fn all_time_timeout_explicit_value_wins() {
+        let mut env = HashMap::new();
+        env.insert("TOKEN_MONITOR_ALL_TIME_TIMEOUT_MS".into(), "900000".into());
+        let config = config_from(&["--timeoutMs".into(), "600000".into()], &env, "host");
+        assert_eq!(config.all_time_timeout_ms, 900_000.0);
     }
 }

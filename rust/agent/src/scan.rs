@@ -535,6 +535,7 @@ pub async fn run_serial_scan(
     all_time_since: &str,
     time_zone: &str,
     timeout_ms: u64,
+    all_time_timeout_ms: u64,
     workspaces: bool,
 ) -> Result<Value, String> {
     let mut windows_json = Map::new();
@@ -552,7 +553,11 @@ pub async fn run_serial_scan(
             &flags,
             &[],
             time_zone,
-            timeout_ms,
+            if name == "allTime" {
+                all_time_timeout_ms
+            } else {
+                timeout_ms
+            },
             workspaces,
         )
         .await?;
@@ -727,7 +732,7 @@ printf '{"entries":[]}'
             .await
             .unwrap();
         assert!(report.is_none());
-        let serial = run_serial_scan(&command, "claude", "2024-01-01", "UTC", 1000, true)
+        let serial = run_serial_scan(&command, "claude", "2024-01-01", "UTC", 1000, 1000, true)
             .await
             .unwrap();
         assert_eq!(serial["schemaVersion"], serde_json::json!(1));

@@ -86,7 +86,7 @@ pub async fn collect_raw_usage_once(
             &clients,
             &windows,
             &time_zone,
-            timeout_ms,
+            config.all_time_timeout_ms.max(1.0) as u64,
             config.projects_enabled,
         )
         .await?
@@ -99,6 +99,7 @@ pub async fn collect_raw_usage_once(
                     &config.all_time_since,
                     &time_zone,
                     timeout_ms,
+                    config.all_time_timeout_ms.max(1.0) as u64,
                     config.projects_enabled,
                 )
                 .await?
@@ -111,6 +112,7 @@ pub async fn collect_raw_usage_once(
             &config.all_time_since,
             &time_zone,
             timeout_ms,
+            config.all_time_timeout_ms.max(1.0) as u64,
             config.projects_enabled,
         )
         .await?
