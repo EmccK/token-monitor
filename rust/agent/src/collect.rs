@@ -105,6 +105,7 @@ pub struct UsageAnchor {
     pub today_partitions: Value,
     pub cursor_snapshot_key: Option<String>,
     pub native_past_ranges: Option<Value>,
+    pub pricing_revision: String,
     pub captured_at_ms: i64,
 }
 
@@ -408,6 +409,7 @@ enum CollectionMode<'a> {
 }
 
 pub const WATCH_ANCHOR_UNAVAILABLE: &str = "watch anchor unavailable";
+pub const PRICING_CHANGED_DURING_SCAN: &str = "pricing changed during scan";
 fn normalize_graph_history(parsed: Value, today_key: &str) -> Result<Value, String> {
     history_rs::port::normalize_history(
         parsed,
@@ -649,7 +651,13 @@ async fn collect_usage_once(
     .await?;
     let collected_ms = collection_clock_ms();
     let today_key = local_today_key(collected_ms)?;
+    let tick_pricing_revision = pricing_revision(env)?;
+    let pricing_changed = state
+        .usage_anchor
+        .as_ref()
+        .is_some_and(|anchor| anchor.pricing_revision != tick_pricing_revision);
     let period_windows = compute_period_windows(collected_ms)?;
+    let include_history = include_history || (full_scan && pricing_changed);
     let windows = full_tick_windows(&today_key, &config.all_time_since, true, false);
     let time_zone = prop(&period_windows, "timeZone")
         .and_then(Value::as_str)
@@ -690,10 +698,11 @@ async fn collect_usage_once(
         };
         let requested_targets = normalized_target_clients(&clients, target_clients)?;
         let calendar_key = crate::scan::collection_calendar_key(collected_ms)?;
-        let anchor = state
-            .usage_anchor
-            .clone()
-            .filter(|anchor| anchor.date_key == today_key && anchor.calendar_key == calendar_key);
+        let anchor = state.usage_anchor.clone().filter(|anchor| {
+            anchor.date_key == today_key
+                && anchor.calendar_key == calendar_key
+                && anchor.pricing_revision == tick_pricing_revision
+        });
         let Some(anchor) = anchor else {
             return Err(String::from(WATCH_ANCHOR_UNAVAILABLE));
         };
@@ -749,6 +758,7 @@ async fn collect_usage_once(
             today_partitions,
             cursor_snapshot_key,
             native_past_ranges: native_past_ranges.clone(),
+            pricing_revision: tick_pricing_revision.clone(),
             captured_at_ms: collected_ms,
         });
     } else {
@@ -807,6 +817,9 @@ async fn collect_usage_once(
         all_time.clone(),
         serde_json::json!({"sourceChecks": source_checks.clone()}),
     )?;
+    if pricing_revision(env)? != tick_pricing_revision {
+        return Err(String::from(PRICING_CHANGED_DURING_SCAN));
+    }
     let history_for_activity = history.clone().unwrap_or(Value::Null);
     state.last_activity_days = collectoractivity_rs::port::merge_client_activity_days(
         state.last_activity_days.clone(),
@@ -1125,6 +1138,7 @@ print(json.dumps({'entries': entries}))
             today_partitions: usage_partitions(baseline_entries).unwrap(),
             cursor_snapshot_key: None,
             native_past_ranges: None,
+            pricing_revision: String::from("test-pricing"),
             captured_at_ms: 0,
         };
         let job = ScanJob {
@@ -1207,6 +1221,7 @@ print(json.dumps({'entries': entries}))
             today_partitions: usage_partitions(baseline_entries).unwrap(),
             cursor_snapshot_key: None,
             native_past_ranges: None,
+            pricing_revision: String::from("test-pricing"),
             captured_at_ms: 0,
         };
         let job = ScanJob {

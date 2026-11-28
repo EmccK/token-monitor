@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::time::Instant;
 
-use crate::collect::{CollectionState, WATCH_ANCHOR_UNAVAILABLE};
+use crate::collect::{CollectionState, PRICING_CHANGED_DURING_SCAN, WATCH_ANCHOR_UNAVAILABLE};
 use crate::config::AgentConfig;
 use crate::cursorcache::{CursorCacheReadInput, read_cursor_cache_snapshot};
 use crate::cursorsnapshot::CursorSnapshotContext;
@@ -569,18 +569,31 @@ async fn collect_full_and_post(
     }
     let cursor_revision_unpublished = cursor_source
         .is_some_and(|source| Some(source.snapshot_revision()) != published_cursor_revision);
-    let include_history = include_history || cursor_revision_unpublished;
-    let snapshot = cursor_source.map(CursorUsageSource::snapshot);
-    let summary = crate::collect::collect_raw_usage_once_with_cursor(
-        ctx.config,
-        ctx.env,
-        ctx.data_dir,
-        ctx.hostname,
-        include_history,
-        state,
-        snapshot.as_ref(),
-    )
-    .await?;
+    let mut include_history = include_history || cursor_revision_unpublished;
+    let mut snapshot = cursor_source.map(CursorUsageSource::snapshot);
+    let mut replayed = false;
+    let summary = loop {
+        match crate::collect::collect_raw_usage_once_with_cursor(
+            ctx.config,
+            ctx.env,
+            ctx.data_dir,
+            ctx.hostname,
+            include_history,
+            state,
+            snapshot.as_ref(),
+        )
+        .await
+        {
+            Err(error) if error == PRICING_CHANGED_DURING_SCAN && !replayed => {
+                replayed = true;
+                include_history = true;
+                let replay_context = current_cursor_context(ctx.env);
+                fence_cursor_lane_context(cursor_source, replay_context.as_ref()).await?;
+                snapshot = cursor_source.map(CursorUsageSource::snapshot);
+            }
+            result => break result?,
+        }
+    };
     let revision = snapshot.as_ref().map(|snapshot| snapshot.revision);
     post_summary(ctx.config, uploader, summary).await?;
     Ok(revision)
@@ -655,7 +668,7 @@ async fn collect_targeted_or_upgraded_and_post(
         .await
         .map(|revision| (true, revision));
     }
-    collect_watch_and_post(
+    match collect_watch_and_post(
         ctx,
         uploader,
         target_clients,
@@ -664,6 +677,20 @@ async fn collect_targeted_or_upgraded_and_post(
         lane_sync,
     )
     .await
+    {
+        Err(error) if error == PRICING_CHANGED_DURING_SCAN => collect_full_and_post(
+            ctx,
+            uploader,
+            true,
+            state,
+            cursor_source,
+            CursorLaneSync::Skip,
+            published_cursor_revision,
+        )
+        .await
+        .map(|revision| (true, revision)),
+        result => result,
+    }
 }
 
 fn schedule_stable_events(
