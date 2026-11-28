@@ -16,6 +16,16 @@ clientidentitysplits-rs = { path = "../clientidentitysplits-rs" }
 clientcatalog-rs = { path = "../clientcatalog-rs" }
 tokscalecapabilities-rs = { path = "../tokscalecapabilities-rs" }
 clienttracking-rs = { path = "../clienttracking-rs" }
+collectoractivity-rs = { path = "../collectoractivity-rs" }
+clienthealth-rs = { path = "../clienthealth-rs" }
+collectorstatus-rs = { path = "../collectorstatus-rs" }
+tokscaleconfig-rs = { path = "../tokscaleconfig-rs" }
+reasonixpaths-rs = { path = "../reasonixpaths-rs" }
+dshpaths-rs = { path = "../dshpaths-rs" }
+devinpaths-rs = { path = "../devinpaths-rs" }
+claudepaths-rs = { path = "../claudepaths-rs" }
+clientsourcepaths-rs = { path = "../clientsourcepaths-rs" }
+clientsourceregistration-rs = { path = "../clientsourceregistration-rs" }
 collectorclock-rs = { path = "../collectorclock-rs" }
 history-rs = { path = "../history-rs" }
 selfsynccore-rs = { path = "../selfsynccore-rs" }

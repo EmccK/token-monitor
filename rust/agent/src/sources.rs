@@ -1,0 +1,1709 @@
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceRoot {
+    pub id: String,
+    pub dir: String,
+    pub source_path: Option<String>,
+    pub optional: bool,
+    pub custom: bool,
+}
+
+impl SourceRoot {
+    fn new(id: &str, dir: String) -> Self {
+        Self {
+            id: id.into(),
+            dir,
+            source_path: None,
+            optional: false,
+            custom: false,
+        }
+    }
+    fn file(id: &str, dir: String, file: String) -> Self {
+        Self {
+            id: id.into(),
+            dir,
+            source_path: Some(file),
+            optional: false,
+            custom: false,
+        }
+    }
+    fn optional(mut self, optional: bool) -> Self {
+        self.optional = optional;
+        self
+    }
+}
+
+fn join(base: &str, parts: &[&str]) -> String {
+    let mut path = PathBuf::from(base);
+    for part in parts {
+        path.push(part);
+    }
+    path.to_string_lossy().into_owned()
+}
+
+fn dirname(path: &str) -> String {
+    Path::new(path)
+        .parent()
+        .map(|parent| parent.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn nonblank<'a>(env: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+    env.get(key)
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn nonblank_path(env: &HashMap<String, String>, key: &str, fallback: String) -> String {
+    nonblank(env, key).unwrap_or(&fallback).to_string()
+}
+
+fn env_json(env: &HashMap<String, String>) -> Value {
+    Value::Object(
+        env.iter()
+            .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+            .collect::<Map<_, _>>(),
+    )
+}
+
+fn path_options(env: &HashMap<String, String>, home: &str, platform: &str) -> Value {
+    json!({"env": env_json(env), "homeDir": home, "platform": platform})
+}
+
+fn string_port(value: Value) -> Result<String, String> {
+    value
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| String::from("path helper did not return a string"))
+}
+
+fn tokscale_home(
+    env: &HashMap<String, String>,
+    home: &str,
+    platform: &str,
+) -> Result<String, String> {
+    string_port(tokscaleconfig_rs::port::tokscale_home_dir(path_options(
+        env, home, platform,
+    ))?)
+}
+
+fn tokscale_config(
+    env: &HashMap<String, String>,
+    home: &str,
+    platform: &str,
+) -> Result<String, String> {
+    string_port(tokscaleconfig_rs::port::tokscale_config_dir(path_options(
+        env, home, platform,
+    ))?)
+}
+
+fn xdg_data_home(tokscale_home: &str, env: &HashMap<String, String>) -> String {
+    nonblank_path(
+        env,
+        "XDG_DATA_HOME",
+        join(tokscale_home, &[".local", "share"]),
+    )
+}
+
+fn is_dir(path: &str) -> bool {
+    std::fs::metadata(path)
+        .map(|stat| stat.is_dir())
+        .unwrap_or(false)
+}
+
+fn is_file(path: &str) -> bool {
+    std::fs::metadata(path)
+        .map(|stat| stat.is_file())
+        .unwrap_or(false)
+}
+
+fn realpath_or(path: &str) -> String {
+    std::fs::canonicalize(path)
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
+}
+
+fn simple_host_roots(client: &str, home: &str) -> Result<Vec<(String, String)>, String> {
+    let value = clientsourceregistration_rs::port::simple_host_source_roots(
+        Value::String(client.into()),
+        Value::String(home.into()),
+    )?;
+    let mut out = Vec::new();
+    for pair in value.as_array().into_iter().flatten() {
+        let Some(values) = pair.as_array() else {
+            continue;
+        };
+        if values.len() == 2 {
+            out.push((
+                values[0].as_str().unwrap_or_default().to_string(),
+                values[1].as_str().unwrap_or_default().to_string(),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn add_simple(
+    by_client: &mut HashMap<String, Vec<SourceRoot>>,
+    enabled: &HashSet<String>,
+    client: &str,
+    home: &str,
+) -> Result<(), String> {
+    if enabled.contains(client) {
+        let roots = simple_host_roots(client, home)?
+            .into_iter()
+            .map(|(id, dir)| SourceRoot::new(&id, dir))
+            .collect();
+        by_client.insert(client.into(), roots);
+    }
+    Ok(())
+}
+
+fn tokscale_headless_roots(home: &str, env: &HashMap<String, String>) -> Vec<(String, bool)> {
+    if let Some(configured) = nonblank(env, "TOKSCALE_HEADLESS_DIR") {
+        return vec![(configured.to_string(), false)];
+    }
+    vec![
+        (join(home, &[".config", "tokscale", "headless"]), true),
+        (
+            join(
+                home,
+                &["Library", "Application Support", "tokscale", "headless"],
+            ),
+            true,
+        ),
+    ]
+}
+
+fn resolve_hermes_home(env: &HashMap<String, String>, home: &str, platform: &str) -> String {
+    if let Some(configured) = nonblank(env, "HERMES_HOME") {
+        return configured.to_string();
+    }
+    let dot = join(home, &[".hermes"]);
+    if is_file(&join(&dot, &["state.db"])) {
+        return dot.clone();
+    }
+    if platform == "win32" {
+        let local = nonblank_path(env, "LOCALAPPDATA", join(home, &["AppData", "Local"]));
+        let native = join(&local, &["hermes"]);
+        if is_file(&join(&native, &["state.db"])) {
+            return native;
+        }
+    }
+    dot
+}
+
+fn hermes_profile_dirs(hermes_home: &str) -> Vec<String> {
+    let profiles = join(hermes_home, &["profiles"]);
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&profiles) {
+        for entry in entries.flatten() {
+            if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let dir = entry.path().to_string_lossy().into_owned();
+            if is_file(&join(&dir, &["state.db"])) {
+                out.push(dir);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn goose_files(
+    home: &str,
+    tokscale_home: &str,
+    platform: &str,
+    env: &HashMap<String, String>,
+) -> Vec<String> {
+    if let Some(root) = nonblank(env, "GOOSE_PATH_ROOT")
+        && Path::new(root).is_absolute()
+    {
+        return vec![join(root, &["data", "sessions", "sessions.db"])];
+    }
+    let mut files = Vec::new();
+    if platform == "win32" {
+        let roaming = nonblank_path(env, "APPDATA", join(home, &["AppData", "Roaming"]));
+        files.push(join(
+            &roaming,
+            &["Block", "goose", "data", "sessions", "sessions.db"],
+        ));
+        if !env.get("APPDATA").is_some_and(|value| !value.is_empty()) {
+            let desktop_home = nonblank_path(env, "HOME", home.to_string());
+            files.push(join(
+                &desktop_home,
+                &[
+                    "AppData",
+                    "Roaming",
+                    "Block",
+                    "goose",
+                    "data",
+                    "sessions",
+                    "sessions.db",
+                ],
+            ));
+        }
+    }
+    files.extend([
+        join(
+            &xdg_data_home(tokscale_home, env),
+            &["goose", "sessions", "sessions.db"],
+        ),
+        join(
+            home,
+            &[
+                "Library",
+                "Application Support",
+                "goose",
+                "sessions",
+                "sessions.db",
+            ],
+        ),
+        join(
+            home,
+            &[
+                "Library",
+                "Application Support",
+                "Block",
+                "goose",
+                "sessions",
+                "sessions.db",
+            ],
+        ),
+        join(
+            home,
+            &[
+                ".local",
+                "share",
+                "Block",
+                "goose",
+                "sessions",
+                "sessions.db",
+            ],
+        ),
+    ]);
+    let mut seen = HashSet::new();
+    files
+        .into_iter()
+        .filter(|file| seen.insert(file.clone()))
+        .collect()
+}
+
+fn cursor_cache_dir(env: &HashMap<String, String>, tokscale_home: &str) -> String {
+    let config = nonblank(env, "TOKSCALE_CONFIG_DIR")
+        .map(str::to_string)
+        .unwrap_or_else(|| join(tokscale_home, &[".config", "tokscale"]));
+    join(&config, &["cursor-cache"])
+}
+
+fn antigravity_cli_data_dir(home: &str, env: &HashMap<String, String>) -> String {
+    let gemini_home = nonblank_path(env, "GEMINI_CLI_HOME", join(home, &[".gemini"]));
+    join(&gemini_home, &["antigravity-cli", "conversations"])
+}
+
+fn discover_antigravity_acp_paths(home: &str, env: &HashMap<String, String>) -> Vec<String> {
+    let configured = nonblank(env, "T3CODE_HOME").map(str::to_string);
+    let t3_home = configured.unwrap_or_else(|| join(home, &[".t3"]));
+    let profiles = join(&t3_home, &["userdata", "providers", "antigravity"]);
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(&profiles) {
+        let mut names = entries
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        for name in names {
+            let dir = join(&profiles, &[&name, "antigravity-acp", "conversations"]);
+            if dir.contains(',') || dir.contains('\n') || dir.contains('\r') || !is_dir(&dir) {
+                continue;
+            }
+            if seen.insert(realpath_or(&dir)) {
+                out.push(dir);
+            }
+        }
+    }
+    out
+}
+
+fn kimi_code_sessions_home(home: &str, env: &HashMap<String, String>) -> String {
+    let root = nonblank_path(env, "KIMI_CODE_HOME", join(home, &[".kimi-code"]));
+    join(&root, &["sessions"])
+}
+
+fn kimi_work_sessions_roots(
+    home: &str,
+    platform: &str,
+    env: &HashMap<String, String>,
+) -> Vec<String> {
+    let suffix = [
+        "kimi-desktop",
+        "daimon-share",
+        "daimon",
+        "runtime",
+        "kimi-code",
+        "home",
+        "sessions",
+    ];
+    if platform == "darwin" {
+        return vec![join(
+            home,
+            &[&["Library", "Application Support"][..], &suffix[..]].concat(),
+        )];
+    }
+    if platform == "win32" {
+        let mut roots = vec![join(
+            home,
+            &[&["AppData", "Roaming"][..], &suffix[..]].concat(),
+        )];
+        if let Some(appdata) = env.get("APPDATA").filter(|value| !value.is_empty()) {
+            let configured = join(appdata, &["kimi-desktop", "daimon-storage.json"]);
+            let share = std::fs::read_to_string(configured)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .and_then(|json| {
+                    json.get("shareDir")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .filter(|value| !value.trim().is_empty())
+                .map(|share| {
+                    join(
+                        &share,
+                        &["daimon", "runtime", "kimi-code", "home", "sessions"],
+                    )
+                });
+            roots.push(share.unwrap_or_else(|| join(appdata, &suffix)));
+        }
+        let mut seen = HashSet::new();
+        return roots
+            .into_iter()
+            .filter(|root| seen.insert(root.clone()))
+            .collect();
+    }
+    vec![]
+}
+
+fn copilot_exporter(env: &HashMap<String, String>) -> Option<(String, String)> {
+    let configured = nonblank(env, "COPILOT_OTEL_FILE_EXPORTER_PATH")?;
+    let file = if Path::new(configured).is_absolute() {
+        configured.to_string()
+    } else {
+        std::env::current_dir()
+            .ok()?
+            .join(configured)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let dir = dirname(&file);
+    if dir.is_empty() || dir == "/" {
+        return None;
+    }
+    Some((dir, file))
+}
+
+fn prime_agent_session_roots(home: &str, env: &HashMap<String, String>) -> Vec<String> {
+    let expand = |value: &str| {
+        if value == "~" {
+            home.to_string()
+        } else if let Some(rest) = value.strip_prefix("~/") {
+            join(home, &[rest])
+        } else {
+            value.to_string()
+        }
+    };
+    let with_artifacts = |sessions: String| {
+        let artifacts = join(&dirname(&sessions), &["session-artifacts"]);
+        vec![sessions, artifacts]
+    };
+    if let Some(override_dir) = env
+        .get("PRIME_AGENT_SESSION_DIR")
+        .or_else(|| env.get("PRIME_AGENT_CODING_AGENT_SESSION_DIR"))
+        .filter(|value| !value.is_empty())
+    {
+        return with_artifacts(expand(override_dir));
+    }
+    let agent_dir = env
+        .get("PRIME_AGENT_CODING_AGENT_DIR")
+        .filter(|value| !value.is_empty())
+        .map(|value| expand(value))
+        .unwrap_or_else(|| join(home, &[".prime", "agent"]));
+    let cwd = std::env::current_dir()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| String::from("."));
+    let mut session_dir: Option<Option<String>> = None;
+    for file in [
+        join(&agent_dir, &["settings.json"]),
+        join(&cwd, &[".prime", "agent", "settings.json"]),
+    ] {
+        if let Ok(text) = std::fs::read_to_string(file)
+            && let Ok(settings) = serde_json::from_str::<Value>(&text)
+        {
+            if settings.get("sessionDir").is_some_and(Value::is_null) {
+                session_dir = Some(None);
+            } else if let Some(value) = settings.get("sessionDir").and_then(Value::as_str) {
+                session_dir = Some(Some(value.to_string()));
+            }
+        }
+    }
+    match session_dir {
+        Some(None) => with_artifacts(join(&agent_dir, &["sessions"])),
+        Some(Some(value)) if value.is_empty() => {
+            vec![cwd.clone(), join(&cwd, &["session-artifacts"])]
+        }
+        Some(Some(value)) => with_artifacts(expand(&value)),
+        None => with_artifacts(join(&agent_dir, &["sessions"])),
+    }
+}
+
+fn mcode_session_dirs(home: &str, env: &HashMap<String, String>) -> Vec<String> {
+    for key in ["MINIMAX_DATA_DIR", "MAVIS_DATA_DIR"] {
+        if let Some(value) = nonblank(env, key) {
+            return vec![join(value, &["v2", "sessions"])];
+        }
+    }
+    let mut names = vec![String::from(".minimax"), String::from(".mavis")];
+    if let Ok(entries) = std::fs::read_dir(home) {
+        let mut profiles = entries
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_type()
+                    .map(|kind| kind.is_dir() || kind.is_symlink())
+                    .unwrap_or(false)
+            })
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                [".minimax", ".mavis"].iter().any(|base| {
+                    name.starts_with(&format!("{base}-")) && name.len() > base.len() + 1
+                })
+            })
+            .collect::<Vec<_>>();
+        profiles.sort();
+        names.extend(profiles);
+    }
+    let mut seen = HashSet::new();
+    names
+        .into_iter()
+        .map(|name| join(home, &[&name]))
+        .filter(|dir| seen.insert(realpath_or(dir)))
+        .map(|dir| join(&dir, &["v2", "sessions"]))
+        .collect()
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum SenpiTaskState {
+    NoBlock,
+    NonAbsolute,
+    Absolute(String),
+}
+
+fn strip_jsonc(text: &str) -> String {
+    fn scan(input: &[u8], strip_comments: bool) -> Vec<u8> {
+        let mut out = Vec::with_capacity(input.len());
+        let mut i = 0;
+        let mut string = false;
+        let mut escaped = false;
+        while i < input.len() {
+            let b = input[i];
+            if string {
+                out.push(b);
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    string = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                string = true;
+                out.push(b);
+                i += 1;
+                continue;
+            }
+            if strip_comments && b == b'/' && input.get(i + 1) == Some(&b'/') {
+                while i < input.len() && input[i] != b'\n' && input[i] != b'\r' {
+                    i += 1;
+                }
+                continue;
+            }
+            if strip_comments && b == b'/' && input.get(i + 1) == Some(&b'*') {
+                i += 2;
+                while i + 1 < input.len() && !(input[i] == b'*' && input[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(input.len());
+                continue;
+            }
+            if !strip_comments && b == b',' {
+                let mut next = i + 1;
+                while next < input.len() && input[next].is_ascii_whitespace() {
+                    next += 1;
+                }
+                if matches!(input.get(next), Some(b'}') | Some(b']')) {
+                    i += 1;
+                    continue;
+                }
+            }
+            out.push(b);
+            i += 1;
+        }
+        out
+    }
+    let without_comments = scan(text.as_bytes(), true);
+    let without_commas = scan(&without_comments, false);
+    String::from_utf8_lossy(&without_commas).into_owned()
+}
+
+fn read_senpi_task_state(project: &str) -> SenpiTaskState {
+    for name in ["omo.jsonc", "omo.json"] {
+        let file = join(project, &[".omo", name]);
+        let Ok(meta) = std::fs::metadata(&file) else {
+            continue;
+        };
+        if meta.len() > 256 * 1024 {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let Ok(config) = serde_json::from_str::<Value>(&strip_jsonc(&text)) else {
+            continue;
+        };
+        if !config
+            .as_object()
+            .is_some_and(|object| object.contains_key("task"))
+        {
+            return SenpiTaskState::NoBlock;
+        }
+        return config
+            .get("task")
+            .and_then(|task| task.get("state_dir"))
+            .and_then(Value::as_str)
+            .filter(|dir| Path::new(dir).is_absolute())
+            .map(|dir| SenpiTaskState::Absolute(dir.to_string()))
+            .unwrap_or(SenpiTaskState::NonAbsolute);
+    }
+    SenpiTaskState::NoBlock
+}
+
+fn senpi_project_cwds(sessions: &str) -> HashSet<String> {
+    let mut projects = HashSet::new();
+    let Ok(entries) = std::fs::read_dir(sessions) else {
+        return projects;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let kind = entry.file_type().ok();
+        let is_dir_entry = kind.is_some_and(|kind| kind.is_dir())
+            || (kind.is_some_and(|kind| kind.is_symlink()) && dir.is_dir());
+        if !is_dir_entry {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for file in files.flatten() {
+            if !file.file_name().to_string_lossy().ends_with(".jsonl") {
+                continue;
+            }
+            let kind = file.file_type().ok();
+            if !kind.is_some_and(|kind| kind.is_file() || kind.is_symlink()) {
+                continue;
+            }
+            let path = file.path();
+            if !std::fs::metadata(&path)
+                .map(|meta| meta.is_file())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            use std::io::Read;
+            let mut bytes = vec![0; 8192];
+            let count = std::fs::File::open(&path)
+                .and_then(|mut file| file.read(&mut bytes))
+                .unwrap_or(0);
+            let end = bytes[..count]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .unwrap_or(count);
+            let Ok(header) = serde_json::from_slice::<Value>(&bytes[..end]) else {
+                continue;
+            };
+            if header.get("type").and_then(Value::as_str) != Some("session") {
+                continue;
+            }
+            if let Some(cwd) = header
+                .get("cwd")
+                .and_then(Value::as_str)
+                .filter(|cwd| Path::new(cwd).is_absolute())
+            {
+                projects.insert(cwd.to_string());
+            }
+        }
+    }
+    projects
+}
+
+fn senpi_roots(home: &str, env: &HashMap<String, String>) -> Vec<SourceRoot> {
+    let sessions = nonblank(env, "SENPI_CODING_AGENT_DIR")
+        .map(|dir| join(dir, &["sessions"]))
+        .unwrap_or_else(|| join(home, &[".senpi", "agent", "sessions"]));
+    let omo_sessions = join(home, &[".omo", "agent", "sessions"]);
+    let mut roots = vec![
+        SourceRoot::new("senpi-sessions", sessions.clone()),
+        SourceRoot::new("senpi-omo-sessions", omo_sessions.clone()),
+        SourceRoot::new("senpi-omo-memory", join(home, &[".omo", "memory"])),
+    ];
+    let extra = nonblank(env, "SENPI_CODING_AGENT_SESSION_DIR").map(str::to_string);
+    let mut projects = HashSet::from([home.to_string()]);
+    if let Ok(cwd) = std::env::current_dir() {
+        projects.insert(cwd.to_string_lossy().into_owned());
+    }
+    let mut scan_dirs = HashSet::from([sessions, omo_sessions]);
+    if let Some(extra) = &extra {
+        scan_dirs.insert(extra.clone());
+    }
+    for dir in scan_dirs {
+        projects.extend(senpi_project_cwds(&dir));
+    }
+    let user_state = read_senpi_task_state(home);
+    let mut task_dirs = HashSet::new();
+    let mut sorted_projects = projects.into_iter().collect::<Vec<_>>();
+    sorted_projects.sort();
+    for project in sorted_projects {
+        let state = read_senpi_task_state(&project);
+        let effective = if state == SenpiTaskState::NoBlock {
+            &user_state
+        } else {
+            &state
+        };
+        let dir = match effective {
+            SenpiTaskState::Absolute(dir) => join(dir, &["children"]),
+            SenpiTaskState::NoBlock | SenpiTaskState::NonAbsolute => {
+                join(&project, &[".omo", "senpi-task", "children"])
+            }
+        };
+        task_dirs.insert(dir);
+    }
+    let home_projects = join(home, &[".omo", "agent", "projects"]);
+    if let Ok(entries) = std::fs::read_dir(&home_projects) {
+        for entry in entries.flatten() {
+            let children = entry.path().join("senpi-task").join("children");
+            if children.is_dir() {
+                task_dirs.insert(children.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut sorted_task_dirs = task_dirs.into_iter().collect::<Vec<_>>();
+    sorted_task_dirs.sort();
+    roots.extend(
+        sorted_task_dirs
+            .into_iter()
+            .map(|dir| SourceRoot::new("senpi-task-children", dir)),
+    );
+    if let Some(extra) = extra {
+        roots.push(SourceRoot::new("senpi-sessions", extra));
+    }
+    roots
+}
+
+fn catpaw_sources(
+    home: &str,
+    tokscale_home: &str,
+    platform: &str,
+    env: &HashMap<String, String>,
+) -> (Vec<String>, Vec<String>) {
+    if platform != "darwin" && platform != "win32" {
+        return (vec![], vec![]);
+    }
+    let effective_home = if platform == "win32" {
+        tokscale_home
+    } else {
+        home
+    };
+    let roaming = nonblank_path(
+        env,
+        "APPDATA",
+        join(effective_home, &["AppData", "Roaming"]),
+    );
+    let support = if platform == "darwin" {
+        join(effective_home, &["Library", "Application Support"])
+    } else {
+        roaming
+    };
+    let roots = vec![
+        join(&support, &["catpaw-moon"]),
+        join(&support, &["catpaw-overseas"]),
+    ];
+    let mut db_paths = Vec::new();
+    for root in &roots {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            let mut names = entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| {
+                    if let Some(scope) = name
+                        .strip_prefix("catpaw-memory-")
+                        .and_then(|rest| rest.strip_suffix(".db"))
+                    {
+                        !scope.is_empty()
+                            && scope != "anon"
+                            && scope.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+                            })
+                    } else {
+                        false
+                    }
+                })
+                .collect::<Vec<_>>();
+            names.sort();
+            db_paths.extend(names.into_iter().map(|name| join(root, &[&name])));
+        }
+    }
+    (roots, db_paths)
+}
+
+fn port_string_array(value: Value) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect()
+}
+
+fn add_root(
+    by_client: &mut HashMap<String, Vec<SourceRoot>>,
+    enabled: &HashSet<String>,
+    client: &str,
+    roots: Vec<SourceRoot>,
+) {
+    if enabled.contains(client) {
+        by_client.insert(client.to_string(), roots);
+    }
+}
+
+/// Client source roots, including filesystem-enumerated provider roots. Watch
+/// target derivation is separate; this table is the stat-only probing basis.
+pub fn client_source_roots(
+    clients_csv: &str,
+    env: &HashMap<String, String>,
+    home: &str,
+    platform: &str,
+) -> Result<HashMap<String, Vec<SourceRoot>>, String> {
+    let enabled: HashSet<String> = clients_csv
+        .split(',')
+        .map(|client| client.trim().to_ascii_lowercase())
+        .filter(|client| !client.is_empty())
+        .collect();
+    let mut by_client: HashMap<String, Vec<SourceRoot>> = HashMap::new();
+    let ts_home = tokscale_home(env, home, platform)?;
+    let xdg_home = xdg_data_home(&ts_home, env);
+
+    if enabled.contains("claude") {
+        let roots_value = claudepaths_rs::port::claude_session_roots(
+            json!({"env": env_json(env), "homeDir": home}),
+        )?;
+        let mut roots = vec![
+            SourceRoot::new(
+                "claude-projects",
+                roots_value
+                    .get("projects")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&join(home, &[".claude", "projects"]))
+                    .to_string(),
+            ),
+            SourceRoot::new(
+                "claude-transcripts",
+                roots_value
+                    .get("transcripts")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&join(home, &[".claude", "transcripts"]))
+                    .to_string(),
+            ),
+        ];
+        for (id, dir) in simple_host_roots("claude", &ts_home)? {
+            roots.push(SourceRoot::new(&id, dir).optional(true));
+        }
+        add_root(&mut by_client, &enabled, "claude", roots);
+    }
+
+    if enabled.contains("codex") {
+        let codex_home = nonblank_path(env, "CODEX_HOME", join(home, &[".codex"]));
+        let mut roots = vec![
+            SourceRoot::new("codex-sessions", join(&codex_home, &["sessions"])),
+            SourceRoot::new("codex-sessions", join(&codex_home, &["archived_sessions"])),
+        ];
+        for (dir, optional) in tokscale_headless_roots(home, env) {
+            roots
+                .push(SourceRoot::new("codex-sessions", join(&dir, &["codex"])).optional(optional));
+        }
+        add_root(&mut by_client, &enabled, "codex", roots);
+    }
+
+    if enabled.contains("hermes") {
+        let hermes_home = resolve_hermes_home(env, home, platform);
+        let mut roots = vec![SourceRoot::new("hermes-home", hermes_home.clone())];
+        roots.extend(
+            hermes_profile_dirs(&hermes_home)
+                .into_iter()
+                .map(|dir| SourceRoot::new("hermes-profile", dir)),
+        );
+        add_root(&mut by_client, &enabled, "hermes", roots);
+    }
+
+    add_root(
+        &mut by_client,
+        &enabled,
+        "jcode",
+        vec![SourceRoot::new(
+            "jcode-sessions",
+            join(
+                &nonblank_path(env, "JCODE_HOME", join(&ts_home, &[".jcode"])),
+                &["sessions"],
+            ),
+        )],
+    );
+    if enabled.contains("prime-agent") {
+        let roots = prime_agent_session_roots(&ts_home, env);
+        add_root(
+            &mut by_client,
+            &enabled,
+            "prime-agent",
+            vec![
+                SourceRoot::new(
+                    "prime-agent-sessions",
+                    roots.first().cloned().unwrap_or_default(),
+                ),
+                SourceRoot::new(
+                    "prime-agent-artifacts",
+                    roots.get(1).cloned().unwrap_or_default(),
+                ),
+            ],
+        );
+    }
+    add_simple(&mut by_client, &enabled, "junie", &ts_home)?;
+    add_simple(&mut by_client, &enabled, "opencodereview", &ts_home)?;
+    if enabled.contains("goose") {
+        add_root(
+            &mut by_client,
+            &enabled,
+            "goose",
+            goose_files(home, &ts_home, platform, env)
+                .into_iter()
+                .map(|file| SourceRoot::file("goose-db", dirname(&file), file))
+                .collect(),
+        );
+    }
+    add_root(
+        &mut by_client,
+        &enabled,
+        "mistral",
+        vec![SourceRoot::new(
+            "mistral-sessions",
+            join(
+                &nonblank_path(env, "VIBE_HOME", join(&ts_home, &[".vibe"])),
+                &["logs", "session"],
+            ),
+        )],
+    );
+    add_root(
+        &mut by_client,
+        &enabled,
+        "opencode",
+        vec![SourceRoot::new(
+            "opencode-data",
+            join(&xdg_home, &["opencode"]),
+        )],
+    );
+    add_root(
+        &mut by_client,
+        &enabled,
+        "openclaw",
+        vec![SourceRoot::new(
+            "openclaw-agents",
+            join(home, &[".openclaw", "agents"]),
+        )],
+    );
+    add_root(
+        &mut by_client,
+        &enabled,
+        "amp",
+        vec![
+            SourceRoot::new("amp-threads", join(&xdg_home, &["amp", "threads"])),
+            SourceRoot::new(
+                "amp-threads",
+                join(
+                    &tokscale_config(env, home, platform)?,
+                    &["amp-cache", "threads"],
+                ),
+            )
+            .optional(true),
+        ],
+    );
+    add_simple(&mut by_client, &enabled, "droid", home)?;
+    add_root(
+        &mut by_client,
+        &enabled,
+        "cursor",
+        vec![SourceRoot::new(
+            "tokscale-cursor-cache",
+            cursor_cache_dir(env, &ts_home),
+        )],
+    );
+    let ts_config = tokscale_config(env, home, platform)?;
+    if enabled.contains("antigravity") {
+        let mut roots = vec![
+            SourceRoot::new(
+                "tokscale-antigravity-cache",
+                join(&ts_config, &["antigravity-cache"]),
+            ),
+            SourceRoot::new(
+                "antigravity-extension-data",
+                join(home, &[".gemini", "antigravity", "conversations"]),
+            ),
+        ];
+        roots.extend(
+            discover_antigravity_acp_paths(home, env)
+                .into_iter()
+                .map(|dir| SourceRoot::new("t3-antigravity-acp", dir).optional(true)),
+        );
+        add_root(&mut by_client, &enabled, "antigravity", roots);
+    }
+    add_root(
+        &mut by_client,
+        &enabled,
+        "gemini",
+        vec![SourceRoot::new(
+            "gemini-sessions",
+            join(
+                &nonblank_path(env, "GEMINI_CLI_HOME", join(&ts_home, &[".gemini"])),
+                &["tmp"],
+            ),
+        )],
+    );
+    if enabled.contains("kimi") {
+        let mut roots = vec![
+            SourceRoot::new("kimi-sessions", join(home, &[".kimi", "sessions"])),
+            SourceRoot::new("kimi-code-sessions", kimi_code_sessions_home(home, env)),
+        ];
+        roots.extend(
+            kimi_work_sessions_roots(home, platform, env)
+                .into_iter()
+                .map(|dir| SourceRoot::new("kimi-code-sessions", dir).optional(true)),
+        );
+        add_root(&mut by_client, &enabled, "kimi", roots);
+    }
+    add_simple(&mut by_client, &enabled, "qwen", home)?;
+    if enabled.contains("grok") {
+        let grok_home = nonblank_path(env, "GROK_HOME", join(home, &[".grok"]));
+        add_root(
+            &mut by_client,
+            &enabled,
+            "grok",
+            vec![
+                SourceRoot::new("grok-sessions", join(&grok_home, &["sessions"])),
+                SourceRoot::file(
+                    "grok-unified-log",
+                    join(&grok_home, &["logs"]),
+                    join(&grok_home, &["logs", "unified.jsonl"]),
+                ),
+            ],
+        );
+    }
+    if enabled.contains("copilot") {
+        let suffix = ["Code", "User", "workspaceStorage"];
+        let mut workspace_roots = vec![
+            join(
+                home,
+                &[&["Library", "Application Support"][..], &suffix[..]].concat(),
+            ),
+            join(home, &[&[".config"][..], &suffix[..]].concat()),
+            join(home, &[&["AppData", "Roaming"][..], &suffix[..]].concat()),
+        ];
+        if platform == "win32" {
+            let appdata = nonblank_path(env, "APPDATA", join(home, &["AppData", "Roaming"]));
+            workspace_roots.insert(2, join(&appdata, &suffix));
+        }
+        workspace_roots.dedup();
+        let copilot_home = join(home, &[".copilot"]);
+        let mut roots = vec![
+            SourceRoot::new("copilot-otel", join(&copilot_home, &["otel"])),
+            SourceRoot::new(
+                "copilot-session-state",
+                join(&copilot_home, &["session-state"]),
+            ),
+            SourceRoot::file(
+                "copilot-data",
+                copilot_home.clone(),
+                join(&copilot_home, &["data.db"]),
+            ),
+            SourceRoot::file(
+                "copilot-session-store",
+                copilot_home.clone(),
+                join(&copilot_home, &["session-store.db"]),
+            ),
+        ];
+        for dir in &workspace_roots {
+            roots.push(SourceRoot::new("vscode-workspace-storage", dir.clone()));
+        }
+        for dir in &workspace_roots {
+            roots.push(SourceRoot::new(
+                "vscode-empty-window-sessions",
+                join(&dirname(dir), &["globalStorage", "emptyWindowChatSessions"]),
+            ));
+        }
+        if let Some((dir, file)) = copilot_exporter(env) {
+            roots.push(SourceRoot::file("copilot-otel-exporter", dir, file));
+        }
+        add_root(&mut by_client, &enabled, "copilot", roots);
+    }
+    add_simple(&mut by_client, &enabled, "pi", home)?;
+    add_simple(&mut by_client, &enabled, "omp", home)?;
+    if enabled.contains("senpi") {
+        add_root(
+            &mut by_client,
+            &enabled,
+            "senpi",
+            senpi_roots(&ts_home, env),
+        );
+    }
+    add_root(
+        &mut by_client,
+        &enabled,
+        "zed",
+        vec![
+            SourceRoot::new("zed-threads", join(&xdg_home, &["zed", "threads"])),
+            SourceRoot::new(
+                "zed-threads",
+                join(home, &["Library", "Application Support", "Zed", "threads"]),
+            ),
+            SourceRoot::new(
+                "zed-threads",
+                join(
+                    &nonblank_path(env, "LOCALAPPDATA", join(home, &["AppData", "Local"])),
+                    &["Zed", "threads"],
+                ),
+            ),
+        ],
+    );
+    if enabled.contains("kilo") {
+        let suffix = [
+            "Code",
+            "User",
+            "globalStorage",
+            "kilocode.kilo-code",
+            "tasks",
+        ];
+        let mut roots = vec![
+            SourceRoot::file(
+                "kilo-db",
+                join(&xdg_home, &["kilo"]),
+                join(&xdg_home, &["kilo", "kilo.db"]),
+            ),
+            SourceRoot::new(
+                "kilocode-tasks",
+                join(&ts_home, &[&[".config"][..], &suffix[..]].concat()),
+            ),
+            SourceRoot::new(
+                "kilocode-tasks",
+                join(
+                    &ts_home,
+                    &[
+                        ".vscode-server",
+                        "data",
+                        "User",
+                        "globalStorage",
+                        "kilocode.kilo-code",
+                        "tasks",
+                    ],
+                ),
+            ),
+            SourceRoot::new(
+                "kilocode-tasks",
+                join(
+                    &ts_home,
+                    &[&["Library", "Application Support"][..], &suffix[..]].concat(),
+                ),
+            ),
+            SourceRoot::new(
+                "kilocode-tasks",
+                join(
+                    &ts_home,
+                    &[&["AppData", "Roaming"][..], &suffix[..]].concat(),
+                ),
+            ),
+        ];
+        if platform == "win32" && env.contains_key("APPDATA") {
+            roots.push(SourceRoot::new(
+                "kilocode-tasks",
+                join(env.get("APPDATA").unwrap(), &suffix),
+            ));
+        }
+        add_root(&mut by_client, &enabled, "kilo", roots);
+    }
+    add_simple(&mut by_client, &enabled, "commandcode", home)?;
+    add_root(
+        &mut by_client,
+        &enabled,
+        "mimo",
+        vec![
+            SourceRoot::new("mimocode-data", join(&xdg_home, &["mimocode"])),
+            SourceRoot::new(
+                "mimocode-orca-data",
+                join(
+                    home,
+                    &[
+                        "Library",
+                        "Application Support",
+                        "orca",
+                        "mimocode-hooks",
+                        "shared",
+                        "data",
+                    ],
+                ),
+            ),
+        ],
+    );
+    add_root(
+        &mut by_client,
+        &enabled,
+        "muse",
+        vec![SourceRoot::new(
+            "muse-sessions",
+            join(&xdg_home, &["muse", "sessions"]),
+        )],
+    );
+    if enabled.contains("zcode") {
+        let db_dir = join(home, &[".zcode", "cli", "db"]);
+        add_root(
+            &mut by_client,
+            &enabled,
+            "zcode",
+            vec![
+                SourceRoot::new("zcode-projects", join(home, &[".zcode", "projects"])),
+                SourceRoot::file(
+                    "zcode-cli-db",
+                    db_dir.clone(),
+                    join(&db_dir, &["db.sqlite"]),
+                ),
+            ],
+        );
+    }
+    if enabled.contains("codebuddy") {
+        let mut ext_roots = vec![join(
+            home,
+            &["AppData", "Local", "CodeBuddyExtension", "Logs"],
+        )];
+        let native = if platform == "win32" {
+            join(
+                &nonblank_path(env, "LOCALAPPDATA", join(home, &["AppData", "Local"])),
+                &["CodeBuddyExtension", "Logs"],
+            )
+        } else if platform == "darwin" {
+            join(
+                home,
+                &[
+                    "Library",
+                    "Application Support",
+                    "CodeBuddyExtension",
+                    "Logs",
+                ],
+            )
+        } else {
+            join(&xdg_home, &["CodeBuddyExtension", "Logs"])
+        };
+        if !ext_roots.contains(&native) {
+            ext_roots.push(native);
+        }
+        let mut roots = vec![SourceRoot::new(
+            "codebuddy-projects",
+            join(home, &[".codebuddy", "projects"]),
+        )];
+        roots.extend(
+            ext_roots
+                .into_iter()
+                .map(|dir| SourceRoot::new("codebuddy-extension-logs", dir)),
+        );
+        add_root(&mut by_client, &enabled, "codebuddy", roots);
+    }
+    add_root(
+        &mut by_client,
+        &enabled,
+        "workbuddy",
+        vec![
+            SourceRoot::new(
+                "workbuddy-projects",
+                join(home, &[".workbuddy", "projects"]),
+            ),
+            SourceRoot::new(
+                "workbuddy-projects",
+                join(home, &[".workbuddy-ai", "projects"]),
+            ),
+        ],
+    );
+    if enabled.contains("proma") {
+        let mut roots = Vec::new();
+        for base in [".proma", ".proma-dev"] {
+            for suffix in [
+                ["agent-sessions"].as_slice(),
+                ["sdk-config", "sessions"].as_slice(),
+                ["sdk-config", "projects"].as_slice(),
+            ] {
+                roots.push(SourceRoot::new(
+                    "proma-sessions",
+                    join(&ts_home, &[&[base][..], suffix].concat()),
+                ));
+            }
+        }
+        add_root(&mut by_client, &enabled, "proma", roots);
+    }
+    if enabled.contains("catpaw") {
+        let (dirs, db_paths) = catpaw_sources(home, &ts_home, platform, env);
+        let mut roots = dirs
+            .into_iter()
+            .map(|dir| SourceRoot::new("catpaw-data", dir))
+            .collect::<Vec<_>>();
+        roots.extend(
+            db_paths
+                .into_iter()
+                .map(|file| SourceRoot::file("catpaw-db", dirname(&file), file)),
+        );
+        add_root(&mut by_client, &enabled, "catpaw", roots);
+    }
+    add_root(
+        &mut by_client,
+        &enabled,
+        "qoder",
+        vec![SourceRoot::new(
+            "qoder-projects",
+            join(
+                &nonblank_path(env, "QODER_CONFIG_DIR", join(&ts_home, &[".qoder"])),
+                &["projects"],
+            ),
+        )],
+    );
+    if enabled.contains("qodercn") {
+        let projects_override = nonblank(env, "TOKEN_MONITOR_QODER_CN_PROJECTS_PATH");
+        let config = nonblank(env, "QODERCN_CONFIG_DIR");
+        let dir = if let Some(path) = projects_override {
+            path.to_string()
+        } else if let Some(config) = config {
+            join(config, &["projects"])
+        } else {
+            join(&ts_home, &[".qoder-cn", "projects"])
+        };
+        add_root(
+            &mut by_client,
+            &enabled,
+            "qodercn",
+            vec![SourceRoot::new("qodercn-projects", dir)],
+        );
+    }
+    if enabled.contains("mcode") {
+        let mut roots = mcode_session_dirs(&ts_home, env)
+            .into_iter()
+            .enumerate()
+            .map(|(index, dir)| SourceRoot::new("mcode-sessions", dir).optional(index > 0))
+            .collect::<Vec<_>>();
+        for (dir, optional) in tokscale_headless_roots(home, env) {
+            roots
+                .push(SourceRoot::new("mcode-sessions", join(&dir, &["mcode"])).optional(optional));
+        }
+        add_root(&mut by_client, &enabled, "mcode", roots);
+    }
+    if enabled.contains("reasonix") {
+        let dir = string_port(reasonixpaths_rs::port::resolve_reasonix_stats_dir(json!({
+            "env": env_json(env), "homeDir": home, "platform": platform,
+            "cwdDir": std::env::current_dir().ok().map(|path| path.to_string_lossy().into_owned())
+        }))?)?;
+        add_root(
+            &mut by_client,
+            &enabled,
+            "reasonix",
+            vec![SourceRoot::new("reasonix-stats", dir)],
+        );
+    }
+    if enabled.contains("dsh") {
+        let dir = string_port(dshpaths_rs::port::resolve_dsh_sessions_dir(json!({
+            "env": env_json(env), "homeDir": home, "platform": platform
+        }))?)?;
+        add_root(
+            &mut by_client,
+            &enabled,
+            "dsh",
+            vec![SourceRoot::new("dsh-sessions", dir)],
+        );
+    }
+    if enabled.contains("kiro") {
+        let ide_suffix = ["Kiro", "User", "globalStorage", "kiro.kiroagent"];
+        let mut roots = vec![
+            SourceRoot::new("kiro-sessions", join(home, &[".kiro", "sessions"])),
+            SourceRoot::new(
+                "kiro-ide-globalstorage",
+                join(
+                    home,
+                    &[&["Library", "Application Support"][..], &ide_suffix[..]].concat(),
+                ),
+            ),
+            SourceRoot::new(
+                "kiro-ide-globalstorage",
+                join(home, &[&[".config"][..], &ide_suffix[..]].concat()),
+            ),
+        ];
+        roots.push(SourceRoot::new(
+            "kiro-ide-globalstorage",
+            join(
+                home,
+                &[
+                    &[".config"][..],
+                    &["kiro", "User", "globalStorage", "kiro.kiroagent"][..],
+                ]
+                .concat(),
+            ),
+        ));
+        roots.push(SourceRoot::new(
+            "kiro-ide-globalstorage",
+            join(
+                &nonblank_path(env, "APPDATA", join(home, &["AppData", "Roaming"])),
+                &ide_suffix,
+            ),
+        ));
+        roots.push(SourceRoot::new(
+            "kiro-cli-data",
+            join(home, &[".local", "share", "kiro-cli"]),
+        ));
+        roots.push(SourceRoot::new(
+            "kiro-cli-data",
+            join(home, &["Library", "Application Support", "kiro-cli"]),
+        ));
+        add_root(&mut by_client, &enabled, "kiro", roots);
+    }
+    if enabled.contains("cline") {
+        let task_suffix = [
+            "Code",
+            "User",
+            "globalStorage",
+            "saoudrizwan.claude-dev",
+            "tasks",
+        ];
+        let cli_root = nonblank(env, "CLINE_SESSION_DATA_DIR")
+            .map(str::to_string)
+            .or_else(|| nonblank(env, "CLINE_DATA_DIR").map(|dir| join(dir, &["sessions"])))
+            .or_else(|| nonblank(env, "CLINE_DIR").map(|dir| join(dir, &["data", "sessions"])))
+            .unwrap_or_else(|| join(home, &[".cline", "data", "sessions"]));
+        add_root(
+            &mut by_client,
+            &enabled,
+            "cline",
+            vec![
+                SourceRoot::new(
+                    "cline-tasks",
+                    join(home, &[&[".config"][..], &task_suffix[..]].concat()),
+                ),
+                SourceRoot::new(
+                    "cline-tasks",
+                    join(
+                        home,
+                        &[&["Library", "Application Support"][..], &task_suffix[..]].concat(),
+                    ),
+                ),
+                SourceRoot::new(
+                    "cline-tasks",
+                    join(
+                        &nonblank_path(env, "APPDATA", join(home, &["AppData", "Roaming"])),
+                        &task_suffix,
+                    ),
+                ),
+                SourceRoot::new(
+                    "cline-tasks",
+                    join(
+                        home,
+                        &[
+                            ".vscode-server",
+                            "data",
+                            "User",
+                            "globalStorage",
+                            "saoudrizwan.claude-dev",
+                            "tasks",
+                        ],
+                    ),
+                ),
+                SourceRoot::new("cline-cli-sessions", cli_root),
+            ],
+        );
+    }
+    if enabled.contains("cherrystudio") {
+        let roots_value = clientsourcepaths_rs::port::cherry_studio_transcript_roots(json!({
+            "homeDir": home, "platform": platform, "env": env_json(env)
+        }))?;
+        let mut roots = roots_value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|pair| {
+                let values = pair.as_array()?;
+                Some(SourceRoot::new(
+                    values.first()?.as_str()?,
+                    values.get(1)?.as_str()?.to_string(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        if let Some(legacy) = roots.get(1).map(|root| root.dir.clone()) {
+            let data_dir = Path::new(&legacy)
+                .parent()
+                .and_then(Path::parent)
+                .map(|path| path.join("Data"))
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            roots.push(SourceRoot::file(
+                "cherrystudio-db",
+                data_dir.clone(),
+                join(&data_dir, &["cherrystudio.sqlite"]),
+            ));
+        }
+        add_root(&mut by_client, &enabled, "cherrystudio", roots);
+    }
+    if enabled.contains("lmstudio") {
+        let root = nonblank_path(env, "LM_STUDIO_HOME", join(home, &[".lmstudio"]));
+        add_root(
+            &mut by_client,
+            &enabled,
+            "lmstudio",
+            vec![SourceRoot::new(
+                "lmstudio-server-logs",
+                join(&root, &["server-logs"]),
+            )],
+        );
+    }
+    if enabled.contains("unsloth") {
+        let root = nonblank_path(
+            env,
+            "UNSLOTH_STUDIO_HOME",
+            join(home, &[".unsloth", "studio"]),
+        );
+        add_root(
+            &mut by_client,
+            &enabled,
+            "unsloth",
+            vec![SourceRoot::file(
+                "unsloth-db",
+                root.clone(),
+                join(&root, &["studio.db"]),
+            )],
+        );
+    }
+    if enabled.contains("devin") {
+        let options = json!({"env": env_json(env), "homeDir": ts_home, "platform": platform});
+        let cli = port_string_array(devinpaths_rs::port::devin_cli_db_dirs(options.clone())?);
+        let desktop = port_string_array(devinpaths_rs::port::devin_desktop_acp_dirs(options)?);
+        let mut roots = cli
+            .into_iter()
+            .map(|dir| SourceRoot::file("devin-cli-db", dir.clone(), join(&dir, &["sessions.db"])))
+            .collect::<Vec<_>>();
+        roots.extend(
+            desktop
+                .into_iter()
+                .map(|dir| SourceRoot::new("devin-desktop-acp", dir)),
+        );
+        add_root(&mut by_client, &enabled, "devin", roots);
+    }
+    add_simple(&mut by_client, &enabled, "fx", home)?;
+    Ok(by_client)
+}
+
+fn copilot_workspace_has_chat_sessions(root: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false)
+            && is_dir(&entry.path().join("chatSessions").to_string_lossy())
+    })
+}
+
+fn root_exists(root: &SourceRoot) -> bool {
+    if let Some(file) = &root.source_path {
+        return is_file(file);
+    }
+    if root.id == "vscode-workspace-storage" {
+        return copilot_workspace_has_chat_sessions(&root.dir);
+    }
+    is_dir(&root.dir)
+}
+
+/// Collapse roots by stable check id and probe only the filesystem.
+pub fn client_source_checks(
+    clients_csv: &str,
+    env: &HashMap<String, String>,
+    home: &str,
+    platform: &str,
+) -> Result<Value, String> {
+    let roots = client_source_roots(clients_csv, env, home, platform)?;
+    let mut checks = Map::new();
+    let enabled: Vec<String> = clients_csv
+        .split(',')
+        .map(|client| client.trim().to_ascii_lowercase())
+        .filter(|client| !client.is_empty())
+        .collect();
+    for client in enabled {
+        let mut collapsed: Vec<Value> = Vec::new();
+        if let Some(list) = roots.get(&client) {
+            for root in list {
+                let exists = root_exists(root);
+                if let Some(found) = collapsed
+                    .iter_mut()
+                    .find(|entry| entry.get("id").and_then(Value::as_str) == Some(root.id.as_str()))
+                {
+                    if exists {
+                        found["exists"] = Value::Bool(true);
+                    }
+                } else {
+                    collapsed.push(json!({"id": root.id, "exists": exists}));
+                }
+            }
+        }
+        if client == "antigravity" {
+            let ide_exists = ["antigravity", "antigravity-ide", "antigravity-backup"]
+                .iter()
+                .any(|name| is_dir(&join(home, &[".gemini", name])));
+            let cli_dir = antigravity_cli_data_dir(home, env);
+            for (id, exists) in [
+                ("antigravity-ide-source", ide_exists),
+                ("antigravity-cli-data", is_dir(&cli_dir)),
+            ] {
+                if let Some(found) = collapsed
+                    .iter_mut()
+                    .find(|entry| entry.get("id").and_then(Value::as_str) == Some(id))
+                {
+                    if exists {
+                        found["exists"] = Value::Bool(true);
+                    }
+                } else {
+                    collapsed.push(json!({"id": id, "exists": exists}));
+                }
+            }
+        }
+        checks.insert(client, Value::Array(collapsed));
+    }
+    Ok(Value::Object(checks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env() -> HashMap<String, String> {
+        HashMap::new()
+    }
+
+    #[test]
+    fn claude_roots_include_primary_and_desktop_markers() {
+        let roots = client_source_roots("claude", &env(), "/tmp/home", "darwin").unwrap();
+        let list = &roots["claude"];
+        assert_eq!(list[0].id, "claude-projects");
+        assert_eq!(list[0].dir, "/tmp/home/.claude/projects");
+        assert!(
+            list.iter()
+                .any(|root| root.id == "claude-desktop-cache" && root.optional)
+        );
+    }
+
+    #[test]
+    fn repeated_source_ids_are_collapsed_with_or_semantics() {
+        let root = std::env::temp_dir().join(format!("tm-source-or-{}", std::process::id()));
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".codex/archived_sessions")).unwrap();
+        let home_text = home.to_string_lossy().into_owned();
+        let checks = client_source_checks("codex", &env(), &home_text, "darwin").unwrap();
+        let rows = checks["codex"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "codex-sessions");
+        assert_eq!(rows[0]["exists"], true);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn vscode_workspace_storage_requires_direct_child_chat_sessions() {
+        let root = std::env::temp_dir().join(format!("tm-source-vscode-{}", std::process::id()));
+        let home = root.join("home");
+        std::fs::create_dir_all(
+            home.join(".config/Code/User/workspaceStorage/workspace-one/chatSessions"),
+        )
+        .unwrap();
+        let home_text = home.to_string_lossy().into_owned();
+        let checks = client_source_checks("copilot", &env(), &home_text, "darwin").unwrap();
+        let row = checks["copilot"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "vscode-workspace-storage")
+            .unwrap();
+        assert_eq!(row["exists"], true);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn senpi_project_headers_and_jsonc_task_state_shape_roots() {
+        let root = std::env::temp_dir().join(format!("tm-source-senpi-{}", std::process::id()));
+        let home = root.join("home");
+        let project = root.join("project-a");
+        let state = root.join("task-state");
+        let sessions = home.join(".senpi/agent/sessions/p1");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(project.join(".omo")).unwrap();
+        std::fs::write(
+            sessions.join("a.jsonl"),
+            format!(
+                "{{\"type\":\"session\",\"cwd\":\"{}\"}}\n",
+                project.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(".omo/omo.jsonc"),
+            format!(
+                "{{ // c\n\"task\": {{\"state_dir\": \"{}\"}},\n}}",
+                state.display()
+            ),
+        )
+        .unwrap();
+        let home_text = home.to_string_lossy().into_owned();
+        let roots = senpi_roots(&home_text, &env());
+        assert!(roots.iter().any(|root| root.id == "senpi-task-children"
+            && root.dir == state.join("children").to_string_lossy()));
+        assert!(roots.iter().any(|root| root.id == "senpi-sessions"
+            && root.dir == home.join(".senpi/agent/sessions").to_string_lossy()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn copilot_file_sources_probe_files_not_parent_dirs() {
+        let temp = std::env::temp_dir().join(format!("tm-source-test-{}", std::process::id()));
+        let copilot = temp.join(".copilot");
+        std::fs::create_dir_all(&copilot).unwrap();
+        std::fs::write(copilot.join("data.db"), "").unwrap();
+        let home = temp.to_string_lossy().into_owned();
+        let roots = client_source_roots("copilot", &env(), &home, "darwin").unwrap();
+        let data = roots["copilot"]
+            .iter()
+            .find(|root| root.id == "copilot-data")
+            .unwrap();
+        assert!(root_exists(data));
+        let state = roots["copilot"]
+            .iter()
+            .find(|root| root.id == "copilot-session-state")
+            .unwrap();
+        assert!(!root_exists(state));
+        let _ = std::fs::remove_dir_all(temp);
+    }
+}

@@ -57,6 +57,7 @@ pub async fn collect_raw_usage_once(
     data_dir: &Path,
     hostname: &str,
     include_history: bool,
+    last_activity_days: &mut Value,
 ) -> Result<Value, String> {
     let clients = seed_agent_clients(&config.clients, data_dir, !config.dry_run)?;
     if clients.is_empty() {
@@ -166,6 +167,32 @@ pub async fn collect_raw_usage_once(
     } else {
         None
     };
+    let home = env
+        .get("HOME")
+        .or_else(|| env.get("USERPROFILE"))
+        .cloned()
+        .unwrap_or_default();
+    let source_checks = crate::sources::client_source_checks(&clients, env, &home, platform)?;
+    let client_status = collectorstatus_rs::port::derive_client_status(
+        serde_json::json!(clients),
+        all_time.clone(),
+        serde_json::json!({"sourceChecks": source_checks.clone()}),
+    )?;
+    let history_for_activity = history.clone().unwrap_or(Value::Null);
+    *last_activity_days = collectoractivity_rs::port::merge_client_activity_days(
+        last_activity_days.clone(),
+        history_for_activity,
+        today.clone(),
+        serde_json::json!(today_key),
+    )?;
+    let observed_at = iso_from_ms(collected_ms);
+    let client_health = crate::clienthealth::derive_client_health(
+        &clients,
+        &all_time,
+        &source_checks,
+        last_activity_days,
+        &observed_at,
+    )?;
     let mut summary = object();
     summary.insert("deviceId".into(), Value::String(config.device_id.clone()));
     summary.insert("hostname".into(), Value::String(hostname.to_string()));
@@ -218,6 +245,8 @@ pub async fn collect_raw_usage_once(
         summary.insert("history".into(), Value::Null);
     }
     summary.insert("wslStatus".into(), Value::Null);
+    summary.insert("clientStatus".into(), client_status);
+    summary.insert("clientHealth".into(), client_health);
     summary.insert("today".into(), today);
     summary.insert("month".into(), month);
     summary.insert("allTime".into(), all_time);

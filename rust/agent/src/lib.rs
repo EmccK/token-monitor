@@ -1,3 +1,4 @@
+pub mod clienthealth;
 pub mod collect;
 pub mod config;
 pub mod dotenv;
@@ -8,5 +9,6 @@ pub mod runtime;
 pub mod scan;
 pub mod seed;
 pub mod sessionmeta;
+pub mod sources;
 pub mod tokscale;
 pub mod upload;

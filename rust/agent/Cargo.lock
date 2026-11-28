@@ -90,12 +90,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "claudepaths-rs"
+version = "0.1.0"
+dependencies = [
+ "jssemantics",
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "clientcatalog-rs"
 version = "0.1.0"
 dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "clienthealth-rs"
+version = "0.1.0"
+dependencies = [
+ "jssemantics",
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "regex",
  "serde",
  "serde_json",
 ]
@@ -113,9 +138,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "clientsourcepaths-rs"
+version = "0.1.0"
+dependencies = [
+ "jssemantics",
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "clientsourceregistration-rs"
+version = "0.1.0"
+dependencies = [
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "clienttracking-rs"
 version = "0.1.0"
 dependencies = [
+ "jssemantics",
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "collectoractivity-rs"
+version = "0.1.0"
+dependencies = [
+ "jiff",
  "jssemantics",
  "napi",
  "napi-build",
@@ -139,6 +200,18 @@ dependencies = [
 
 [[package]]
 name = "collectorcore-rs"
+version = "0.1.0"
+dependencies = [
+ "jssemantics",
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "collectorstatus-rs"
 version = "0.1.0"
 dependencies = [
  "jssemantics",
@@ -196,6 +269,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "devinpaths-rs"
+version = "0.1.0"
+dependencies = [
+ "jssemantics",
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -221,6 +306,18 @@ name = "dotenvy"
 version = "0.15.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
+
+[[package]]
+name = "dshpaths-rs"
+version = "0.1.0"
+dependencies = [
+ "jssemantics",
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "equivalent"
@@ -996,6 +1093,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "reasonixpaths-rs"
+version = "0.1.0"
+dependencies = [
+ "jssemantics",
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "reasonixsessionguard-rs"
 version = "0.1.0"
 dependencies = [
@@ -1358,17 +1467,26 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 name = "token-monitor-agent"
 version = "0.1.0"
 dependencies = [
+ "claudepaths-rs",
  "clientcatalog-rs",
+ "clienthealth-rs",
  "clientidentitysplits-rs",
+ "clientsourcepaths-rs",
+ "clientsourceregistration-rs",
  "clienttracking-rs",
+ "collectoractivity-rs",
  "collectorclock-rs",
  "collectorcore-rs",
+ "collectorstatus-rs",
+ "devinpaths-rs",
  "dotenvy",
+ "dshpaths-rs",
  "history-rs",
  "hubdelta-rs",
  "jiff",
  "jssemantics",
  "limitscore-rs",
+ "reasonixpaths-rs",
  "reasonixsessionguard-rs",
  "reqwest",
  "selfsynccore-rs",
@@ -1376,6 +1494,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tokscalecapabilities-rs",
+ "tokscaleconfig-rs",
  "usage-rs",
 ]
 
@@ -1418,6 +1537,18 @@ dependencies = [
 
 [[package]]
 name = "tokscalecapabilities-rs"
+version = "0.1.0"
+dependencies = [
+ "jssemantics",
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "tokscaleconfig-rs"
 version = "0.1.0"
 dependencies = [
  "jssemantics",
