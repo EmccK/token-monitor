@@ -5,6 +5,7 @@ use std::path::Path;
 use crate::tokscale::TokscaleCommand;
 
 const SYNC_MIN_INTERVAL_MS: i64 = 300_000;
+const SYNC_SOURCE_EVENT_MIN_INTERVAL_MS: i64 = 10_000;
 const ANTIGRAVITY_SYNC_TIMEOUT_MS: u64 = 30_000;
 const LOCK_MAX_BYTES: u64 = 128;
 // Enough UTF-8 bytes to preserve the 8K UTF-16-code-unit classification window.
@@ -52,6 +53,29 @@ impl SelfSyncThrottle {
         }
         state.last_sync_at = now_ms;
         true
+    }
+
+    pub fn ms_until_due(&self, kind: &str, min_interval_ms: i64, now_ms: i64) -> i64 {
+        let Some(state) = self.states.get(kind) else {
+            return 0;
+        };
+        let elapsed = now_ms - state.last_sync_at;
+        if elapsed < 0 {
+            return 0;
+        }
+        (min_interval_ms - elapsed).max(0)
+    }
+
+    pub fn source_floor_ms(&self, kind: &str) -> i64 {
+        if self
+            .states
+            .get(kind)
+            .is_some_and(|state| state.last_sync_failed)
+        {
+            SYNC_MIN_INTERVAL_MS
+        } else {
+            SYNC_SOURCE_EVENT_MIN_INTERVAL_MS
+        }
     }
 
     pub fn begin_attempt(&mut self, kind: &str, now_ms: i64) -> i64 {
@@ -278,6 +302,72 @@ async fn terminate_child(child: &mut tokio::process::Child, pid: u32) -> bool {
         tokio::time::timeout(std::time::Duration::from_millis(5_000), child.wait()).await,
         Ok(Ok(_))
     )
+}
+
+/// Per-collector queue of source events whose client cache sync is waiting on
+/// the shared throttle floor. Timer ownership stays in the collector runtime.
+#[derive(Default)]
+pub struct SourceSyncQueue {
+    pending: Vec<String>,
+    pending_set: HashSet<String>,
+}
+
+impl SourceSyncQueue {
+    pub fn record(&mut self, kind: &str) {
+        if self.pending_set.insert(kind.to_string()) {
+            self.pending.push(kind.to_string());
+        }
+    }
+
+    pub fn take_due(&mut self, throttle: &SelfSyncThrottle, now_ms: i64) -> Vec<String> {
+        let mut due = Vec::new();
+        let mut retained = Vec::new();
+        for kind in std::mem::take(&mut self.pending) {
+            let floor = throttle.source_floor_ms(&kind);
+            if throttle.ms_until_due(&kind, floor, now_ms) == 0 {
+                self.pending_set.remove(&kind);
+                due.push(kind);
+            } else {
+                retained.push(kind);
+            }
+        }
+        self.pending = retained;
+        due
+    }
+
+    pub fn next_delay_ms(&self, throttle: &SelfSyncThrottle, now_ms: i64) -> Option<i64> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        self.pending
+            .iter()
+            .map(|kind| throttle.ms_until_due(kind, throttle.source_floor_ms(kind), now_ms))
+            .min()
+            .map(|wait| wait.max(1).min(i64::from(i32::MAX)))
+    }
+
+    pub fn acknowledge(&mut self, kinds: &[String]) -> Vec<String> {
+        let mut acknowledged = Vec::new();
+        for kind in kinds {
+            if self.pending_set.remove(kind) {
+                acknowledged.push(kind.clone());
+            }
+        }
+        if !acknowledged.is_empty() {
+            self.pending.retain(|kind| self.pending_set.contains(kind));
+        }
+        acknowledged
+    }
+
+    pub fn restore(&mut self, consumed: &[String], kind: &str) {
+        if consumed.iter().any(|consumed| consumed == kind) {
+            self.record(kind);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
 }
 
 struct SyncFailure {
@@ -508,6 +598,66 @@ mod tests {
         assert_eq!(status["failureStage"], "process-exit");
         assert_eq!(status["detailCode"], "rpc-failed");
         assert_eq!(status["exitCode"], 7);
+    }
+
+    fn failed_attempt(throttle: &mut SelfSyncThrottle, now_ms: i64) {
+        assert!(throttle.claim("antigravity", 300_000, now_ms));
+        let attempt = throttle.begin_attempt("antigravity", now_ms);
+        throttle.complete_attempt(
+            "antigravity",
+            attempt,
+            AttemptOutcome {
+                failed: true,
+                code: String::from("sync-failed"),
+                failure_stage: String::from("unknown"),
+                detail_code: String::from("rpc-failed"),
+                exit_code: None,
+                now_ms: now_ms + 100,
+            },
+        );
+    }
+
+    #[test]
+    fn source_sync_queue_waits_out_short_floor() {
+        let mut throttle = SelfSyncThrottle::default();
+        assert!(throttle.claim("antigravity", 300_000, 1_000_000));
+        let mut queue = SourceSyncQueue::default();
+        queue.record("antigravity");
+        assert!(queue.take_due(&throttle, 1_005_000).is_empty());
+        assert_eq!(queue.next_delay_ms(&throttle, 1_005_000), Some(5_000));
+        assert_eq!(
+            queue.take_due(&throttle, 1_010_000),
+            vec![String::from("antigravity")]
+        );
+        assert!(queue.is_empty());
+        assert_eq!(queue.next_delay_ms(&throttle, 1_010_000), None);
+    }
+
+    #[test]
+    fn failed_sync_raises_source_floor_to_idle_cadence() {
+        let mut throttle = SelfSyncThrottle::default();
+        failed_attempt(&mut throttle, 1_000_000);
+        let mut queue = SourceSyncQueue::default();
+        queue.record("antigravity");
+        assert_eq!(queue.next_delay_ms(&throttle, 1_010_000), Some(290_000));
+        assert!(queue.take_due(&throttle, 1_010_000).is_empty());
+    }
+
+    #[test]
+    fn acknowledge_and_restore_only_apply_to_consumed_events() {
+        let mut queue = SourceSyncQueue::default();
+        queue.record("cursor");
+        queue.record("antigravity");
+        assert_eq!(
+            queue.acknowledge(&[String::from("cursor")]),
+            vec![String::from("cursor")]
+        );
+        queue.restore(&[String::from("cursor")], "cursor");
+        queue.restore(&[String::from("cursor")], "antigravity");
+        assert_eq!(
+            queue.take_due(&SelfSyncThrottle::default(), 1_000_000),
+            vec![String::from("antigravity"), String::from("cursor")]
+        );
     }
 
     #[cfg(unix)]

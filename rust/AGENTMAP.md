@@ -58,7 +58,7 @@
 | tokscale-client-mapping | src/shared/tokscaleClientMapping.js | 73 | wave 0 |
 | client-sources | src/shared/clientSources.js | 614 | partial(agent shell 已接 root 表、watch roots 与 attribution roots 派生；event predicates/openWatch 未接) |
 | client-source-observations | src/shared/clientSourceObservations.js | 101 | partial(stat-only probing/clientStatus/clientHealth 已接；visible diagnostics/WSL 未接) |
-| watch-policy | src/shared/watchPolicy.js | 1068 | partial(watch-policy-core 已过 gate；agent shell 已接 roots/attribution 派生与 ignore lanes、recursive fallback、exporter、event predicate 纯层与 notify filesystem primitive 已接；扫描执行/openWatch 边界未接；watch scheduler 纯层已接) |
+| watch-policy | src/shared/watchPolicy.js | 1068 | partial(watch-policy-core 已过 gate；agent shell 已接 roots/attribution 派生与 ignore lanes、recursive fallback、exporter、event predicate 纯层与 notify filesystem primitive 已接；扫描执行/openWatch 边界未接；watch scheduler/source-sync queue 纯层已接) |
 | collector-pure | src/shared/collector.js 导出纯函数切片 | 3928 | partial(core/clock/status/activity 已过 gate；native-range/anchor/health 组合切片待拆) |
 
 ### wave 2+ — 状态机/IO/网络(暂不进 napi 单元循环)
