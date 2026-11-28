@@ -25,6 +25,10 @@ pub struct SyncRequest {
     pub source: bool,
     pub min_interval_ms: i64,
     pub timeout_ms: u64,
+    /// Sync implementations must observe this token and return after their
+    /// subprocess close path completes. Dropping the future early would bypass
+    /// that barrier, so the lane awaits it rather than racing it.
+    pub cancel: crate::cancellation::CancellationToken,
 }
 
 #[derive(Clone, Debug)]
@@ -384,18 +388,16 @@ async fn run_lane(shared: Arc<Shared>) {
                     iteration.sync_options.min_interval_ms
                 },
                 timeout_ms: iteration.sync_options.timeout_ms,
+                cancel: iteration.cancel.clone(),
             });
-            let attempted = tokio::select! {
-                _ = iteration.cancel.cancelled() => None,
-                attempted = sync => Some(attempted),
-            };
+            let attempted = sync.await;
             shared.state.lock().unwrap().sync_scheduled = false;
-            let Some(attempted) = attempted else {
+            if iteration.cancel.is_cancelled() {
                 let mut state = shared.state.lock().unwrap();
                 requeue_cancelled_sync(&mut state, &iteration);
                 drop(state);
                 continue;
-            };
+            }
             if !attempted && iteration.sync_options.source {
                 (shared.on_source_not_attempted)();
             }
@@ -661,15 +663,17 @@ mod tests {
         let changes = Arc::new(Mutex::new(Vec::new()));
         let source = source(
             Arc::new(|_| Box::pin(async { Ok(read_result(1)) })),
-            Arc::new(move |_| {
+            Arc::new(move |request| {
                 let syncs = syncs_fn.clone();
                 let entered = entered.clone();
                 Box::pin(async move {
                     if syncs.fetch_add(1, Ordering::SeqCst) == 0 {
-                        if let Some(tx) = entered.lock().unwrap().take() {
+                        let entered_tx = entered.lock().unwrap().take();
+                        if let Some(tx) = entered_tx {
                             let _ = tx.send(());
                         }
-                        std::future::pending::<()>().await;
+                        request.cancel.cancelled().await;
+                        return false;
                     }
                     true
                 })

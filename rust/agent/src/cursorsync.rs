@@ -1,7 +1,7 @@
 use serde_json::Value;
 
 use crate::cursorlifecycle::CursorLifecycle;
-use crate::syncprocess::{ProcessFailure, run_tokscale_process_capture};
+use crate::syncprocess::ProcessFailure;
 use crate::tokscale::TokscaleCommand;
 
 pub const CURSOR_BACKGROUND_SYNC_TIMEOUT_MS: u64 = 150_000;
@@ -100,6 +100,15 @@ pub async fn run_cursor_sync(
     lifecycle: &CursorLifecycle,
     timeout_ms: u64,
 ) -> Result<CursorSyncResult, ProcessFailure> {
+    run_cursor_sync_cancellable(command, lifecycle, timeout_ms, None).await
+}
+
+pub async fn run_cursor_sync_cancellable(
+    command: &TokscaleCommand,
+    lifecycle: &CursorLifecycle,
+    timeout_ms: u64,
+    cancel: Option<&crate::cancellation::CancellationToken>,
+) -> Result<CursorSyncResult, ProcessFailure> {
     lifecycle
         .with(|| async {
             let args = [
@@ -107,12 +116,13 @@ pub async fn run_cursor_sync(
                 String::from("sync"),
                 String::from("--json"),
             ];
-            let capture = run_tokscale_process_capture(
+            let capture = crate::syncprocess::run_tokscale_process_capture_cancellable(
                 command,
                 "cursor",
                 &args,
                 timeout_ms,
                 STDERR_MAX_BYTES,
+                cancel,
             )
             .await?;
             parse_cursor_sync_result(&capture.stdout)

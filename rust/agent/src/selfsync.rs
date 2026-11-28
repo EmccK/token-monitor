@@ -17,6 +17,9 @@ struct SyncState {
     last_sync_failed: bool,
     attempt_seq: i64,
     pending_attempt_seq: i64,
+    pending_claim_previous_sync_at: Option<i64>,
+    attempt_previous_sync_at: i64,
+    attempt_previous_last_attempt_at: i64,
     has_completed_attempt: bool,
     last_attempt_at: i64,
     last_success_at: i64,
@@ -51,6 +54,7 @@ impl SelfSyncThrottle {
         if elapsed >= 0 && elapsed < min_interval_ms {
             return false;
         }
+        state.pending_claim_previous_sync_at = Some(state.last_sync_at);
         state.last_sync_at = now_ms;
         true
     }
@@ -82,8 +86,25 @@ impl SelfSyncThrottle {
         let state = self.state_mut(kind);
         state.attempt_seq += 1;
         state.pending_attempt_seq = state.attempt_seq;
+        state.attempt_previous_sync_at = state
+            .pending_claim_previous_sync_at
+            .take()
+            .unwrap_or(state.last_sync_at);
+        state.attempt_previous_last_attempt_at = state.last_attempt_at;
         state.last_attempt_at = now_ms;
         state.attempt_seq
+    }
+
+    pub fn cancel_attempt(&mut self, kind: &str, attempt: i64) -> bool {
+        let state = self.state_mut(kind);
+        if attempt != state.attempt_seq || state.pending_attempt_seq != attempt {
+            return false;
+        }
+        state.last_sync_at = state.attempt_previous_sync_at;
+        state.last_attempt_at = state.attempt_previous_last_attempt_at;
+        state.pending_attempt_seq = 0;
+        state.attempt_seq += 1;
+        true
     }
 
     fn complete_attempt(&mut self, kind: &str, attempt: i64, outcome: AttemptOutcome) {
@@ -482,6 +503,7 @@ struct CursorSyncInput<'a> {
     command: &'a TokscaleCommand,
     clients_csv: &'a str,
     lifecycle: &'a crate::cursorlifecycle::CursorLifecycle,
+    cancel: Option<&'a crate::cancellation::CancellationToken>,
     dry_run: bool,
 }
 
@@ -498,10 +520,11 @@ async fn maybe_sync_cursor_inner(
         return Ok(false);
     }
     let attempt = throttle.begin_attempt("cursor", now);
-    let result = crate::cursorsync::run_cursor_sync(
+    let result = crate::cursorsync::run_cursor_sync_cancellable(
         input.command,
         input.lifecycle,
         crate::cursorsync::CURSOR_BACKGROUND_SYNC_TIMEOUT_MS,
+        input.cancel,
     )
     .await;
     let finished_at = crate::runtime::now_ms();
@@ -521,6 +544,10 @@ async fn maybe_sync_cursor_inner(
             );
         }
         Err(failure) => {
+            if failure.stage == "cancelled" {
+                throttle.cancel_attempt("cursor", attempt);
+                return Ok(false);
+            }
             if input.dry_run {
                 eprintln!("cursor sync failed: {}", failure.code);
             } else {
@@ -558,10 +585,36 @@ pub async fn maybe_sync_cursor(
             command,
             clients_csv,
             lifecycle,
+            cancel: None,
             dry_run,
         },
         throttle,
         SYNC_MIN_INTERVAL_MS,
+    )
+    .await
+}
+
+/// Cancellable Cursor sync entry used by the usage snapshot lane. Source-event
+/// runtime wiring remains deferred until the lane is integrated.
+pub async fn maybe_sync_cursor_cancellable(
+    command: &TokscaleCommand,
+    clients_csv: &str,
+    lifecycle: &crate::cursorlifecycle::CursorLifecycle,
+    cancel: &crate::cancellation::CancellationToken,
+    min_interval_ms: i64,
+    throttle: &mut SelfSyncThrottle,
+    dry_run: bool,
+) -> Result<bool, String> {
+    maybe_sync_cursor_inner(
+        &CursorSyncInput {
+            command,
+            clients_csv,
+            lifecycle,
+            cancel: Some(cancel),
+            dry_run,
+        },
+        throttle,
+        min_interval_ms,
     )
     .await
 }
@@ -581,6 +634,7 @@ pub async fn maybe_sync_cursor_source_event(
             command,
             clients_csv,
             lifecycle,
+            cancel: None,
             dry_run,
         },
         throttle,
@@ -701,6 +755,17 @@ mod tests {
             queue.take_due(&SelfSyncThrottle::default(), 1_000_000),
             vec![String::from("antigravity"), String::from("cursor")]
         );
+    }
+
+    #[test]
+    fn cancelled_attempt_restores_claim_and_reporting_state() {
+        let mut throttle = SelfSyncThrottle::default();
+        assert!(throttle.claim("cursor", 300_000, 1_000_000));
+        let attempt = throttle.begin_attempt("cursor", 1_000_100);
+        assert!(throttle.cancel_attempt("cursor", attempt));
+        assert_eq!(throttle.ms_until_due("cursor", 300_000, 1_000_200), 0);
+        assert_eq!(throttle.status("cursor")["state"], "idle");
+        assert_eq!(throttle.status("cursor")["lastAttemptAt"], 0);
     }
 
     #[cfg(unix)]
