@@ -8,6 +8,66 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone)]
+pub struct CopilotExporterMatcher {
+    canonical_file: String,
+    canonical_parent: String,
+    observed_alias: Arc<Mutex<Option<String>>>,
+}
+
+impl CopilotExporterMatcher {
+    fn new(canonical_file: String, canonical_parent: String) -> Self {
+        Self {
+            canonical_file,
+            canonical_parent,
+            observed_alias: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn canonical_file(&self) -> &str {
+        &self.canonical_file
+    }
+
+    pub fn matches(&self, resolved: &str) -> bool {
+        copilot_exporter_matches(
+            &self.canonical_file,
+            &self.canonical_parent,
+            &self.observed_alias,
+            resolved,
+        )
+    }
+
+    pub fn remember_existing_alias(&self) {
+        let Ok(stat) = std::fs::symlink_metadata(&self.canonical_file) else {
+            return;
+        };
+        if !stat.file_type().is_symlink() {
+            if let Ok(real) = std::fs::canonicalize(&self.canonical_file)
+                && let Some(name) = real.file_name()
+            {
+                let alias = Path::new(&self.canonical_parent)
+                    .join(name)
+                    .to_string_lossy()
+                    .into_owned();
+                self.matches(&alias);
+            }
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&self.canonical_parent) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let alias = Path::new(&self.canonical_parent)
+                .join(entry.file_name())
+                .to_string_lossy()
+                .into_owned();
+            if self.matches(&alias) {
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 enum Policy {
     ClaudeSourceFiles,
     ClaudeDesktopTranscripts,
@@ -24,11 +84,7 @@ enum Policy {
     SenpiTargets(Vec<crate::sources::SenpiWatchTarget>),
     Hermes,
     OpenClaw,
-    CopilotExporter {
-        canonical_file: String,
-        canonical_parent: String,
-        observed_alias: Arc<Mutex<Option<String>>>,
-    },
+    CopilotExporter(CopilotExporterMatcher),
     CopilotData,
     CopilotWorkspaceStorage,
     CopilotEmptyWindowSessions,
@@ -60,6 +116,12 @@ pub struct WatchPolicyEntry {
     pub root: String,
     pub prefix: String,
     policy: Policy,
+}
+
+#[derive(Debug, Clone)]
+pub struct WatchPolicy {
+    pub entries: Vec<WatchPolicyEntry>,
+    pub copilot_exporter: Option<CopilotExporterMatcher>,
 }
 
 fn descendant_prefix(root: &str) -> String {
@@ -113,7 +175,7 @@ fn source_name(kind: &Policy, name: &str) -> bool {
         | Policy::SenpiTargets(_)
         | Policy::Hermes
         | Policy::OpenClaw
-        | Policy::CopilotExporter { .. }
+        | Policy::CopilotExporter(_)
         | Policy::CopilotData
         | Policy::CopilotWorkspaceStorage
         | Policy::CopilotEmptyWindowSessions
@@ -617,11 +679,7 @@ fn policy_ignores(policy: &Policy, parts: &[String], resolved: &str) -> bool {
         Policy::SenpiTargets(targets) => senpi_ignores(targets, resolved),
         Policy::Hermes => hermes_ignores(parts),
         Policy::OpenClaw => openclaw_ignores(parts),
-        Policy::CopilotExporter {
-            canonical_file,
-            canonical_parent,
-            observed_alias,
-        } => !copilot_exporter_matches(canonical_file, canonical_parent, observed_alias, resolved),
+        Policy::CopilotExporter(exporter) => !exporter.matches(resolved),
         Policy::CopilotData => copilot_data_ignores(parts),
         Policy::CopilotWorkspaceStorage => copilot_workspace_ignores(parts),
         Policy::CopilotEmptyWindowSessions => parts.len() != 1 || !parts[0].ends_with(".jsonl"),
@@ -705,15 +763,15 @@ fn bound(
     }
 }
 
-/// First slice of the original watch policy table: generic matcher machinery
-/// plus providers whose rules are simple file-shape predicates. More complex
-/// provider lane policies are intentionally not collapsed into these entries.
-pub fn watch_policy_entries(
+/// Build the original watch policy table. Entry construction owns the shared
+/// Copilot exporter matcher so discovery and event attribution use the same
+/// observed inode alias state.
+pub fn build_watch_policy(
     clients_csv: &str,
     env: &HashMap<String, String>,
     home: &str,
     platform: &str,
-) -> Result<Vec<WatchPolicyEntry>, String> {
+) -> Result<WatchPolicy, String> {
     let candidates = client_watch_candidates(clients_csv, env, home, platform)?;
     let roots = client_source_roots(clients_csv, env, home, platform)?;
     let mut entries = Vec::new();
@@ -727,19 +785,23 @@ pub fn watch_policy_entries(
             .map(|root| root.dir.clone())
             .collect::<Vec<_>>()
     };
-    if candidates.contains_key("copilot")
-        && let Some(exporter) = copilot_exporter_watch(env, home)
-    {
+    let copilot_exporter = if candidates.contains_key("copilot") {
+        copilot_exporter_watch(env, home).map(|exporter| {
+            (
+                exporter.dir,
+                CopilotExporterMatcher::new(exporter.canonical_file, exporter.canonical_parent),
+            )
+        })
+    } else {
+        None
+    };
+    if let Some((dir, matcher)) = &copilot_exporter {
         bound(
             &mut entries,
             &mut claimed,
             "copilot",
-            vec![exporter.dir],
-            Policy::CopilotExporter {
-                canonical_file: exporter.canonical_file,
-                canonical_parent: exporter.canonical_parent,
-                observed_alias: Arc::new(Mutex::new(None)),
-            },
+            vec![dir.clone()],
+            Policy::CopilotExporter(matcher.clone()),
         );
     }
     bound(
@@ -1200,7 +1262,20 @@ pub fn watch_policy_entries(
             });
         }
     }
-    Ok(entries)
+    Ok(WatchPolicy {
+        entries,
+        copilot_exporter: copilot_exporter.map(|(_, matcher)| matcher),
+    })
+}
+
+/// Compatibility wrapper for callers that only need the ignore entries.
+pub fn watch_policy_entries(
+    clients_csv: &str,
+    env: &HashMap<String, String>,
+    home: &str,
+    platform: &str,
+) -> Result<Vec<WatchPolicyEntry>, String> {
+    Ok(build_watch_policy(clients_csv, env, home, platform)?.entries)
 }
 
 /// Return true when every containing source policy votes to prune this path.
@@ -1226,6 +1301,193 @@ pub fn watch_path_ignored(entries: &[WatchPolicyEntry], target: &str) -> bool {
         }
     }
     contained
+}
+
+/// Attribute one watch event to clients by exact root/prefix ownership. The
+/// ignore callback is per-client because overlapping roots use union semantics
+/// for watching but each client keeps its own source contract for collection.
+pub fn clients_for_watch_path<F>(
+    file_path: &str,
+    roots_by_client: &[(String, Vec<String>)],
+    mut ignore_for_client: F,
+    copilot_exporter: Option<&CopilotExporterMatcher>,
+    unlinked_exporter: Option<&str>,
+) -> Vec<String>
+where
+    F: FnMut(&str, &str) -> bool,
+{
+    if file_path.is_empty() {
+        return Vec::new();
+    }
+    let resolved = canonical_root(file_path);
+    let mut matched = Vec::new();
+    for (client, roots) in roots_by_client {
+        if client == "copilot"
+            && unlinked_exporter.is_some()
+            && unlinked_exporter == copilot_exporter.map(CopilotExporterMatcher::canonical_file)
+            && roots
+                .iter()
+                .any(|root| root == unlinked_exporter.unwrap_or_default())
+        {
+            matched.push(client.clone());
+            continue;
+        }
+        if ignore_for_client(client, &resolved) {
+            continue;
+        }
+        if roots.iter().any(|root| {
+            let resolved_root = canonical_root(root);
+            resolved == resolved_root
+                || resolved.starts_with(&descendant_prefix(&resolved_root))
+                || (client == "copilot"
+                    && copilot_exporter.is_some_and(|exporter| {
+                        resolved_root == exporter.canonical_file() && exporter.matches(&resolved)
+                    }))
+        }) {
+            matched.push(client.clone());
+        }
+    }
+    matched
+}
+
+const SELF_WATCHED_SQLITE_SIDECAR_CLIENTS: &[&str] = &[
+    "antigravity",
+    "catpaw",
+    "cherrystudio",
+    "copilot",
+    "cursor",
+    "devin",
+    "goose",
+    "hermes",
+    "kilo",
+    "kiro",
+    "mimo",
+    "mcode",
+    "opencode",
+    "openclaw",
+    "unsloth",
+    "zcode",
+    "zed",
+];
+
+fn sqlite_shm_sidecar_name(name: &str) -> bool {
+    let Some(base) = name.strip_suffix("-shm") else {
+        return false;
+    };
+    [".db", ".sqlite", ".sqlite3", ".vscdb"]
+        .iter()
+        .any(|extension| {
+            base.strip_suffix(extension)
+                .is_some_and(|prefix| !prefix.is_empty())
+        })
+}
+
+pub fn is_self_watch_sqlite_sidecar_event(
+    file_path: &str,
+    roots_by_client: &[(String, Vec<String>)],
+) -> bool {
+    let Some(name) = Path::new(file_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+    else {
+        return false;
+    };
+    if !sqlite_shm_sidecar_name(name) {
+        return false;
+    }
+    let resolved = canonical_root(file_path);
+    SELF_WATCHED_SQLITE_SIDECAR_CLIENTS.iter().any(|client| {
+        roots_by_client
+            .iter()
+            .filter(|(owner, _)| owner == client)
+            .flat_map(|(_, roots)| roots)
+            .any(|root| {
+                let root = canonical_root(root);
+                resolved.starts_with(&descendant_prefix(&root))
+            })
+    })
+}
+
+pub fn chokidar_polling_env(env: &HashMap<String, String>) -> Option<bool> {
+    env.get("CHOKIDAR_USEPOLLING").map(|raw| {
+        let lower = raw.to_lowercase();
+        if lower == "false" || lower == "0" {
+            false
+        } else if lower == "true" || lower == "1" {
+            true
+        } else {
+            !lower.is_empty()
+        }
+    })
+}
+
+pub fn watch_polling_env_override(env: &HashMap<String, String>) -> Option<bool> {
+    let raw = env
+        .get("TOKEN_MONITOR_WATCH_POLLING")
+        .map(|value| value.trim().to_lowercase())
+        .unwrap_or_default();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(!matches!(raw.as_str(), "0" | "false" | "no" | "off"))
+    }
+}
+
+pub fn watch_polling_forbidden(env: &HashMap<String, String>) -> bool {
+    if let Some(chokidar_override) = chokidar_polling_env(env) {
+        return !chokidar_override;
+    }
+    watch_polling_env_override(env) == Some(false)
+}
+
+pub fn resolve_watch_use_polling(preferred: bool, env: &HashMap<String, String>) -> bool {
+    chokidar_polling_env(env)
+        .or_else(|| watch_polling_env_override(env))
+        .unwrap_or(preferred)
+}
+
+/// Count the same tree shape chokidar would poll, following directory symlinks
+/// and stopping as soon as the configured limit is exceeded.
+pub fn watch_entries_exceed<F>(dirs: &[String], ignored: F, limit: usize) -> bool
+where
+    F: Fn(&str) -> bool,
+{
+    let mut count = 0usize;
+    let mut pending = dirs
+        .iter()
+        .map(|dir| canonical_root(dir))
+        .collect::<Vec<_>>();
+    let mut visited = HashSet::new();
+    while let Some(dir) = pending.pop() {
+        if !visited.insert(dir.clone()) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path().to_string_lossy().into_owned();
+            if ignored(&path) {
+                continue;
+            }
+            count += 1;
+            if count > limit {
+                return true;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let descend = file_type.is_dir()
+                || (file_type.is_symlink()
+                    && std::fs::metadata(&path)
+                        .map(|stat| stat.is_dir())
+                        .unwrap_or(false));
+            if descend {
+                pending.push(path);
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1503,6 +1765,104 @@ mod tests {
                 &root.join("session/.claude/transcripts").to_string_lossy()
             ));
         }
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn clients_for_watch_path_uses_prefix_exact_and_per_client_ignore() {
+        let roots = vec![
+            (
+                String::from("claude"),
+                vec![String::from("/tmp/watch/claude")],
+            ),
+            (
+                String::from("codex"),
+                vec![String::from("/tmp/watch/codex")],
+            ),
+        ];
+        let clients = clients_for_watch_path(
+            "/tmp/watch/claude/session.jsonl",
+            &roots,
+            |client, _| client == "claude",
+            None,
+            None,
+        );
+        assert!(clients.is_empty());
+        let clients = clients_for_watch_path(
+            "/tmp/watch/claude/session.jsonl",
+            &roots,
+            |_, _| false,
+            None,
+            None,
+        );
+        assert_eq!(clients, vec![String::from("claude")]);
+        assert!(
+            clients_for_watch_path("/tmp/watch/other", &roots, |_, _| false, None, None).is_empty()
+        );
+    }
+
+    #[test]
+    fn self_watch_sqlite_sidecar_requires_suffix_and_owned_root() {
+        let roots = vec![(String::from("zcode"), vec![String::from("/tmp/zcode")])];
+        assert!(is_self_watch_sqlite_sidecar_event(
+            "/tmp/zcode/db.sqlite-shm",
+            &roots
+        ));
+        assert!(is_self_watch_sqlite_sidecar_event(
+            "/tmp/zcode/state.vscdb-shm",
+            &roots
+        ));
+        assert!(!is_self_watch_sqlite_sidecar_event(
+            "/tmp/zcode/db.sqlite-wal",
+            &roots
+        ));
+        assert!(!is_self_watch_sqlite_sidecar_event(
+            "/tmp/other/db.sqlite-shm",
+            &roots
+        ));
+    }
+
+    #[test]
+    fn polling_env_resolution_matches_tri_state_contract() {
+        let mut env = HashMap::new();
+        assert_eq!(watch_polling_env_override(&env), None);
+        assert!(!resolve_watch_use_polling(false, &env));
+        env.insert(
+            String::from("TOKEN_MONITOR_WATCH_POLLING"),
+            String::from("0"),
+        );
+        assert_eq!(watch_polling_env_override(&env), Some(false));
+        assert!(watch_polling_forbidden(&env));
+        assert!(!resolve_watch_use_polling(true, &env));
+        env.insert(String::from("CHOKIDAR_USEPOLLING"), String::from("1"));
+        assert!(!watch_polling_forbidden(&env));
+        assert!(resolve_watch_use_polling(false, &env));
+        env.insert(String::from("CHOKIDAR_USEPOLLING"), String::from("0"));
+        assert!(watch_polling_forbidden(&env));
+        assert!(!resolve_watch_use_polling(true, &env));
+    }
+
+    #[test]
+    fn watch_entries_exceed_counts_entries_and_follows_directory_links() {
+        let temp = std::env::temp_dir().join(format!("tm-watch-count-{}", std::process::id()));
+        let tree = temp.join("tree");
+        std::fs::create_dir_all(tree.join("a/b")).unwrap();
+        std::fs::create_dir_all(tree.join("target")).unwrap();
+        std::fs::write(tree.join("a/file"), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(tree.join("target"), tree.join("link")).unwrap();
+        let root = tree.to_string_lossy().into_owned();
+        assert!(watch_entries_exceed(
+            std::slice::from_ref(&root),
+            |_| false,
+            0
+        ));
+        assert!(!watch_entries_exceed(&[root], |_| false, 20));
+        assert!(!watch_entries_exceed(
+            &[tree.join("missing").to_string_lossy().into_owned()],
+            |_| false,
+            0
+        ));
         let _ = std::fs::remove_dir_all(temp);
     }
 
