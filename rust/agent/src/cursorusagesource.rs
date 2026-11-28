@@ -2,7 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 use crate::cancellation::CancellationToken;
 use crate::cursorlifecycle::CursorLifecycle;
@@ -74,6 +74,7 @@ struct LaneState {
 struct Shared {
     state: Mutex<LaneState>,
     lifecycle: CursorLifecycle,
+    idle_notify: Notify,
     read: ReadFn,
     sync: SyncFn,
     on_change: ChangeFn,
@@ -83,6 +84,14 @@ struct Shared {
 
 pub struct CursorUsageSource {
     shared: Arc<Shared>,
+}
+
+impl Clone for CursorUsageSource {
+    fn clone(&self) -> Self {
+        Self {
+            shared: self.shared.clone(),
+        }
+    }
 }
 
 impl CursorUsageSource {
@@ -112,6 +121,7 @@ impl CursorUsageSource {
                     active_cancel: None,
                 }),
                 lifecycle: CursorLifecycle::default(),
+                idle_notify: Notify::new(),
                 read,
                 sync,
                 on_change,
@@ -212,6 +222,22 @@ impl CursorUsageSource {
             return rx;
         }
         self.read_cache(context)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.shared.state.lock().unwrap().active
+    }
+
+    /// Wait until no refresh/import generation is active. Context waiters are
+    /// not part of this barrier unless they caused lane work.
+    pub async fn when_idle(&self) {
+        loop {
+            let notified = self.shared.idle_notify.notified();
+            if !self.is_active() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub fn stop(&self) {
@@ -401,6 +427,8 @@ async fn run_lane(shared: Arc<Shared>) {
     for waiter in state.completion_waiters.drain(..) {
         let _ = waiter.send(successful);
     }
+    drop(state);
+    shared.idle_notify.notify_waiters();
 }
 
 #[cfg(test)]
@@ -673,5 +701,47 @@ mod tests {
         });
         assert!(completed.await.unwrap());
         assert_eq!(syncs.load(Ordering::SeqCst), 2);
+    }
+    #[tokio::test]
+    async fn when_idle_waits_for_active_lane_generation() {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let entered = Arc::new(Mutex::new(Some(entered_tx)));
+        let release = Arc::new(Mutex::new(Some(release_rx)));
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        let source = source(
+            Arc::new(move |_| {
+                let entered = entered.clone();
+                let release = release.clone();
+                Box::pin(async move {
+                    let entered_tx = entered.lock().unwrap().take();
+                    if let Some(tx) = entered_tx {
+                        let _ = tx.send(());
+                        let release_rx = release.lock().unwrap().take().unwrap();
+                        let _ = release_rx.await;
+                    }
+                    Ok(read_result(1))
+                })
+            }),
+            Arc::new(|_| Box::pin(async { false })),
+            changes,
+        );
+        drop(source.refresh(RefreshOptions {
+            read_only: true,
+            ..RefreshOptions::default()
+        }));
+        entered_rx.await.unwrap();
+        assert!(source.is_active());
+        let idle_source = source.clone();
+        let idle = tokio::spawn(async move {
+            idle_source.when_idle().await;
+        });
+        tokio::task::yield_now().await;
+        let _ = release_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(1), idle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!source.is_active());
     }
 }
