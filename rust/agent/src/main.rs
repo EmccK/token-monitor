@@ -1,4 +1,7 @@
 mod config;
+mod paths;
+mod pid;
+mod seed;
 
 use std::collections::HashMap;
 
@@ -19,7 +22,26 @@ fn hostname() -> String {
 #[tokio::main]
 async fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let config = config::config_from(&argv, &process_env(), &hostname());
+    let env = process_env();
+    let config = config::config_from(&argv, &env, &hostname());
+    let home = env
+        .get("HOME")
+        .or_else(|| env.get("USERPROFILE"))
+        .cloned()
+        .unwrap_or_default();
+    let platform = if std::env::consts::OS == "macos" {
+        "darwin"
+    } else {
+        std::env::consts::OS
+    };
+    let data_dir = paths::shared_data_dir(&env, platform, &home);
+    let _pid_guard = match pid::PidFileGuard::register(&paths::pid_file_path(&data_dir)) {
+        Ok(guard) => guard,
+        Err(error) => {
+            eprintln!("Token Monitor agent failed to write pid file: {error}");
+            std::process::exit(1);
+        }
+    };
     println!(
         "Token Monitor agent device={} hub={} intervalMs={} watch={} projects={} history={} sessionArchive={} limits={}",
         config.device_id,
