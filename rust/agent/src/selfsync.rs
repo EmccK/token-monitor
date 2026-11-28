@@ -484,17 +484,21 @@ async fn run_antigravity_sync_process(
     Ok(())
 }
 
-async fn maybe_sync_antigravity_inner(
-    command: &TokscaleCommand,
-    clients_csv: &str,
-    home: &str,
-    env: &HashMap<String, String>,
-    platform: &str,
-    throttle: &mut SelfSyncThrottle,
+struct AntigravitySyncInput<'a> {
+    command: &'a TokscaleCommand,
+    clients_csv: &'a str,
+    home: &'a str,
+    env: &'a HashMap<String, String>,
+    platform: &'a str,
     dry_run: bool,
+}
+
+async fn maybe_sync_antigravity_inner(
+    input: &AntigravitySyncInput<'_>,
+    throttle: &mut SelfSyncThrottle,
     min_interval_ms: i64,
 ) -> Result<bool, String> {
-    if !enabled(clients_csv, "antigravity") || !antigravity_data_present(home) {
+    if !enabled(input.clients_csv, "antigravity") || !antigravity_data_present(input.home) {
         return Ok(false);
     }
     let now = crate::runtime::now_ms();
@@ -502,9 +506,9 @@ async fn maybe_sync_antigravity_inner(
         return Ok(false);
     }
     let attempt = throttle.begin_attempt("antigravity", now);
-    let lock_path = sync_lock_path(home, env, platform)?;
+    let lock_path = sync_lock_path(input.home, input.env, input.platform)?;
     let result =
-        run_antigravity_sync_process(command, ANTIGRAVITY_SYNC_TIMEOUT_MS, &lock_path).await;
+        run_antigravity_sync_process(input.command, ANTIGRAVITY_SYNC_TIMEOUT_MS, &lock_path).await;
     let finished_at = crate::runtime::now_ms();
     match result {
         Ok(()) => {
@@ -522,7 +526,7 @@ async fn maybe_sync_antigravity_inner(
             );
         }
         Err(failure) => {
-            if dry_run {
+            if input.dry_run {
                 eprintln!("antigravity sync failed: {}", failure.code);
             } else {
                 println!("antigravity sync failed: {}", failure.code);
@@ -557,13 +561,15 @@ pub async fn maybe_sync_antigravity(
     dry_run: bool,
 ) -> Result<bool, String> {
     maybe_sync_antigravity_inner(
-        command,
-        clients_csv,
-        home,
-        env,
-        platform,
+        &AntigravitySyncInput {
+            command,
+            clients_csv,
+            home,
+            env,
+            platform,
+            dry_run,
+        },
         throttle,
-        dry_run,
         SYNC_MIN_INTERVAL_MS,
     )
     .await
@@ -582,13 +588,15 @@ pub async fn maybe_sync_antigravity_source_event(
 ) -> Result<bool, String> {
     let floor = throttle.source_floor_ms("antigravity");
     maybe_sync_antigravity_inner(
-        command,
-        clients_csv,
-        home,
-        env,
-        platform,
+        &AntigravitySyncInput {
+            command,
+            clients_csv,
+            home,
+            env,
+            platform,
+            dry_run,
+        },
         throttle,
-        dry_run,
         floor,
     )
     .await
