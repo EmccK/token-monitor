@@ -478,6 +478,117 @@ pub async fn maybe_sync_antigravity_source_event(
     .await
 }
 
+struct CursorSyncInput<'a> {
+    command: &'a TokscaleCommand,
+    clients_csv: &'a str,
+    lifecycle: &'a crate::cursorlifecycle::CursorLifecycle,
+    dry_run: bool,
+}
+
+async fn maybe_sync_cursor_inner(
+    input: &CursorSyncInput<'_>,
+    throttle: &mut SelfSyncThrottle,
+    min_interval_ms: i64,
+) -> Result<bool, String> {
+    if !enabled(input.clients_csv, "cursor") {
+        return Ok(false);
+    }
+    let now = crate::runtime::now_ms();
+    if !throttle.claim("cursor", min_interval_ms, now) {
+        return Ok(false);
+    }
+    let attempt = throttle.begin_attempt("cursor", now);
+    let result = crate::cursorsync::run_cursor_sync(
+        input.command,
+        input.lifecycle,
+        crate::cursorsync::CURSOR_BACKGROUND_SYNC_TIMEOUT_MS,
+    )
+    .await;
+    let finished_at = crate::runtime::now_ms();
+    match result {
+        Ok(_) => {
+            throttle.complete_attempt(
+                "cursor",
+                attempt,
+                AttemptOutcome {
+                    failed: false,
+                    code: String::new(),
+                    failure_stage: String::new(),
+                    detail_code: String::new(),
+                    exit_code: None,
+                    now_ms: finished_at,
+                },
+            );
+        }
+        Err(failure) => {
+            if input.dry_run {
+                eprintln!("cursor sync failed: {}", failure.code);
+            } else {
+                println!("cursor sync failed: {}", failure.code);
+            }
+            throttle.complete_attempt(
+                "cursor",
+                attempt,
+                AttemptOutcome {
+                    failed: true,
+                    code: failure.code.to_string(),
+                    failure_stage: failure.stage.to_string(),
+                    detail_code: failure.detail,
+                    exit_code: failure.exit_code,
+                    now_ms: finished_at,
+                },
+            );
+        }
+    }
+    Ok(true)
+}
+
+/// Run the Cursor cache sync when this ordinary tick is allowed to. The
+/// account-aware snapshot lane that decides when runtime events consume this
+/// actor remains a separate collector contract.
+pub async fn maybe_sync_cursor(
+    command: &TokscaleCommand,
+    clients_csv: &str,
+    lifecycle: &crate::cursorlifecycle::CursorLifecycle,
+    throttle: &mut SelfSyncThrottle,
+    dry_run: bool,
+) -> Result<bool, String> {
+    maybe_sync_cursor_inner(
+        &CursorSyncInput {
+            command,
+            clients_csv,
+            lifecycle,
+            dry_run,
+        },
+        throttle,
+        SYNC_MIN_INTERVAL_MS,
+    )
+    .await
+}
+
+/// Source-event catch-up uses the shared failure-aware floor. Runtime wiring
+/// is deliberately deferred until the Cursor usage snapshot lane exists.
+pub async fn maybe_sync_cursor_source_event(
+    command: &TokscaleCommand,
+    clients_csv: &str,
+    lifecycle: &crate::cursorlifecycle::CursorLifecycle,
+    throttle: &mut SelfSyncThrottle,
+    dry_run: bool,
+) -> Result<bool, String> {
+    let floor = throttle.source_floor_ms("cursor");
+    maybe_sync_cursor_inner(
+        &CursorSyncInput {
+            command,
+            clients_csv,
+            lifecycle,
+            dry_run,
+        },
+        throttle,
+        floor,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,6 +801,68 @@ mod tests {
         assert_eq!(status["failureStage"], "process-exit");
         assert_eq!(status["exitCode"], 7);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cursor_sync_is_rationed_after_success() {
+        let root = std::env::temp_dir().join(format!("tm-cursor-selfsync-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let count_file = root.join("count");
+        let command = fake_tokscale(
+            format!(
+                "#!/bin/sh
+echo sync >> '{}'
+printf '%s' '{{\"synced\":true,\"rows\":1}}'
+",
+                count_file.display()
+            )
+            .as_str(),
+            "cursor-success-test",
+        );
+        let lifecycle = crate::cursorlifecycle::CursorLifecycle::default();
+        let mut throttle = SelfSyncThrottle::default();
+        for _ in 0..2 {
+            assert!(
+                maybe_sync_cursor(&command, "cursor", &lifecycle, &mut throttle, true)
+                    .await
+                    .unwrap()
+                    || throttle.status("cursor")["state"] == "ok"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&count_file)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert_eq!(throttle.status("cursor")["state"], "ok");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cursor_sync_exit_failure_is_recorded() {
+        let command = fake_tokscale(
+            "#!/bin/sh
+echo 'rpc failed' >&2
+exit 7
+",
+            "cursor-failure-test",
+        );
+        let lifecycle = crate::cursorlifecycle::CursorLifecycle::default();
+        let mut throttle = SelfSyncThrottle::default();
+        assert!(
+            maybe_sync_cursor(&command, "cursor", &lifecycle, &mut throttle, true)
+                .await
+                .unwrap()
+        );
+        let status = throttle.status("cursor");
+        assert_eq!(status["state"], "failed");
+        assert_eq!(status["failureCode"], "sync-exit-error");
+        assert_eq!(status["failureStage"], "process-exit");
+        assert_eq!(status["exitCode"], 7);
     }
 
     #[cfg(unix)]
