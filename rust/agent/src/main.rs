@@ -4,6 +4,26 @@ fn process_env() -> HashMap<String, String> {
     std::env::vars().collect()
 }
 
+#[cfg(unix)]
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut sigint = signal(SignalKind::interrupt()).expect("installing SIGINT handler");
+    let mut sigterm = signal(SignalKind::terminate()).expect("installing SIGTERM handler");
+    let mut sighup = signal(SignalKind::hangup()).expect("installing SIGHUP handler");
+    tokio::select! {
+        _ = sigint.recv() => {}
+        _ = sigterm.recv() => {}
+        _ = sighup.recv() => {}
+    }
+}
+
+#[cfg(not(unix))]
+async fn shutdown_signal() {
+    tokio::signal::ctrl_c()
+        .await
+        .expect("installing Ctrl-C handler");
+}
+
 fn hostname() -> String {
     std::process::Command::new("hostname")
         .output()
@@ -103,6 +123,11 @@ async fn main() {
     } else {
         println!("{startup_message}");
     }
+    if config.secret.is_empty() {
+        eprintln!(
+            "Warning: TOKEN_MONITOR_SECRET is not set. Posting without authorization header."
+        );
+    }
     if config.once {
         if config.dry_run {
             match token_monitor_agent::collect::collect_raw_usage_once(
@@ -139,17 +164,26 @@ async fn main() {
 
     // Interim runtime: full scans on the configured interval. Watch-triggered
     // today-only deltas, anchors and ordered self-sync remain unimplemented.
+    let hostname_value = hostname();
     let mut uploader = token_monitor_agent::upload::SyncUploader::default();
     loop {
-        if let Err(error) =
-            collect_and_post(&config, &env, &data_dir, &hostname(), &mut uploader).await
-        {
-            eprintln!("Token Monitor agent tick failed: {error}");
+        let tick = collect_and_post(&config, &env, &data_dir, &hostname_value, &mut uploader);
+        tokio::pin!(tick);
+        tokio::select! {
+            result = &mut tick => {
+                if let Err(error) = result {
+                    eprintln!("Token Monitor agent tick failed: {error}");
+                }
+            }
+            _ = shutdown_signal() => {
+                println!("Token Monitor agent stopped");
+                return;
+            }
         }
         let delay = std::time::Duration::from_millis(config.interval_ms.max(1000.0) as u64);
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
-            _ = tokio::signal::ctrl_c() => {
+            _ = shutdown_signal() => {
                 println!("Token Monitor agent stopped");
                 return;
             }
