@@ -323,7 +323,8 @@ async fn collect_watch_and_post(
     uploader: &mut SyncUploader,
     target_clients: Vec<String>,
     state: &mut CollectionState,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let mut used_full_fallback = false;
     let summary = match collect_watch_usage_once(
         ctx.config,
         ctx.env,
@@ -337,6 +338,7 @@ async fn collect_watch_and_post(
         Ok(summary) => summary,
         Err(error) if error == WATCH_ANCHOR_UNAVAILABLE => {
             println!("watch anchor unavailable; falling back to a full scan");
+            used_full_fallback = true;
             collect_raw_usage_once(
                 ctx.config,
                 ctx.env,
@@ -349,7 +351,8 @@ async fn collect_watch_and_post(
         }
         Err(error) => return Err(error),
     };
-    post_summary(ctx.config, uploader, summary).await
+    post_summary(ctx.config, uploader, summary).await?;
+    Ok(used_full_fallback)
 }
 
 fn schedule_stable_events(
@@ -572,7 +575,7 @@ pub async fn run_continuous(
                 match scheduler.fire(false) {
                     WatchFire::Rearm { delay_ms } => debounce_at = Some(timer_at(delay_ms)),
                     WatchFire::Fire { target_clients } => {
-                        if let Err(error) = collect_watch_and_post(
+                        match collect_watch_and_post(
                             &ctx,
                             &mut uploader,
                             target_clients,
@@ -580,8 +583,17 @@ pub async fn run_continuous(
                         )
                         .await
                         {
-                            scheduler.note_tick_failure();
-                            eprintln!("Token Monitor agent watch tick failed: {error}");
+                            Ok(true) => refresh_watch(
+                                &mut watch,
+                                &mut watched_directory_key,
+                                &mut preferred_polling,
+                                &ctx,
+                            ),
+                            Ok(false) => {}
+                            Err(error) => {
+                                scheduler.note_tick_failure();
+                                eprintln!("Token Monitor agent watch tick failed: {error}");
+                            }
                         }
                     }
                 }
