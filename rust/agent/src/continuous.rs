@@ -30,6 +30,7 @@ use crate::writestability::{
 };
 
 const WATCH_MAX_WAIT_MS: f64 = 5000.0;
+const FULL_SCAN_INTERVAL_MS: i64 = 60 * 60 * 1000;
 
 #[cfg(unix)]
 async fn shutdown_signal() {
@@ -487,6 +488,24 @@ enum CursorLaneSync {
     Source { min_interval_ms: i64 },
 }
 
+fn full_scan_due(
+    state: &CollectionState,
+    last_full_scan_at_ms: Option<i64>,
+    now_ms: i64,
+) -> Result<bool, String> {
+    let Some(anchor) = state.usage_anchor.as_ref() else {
+        return Ok(true);
+    };
+    let Some(last_full_scan_at_ms) = last_full_scan_at_ms else {
+        return Ok(true);
+    };
+    if last_full_scan_at_ms <= 0 || now_ms - last_full_scan_at_ms >= FULL_SCAN_INTERVAL_MS {
+        return Ok(true);
+    }
+    Ok(anchor.date_key != crate::scan::local_today_key(now_ms)?
+        || anchor.calendar_key != crate::scan::collection_calendar_key(now_ms)?)
+}
+
 fn scan_inputs_changed(error: &str) -> bool {
     error == PRICING_CHANGED_DURING_SCAN || error == SOURCES_CHANGED_DURING_SCAN
 }
@@ -610,6 +629,7 @@ async fn collect_watch_and_post(
     ctx: &RuntimeContext<'_>,
     uploader: &mut SyncUploader,
     target_clients: Vec<String>,
+    include_history: bool,
     state: &mut CollectionState,
     cursor_source: Option<&CursorUsageSource>,
     lane_sync: CursorLaneSync,
@@ -617,12 +637,13 @@ async fn collect_watch_and_post(
     prepare_cursor_lane(cursor_source, current_cursor_context(ctx.env), lane_sync).await?;
     let snapshot = cursor_source.map(CursorUsageSource::snapshot);
     let mut used_full_fallback = false;
-    let summary = match crate::collect::collect_watch_usage_once_with_cursor(
+    let summary = match crate::collect::collect_watch_usage_once_with_cursor_and_history(
         ctx.config,
         ctx.env,
         ctx.data_dir,
         ctx.hostname,
         &target_clients,
+        include_history,
         state,
         snapshot.as_ref(),
     )
@@ -637,7 +658,7 @@ async fn collect_watch_and_post(
                 ctx.env,
                 ctx.data_dir,
                 ctx.hostname,
-                false,
+                include_history,
                 state,
                 snapshot.as_ref(),
             )
@@ -654,6 +675,7 @@ async fn collect_targeted_or_upgraded_and_post(
     ctx: &RuntimeContext<'_>,
     uploader: &mut SyncUploader,
     target_clients: Vec<String>,
+    include_history: bool,
     state: &mut CollectionState,
     cursor_source: Option<&CursorUsageSource>,
     lane_sync: CursorLaneSync,
@@ -679,6 +701,7 @@ async fn collect_targeted_or_upgraded_and_post(
         ctx,
         uploader,
         target_clients,
+        include_history,
         state,
         cursor_source,
         lane_sync,
@@ -798,6 +821,7 @@ async fn run_source_catchup(
         ctx,
         uploader,
         due.to_vec(),
+        false,
         state,
         cursor_source,
         lane_sync,
@@ -866,14 +890,26 @@ pub async fn run_continuous(
     let mut stability_at: Option<Instant> = None;
     let mut source_sync_at: Option<Instant> = None;
     let mut force_history_once = false;
+    let mut force_full_once = false;
     let mut cursor_snapshot_refresh_once = false;
     let mut published_cursor_revision: Option<u64> = None;
+    let mut last_full_scan_at_ms: Option<i64> = None;
 
     loop {
         tokio::select! {
             _ = wait_until(next_full_at) => {
                 let now = now_ms();
+                let forced_full_scan = std::mem::take(&mut force_full_once);
+                let full_scan_due = match full_scan_due(&state, last_full_scan_at_ms, now) {
+                    Ok(due) => due || forced_full_scan,
+                    Err(error) => {
+                        eprintln!("Token Monitor agent tick failed: {error}");
+                        next_full_at = Some(timer_at(config.interval_ms.max(1000.0) as u64));
+                        continue;
+                    }
+                };
                 let planned = history_schedule.plan(now, config.history_interval_ms, config.history_enabled);
+                let mut completed_full_scan = false;
                 match planned {
                     Ok((include_history, today_key)) => {
                         let include_history = include_history || force_history_once;
@@ -883,23 +919,53 @@ pub async fn run_continuous(
                         } else {
                             CursorLaneSync::Ordinary
                         };
-                        match collect_full_and_post(&ctx, &mut uploader, include_history, &mut state, cursor_source.as_ref(), lane_sync, published_cursor_revision).await {
-                            Ok(scan_cursor_revision) => {
-                                published_cursor_revision = scan_cursor_revision;
-                                history_schedule.finish(today_key);
-                                // A full scan covers all currently coalesced watch work.
-                                scheduler.take_watch_clients(&[]);
-                                debounce_at = None;
+                        if full_scan_due {
+                            match collect_full_and_post(&ctx, &mut uploader, include_history, &mut state, cursor_source.as_ref(), lane_sync, published_cursor_revision).await {
+                                Ok(scan_cursor_revision) => {
+                                    published_cursor_revision = scan_cursor_revision;
+                                    last_full_scan_at_ms = Some(now_ms());
+                                    completed_full_scan = true;
+                                    history_schedule.finish(today_key);
+                                    // A full scan covers all currently coalesced watch work.
+                                    scheduler.take_watch_clients(&[]);
+                                    debounce_at = None;
+                                }
+                                Err(error) => eprintln!("Token Monitor agent tick failed: {error}"),
                             }
-                            Err(error) => eprintln!("Token Monitor agent tick failed: {error}"),
+                        } else {
+                            match collect_targeted_or_upgraded_and_post(
+                                &ctx,
+                                &mut uploader,
+                                Vec::new(),
+                                include_history,
+                                &mut state,
+                                cursor_source.as_ref(),
+                                lane_sync,
+                                published_cursor_revision,
+                            )
+                            .await
+                            {
+                                Ok((used_full_fallback, scan_cursor_revision)) => {
+                                    published_cursor_revision = scan_cursor_revision;
+                                    if used_full_fallback {
+                                        last_full_scan_at_ms = Some(now_ms());
+                                        completed_full_scan = true;
+                                        scheduler.take_watch_clients(&[]);
+                                        debounce_at = None;
+                                    }
+                                    history_schedule.finish(today_key);
+                                }
+                                Err(error) => eprintln!("Token Monitor agent tick failed: {error}"),
+                            }
                         }
                     }
                     Err(error) => eprintln!("Token Monitor agent tick failed: {error}"),
                 }
-                // Root discovery belongs to the collection attempt, not to hub
-                // upload success. Re-plan even when posting failed, as the
-                // original collector rebuilds after its internal full tick.
-                refresh_watch(&mut watch, &mut watched_directory_key, &mut preferred_polling, &ctx).await;
+                // Root discovery belongs to full scans; anchored today-only
+                // reconciliation deliberately does not rebuild the watcher.
+                if completed_full_scan || full_scan_due {
+                    refresh_watch(&mut watch, &mut watched_directory_key, &mut preferred_polling, &ctx).await;
+                }
                 next_full_at = Some(timer_at(config.interval_ms.max(1000.0) as u64));
             }
             batch = next_watch_batch(&mut watch) => {
@@ -993,6 +1059,7 @@ pub async fn run_continuous(
                             &ctx,
                             &mut uploader,
                             target_clients,
+                            false,
                             &mut state,
                             cursor_source.as_ref(),
                             lane_sync,
@@ -1002,6 +1069,7 @@ pub async fn run_continuous(
                         {
                             Ok((true, scan_cursor_revision)) => {
                                 published_cursor_revision = scan_cursor_revision;
+                                last_full_scan_at_ms = Some(now_ms());
                                 refresh_watch(
                                     &mut watch,
                                     &mut watched_directory_key,
@@ -1048,9 +1116,13 @@ pub async fn run_continuous(
                     cursor_source.as_ref(),
                 )
                 .await
-                    && (used_full_fallback || cursor_selected)
                 {
-                    published_cursor_revision = scan_cursor_revision;
+                    if used_full_fallback || cursor_selected {
+                        published_cursor_revision = scan_cursor_revision;
+                    }
+                    if used_full_fallback {
+                        last_full_scan_at_ms = Some(now_ms());
+                    }
                 }
                 let now = now_ms();
                 source_sync_at = arm_source_timer(&source_queue, &state, now);
@@ -1067,6 +1139,7 @@ pub async fn run_continuous(
                     .is_some_and(|source| Some(source.snapshot_revision()) != published_cursor_revision);
                 if changed || unpublished {
                     force_history_once = true;
+                    force_full_once = true;
                     cursor_snapshot_refresh_once = true;
                     next_full_at = Some(Instant::now());
                 } else {
@@ -1074,6 +1147,7 @@ pub async fn run_continuous(
                         &ctx,
                         &mut uploader,
                         vec![String::from("cursor")],
+                        false,
                         &mut state,
                         cursor_source.as_ref(),
                         CursorLaneSync::Skip,
@@ -1083,6 +1157,7 @@ pub async fn run_continuous(
                     {
                         Ok((true, scan_cursor_revision)) => {
                             published_cursor_revision = scan_cursor_revision;
+                            last_full_scan_at_ms = Some(now_ms());
                             refresh_watch(
                                 &mut watch,
                                 &mut watched_directory_key,
@@ -1326,5 +1401,31 @@ mod tests {
         assert_eq!(delay, Some(1500));
         assert!(queue.is_empty());
         let _ = std::fs::remove_dir_all(base);
+    }
+    #[test]
+    fn full_scan_cadence_requires_anchor_calendar_and_fresh_full_scan() {
+        let now = crate::runtime::now_ms();
+        let today = crate::scan::local_today_key(now).unwrap();
+        let calendar = crate::scan::collection_calendar_key(now).unwrap();
+        let mut state = CollectionState::default();
+        assert!(full_scan_due(&state, Some(now), now).unwrap());
+        state.usage_anchor = Some(crate::collect::UsageAnchor {
+            date_key: today.clone(),
+            calendar_key: calendar.clone(),
+            today: serde_json::json!({"entries": []}),
+            month: serde_json::json!({"entries": []}),
+            all_time: serde_json::json!({"entries": []}),
+            today_partitions: serde_json::json!({}),
+            cursor_snapshot_key: None,
+            native_past_ranges: None,
+            pricing_revision: String::new(),
+            source_revision: String::new(),
+            captured_at_ms: now,
+        });
+        assert!(!full_scan_due(&state, Some(now - 1000), now).unwrap());
+        assert!(full_scan_due(&state, None, now).unwrap());
+        assert!(full_scan_due(&state, Some(now - FULL_SCAN_INTERVAL_MS), now).unwrap());
+        state.usage_anchor.as_mut().unwrap().date_key = String::from("2000-01-01");
+        assert!(full_scan_due(&state, Some(now), now).unwrap());
     }
 }

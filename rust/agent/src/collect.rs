@@ -405,8 +405,13 @@ async fn scan_watch_periods(
 }
 
 enum CollectionMode<'a> {
-    Full { include_history: bool },
-    Watch { target_clients: &'a [String] },
+    Full {
+        include_history: bool,
+    },
+    Watch {
+        target_clients: &'a [String],
+        include_history: bool,
+    },
 }
 
 pub const WATCH_ANCHOR_UNAVAILABLE: &str = "watch anchor unavailable";
@@ -628,12 +633,12 @@ async fn collect_usage_once(
     state: &mut CollectionState,
     cursor_snapshot: Option<&CursorSnapshot>,
 ) -> Result<Value, String> {
-    let include_history = matches!(
-        mode,
-        CollectionMode::Full {
-            include_history: true
-        }
-    );
+    let include_history = match mode {
+        CollectionMode::Full { include_history } => include_history,
+        CollectionMode::Watch {
+            include_history, ..
+        } => include_history,
+    };
     let full_scan = matches!(mode, CollectionMode::Full { .. });
     let mut committed_anchor = None;
     let mut committed_anchor_partitions = None;
@@ -718,7 +723,7 @@ async fn collect_usage_once(
         )
         .await?
     } else {
-        let CollectionMode::Watch { target_clients } = mode else {
+        let CollectionMode::Watch { target_clients, .. } = mode else {
             unreachable!()
         };
         let requested_targets = normalized_target_clients(&clients, target_clients)?;
@@ -1046,12 +1051,38 @@ pub async fn collect_watch_usage_once_with_cursor(
     state: &mut CollectionState,
     cursor_snapshot: Option<&CursorSnapshot>,
 ) -> Result<Value, String> {
+    collect_watch_usage_once_with_cursor_and_history(
+        config,
+        env,
+        data_dir,
+        hostname,
+        target_clients,
+        false,
+        state,
+        cursor_snapshot,
+    )
+    .await
+}
+
+pub async fn collect_watch_usage_once_with_cursor_and_history(
+    config: &AgentConfig,
+    env: &HashMap<String, String>,
+    data_dir: &Path,
+    hostname: &str,
+    target_clients: &[String],
+    include_history: bool,
+    state: &mut CollectionState,
+    cursor_snapshot: Option<&CursorSnapshot>,
+) -> Result<Value, String> {
     collect_usage_once(
         config,
         env,
         data_dir,
         hostname,
-        CollectionMode::Watch { target_clients },
+        CollectionMode::Watch {
+            target_clients,
+            include_history,
+        },
         state,
         cursor_snapshot,
     )
