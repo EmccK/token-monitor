@@ -1,16 +1,18 @@
+use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 /// Process-local FIFO lane for Cursor credentials mutations and sync
 /// subprocesses. Tokio's semaphore grants permits in request order, matching
 /// the original lifecycle queue without a hand-rolled waiter list.
+#[derive(Clone, Debug)]
 pub struct CursorLifecycle {
-    semaphore: Semaphore,
+    semaphore: Arc<Semaphore>,
 }
 
 impl Default for CursorLifecycle {
     fn default() -> Self {
         Self {
-            semaphore: Semaphore::new(1),
+            semaphore: Arc::new(Semaphore::new(1)),
         }
     }
 }

@@ -112,6 +112,26 @@ impl CursorUsageSource {
         on_error: ErrorFn,
         on_source_not_attempted: SourceRestoreFn,
     ) -> Self {
+        Self::new_with_lifecycle(
+            context,
+            read,
+            sync,
+            on_change,
+            on_error,
+            on_source_not_attempted,
+            CursorLifecycle::default(),
+        )
+    }
+
+    pub fn new_with_lifecycle(
+        context: CursorSnapshotContext,
+        read: ReadFn,
+        sync: SyncFn,
+        on_change: ChangeFn,
+        on_error: ErrorFn,
+        on_source_not_attempted: SourceRestoreFn,
+        lifecycle: CursorLifecycle,
+    ) -> Self {
         Self {
             shared: Arc::new(Shared {
                 state: Mutex::new(LaneState {
@@ -129,7 +149,7 @@ impl CursorUsageSource {
                     context_waiters: Vec::new(),
                     active_cancel: None,
                 }),
-                lifecycle: CursorLifecycle::default(),
+                lifecycle,
                 idle_notify: Notify::new(),
                 read,
                 sync,

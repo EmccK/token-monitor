@@ -1,14 +1,16 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 use tokio::time::Instant;
 
-use crate::collect::{
-    CollectionState, WATCH_ANCHOR_UNAVAILABLE, collect_raw_usage_once, collect_watch_usage_once,
-};
+use crate::collect::{CollectionState, WATCH_ANCHOR_UNAVAILABLE};
 use crate::config::AgentConfig;
+use crate::cursorcache::{CursorCacheReadInput, read_cursor_cache_snapshot};
+use crate::cursorsnapshot::CursorSnapshotContext;
+use crate::cursorusagesource::{CursorUsageSource, RefreshOptions};
 use crate::runtime::{HistorySchedule, now_ms};
 use crate::seed::seed_agent_clients;
 use crate::selfsync::{SourceSyncQueue, maybe_sync_antigravity_source_event};
@@ -300,19 +302,145 @@ async fn post_summary(
     Ok(())
 }
 
+fn current_cursor_context() -> Option<CursorSnapshotContext> {
+    let now = now_ms();
+    Some(CursorSnapshotContext {
+        day: crate::scan::local_today_key(now).ok()?,
+        pricing: String::from("default"),
+        calendar: crate::scan::collection_calendar_key(now).ok()?,
+    })
+}
+
+fn build_cursor_source(
+    ctx: &RuntimeContext<'_>,
+    throttle: crate::selfsync::SelfSyncThrottle,
+    changed_notify: Arc<tokio::sync::Notify>,
+) -> Option<CursorUsageSource> {
+    if !crate::watchdelta::normalize_clients(&ctx.config.clients)
+        .ok()?
+        .iter()
+        .any(|client| client == "cursor")
+    {
+        return None;
+    }
+    let platform = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        other => other,
+    };
+    let env_pairs = ctx.env.clone().into_iter().collect::<Vec<_>>();
+    let command = crate::tokscale::tokscale_command(platform, arch, env_pairs)?;
+    let data_dir = ctx.data_dir.to_path_buf();
+    let all_time_since = ctx.config.all_time_since.clone();
+    let timeout_ms = ctx.config.command_timeout_ms.max(1.0) as u64;
+    let all_time_timeout_ms = ctx.config.all_time_timeout_ms.max(1.0) as u64;
+    let workspaces = ctx.config.projects_enabled;
+    let history_enabled = ctx.config.history_enabled;
+    let read_command = command.clone();
+    let read = Arc::new(
+        move |context: CursorSnapshotContext, cancel: crate::cancellation::CancellationToken| {
+            let command = read_command.clone();
+            let data_dir = data_dir.clone();
+            let all_time_since = all_time_since.clone();
+            Box::pin(async move {
+                let time_zone = context
+                    .calendar
+                    .split('|')
+                    .next()
+                    .unwrap_or("UTC")
+                    .to_string();
+                let input = CursorCacheReadInput {
+                    command: &command,
+                    data_dir: &data_dir,
+                    day: &context.day,
+                    all_time_since: &all_time_since,
+                    time_zone: &time_zone,
+                    timeout_ms,
+                    all_time_timeout_ms,
+                    history_timeout_ms: 60_000,
+                    workspaces,
+                    history_enabled,
+                    cancel: Some(&cancel),
+                };
+                read_cursor_cache_snapshot(&input)
+                    .await
+                    .map(|output| output.read)
+            }) as crate::cursorusagesource::BoxedFuture<_>
+        },
+    );
+    let lifecycle = crate::cursorlifecycle::CursorLifecycle::default();
+    let sync_lifecycle = lifecycle.clone();
+    let sync_command = command.clone();
+    let sync_clients = ctx.config.clients.clone();
+    let dry_run = ctx.config.dry_run;
+    let sync = Arc::new(move |request: crate::cursorusagesource::SyncRequest| {
+        let command = sync_command.clone();
+        let lifecycle = sync_lifecycle.clone();
+        let clients = sync_clients.clone();
+        let throttle = throttle.clone();
+        Box::pin(async move {
+            crate::selfsync::maybe_sync_cursor_cancellable(
+                &command,
+                &clients,
+                &lifecycle,
+                &request.cancel,
+                request.min_interval_ms,
+                &throttle,
+                dry_run,
+            )
+            .await
+            .unwrap_or(false)
+        }) as crate::cursorusagesource::BoxedFuture<_>
+    });
+    let context = current_cursor_context()?;
+    Some(CursorUsageSource::new_with_lifecycle(
+        context,
+        read,
+        sync,
+        Arc::new(move |changed| {
+            if changed {
+                changed_notify.notify_one();
+            }
+        }),
+        Arc::new(|error| eprintln!("cursor cache scan failed: {error}")),
+        Arc::new(|| {}),
+        lifecycle,
+    ))
+}
+
+fn refresh_cursor_lane(source: Option<&CursorUsageSource>) {
+    let Some(source) = source else { return };
+    let Some(context) = current_cursor_context() else {
+        return;
+    };
+    drop(source.refresh(RefreshOptions {
+        context: Some(context),
+        ..RefreshOptions::default()
+    }));
+}
+
 async fn collect_full_and_post(
     ctx: &RuntimeContext<'_>,
     uploader: &mut SyncUploader,
     include_history: bool,
     state: &mut CollectionState,
+    cursor_source: Option<&CursorUsageSource>,
 ) -> Result<(), String> {
-    let summary = collect_raw_usage_once(
+    refresh_cursor_lane(cursor_source);
+    let snapshot = cursor_source.map(CursorUsageSource::snapshot);
+    let summary = crate::collect::collect_raw_usage_once_with_cursor(
         ctx.config,
         ctx.env,
         ctx.data_dir,
         ctx.hostname,
         include_history,
         state,
+        snapshot.as_ref(),
     )
     .await?;
     post_summary(ctx.config, uploader, summary).await
@@ -323,15 +451,19 @@ async fn collect_watch_and_post(
     uploader: &mut SyncUploader,
     target_clients: Vec<String>,
     state: &mut CollectionState,
+    cursor_source: Option<&CursorUsageSource>,
 ) -> Result<bool, String> {
+    refresh_cursor_lane(cursor_source);
+    let snapshot = cursor_source.map(CursorUsageSource::snapshot);
     let mut used_full_fallback = false;
-    let summary = match collect_watch_usage_once(
+    let summary = match crate::collect::collect_watch_usage_once_with_cursor(
         ctx.config,
         ctx.env,
         ctx.data_dir,
         ctx.hostname,
         &target_clients,
         state,
+        snapshot.as_ref(),
     )
     .await
     {
@@ -339,13 +471,14 @@ async fn collect_watch_and_post(
         Err(error) if error == WATCH_ANCHOR_UNAVAILABLE => {
             println!("watch anchor unavailable; falling back to a full scan");
             used_full_fallback = true;
-            collect_raw_usage_once(
+            crate::collect::collect_raw_usage_once_with_cursor(
                 ctx.config,
                 ctx.env,
                 ctx.data_dir,
                 ctx.hostname,
                 false,
                 state,
+                snapshot.as_ref(),
             )
             .await?
         }
@@ -372,9 +505,7 @@ fn schedule_stable_events(
         for client in
             source_sync_clients_for_path(setup, &event.path, ctx.env, ctx.home, ctx.platform)
         {
-            // Cursor's account-aware lifecycle lane is not yet part of the Rust
-            // runtime. Recording it here would consume events without a sync actor.
-            if client == "antigravity" {
+            if client == "antigravity" || client == "cursor" {
                 source_queue.record(&client);
             }
         }
@@ -400,7 +531,18 @@ async fn run_source_catchup(
     uploader: &mut SyncUploader,
     state: &mut CollectionState,
     source_queue: &mut SourceSyncQueue,
+    cursor_source: Option<&CursorUsageSource>,
 ) {
+    if due.iter().any(|client| client == "cursor")
+        && let Some(source) = cursor_source
+    {
+        drop(source.refresh(RefreshOptions {
+            context: current_cursor_context(),
+            source: true,
+            min_interval_ms: state.self_sync_throttle.source_floor_ms("cursor"),
+            ..RefreshOptions::default()
+        }));
+    }
     if due.iter().any(|client| client == "antigravity") {
         let env_pairs = ctx.env.clone().into_iter().collect::<Vec<_>>();
         let arch = match std::env::consts::ARCH {
@@ -431,7 +573,9 @@ async fn run_source_catchup(
             }
         }
     }
-    if let Err(error) = collect_watch_and_post(ctx, uploader, due.to_vec(), state).await {
+    if let Err(error) =
+        collect_watch_and_post(ctx, uploader, due.to_vec(), state, cursor_source).await
+    {
         eprintln!("Token Monitor agent source-sync catch-up tick failed: {error}");
     }
 }
@@ -459,6 +603,12 @@ pub async fn run_continuous(
     let mut uploader = SyncUploader::default();
     let mut history_schedule = HistorySchedule::default();
     let mut state = CollectionState::default();
+    let cursor_notify = Arc::new(tokio::sync::Notify::new());
+    let cursor_source = build_cursor_source(
+        &ctx,
+        state.self_sync_throttle.clone(),
+        cursor_notify.clone(),
+    );
     let mut scheduler = WatchScheduler::new(config.watch_debounce_ms, WATCH_MAX_WAIT_MS);
     let mut stability = WriteStability::new(
         WRITE_STABILITY_THRESHOLD_MS,
@@ -477,7 +627,7 @@ pub async fn run_continuous(
                 let planned = history_schedule.plan(now, config.history_interval_ms, config.history_enabled);
                 match planned {
                     Ok((include_history, today_key)) => {
-                        match collect_full_and_post(&ctx, &mut uploader, include_history, &mut state).await {
+                        match collect_full_and_post(&ctx, &mut uploader, include_history, &mut state, cursor_source.as_ref()).await {
                             Ok(()) => {
                                 history_schedule.finish(today_key);
                                 // A full scan covers all currently coalesced watch work.
@@ -580,6 +730,7 @@ pub async fn run_continuous(
                             &mut uploader,
                             target_clients,
                             &mut state,
+                            cursor_source.as_ref(),
                         )
                         .await
                         {
@@ -616,12 +767,20 @@ pub async fn run_continuous(
                     &mut uploader,
                     &mut state,
                     &mut source_queue,
+                    cursor_source.as_ref(),
                 )
                 .await;
                 let now = now_ms();
                 source_sync_at = arm_source_timer(&source_queue, &state, now);
             }
+            _ = cursor_notify.notified() => {
+                next_full_at = Some(Instant::now());
+            }
             _ = shutdown_signal() => {
+                if let Some(source) = &cursor_source {
+                    source.stop();
+                    source.when_idle().await;
+                }
                 println!("Token Monitor agent stopped");
                 return Ok(());
             }
