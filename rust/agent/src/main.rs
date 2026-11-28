@@ -1,9 +1,3 @@
-mod config;
-mod paths;
-mod pid;
-mod seed;
-mod tokscale;
-
 use std::collections::HashMap;
 
 fn process_env() -> HashMap<String, String> {
@@ -24,7 +18,7 @@ fn hostname() -> String {
 async fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let env = process_env();
-    let config = config::config_from(&argv, &env, &hostname());
+    let config = token_monitor_agent::config::config_from(&argv, &env, &hostname());
     let home = env
         .get("HOME")
         .or_else(|| env.get("USERPROFILE"))
@@ -35,8 +29,10 @@ async fn main() {
     } else {
         std::env::consts::OS
     };
-    let data_dir = paths::shared_data_dir(&env, platform, &home);
-    let _pid_guard = match pid::PidFileGuard::register(&paths::pid_file_path(&data_dir)) {
+    let data_dir = token_monitor_agent::paths::shared_data_dir(&env, platform, &home);
+    let _pid_guard = match token_monitor_agent::pid::PidFileGuard::register(
+        &token_monitor_agent::paths::pid_file_path(&data_dir),
+    ) {
         Ok(guard) => guard,
         Err(error) => {
             eprintln!("Token Monitor agent failed to write pid file: {error}");

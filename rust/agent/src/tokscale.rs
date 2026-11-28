@@ -181,7 +181,8 @@ pub async fn run_json(
         .env_clear()
         .envs(command.env.iter().map(|(key, value)| (key, value)))
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
     let child = process.spawn().map_err(|error| error.to_string())?;
     let output = match tokio::time::timeout(
         std::time::Duration::from_millis(timeout_ms),
