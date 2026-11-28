@@ -2,7 +2,7 @@
 
 ## 当前状态
 
-- 2026-11-28 native-range 切片：Rust headless full scan 已读取 29 个过去日 window，合并 Cursor snapshot day periods，生成并在同日 watch tick 复用 `nativePastRanges`，summary 产出 `nativeRanges/nativeRangeWindows`；普通 ingest 仍按原版剔除这些大字段。agent 已接 fixed-range 分页上传，包括 legacy ranges 的 row delta、index delta、batch 与 baseline 拒绝后的全量重发；daily-session 专用压缩 batch 仍未接。失败只延迟重试、不使已成功 ingest 失败。session metadata catalog/T3 输入仍不完整，WSL/Codex Dots 参与 suppression 的输入仍待接。pricing/source revision 变化会使 watch anchor 失效，扫描期间变化会丢弃混合结果并重放一次 full+history。
+- 2026-11-28 native-range 切片：Rust headless full scan 已读取 29 个过去日 window，合并 Cursor snapshot day periods，生成并在同日 watch tick 复用 `nativePastRanges`，summary 产出 `nativeRanges/nativeRangeWindows`；普通 ingest 仍按原版剔除这些大字段。agent 已接 fixed-range 分页上传，包括 legacy ranges 的 row delta、index delta、batch 与 baseline 拒绝后的全量重发；dailySessionSyncEnabled 无 headless CLI/env 入口，daily-session 不属于当前 headless parity 面。失败只延迟重试、不使已成功 ingest 失败。session metadata catalog/T3 输入仍不完整，WSL/Codex Dots 参与 suppression 的输入仍待接。pricing/source revision 变化会使 watch anchor 失效，扫描期间变化会丢弃混合结果并重放一次 full+history。
 
 - **移植完成**。`rust/app/target/release/server` 是纯 Rust 产品二进制(前门/原版代理已拆),字节级替代 `node src/hub/server.js`。终验:`app replay` 398/398 fallback 0.0%;`node rust/verify-sse.mjs` 142/142;`cargo test` 11/11(含 8 个启动/关闭集成测试);clippy -D warnings 干净。
 - **replay 调用方式(lift 后已变)**:二进制与 node 原版一样不读 plain `PORT` env(只读 `TOKEN_MONITOR_PORT`),harness 的 `{port}` 必须进 argv:`rust-anything app replay --build "rust/app/target/release/server --port {port}"`(`--secret fixture --dataFile devices.json` 由 rust-anything.json 的 http.args 自动追加)。
