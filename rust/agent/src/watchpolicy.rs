@@ -1,6 +1,7 @@
 use crate::sources::{
     antigravity_data_roots, antigravity_summary_candidates, client_source_roots,
-    client_watch_candidates, cursor_desktop_watch_roots, senpi_watch_targets, tokscale_home,
+    client_watch_candidates, cursor_desktop_watch_roots, reasonix_native_watch_roots,
+    senpi_watch_targets, tokscale_home,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -27,6 +28,22 @@ enum Policy {
     CursorDesktopState,
     AntigravityHome,
     AntigravitySummary(String),
+    ReasonixNative,
+    PrimeSessions,
+    PrimeArtifacts,
+    CommandCode,
+    OpenCode,
+    MimoDb,
+    JunieEvents,
+    OpenCodeReviewJsonl,
+    GooseDb,
+    CherryStudioDb,
+    CatpawDb,
+    UnslothDb,
+    DevinCliDb,
+    ZcodeDb,
+    ZedDb,
+    CodeBuddyLogs,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +94,8 @@ fn source_name(kind: &Policy, name: &str) -> bool {
             "events.jsonl",
         ]
         .contains(&name),
+        Policy::JunieEvents => name == "events.jsonl",
+        Policy::OpenCodeReviewJsonl => name.ends_with(".jsonl"),
         Policy::CodexArchives
         | Policy::KiloDb
         | Policy::GrokUnifiedLog
@@ -90,7 +109,21 @@ fn source_name(kind: &Policy, name: &str) -> bool {
         | Policy::CopilotEmptyWindowSessions
         | Policy::CursorDesktopState
         | Policy::AntigravityHome
-        | Policy::AntigravitySummary(_) => false,
+        | Policy::AntigravitySummary(_)
+        | Policy::ReasonixNative
+        | Policy::PrimeSessions
+        | Policy::PrimeArtifacts
+        | Policy::CommandCode
+        | Policy::OpenCode
+        | Policy::MimoDb
+        | Policy::GooseDb
+        | Policy::CherryStudioDb
+        | Policy::CatpawDb
+        | Policy::UnslothDb
+        | Policy::DevinCliDb
+        | Policy::ZcodeDb
+        | Policy::ZedDb
+        | Policy::CodeBuddyLogs => false,
     }
 }
 
@@ -274,6 +307,145 @@ fn antigravity_home_ignores(parts: &[String]) -> bool {
     false
 }
 
+fn prune_dependency_trees(parts: &[String]) -> bool {
+    parts.iter().any(|part| {
+        [
+            ".git",
+            ".hg",
+            ".svn",
+            "node_modules",
+            ".venv",
+            "venv",
+            "__pycache__",
+            ".tox",
+        ]
+        .contains(&part.as_str())
+    })
+}
+
+fn strip_db_sidecar(name: &str) -> &str {
+    name.strip_suffix("-wal")
+        .or_else(|| name.strip_suffix("-shm"))
+        .unwrap_or(name)
+}
+
+fn channel_db_name(name: &str, base: &str) -> bool {
+    let name = strip_db_sidecar(name);
+    let Some(core) = name.strip_suffix(".db") else {
+        return false;
+    };
+    if core == base {
+        return true;
+    }
+    let Some(channel) = core.strip_prefix(&format!("{base}-")) else {
+        return false;
+    };
+    !channel.is_empty()
+        && channel
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
+}
+
+fn catpaw_db_name(name: &str) -> bool {
+    let name = strip_db_sidecar(name);
+    let Some(scope) = name
+        .strip_prefix("catpaw-memory-")
+        .and_then(|rest| rest.strip_suffix(".db"))
+    else {
+        return false;
+    };
+    scope != "anon"
+        && !scope.is_empty()
+        && scope
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+fn reasonix_native_sidecar(path: &str) -> bool {
+    let name = Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    name.ends_with(".jsonl.meta")
+        || name.ends_with(".jsonl.telemetry.json")
+        || name.ends_with(".events.jsonl")
+}
+
+fn reasonix_ignores(resolved: &str) -> bool {
+    if reasonix_native_sidecar(resolved) {
+        return false;
+    }
+    if std::fs::metadata(resolved)
+        .map(|stat| stat.is_dir())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    true
+}
+
+fn prime_transcript_name(name: &str) -> bool {
+    name.ends_with(".jsonl") && name != "rlm-subagents.jsonl"
+}
+
+fn prime_artifacts_ignore(parts: &[String], resolved: &str) -> bool {
+    if prune_dependency_trees(parts) {
+        return true;
+    }
+    if parts.len() == 1 {
+        return match std::fs::metadata(resolved) {
+            Ok(stat) => !stat.is_dir(),
+            Err(_) => false,
+        };
+    }
+    if !parts[1].starts_with("sub-") {
+        return true;
+    }
+    if parts.len() == 2 {
+        return false;
+    }
+    parts.len() != 3 || !prime_transcript_name(&parts[2])
+}
+
+fn commandcode_ignores(resolved: &str) -> bool {
+    let name = Path::new(resolved)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if name.ends_with(".jsonl") && !name.ends_with(".checkpoints.jsonl") {
+        return false;
+    }
+    if std::fs::metadata(resolved)
+        .map(|stat| stat.is_dir())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    true
+}
+
+fn opencode_ignores(parts: &[String]) -> bool {
+    if parts.len() == 1 {
+        return parts[0] != "storage" && !channel_db_name(&parts[0], "opencode");
+    }
+    if parts[0] != "storage" {
+        return true;
+    }
+    if parts.len() == 2 {
+        return parts[1] != "message";
+    }
+    if parts[1] != "message" {
+        return true;
+    }
+    if parts.len() == 3 {
+        return false;
+    }
+    if parts.len() == 4 {
+        return !parts[3].ends_with(".json");
+    }
+    true
+}
+
 fn policy_ignores(policy: &Policy, parts: &[String], resolved: &str) -> bool {
     match policy {
         Policy::CodexArchives => Path::new(resolved)
@@ -305,6 +477,47 @@ fn policy_ignores(policy: &Policy, parts: &[String], resolved: &str) -> bool {
             let child = parts.first().map(String::as_str).unwrap_or("");
             direct_child_ignore(parts, child == name || child == format!("{name}-wal"))
         }
+        Policy::ReasonixNative => reasonix_ignores(resolved),
+        Policy::PrimeSessions => {
+            let name = parts.first().map(String::as_str).unwrap_or("");
+            direct_child_ignore(parts, prime_transcript_name(name))
+        }
+        Policy::PrimeArtifacts => prime_artifacts_ignore(parts, resolved),
+        Policy::CommandCode => commandcode_ignores(resolved),
+        Policy::OpenCode => opencode_ignores(parts),
+        Policy::MimoDb => {
+            let name = parts.first().map(String::as_str).unwrap_or("");
+            direct_child_ignore(parts, channel_db_name(name, "mimocode"))
+        }
+        Policy::GooseDb => {
+            let name = parts.first().map(String::as_str).unwrap_or("");
+            direct_child_ignore(parts, db_sidecar_name(name, "sessions.db"))
+        }
+        Policy::CherryStudioDb => {
+            let name = parts.first().map(String::as_str).unwrap_or("");
+            direct_child_ignore(parts, db_sidecar_name(name, "cherrystudio.sqlite"))
+        }
+        Policy::CatpawDb => {
+            let name = parts.first().map(String::as_str).unwrap_or("");
+            direct_child_ignore(parts, catpaw_db_name(name))
+        }
+        Policy::UnslothDb => {
+            let name = parts.first().map(String::as_str).unwrap_or("");
+            direct_child_ignore(parts, db_sidecar_name(name, "studio.db"))
+        }
+        Policy::DevinCliDb => {
+            let name = parts.first().map(String::as_str).unwrap_or("");
+            direct_child_ignore(parts, db_sidecar_name(name, "sessions.db"))
+        }
+        Policy::ZcodeDb => {
+            let name = parts.first().map(String::as_str).unwrap_or("");
+            direct_child_ignore(parts, db_sidecar_name(name, "db.sqlite"))
+        }
+        Policy::ZedDb => {
+            let name = parts.first().map(String::as_str).unwrap_or("");
+            direct_child_ignore(parts, db_sidecar_name(name, "threads.db"))
+        }
+        Policy::CodeBuddyLogs => !["CodeBuddyIDE", "VSCode"].contains(&parts[0].as_str()),
         _ => recursive_source_files(policy, parts, resolved),
     }
 }
@@ -527,38 +740,173 @@ pub fn watch_policy_entries(
             );
         }
     }
-    if let Some(dirs) = candidates.get("grok") {
+    if clients_csv
+        .split(',')
+        .map(|client| client.trim().to_ascii_lowercase())
+        .any(|client| client == "reasonix")
+    {
+        let dirs = reasonix_native_watch_roots(home, env, platform)?
+            .into_iter()
+            .filter(|dir| {
+                std::fs::metadata(dir)
+                    .map(|stat| stat.is_dir())
+                    .unwrap_or(false)
+            })
+            .collect();
         bound(
             &mut entries,
             &mut claimed,
-            "grok",
-            dirs.iter()
-                .filter(|dir| {
-                    Path::new(dir)
-                        .file_name()
-                        .is_some_and(|name| name == "logs")
-                })
-                .cloned()
-                .collect(),
-            Policy::GrokUnifiedLog,
+            "reasonix",
+            dirs,
+            Policy::ReasonixNative,
         );
     }
-    if let Some(dirs) = candidates.get("kiro") {
+    if candidates.contains_key("prime-agent") {
         bound(
             &mut entries,
             &mut claimed,
-            "kiro",
-            dirs.iter()
-                .filter(|dir| {
-                    Path::new(dir)
-                        .file_name()
-                        .is_some_and(|name| name == "kiro-cli")
-                })
-                .cloned()
-                .collect(),
-            Policy::KiroCliDb,
+            "prime-agent",
+            source_dirs("prime-agent", &["prime-agent-sessions"]),
+            Policy::PrimeSessions,
+        );
+        bound(
+            &mut entries,
+            &mut claimed,
+            "prime-agent",
+            source_dirs("prime-agent", &["prime-agent-artifacts"]),
+            Policy::PrimeArtifacts,
         );
     }
+    if let Some(dirs) = candidates.get("commandcode") {
+        bound(
+            &mut entries,
+            &mut claimed,
+            "commandcode",
+            dirs.clone(),
+            Policy::CommandCode,
+        );
+    }
+    if let Some(dirs) = candidates.get("opencode") {
+        bound(
+            &mut entries,
+            &mut claimed,
+            "opencode",
+            dirs.clone(),
+            Policy::OpenCode,
+        );
+    }
+    if let Some(dirs) = candidates.get("mimo") {
+        bound(
+            &mut entries,
+            &mut claimed,
+            "mimo",
+            dirs.clone(),
+            Policy::MimoDb,
+        );
+    }
+    bound(
+        &mut entries,
+        &mut claimed,
+        "junie",
+        source_dirs("junie", &["junie-sessions"]),
+        Policy::JunieEvents,
+    );
+    bound(
+        &mut entries,
+        &mut claimed,
+        "opencodereview",
+        source_dirs("opencodereview", &["opencodereview-sessions"]),
+        Policy::OpenCodeReviewJsonl,
+    );
+    if let Some(dirs) = candidates.get("goose") {
+        bound(
+            &mut entries,
+            &mut claimed,
+            "goose",
+            dirs.clone(),
+            Policy::GooseDb,
+        );
+    }
+    let with_basename = |client: &str, basename: &str| {
+        candidates
+            .get(client)
+            .into_iter()
+            .flatten()
+            .filter(|dir| {
+                Path::new(dir)
+                    .file_name()
+                    .is_some_and(|name| name == basename)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    bound(
+        &mut entries,
+        &mut claimed,
+        "cherrystudio",
+        with_basename("cherrystudio", "Data"),
+        Policy::CherryStudioDb,
+    );
+    if let Some(dirs) = candidates.get("catpaw") {
+        bound(
+            &mut entries,
+            &mut claimed,
+            "catpaw",
+            dirs.clone(),
+            Policy::CatpawDb,
+        );
+    }
+    if let Some(dirs) = candidates.get("unsloth") {
+        bound(
+            &mut entries,
+            &mut claimed,
+            "unsloth",
+            dirs.clone(),
+            Policy::UnslothDb,
+        );
+    }
+    bound(
+        &mut entries,
+        &mut claimed,
+        "devin",
+        with_basename("devin", "cli"),
+        Policy::DevinCliDb,
+    );
+    bound(
+        &mut entries,
+        &mut claimed,
+        "grok",
+        with_basename("grok", "logs"),
+        Policy::GrokUnifiedLog,
+    );
+    bound(
+        &mut entries,
+        &mut claimed,
+        "zcode",
+        with_basename("zcode", "db"),
+        Policy::ZcodeDb,
+    );
+    bound(
+        &mut entries,
+        &mut claimed,
+        "kiro",
+        with_basename("kiro", "kiro-cli"),
+        Policy::KiroCliDb,
+    );
+    bound(
+        &mut entries,
+        &mut claimed,
+        "zed",
+        with_basename("zed", "threads"),
+        Policy::ZedDb,
+    );
+    bound(
+        &mut entries,
+        &mut claimed,
+        "codebuddy",
+        with_basename("codebuddy", "Logs"),
+        Policy::CodeBuddyLogs,
+    );
     Ok(entries)
 }
 
@@ -727,6 +1075,28 @@ mod tests {
             &root.join("brain/session1/file").to_string_lossy()
         ));
         let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn remaining_provider_lane_predicates_match_contract() {
+        assert!(channel_db_name("opencode.db", "opencode"));
+        assert!(channel_db_name("opencode-main.db-wal", "opencode"));
+        assert!(channel_db_name("mimocode-team.db-shm", "mimocode"));
+        assert!(!channel_db_name("opencode-.db", "opencode"));
+        assert!(!channel_db_name("opencode-main.db.bak", "opencode"));
+        assert!(catpaw_db_name("catpaw-memory-work.db"));
+        assert!(catpaw_db_name("catpaw-memory-work.db-wal"));
+        assert!(!catpaw_db_name("catpaw-memory-anon.db"));
+
+        let parts = |value: &str| value.split('/').map(str::to_string).collect::<Vec<_>>();
+        assert!(!opencode_ignores(&parts("opencode-main.db")));
+        assert!(!opencode_ignores(&parts("storage/message/s1/a.json")));
+        assert!(opencode_ignores(&parts("storage/message/s1/deep/a.json")));
+        assert!(opencode_ignores(&parts("noise.txt")));
+
+        assert!(prime_transcript_name("a.jsonl"));
+        assert!(!prime_transcript_name("rlm-subagents.jsonl"));
+        assert!(prune_dependency_trees(&parts("node_modules/pkg/x")));
     }
 
     #[test]

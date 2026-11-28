@@ -1723,7 +1723,7 @@ pub(crate) fn antigravity_summary_candidates(
         .collect()
 }
 
-fn reasonix_native_watch_roots(
+pub(crate) fn reasonix_native_watch_roots(
     home: &str,
     env: &HashMap<String, String>,
     platform: &str,
