@@ -14,6 +14,7 @@ pub mod sources;
 pub mod tokscale;
 pub mod upload;
 pub mod watchdelta;
+pub mod watchflow;
 pub mod watchpolicy;
 pub mod watchruntime;
 pub mod watchschedule;

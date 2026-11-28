@@ -17,12 +17,23 @@ pub struct WatchSetup {
     pub policy: WatchPolicy,
     pub attribution_roots: Vec<(String, Vec<String>)>,
     self_sync_roots: Vec<(String, Vec<String>)>,
+    client_entries: HashMap<String, Vec<crate::watchpolicy::WatchPolicyEntry>>,
     pub use_polling: bool,
 }
 
 impl WatchSetup {
     pub fn self_sync_roots(&self) -> &[(String, Vec<String>)] {
         &self.self_sync_roots
+    }
+
+    /// Per-client attribution ignore. The shared watcher uses union pruning,
+    /// but an event retained for one client must not trigger another client
+    /// whose own source contract rejects that path.
+    pub fn ignore_for_client(&self, client: &str, path: &str) -> bool {
+        let Some(entries) = self.client_entries.get(client) else {
+            return false;
+        };
+        watch_path_ignored(entries, path)
     }
 }
 
@@ -96,11 +107,19 @@ pub fn plan_watch_setup(
     let attribution_roots = ordered_roots(clients_csv, attribution)?;
     let self_sync = crate::sources::self_sync_source_roots(clients_csv, env, home, platform);
     let self_sync_roots = ordered_roots(clients_csv, self_sync)?;
+    let mut client_entries = HashMap::new();
+    for entry in &policy.entries {
+        client_entries
+            .entry(entry.client.clone())
+            .or_insert_with(Vec::new)
+            .push(entry.clone());
+    }
     Ok(WatchSetupOutcome::Ready(Box::new(WatchSetup {
         dirs,
         policy,
         attribution_roots,
         self_sync_roots,
+        client_entries,
         use_polling,
     })))
 }
