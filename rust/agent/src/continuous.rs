@@ -356,7 +356,7 @@ fn current_cursor_context() -> Option<CursorSnapshotContext> {
 fn build_cursor_source(
     ctx: &RuntimeContext<'_>,
     throttle: crate::selfsync::SelfSyncThrottle,
-    changed_notify: Arc<tokio::sync::Notify>,
+    changed_notify: tokio::sync::mpsc::UnboundedSender<bool>,
     restore_source: tokio::sync::mpsc::UnboundedSender<()>,
     restart_key: Option<String>,
 ) -> Option<CursorUsageSource> {
@@ -448,17 +448,14 @@ fn build_cursor_source(
         read,
         sync,
         Arc::new(move |changed, usage_key| {
-            if !changed {
-                return;
-            }
             let mut expected = restart_key.lock().unwrap();
             let restart_match =
                 expected.as_deref().is_some() && expected.as_deref() == usage_key.as_deref();
             if expected.is_some() {
                 *expected = None;
             }
-            if !restart_match {
-                changed_notify.notify_one();
+            if !(changed && restart_match) {
+                let _ = changed_notify.send(changed);
             }
         }),
         Arc::new(|error| eprintln!("cursor cache scan failed: {error}")),
@@ -684,7 +681,7 @@ pub async fn run_continuous(
         ),
         ..CollectionState::default()
     };
-    let cursor_notify = Arc::new(tokio::sync::Notify::new());
+    let (cursor_notify, mut cursor_notify_rx) = tokio::sync::mpsc::unbounded_channel();
     let (cursor_restore_tx, mut cursor_restore_rx) = tokio::sync::mpsc::unbounded_channel();
     let cursor_source = build_cursor_source(
         &ctx,
@@ -703,6 +700,7 @@ pub async fn run_continuous(
     let mut debounce_at: Option<Instant> = None;
     let mut stability_at: Option<Instant> = None;
     let mut source_sync_at: Option<Instant> = None;
+    let mut force_history_once = false;
 
     loop {
         tokio::select! {
@@ -711,7 +709,9 @@ pub async fn run_continuous(
                 let planned = history_schedule.plan(now, config.history_interval_ms, config.history_enabled);
                 match planned {
                     Ok((include_history, today_key)) => {
-                        match collect_full_and_post(&ctx, &mut uploader, include_history, &mut state, cursor_source.as_ref()).await {
+                        let include_history = include_history || force_history_once;
+                            force_history_once = false;
+                            match collect_full_and_post(&ctx, &mut uploader, include_history, &mut state, cursor_source.as_ref()).await {
                             Ok(()) => {
                                 history_schedule.finish(today_key);
                                 // A full scan covers all currently coalesced watch work.
@@ -866,8 +866,32 @@ pub async fn run_continuous(
                 let now = now_ms();
                 source_sync_at = arm_source_timer(&source_queue, &state, now);
             }
-            _ = cursor_notify.notified() => {
-                next_full_at = Some(Instant::now());
+            publication = cursor_notify_rx.recv() => {
+                let Some(changed) = publication else { continue };
+                if changed {
+                    force_history_once = true;
+                    next_full_at = Some(Instant::now());
+                } else {
+                    match collect_watch_and_post(
+                        &ctx,
+                        &mut uploader,
+                        vec![String::from("cursor")],
+                        &mut state,
+                        cursor_source.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(true) => refresh_watch(
+                            &mut watch,
+                            &mut watched_directory_key,
+                            &mut preferred_polling,
+                            &ctx,
+                        )
+                        .await,
+                        Ok(false) => {}
+                        Err(error) => eprintln!("Token Monitor agent cursor cache tick failed: {error}"),
+                    }
+                }
             }
             _ = shutdown_signal() => {
                 if let Some(source) = &cursor_source {
