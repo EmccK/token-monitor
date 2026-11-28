@@ -18,6 +18,7 @@ pub mod scan;
 pub mod seed;
 pub mod selfsync;
 pub mod sessionmeta;
+pub mod sessionpropagation;
 pub mod sources;
 pub mod syncprocess;
 pub mod tokscale;

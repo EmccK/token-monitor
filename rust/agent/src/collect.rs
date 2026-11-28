@@ -328,6 +328,17 @@ async fn scan_watch_periods(
     let today = crate::watchdelta::merge_today_partitions(&today_partitions)?;
     let month = crate::watchdelta::apply_period_delta(&anchor.month, &today, &anchor.today)?;
     let all_time = crate::watchdelta::apply_period_delta(&anchor.all_time, &today, &anchor.today)?;
+    let mut derived = serde_json::Map::new();
+    derived.insert(String::from("month"), month);
+    derived.insert(String::from("allTime"), all_time);
+    let mut propagation_metadata = crate::sessionpropagation::PropagationMetadata::default();
+    crate::sessionpropagation::propagate_today_projects(
+        &today,
+        &mut derived,
+        &mut propagation_metadata,
+    );
+    let month = derived.remove("month").unwrap_or(Value::Null);
+    let all_time = derived.remove("allTime").unwrap_or(Value::Null);
     Ok((today, month, all_time, today_partitions))
 }
 
@@ -952,7 +963,7 @@ for index, arg in enumerate(sys.argv):
     if arg == '--client' and index + 1 < len(sys.argv):
         clients = sys.argv[index + 1]
 def row(client, tokens, session):
-    return {
+    row = {
         'client': client,
         'sessionId': session,
         'totalTokens': tokens,
@@ -960,6 +971,15 @@ def row(client, tokens, session):
         'model': 'm',
         'date': '2026-11-28'
     }
+    if client == 'claude':
+        row.update({
+            'sessionTitle': 'Fresh title',
+            'contextWindow': 200000,
+            'contextTokens': 123,
+            'turnEnded': False,
+            'lastUsedAt': '2026-11-28T02:00:00.000Z'
+        })
+    return row
 entries = []
 if clients == 'claude':
     entries = [row('claude', 15, 'c')]
@@ -977,11 +997,11 @@ print(json.dumps({'entries': entries}))
         ));
         std::fs::create_dir_all(&data_dir).unwrap();
         let baseline_entries = serde_json::json!([
-            {"client":"claude","sessionId":"c","totalTokens":10,"costUsd":0,"model":"m","date":"2026-11-28"},
+            {"client":"claude","sessionId":"c","totalTokens":10,"costUsd":0,"model":"m","date":"2026-11-28","sessionTitle":"Stale title","contextWindow":1000,"contextTokens":1,"turnEnded":true,"lastUsedAt":"2026-11-28T01:00:00.000Z"},
             {"client":"codex","sessionId":"x","totalTokens":20,"costUsd":0,"model":"m","date":"2026-11-28"}
         ]);
         let month_entries = serde_json::json!([
-            {"client":"claude","sessionId":"c","totalTokens":40,"costUsd":0,"model":"m","date":"2026-11-28"},
+            {"client":"claude","sessionId":"c","totalTokens":40,"costUsd":0,"model":"m","date":"2026-11-28","sessionTitle":"Stale title","contextWindow":1000,"contextTokens":1,"turnEnded":true,"lastUsedAt":"2026-11-28T01:00:00.000Z"},
             {"client":"codex","sessionId":"x","totalTokens":60,"costUsd":0,"model":"m","date":"2026-11-28"}
         ]);
         let anchor = UsageAnchor {
@@ -1017,6 +1037,9 @@ print(json.dumps({'entries': entries}))
         assert_eq!(all_time["totalTokens"], 105);
         assert_eq!(partitions["claude"]["totalTokens"], 15);
         assert_eq!(partitions["codex"]["totalTokens"], 20);
+        let propagated = &month["sessions"]["claude:c"];
+        assert_eq!(propagated["title"], "Fresh title");
+        assert_eq!(all_time["sessions"]["claude:c"]["title"], "Fresh title");
     }
 
     #[cfg(unix)]
