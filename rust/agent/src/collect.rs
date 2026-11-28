@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::config::AgentConfig;
 use crate::scan::{
     can_use_window_scan, collection_clock_ms, compute_period_windows, extract_usage_bundle,
-    full_tick_windows, local_today_key, run_window_scan, system_time_zone,
+    full_tick_windows, local_today_key, run_serial_scan, run_window_scan, system_time_zone,
 };
 use crate::seed::seed_agent_clients;
 use crate::tokscale::tokscale_command;
@@ -73,23 +73,47 @@ pub async fn collect_raw_usage_once(
     let collected_ms = collection_clock_ms();
     let today_key = local_today_key(collected_ms)?;
     let period_windows = compute_period_windows(collected_ms)?;
-    if !can_use_window_scan(&config.all_time_since) {
-        return Err(String::from("serial scan fallback is not implemented yet"));
-    }
     let windows = full_tick_windows(&today_key, &config.all_time_since, false, false);
     let time_zone = prop(&period_windows, "timeZone")
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(system_time_zone);
-    let reports = run_window_scan(
-        &command,
-        &clients,
-        &windows,
-        &time_zone,
-        config.command_timeout_ms.max(1.0) as u64,
-        config.projects_enabled,
-    )
-    .await?;
+    let timeout_ms = config.command_timeout_ms.max(1.0) as u64;
+    let reports = if can_use_window_scan(&config.all_time_since) {
+        match run_window_scan(
+            &command,
+            &clients,
+            &windows,
+            &time_zone,
+            timeout_ms,
+            config.projects_enabled,
+        )
+        .await?
+        {
+            Some(reports) => reports,
+            None => {
+                run_serial_scan(
+                    &command,
+                    &clients,
+                    &config.all_time_since,
+                    &time_zone,
+                    timeout_ms,
+                    config.projects_enabled,
+                )
+                .await?
+            }
+        }
+    } else {
+        run_serial_scan(
+            &command,
+            &clients,
+            &config.all_time_since,
+            &time_zone,
+            timeout_ms,
+            config.projects_enabled,
+        )
+        .await?
+    };
     let windows_json = prop(&reports, "windows").cloned().unwrap_or(Value::Null);
     let today = period_from_report(prop(&windows_json, "today").unwrap_or(&Value::Null))?;
     let month = period_from_report(prop(&windows_json, "month").unwrap_or(&Value::Null))?;

@@ -146,6 +146,22 @@ pub fn tokscale_command(
     })
 }
 
+#[derive(Debug, Clone)]
+pub struct TokscaleFailure {
+    pub message: String,
+    pub stderr: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+}
+
+impl std::fmt::Display for TokscaleFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TokscaleFailure {}
+
 pub fn parse_json_output(stdout: &str) -> Result<Value, String> {
     let text = stdout.trim();
     if text.is_empty() {
@@ -170,11 +186,11 @@ pub fn parse_json_output(stdout: &str) -> Result<Value, String> {
     ))
 }
 
-pub async fn run_json(
+pub async fn run_json_detailed(
     command: &TokscaleCommand,
     args: &[String],
     timeout_ms: u64,
-) -> Result<Value, String> {
+) -> Result<Value, TokscaleFailure> {
     let mut process = tokio::process::Command::new(&command.bin);
     process
         .args(command.prefix_args.iter().chain(args.iter()))
@@ -183,15 +199,32 @@ pub async fn run_json(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let child = process.spawn().map_err(|error| error.to_string())?;
+    let child = process.spawn().map_err(|error| TokscaleFailure {
+        message: error.to_string(),
+        stderr: String::new(),
+        exit_code: None,
+        timed_out: false,
+    })?;
     let output = match tokio::time::timeout(
         std::time::Duration::from_millis(timeout_ms),
         child.wait_with_output(),
     )
     .await
     {
-        Ok(result) => result.map_err(|error| error.to_string())?,
-        Err(_) => return Err(format!("tokscale timed out after {timeout_ms}ms")),
+        Ok(result) => result.map_err(|error| TokscaleFailure {
+            message: error.to_string(),
+            stderr: String::new(),
+            exit_code: None,
+            timed_out: false,
+        })?,
+        Err(_) => {
+            return Err(TokscaleFailure {
+                message: format!("tokscale timed out after {timeout_ms}ms"),
+                stderr: String::new(),
+                exit_code: None,
+                timed_out: true,
+            });
+        }
     };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr)
@@ -199,12 +232,29 @@ pub async fn run_json(
             .chars()
             .take(300)
             .collect::<String>();
-        return Err(format!(
-            "tokscale exited with status {}: {}",
-            output.status, stderr
-        ));
+        return Err(TokscaleFailure {
+            message: format!("tokscale exited with status {}: {}", output.status, stderr),
+            stderr,
+            exit_code: output.status.code(),
+            timed_out: false,
+        });
     }
-    parse_json_output(&String::from_utf8_lossy(&output.stdout))
+    parse_json_output(&String::from_utf8_lossy(&output.stdout)).map_err(|message| TokscaleFailure {
+        message,
+        stderr: String::new(),
+        exit_code: None,
+        timed_out: false,
+    })
+}
+
+pub async fn run_json(
+    command: &TokscaleCommand,
+    args: &[String],
+    timeout_ms: u64,
+) -> Result<Value, String> {
+    run_json_detailed(command, args, timeout_ms)
+        .await
+        .map_err(|error| error.message)
 }
 
 #[cfg(test)]

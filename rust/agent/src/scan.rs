@@ -1,7 +1,7 @@
 use serde_json::{Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::tokscale::{TokscaleCommand, run_json};
+use crate::tokscale::{TokscaleCommand, run_json_detailed};
 
 pub const TOKSCALE_SESSION_GROUP_BY: &str = "client,session,model";
 pub const TOKSCALE_WORKSPACE_GROUP_BY: &str = "client,workspace,session,model";
@@ -138,6 +138,47 @@ pub fn scan_args(
     args
 }
 
+fn window_support_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, bool>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn workspace_support_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, bool>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn cached(
+    cache: &std::sync::Mutex<std::collections::HashMap<String, bool>>,
+    identity: &str,
+) -> Option<bool> {
+    cache.lock().ok()?.get(identity).copied()
+}
+
+fn remember(
+    cache: &std::sync::Mutex<std::collections::HashMap<String, bool>>,
+    identity: &str,
+    supported: bool,
+) {
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(identity.to_string(), supported);
+    }
+}
+
+fn is_unknown_group_by(stderr: &str) -> bool {
+    stderr
+        .to_ascii_lowercase()
+        .contains("invalid group-by value")
+}
+
+fn is_unknown_window(stderr: &str) -> bool {
+    stderr
+        .to_ascii_lowercase()
+        .contains("unexpected argument '--window'")
+}
+
 pub async fn run_scan(
     command: &TokscaleCommand,
     clients: &str,
@@ -151,8 +192,20 @@ pub async fn run_scan(
     if filter.is_empty() {
         return Ok(object(&[("entries", Value::Array(vec![]))]));
     }
-    let args = scan_args(&filter, flags, leading_flags, time_zone, workspaces, false);
-    run_json(command, &args, timeout_ms).await
+    let workspace_supported = cached(workspace_support_cache(), &command.identity) != Some(false);
+    let grouping = workspaces && workspace_supported;
+    let args = scan_args(&filter, flags, leading_flags, time_zone, grouping, false);
+    match run_json_detailed(command, &args, timeout_ms).await {
+        Ok(json) => Ok(json),
+        Err(error) if grouping && is_unknown_group_by(&error.stderr) => {
+            remember(workspace_support_cache(), &command.identity, false);
+            let args = scan_args(&filter, flags, leading_flags, time_zone, false, false);
+            run_json_detailed(command, &args, timeout_ms)
+                .await
+                .map_err(|error| error.message)
+        }
+        Err(error) => Err(error.message),
+    }
 }
 
 pub async fn run_window_scan(
@@ -162,13 +215,16 @@ pub async fn run_window_scan(
     time_zone: &str,
     timeout_ms: u64,
     workspaces: bool,
-) -> Result<Value, String> {
+) -> Result<Option<Value>, String> {
+    if cached(window_support_cache(), &command.identity) == Some(false) {
+        return Ok(None);
+    }
     let mut leading = Vec::new();
     for window in windows {
         leading.push("--window".into());
         leading.push(format!("{}:{}:{}", window.name, window.since, window.until));
     }
-    run_scan(
+    match run_scan(
         command,
         clients,
         &[],
@@ -178,6 +234,58 @@ pub async fn run_window_scan(
         workspaces,
     )
     .await
+    {
+        Ok(json) => {
+            if json.get("schemaVersion").and_then(Value::as_i64) != Some(1)
+                || json.get("windows").is_none()
+            {
+                return Err(String::from(
+                    "tokscale --window output has an unsupported shape",
+                ));
+            }
+            Ok(Some(json))
+        }
+        Err(error) if is_unknown_window(&error) => {
+            remember(window_support_cache(), &command.identity, false);
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub async fn run_serial_scan(
+    command: &TokscaleCommand,
+    clients: &str,
+    all_time_since: &str,
+    time_zone: &str,
+    timeout_ms: u64,
+    workspaces: bool,
+) -> Result<Value, String> {
+    let mut windows_json = Map::new();
+    for (name, flags) in [
+        ("today", vec![String::from("--today")]),
+        ("month", vec![String::from("--month")]),
+        (
+            "allTime",
+            vec![String::from("--since"), all_time_since.to_string()],
+        ),
+    ] {
+        let report = run_scan(
+            command,
+            clients,
+            &flags,
+            &[],
+            time_zone,
+            timeout_ms,
+            workspaces,
+        )
+        .await?;
+        windows_json.insert(name.to_string(), report);
+    }
+    Ok(object(&[
+        ("schemaVersion", Value::from(1)),
+        ("windows", Value::Object(windows_json)),
+    ]))
 }
 
 pub fn extract_usage_bundle(scan_json: Value, partitions: bool) -> Result<Value, String> {
@@ -245,5 +353,77 @@ mod tests {
     fn validates_window_boundary_days() {
         assert!(can_use_window_scan("2024-01-01"));
         assert!(!can_use_window_scan("2026-02-30"));
+    }
+
+    #[cfg(unix)]
+    fn fake_tokscale(script: &str, identity: &str) -> TokscaleCommand {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!(
+            "token-monitor-agent-test-{}-{}",
+            identity,
+            std::process::id()
+        ));
+        std::fs::write(&path, script).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        TokscaleCommand {
+            bin: path,
+            prefix_args: vec![],
+            env: vec![],
+            identity: identity.into(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn falls_back_when_workspace_grouping_is_rejected() {
+        let command = fake_tokscale(
+            r#"#!/bin/sh
+case "$*" in *client,workspace,session,model*) echo 'error: invalid group-by value' >&2; exit 2;; esac
+printf '{"entries":[]}'
+"#,
+            "workspace-fallback-test",
+        );
+        let json = run_scan(
+            &command,
+            "claude",
+            &[String::from("--today")],
+            &[],
+            "UTC",
+            1000,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(json, serde_json::json!({"entries": []}));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reports_window_mode_unsupported_and_serial_scan_still_works() {
+        let command = fake_tokscale(
+            r#"#!/bin/sh
+case "$*" in *--window*) echo "error: unexpected argument '--window'" >&2; exit 2;; esac
+printf '{"entries":[]}'
+"#,
+            "window-fallback-test",
+        );
+        let windows = vec![ScanWindow {
+            name: "today".into(),
+            since: "2026-01-01".into(),
+            until: "2026-01-01".into(),
+        }];
+        let report = run_window_scan(&command, "claude", &windows, "UTC", 1000, true)
+            .await
+            .unwrap();
+        assert!(report.is_none());
+        let serial = run_serial_scan(&command, "claude", "2024-01-01", "UTC", 1000, true)
+            .await
+            .unwrap();
+        assert_eq!(serial["schemaVersion"], serde_json::json!(1));
+        assert!(serial["windows"]["today"]["entries"].is_array());
+        assert!(serial["windows"]["month"]["entries"].is_array());
+        assert!(serial["windows"]["allTime"]["entries"].is_array());
     }
 }
