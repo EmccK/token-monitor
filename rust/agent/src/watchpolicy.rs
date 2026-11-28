@@ -1,12 +1,13 @@
 use crate::sources::{
     antigravity_cli_data_dir, antigravity_data_roots, antigravity_summary_candidates,
-    client_source_roots, client_watch_candidates, cursor_desktop_watch_roots,
-    reasonix_native_watch_roots, senpi_watch_targets, tokscale_home,
+    client_source_roots, client_watch_candidates, copilot_exporter_watch,
+    cursor_desktop_watch_roots, reasonix_native_watch_roots, senpi_watch_targets, tokscale_home,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum Policy {
     ClaudeSourceFiles,
     CodexArchives,
@@ -22,6 +23,11 @@ enum Policy {
     SenpiTargets(Vec<crate::sources::SenpiWatchTarget>),
     Hermes,
     OpenClaw,
+    CopilotExporter {
+        canonical_file: String,
+        canonical_parent: String,
+        observed_alias: Arc<Mutex<Option<String>>>,
+    },
     CopilotData,
     CopilotWorkspaceStorage,
     CopilotEmptyWindowSessions,
@@ -105,6 +111,7 @@ fn source_name(kind: &Policy, name: &str) -> bool {
         | Policy::SenpiTargets(_)
         | Policy::Hermes
         | Policy::OpenClaw
+        | Policy::CopilotExporter { .. }
         | Policy::CopilotData
         | Policy::CopilotWorkspaceStorage
         | Policy::CopilotEmptyWindowSessions
@@ -448,6 +455,67 @@ fn opencode_ignores(parts: &[String]) -> bool {
     true
 }
 
+#[cfg(unix)]
+fn same_dev_inode(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_dev_inode(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
+    false
+}
+
+fn hardlink_count(metadata: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.nlink()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        0
+    }
+}
+
+fn copilot_exporter_matches(
+    canonical_file: &str,
+    canonical_parent: &str,
+    observed_alias: &Mutex<Option<String>>,
+    resolved: &str,
+) -> bool {
+    if resolved == canonical_file {
+        return true;
+    }
+    if Path::new(resolved)
+        .parent()
+        .map(|dir| dir.to_string_lossy().into_owned())
+        != Some(canonical_parent.to_string())
+    {
+        return false;
+    }
+    let configured = std::fs::symlink_metadata(canonical_file).ok();
+    let observed = observed_alias.lock().ok().and_then(|alias| alias.clone());
+    if configured.is_none() && Some(resolved.to_string()) != observed {
+        return false;
+    }
+    let reported = std::fs::symlink_metadata(resolved).ok();
+    if let (Some(configured), Some(reported)) = (configured.as_ref(), reported.as_ref()) {
+        let same_object = same_dev_inode(configured, reported)
+            && (hardlink_count(reported) == 1
+                || std::fs::canonicalize(canonical_file).ok()
+                    == std::fs::canonicalize(resolved).ok());
+        if same_object {
+            if let Ok(mut alias) = observed_alias.lock() {
+                *alias = Some(resolved.to_string());
+            }
+            return true;
+        }
+    }
+    configured.is_none() && reported.is_none() && Some(resolved.to_string()) == observed
+}
+
 fn policy_ignores(policy: &Policy, parts: &[String], resolved: &str) -> bool {
     match policy {
         Policy::CodexArchives => Path::new(resolved)
@@ -467,6 +535,11 @@ fn policy_ignores(policy: &Policy, parts: &[String], resolved: &str) -> bool {
         Policy::SenpiTargets(targets) => senpi_ignores(targets, resolved),
         Policy::Hermes => hermes_ignores(parts),
         Policy::OpenClaw => openclaw_ignores(parts),
+        Policy::CopilotExporter {
+            canonical_file,
+            canonical_parent,
+            observed_alias,
+        } => !copilot_exporter_matches(canonical_file, canonical_parent, observed_alias, resolved),
         Policy::CopilotData => copilot_data_ignores(parts),
         Policy::CopilotWorkspaceStorage => copilot_workspace_ignores(parts),
         Policy::CopilotEmptyWindowSessions => parts.len() != 1 || !parts[0].ends_with(".jsonl"),
@@ -572,6 +645,21 @@ pub fn watch_policy_entries(
             .map(|root| root.dir.clone())
             .collect::<Vec<_>>()
     };
+    if candidates.contains_key("copilot")
+        && let Some(exporter) = copilot_exporter_watch(env, home)
+    {
+        bound(
+            &mut entries,
+            &mut claimed,
+            "copilot",
+            vec![exporter.dir],
+            Policy::CopilotExporter {
+                canonical_file: exporter.canonical_file,
+                canonical_parent: exporter.canonical_parent,
+                observed_alias: Arc::new(Mutex::new(None)),
+            },
+        );
+    }
     bound(
         &mut entries,
         &mut claimed,
@@ -1226,6 +1314,51 @@ mod tests {
             &entries,
             "/tmp/senpi-root/projects/p/other/x"
         ));
+    }
+
+    #[test]
+    fn copilot_exporter_parent_is_bounded_to_exact_file() {
+        let temp = std::env::temp_dir().join(format!("tm-watch-exporter-{}", std::process::id()));
+        let home = temp.join("home");
+        let export = home.join("export");
+        std::fs::create_dir_all(export.join("nested")).unwrap();
+        let file = export.join("otel.jsonl");
+        std::fs::write(&file, "").unwrap();
+        let env = HashMap::from([(
+            String::from("COPILOT_OTEL_FILE_EXPORTER_PATH"),
+            file.to_string_lossy().into_owned(),
+        )]);
+        let home_text = home.to_string_lossy().into_owned();
+        let entries = watch_policy_entries("copilot", &env, &home_text, "darwin").unwrap();
+        assert!(!watch_path_ignored(&entries, &file.to_string_lossy()));
+        assert!(watch_path_ignored(
+            &entries,
+            &export.join("noise.txt").to_string_lossy()
+        ));
+        assert!(watch_path_ignored(
+            &entries,
+            &export.join("nested/otel.jsonl").to_string_lossy()
+        ));
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn copilot_exporter_inside_otel_is_not_external() {
+        let temp =
+            std::env::temp_dir().join(format!("tm-watch-exporter-otel-{}", std::process::id()));
+        let home = temp.join("home");
+        let file = home.join(".copilot/otel/inner.jsonl");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "").unwrap();
+        let env = HashMap::from([(
+            String::from("COPILOT_OTEL_FILE_EXPORTER_PATH"),
+            file.to_string_lossy().into_owned(),
+        )]);
+        let home_text = home.to_string_lossy().into_owned();
+        let entries = watch_policy_entries("copilot", &env, &home_text, "darwin").unwrap();
+        let parent = home.join(".copilot/otel").to_string_lossy().into_owned();
+        assert!(!entries.iter().any(|entry| entry.root == parent));
+        let _ = std::fs::remove_dir_all(temp);
     }
 
     #[test]

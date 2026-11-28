@@ -427,7 +427,17 @@ fn kimi_work_sessions_roots(
     vec![]
 }
 
-fn copilot_exporter(env: &HashMap<String, String>) -> Option<(String, String)> {
+pub(crate) struct CopilotExporterWatch {
+    pub(crate) dir: String,
+    pub(crate) file: String,
+    pub(crate) canonical_file: String,
+    pub(crate) canonical_parent: String,
+}
+
+pub(crate) fn copilot_exporter_watch(
+    env: &HashMap<String, String>,
+    home: &str,
+) -> Option<CopilotExporterWatch> {
     let configured = nonblank(env, "COPILOT_OTEL_FILE_EXPORTER_PATH")?;
     let file = if Path::new(configured).is_absolute() {
         configured.to_string()
@@ -438,11 +448,27 @@ fn copilot_exporter(env: &HashMap<String, String>) -> Option<(String, String)> {
             .to_string_lossy()
             .into_owned()
     };
+    let file = normalize_absolute_lexical(&file);
     let dir = dirname(&file);
     if dir.is_empty() || dir == "/" {
         return None;
     }
-    Some((dir, file))
+    let canonical_file = canonical_watch_file_path(&file, std::env::consts::OS);
+    let otel_root = normalize_absolute_lexical(&join(home, &[".copilot", "otel"]));
+    if canonical_file.starts_with(&format!("{otel_root}/")) {
+        return None;
+    }
+    let canonical_parent = dirname(&canonical_file);
+    Some(CopilotExporterWatch {
+        dir,
+        file,
+        canonical_file,
+        canonical_parent,
+    })
+}
+
+fn copilot_exporter(env: &HashMap<String, String>, home: &str) -> Option<(String, String)> {
+    copilot_exporter_watch(env, home).map(|exporter| (exporter.dir, exporter.file))
 }
 
 fn prime_agent_session_roots(home: &str, env: &HashMap<String, String>) -> Vec<String> {
@@ -1186,7 +1212,7 @@ pub fn client_source_roots(
                 join(&dirname(dir), &["globalStorage", "emptyWindowChatSessions"]),
             ));
         }
-        if let Some((dir, file)) = copilot_exporter(env) {
+        if let Some((dir, file)) = copilot_exporter(env, home) {
             roots.push(SourceRoot::file("copilot-otel-exporter", dir, file));
         }
         add_root(&mut by_client, &enabled, "copilot", roots);
@@ -1894,7 +1920,7 @@ pub fn watch_attribution_roots(
             senpi_watch_target_paths(&ts_home, env),
         );
     }
-    if let Some((exporter_dir, exporter_file)) = copilot_exporter(env)
+    if let Some((exporter_dir, exporter_file)) = copilot_exporter(env, home)
         && let Some(copilot_roots) = watch_roots.get("copilot")
     {
         let canonical_file = canonical_watch_file_path(&exporter_file, platform);
