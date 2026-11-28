@@ -16,6 +16,7 @@ type ReadFn = Arc<
 type SyncFn = Arc<dyn Fn(SyncRequest) -> BoxedFuture<bool> + Send + Sync>;
 type ChangeFn = Arc<dyn Fn(bool) + Send + Sync>;
 type ErrorFn = Arc<dyn Fn(String) + Send + Sync>;
+type SourceRestoreFn = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone, Debug)]
 pub struct SyncRequest {
@@ -75,6 +76,7 @@ struct Shared {
     sync: SyncFn,
     on_change: ChangeFn,
     on_error: ErrorFn,
+    on_source_not_attempted: SourceRestoreFn,
 }
 
 pub struct CursorUsageSource {
@@ -88,6 +90,7 @@ impl CursorUsageSource {
         sync: SyncFn,
         on_change: ChangeFn,
         on_error: ErrorFn,
+        on_source_not_attempted: SourceRestoreFn,
     ) -> Self {
         Self {
             shared: Arc::new(Shared {
@@ -110,6 +113,7 @@ impl CursorUsageSource {
                 sync,
                 on_change,
                 on_error,
+                on_source_not_attempted,
             }),
         }
     }
@@ -302,6 +306,9 @@ async fn run_lane(shared: Arc<Shared>) {
             })
             .await;
             shared.state.lock().unwrap().sync_scheduled = false;
+            if !attempted && iteration.sync_options.source {
+                (shared.on_source_not_attempted)();
+            }
             if (attempted || iteration.force)
                 && let Err(error) = publish_read(&shared, &iteration.current).await
             {
@@ -362,6 +369,7 @@ mod tests {
             sync,
             Arc::new(move |changed| changes.lock().unwrap().push(changed)),
             Arc::new(|_| {}),
+            Arc::new(|| {}),
         )
     }
 
@@ -466,5 +474,31 @@ mod tests {
         let waiter = source.read_cache(context());
         assert_eq!(waiter.await.unwrap(), Err(String::from("scan failed")));
         assert_eq!(source.snapshot_revision(), 0);
+    }
+    #[tokio::test]
+    async fn unattempted_source_sync_invokes_restore_callback() {
+        let restored = Arc::new(AtomicUsize::new(0));
+        let restored_fn = restored.clone();
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        let source = CursorUsageSource::new(
+            context(),
+            Arc::new(|_| Box::pin(async { Ok(read_result(1)) })),
+            Arc::new(|_| Box::pin(async { false })),
+            Arc::new(move |changed| changes.lock().unwrap().push(changed)),
+            Arc::new(|_| {}),
+            Arc::new(move || {
+                restored_fn.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        assert!(
+            source
+                .refresh(RefreshOptions {
+                    source: true,
+                    ..RefreshOptions::default()
+                })
+                .await
+                .unwrap()
+        );
+        assert_eq!(restored.load(Ordering::SeqCst), 1);
     }
 }
