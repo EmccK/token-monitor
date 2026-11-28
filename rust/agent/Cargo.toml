@@ -33,6 +33,7 @@ limitscore-rs = { path = "../limitscore-rs" }
 limitproviders-rs = { path = "../limitproviders-rs" }
 reasonixsessionguard-rs = { path = "../reasonixsessionguard-rs" }
 hubdelta-rs = { path = "../hubdelta-rs" }
+fixedrangesync-rs = { path = "../fixedrangesync-rs" }
 usage-rs = { path = "../usage-rs" }
 jiff = "0.2"
 jssemantics = { path = "../jssemantics" }

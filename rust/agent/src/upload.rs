@@ -9,6 +9,8 @@ const SYNC_HISTORY_COMPONENT_DAYS: i64 = 30;
 const HISTORY_RECONCILE_MS: i64 = 15 * 60 * 1000;
 const UPLOAD_HEADER: &str = "x-token-monitor-upload";
 const UPLOAD_VERSION: &str = "1";
+const FIXED_RANGE_HEADER: &str = "x-token-monitor-fixed-ranges";
+const FIXED_RANGE_VERSION: &str = "1";
 
 fn object(entries: &[(&str, Value)]) -> Value {
     let mut out = Map::new();
@@ -559,6 +561,7 @@ async fn post_body(
     url: &str,
     secret: &str,
     body: String,
+    fixed_ranges: bool,
 ) -> Result<(reqwest::StatusCode, String), String> {
     let mut request = client
         .post(url)
@@ -566,6 +569,9 @@ async fn post_body(
         .header("x-token-monitor-response", "minimal")
         .header(UPLOAD_HEADER, UPLOAD_VERSION)
         .body(body);
+    if fixed_ranges {
+        request = request.header(FIXED_RANGE_HEADER, FIXED_RANGE_VERSION);
+    }
     if !secret.is_empty() {
         request = request.header("authorization", format!("Bearer {secret}"));
     }
@@ -586,6 +592,7 @@ pub struct SyncUploader {
     identity: Option<Vec<String>>,
     acknowledged_history: Option<(String, i64)>,
     delta_baseline: Option<DeltaBaseline>,
+    fixed_range_key: Option<String>,
 }
 
 fn now_ms() -> i64 {
@@ -615,10 +622,23 @@ struct PostedUpload {
     text: String,
 }
 
+fn urlencoding_simple(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (byte as char).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
 impl SyncUploader {
     fn reset(&mut self) {
         self.acknowledged_history = None;
         self.delta_baseline = None;
+        self.fixed_range_key = None;
     }
 
     fn bind(&mut self, url: &str, secret: &str, summary: &Value) {
@@ -685,6 +705,16 @@ impl SyncUploader {
             None
         };
         self.remember(&posted, ack.as_ref(), summary, started_at);
+        if posted.status.is_success()
+            && ack
+                .as_ref()
+                .is_some_and(|ack| ack.get("fixedRanges").and_then(Value::as_u64) == Some(1))
+            && summary.get("nativeRanges").is_some_and(Value::is_object)
+        {
+            if let Err(error) = self.upload_fixed_ranges(url, secret, summary).await {
+                eprintln!("fixed range upload deferred: {error}");
+            }
+        }
         if !posted.status.is_success() {
             return Err(format!(
                 "Hub responded {}: {}",
@@ -708,7 +738,10 @@ impl SyncUploader {
             .build()
             .map_err(|error| error.to_string())?;
         let (payload, body) = serialize_sync_payload(summary, max_bytes, options)?;
-        let (mut status, mut text) = self.send_body(&client, url, secret, &body).await?;
+        let fixed_ranges = summary.get("nativeRanges").is_some_and(Value::is_object);
+        let (mut status, mut text) = self
+            .send_body(&client, url, secret, &body, fixed_ranges)
+            .await?;
         let mut final_payload = payload;
         if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
             let (reduced_payload, reduced) = serialize_sync_payload(
@@ -722,7 +755,9 @@ impl SyncUploader {
                 },
             )?;
             if reduced != body {
-                (status, text) = self.send_body(&client, url, secret, &reduced).await?;
+                (status, text) = self
+                    .send_body(&client, url, secret, &reduced, fixed_ranges)
+                    .await?;
                 final_payload = reduced_payload;
             }
         }
@@ -739,6 +774,7 @@ impl SyncUploader {
         url: &str,
         secret: &str,
         body: &str,
+        fixed_ranges: bool,
     ) -> Result<(reqwest::StatusCode, String), String> {
         if let Some(baseline) = self.delta_baseline.clone() {
             let next: Value = serde_json::from_str(body).map_err(|error| error.to_string())?;
@@ -756,15 +792,115 @@ impl SyncUploader {
             }))
             .map_err(|error| error.to_string())?;
             if delta_body.len() < body.len() {
-                let (status, text) =
-                    post_body(client, &format!("{url}/delta"), secret, delta_body).await?;
+                let (status, text) = post_body(
+                    client,
+                    &format!("{url}/delta"),
+                    secret,
+                    delta_body,
+                    fixed_ranges,
+                )
+                .await?;
                 if ![400, 404, 405, 409, 413].contains(&status.as_u16()) {
                     return Ok((status, text));
                 }
                 self.delta_baseline = None;
             }
         }
-        post_body(client, url, secret, body.to_string()).await
+        post_body(client, url, secret, body.to_string(), fixed_ranges).await
+    }
+
+    async fn upload_fixed_ranges(
+        &mut self,
+        ingest_url: &str,
+        secret: &str,
+        summary: &Value,
+    ) -> Result<(), String> {
+        let key = serde_json::to_string(&serde_json::json!([
+            summary.get("updatedAt").cloned().unwrap_or(Value::Null),
+            summary.get("projectsEnabled").and_then(Value::as_bool) != Some(false),
+            summary
+                .get("nativeRangeWindows")
+                .cloned()
+                .unwrap_or(Value::Null),
+        ]))
+        .map_err(|error| error.to_string())?;
+        if self.fixed_range_key.as_deref() == Some(key.as_str()) {
+            return Ok(());
+        }
+        let encoded = fixedrangesync_rs::port::encode_fixed_range_snapshot(Some(vec![
+            summary.clone(),
+            serde_json::json!({"maxPageBytes": 512 * 1024, "preserveSessionTitles": false}),
+        ]))?;
+        let ranges = encoded
+            .get("ranges")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let pages = encoded
+            .get("pages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if ranges.is_empty() || pages.len() > 32 {
+            return Ok(());
+        }
+        static REVISION_COUNTER: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let revision = format!(
+            "{}-{}",
+            now_ms(),
+            REVISION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let base = ingest_url
+            .trim_end_matches("/api/ingest")
+            .trim_end_matches('/');
+        let device_id = summary
+            .get("deviceId")
+            .or_else(|| summary.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let url = format!(
+            "{base}/api/fixed-ranges?deviceId={}",
+            urlencoding_simple(device_id)
+        );
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| error.to_string())?;
+        let total_pages =
+            if pages.len() == 1 && pages[0].as_array().is_some_and(|rows| rows.is_empty()) {
+                0
+            } else {
+                pages.len()
+            };
+        for (page, rows) in pages.iter().enumerate() {
+            let mut body = serde_json::json!({
+                "observedAt": summary.get("updatedAt").cloned().unwrap_or(Value::Null),
+                "revision": revision,
+                "page": page,
+                "rows": rows,
+            });
+            if page == 0 {
+                body["ranges"] = Value::Object(ranges.clone());
+                body["totalPages"] = serde_json::json!(total_pages);
+            }
+            let mut request = client
+                .put(&url)
+                .header("content-type", "application/json")
+                .body(serde_json::to_string(&body).map_err(|error| error.to_string())?);
+            if !secret.is_empty() {
+                request = request.header("authorization", format!("Bearer {secret}"));
+            }
+            let response = request.send().await.map_err(|error| error.to_string())?;
+            if !response.status().is_success() {
+                return Err(format!(
+                    "Fixed range upload failed ({})",
+                    response.status().as_u16()
+                ));
+            }
+        }
+        self.fixed_range_key = Some(key);
+        Ok(())
     }
 
     fn remember(
@@ -831,6 +967,27 @@ mod tests {
         assert!(payload["month"].get("projects").is_none());
         assert!(payload.get("nativeRanges").is_none());
         assert!(payload["today"]["sessions"]["a"].get("title").is_none());
+    }
+
+    #[test]
+    fn fixed_range_snapshot_encoder_emits_page_rows() {
+        let summary = serde_json::json!({
+            "deviceId":"d",
+            "updatedAt":"2026-11-28T00:00:00.000Z",
+            "nativeRangeWindows":{"week":{"start":"2026-11-23","end":"2026-11-28"}},
+            "nativeRanges":{"week":{"totalTokens":2,"sessions":{"claude:s":{"client":"claude","sessionId":"s","totalTokens":2,"costUsd":0,"model":"m","date":"2026-11-28"}},"projects":{},"clients":{}}}
+        });
+        let encoded = fixedrangesync_rs::port::encode_fixed_range_snapshot(Some(vec![
+            summary,
+            serde_json::json!({"maxPageBytes":512*1024,"preserveSessionTitles":false}),
+        ]))
+        .unwrap();
+        assert!(encoded["ranges"]["week"]["firstPage"].is_number());
+        assert!(
+            encoded["pages"]
+                .as_array()
+                .is_some_and(|pages| !pages.is_empty())
+        );
     }
 
     #[test]
