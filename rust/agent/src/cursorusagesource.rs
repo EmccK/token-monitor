@@ -313,6 +313,15 @@ async fn publish_read(
     Ok(())
 }
 
+fn requeue_cancelled_sync(state: &mut LaneState, iteration: &Iteration) {
+    if iteration.wants_sync {
+        state.sync_pending = true;
+        if state.pending_sync.is_none() {
+            state.pending_sync = Some(iteration.sync_options.clone());
+        }
+    }
+}
+
 async fn run_lane(shared: Arc<Shared>) {
     let mut successful = true;
     loop {
@@ -328,6 +337,7 @@ async fn run_lane(shared: Arc<Shared>) {
         {
             let mut state = shared.state.lock().unwrap();
             if error == ITERATION_CANCELLED {
+                requeue_cancelled_sync(&mut state, &iteration);
                 drop(state);
                 continue;
             }
@@ -355,6 +365,9 @@ async fn run_lane(shared: Arc<Shared>) {
             };
             shared.state.lock().unwrap().sync_scheduled = false;
             let Some(attempted) = attempted else {
+                let mut state = shared.state.lock().unwrap();
+                requeue_cancelled_sync(&mut state, &iteration);
+                drop(state);
                 continue;
             };
             if !attempted && iteration.sync_options.source {
@@ -610,5 +623,55 @@ mod tests {
         assert_eq!(source.ensure_context(next).await.unwrap(), Ok(()));
         assert!(calls.load(Ordering::SeqCst) >= 2);
         assert_eq!(source.snapshot_revision(), 1);
+    }
+    #[tokio::test]
+    async fn cancelled_source_sync_is_requeued_for_new_context() {
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let syncs_fn = syncs.clone();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let entered = Arc::new(Mutex::new(Some(entered_tx)));
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        let source = source(
+            Arc::new(|_| Box::pin(async { Ok(read_result(1)) })),
+            Arc::new(move |_| {
+                let syncs = syncs_fn.clone();
+                let entered = entered.clone();
+                Box::pin(async move {
+                    if syncs.fetch_add(1, Ordering::SeqCst) == 0 {
+                        if let Some(tx) = entered.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        std::future::pending::<()>().await;
+                    }
+                    true
+                })
+            }),
+            changes,
+        );
+        assert!(
+            source
+                .refresh(RefreshOptions {
+                    read_only: true,
+                    ..RefreshOptions::default()
+                })
+                .await
+                .unwrap()
+        );
+        drop(source.refresh(RefreshOptions {
+            source: true,
+            ..RefreshOptions::default()
+        }));
+        entered_rx.await.unwrap();
+        let next = CursorSnapshotContext {
+            pricing: String::from("pricing-v2"),
+            ..context()
+        };
+        let completed = source.refresh(RefreshOptions {
+            context: Some(next),
+            read_only: true,
+            ..RefreshOptions::default()
+        });
+        assert!(completed.await.unwrap());
+        assert_eq!(syncs.load(Ordering::SeqCst), 2);
     }
 }
