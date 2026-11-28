@@ -477,6 +477,17 @@ fn build_cursor_source(
     ))
 }
 
+#[derive(Clone, Copy)]
+enum CursorLaneSync {
+    Skip,
+    Ordinary,
+    Source { min_interval_ms: i64 },
+}
+
+fn cursor_selected_for_tick(target_clients: &[String]) -> bool {
+    target_clients.is_empty() || target_clients.iter().any(|client| client == "cursor")
+}
+
 async fn fence_cursor_lane_context(
     source: Option<&CursorUsageSource>,
     context: Option<&CursorSnapshotContext>,
@@ -498,12 +509,14 @@ fn queue_cursor_lane_refresh(
     source: Option<&CursorUsageSource>,
     context: Option<CursorSnapshotContext>,
     min_interval_ms: i64,
+    source_sync: bool,
 ) {
     let (Some(source), Some(context)) = (source, context) else {
         return;
     };
     drop(source.refresh(RefreshOptions {
         context: Some(context),
+        source: source_sync,
         min_interval_ms,
         ..RefreshOptions::default()
     }));
@@ -512,12 +525,15 @@ fn queue_cursor_lane_refresh(
 async fn prepare_cursor_lane(
     source: Option<&CursorUsageSource>,
     context: Option<CursorSnapshotContext>,
-    snapshot_refresh: bool,
-    min_interval_ms: i64,
+    lane_sync: CursorLaneSync,
 ) -> Result<(), String> {
     fence_cursor_lane_context(source, context.as_ref()).await?;
-    if !snapshot_refresh {
-        queue_cursor_lane_refresh(source, context, min_interval_ms);
+    match lane_sync {
+        CursorLaneSync::Skip => {}
+        CursorLaneSync::Ordinary => queue_cursor_lane_refresh(source, context, 300_000, false),
+        CursorLaneSync::Source { min_interval_ms } => {
+            queue_cursor_lane_refresh(source, context, min_interval_ms, true);
+        }
     }
     Ok(())
 }
@@ -528,7 +544,8 @@ async fn collect_full_and_post(
     include_history: bool,
     state: &mut CollectionState,
     cursor_source: Option<&CursorUsageSource>,
-    cursor_snapshot_refresh: bool,
+    lane_sync: CursorLaneSync,
+    published_cursor_revision: Option<u64>,
 ) -> Result<Option<u64>, String> {
     let context = current_cursor_context(ctx.env);
     fence_cursor_lane_context(cursor_source, context.as_ref()).await?;
@@ -541,9 +558,18 @@ async fn collect_full_and_post(
         let _ = source.read_cache(context).await;
         state.cursor_restart_read_done = true;
     }
-    if !cursor_snapshot_refresh {
-        queue_cursor_lane_refresh(cursor_source, context, 300_000);
+    match lane_sync {
+        CursorLaneSync::Skip => {}
+        CursorLaneSync::Ordinary => {
+            queue_cursor_lane_refresh(cursor_source, context, 300_000, false)
+        }
+        CursorLaneSync::Source { min_interval_ms } => {
+            queue_cursor_lane_refresh(cursor_source, context, min_interval_ms, true);
+        }
     }
+    let cursor_revision_unpublished = cursor_source
+        .is_some_and(|source| Some(source.snapshot_revision()) != published_cursor_revision);
+    let include_history = include_history || cursor_revision_unpublished;
     let snapshot = cursor_source.map(CursorUsageSource::snapshot);
     let summary = crate::collect::collect_raw_usage_once_with_cursor(
         ctx.config,
@@ -566,15 +592,9 @@ async fn collect_watch_and_post(
     target_clients: Vec<String>,
     state: &mut CollectionState,
     cursor_source: Option<&CursorUsageSource>,
-    cursor_snapshot_refresh: bool,
+    lane_sync: CursorLaneSync,
 ) -> Result<(bool, Option<u64>), String> {
-    prepare_cursor_lane(
-        cursor_source,
-        current_cursor_context(ctx.env),
-        cursor_snapshot_refresh,
-        300_000,
-    )
-    .await?;
+    prepare_cursor_lane(cursor_source, current_cursor_context(ctx.env), lane_sync).await?;
     let snapshot = cursor_source.map(CursorUsageSource::snapshot);
     let mut used_full_fallback = false;
     let summary = match crate::collect::collect_watch_usage_once_with_cursor(
@@ -608,6 +628,42 @@ async fn collect_watch_and_post(
     let revision = snapshot.as_ref().map(|snapshot| snapshot.revision);
     post_summary(ctx.config, uploader, summary).await?;
     Ok((used_full_fallback, revision))
+}
+
+async fn collect_targeted_or_upgraded_and_post(
+    ctx: &RuntimeContext<'_>,
+    uploader: &mut SyncUploader,
+    target_clients: Vec<String>,
+    state: &mut CollectionState,
+    cursor_source: Option<&CursorUsageSource>,
+    lane_sync: CursorLaneSync,
+    published_cursor_revision: Option<u64>,
+) -> Result<(bool, Option<u64>), String> {
+    fence_cursor_lane_context(cursor_source, current_cursor_context(ctx.env).as_ref()).await?;
+    let snapshot_revision_unpublished = cursor_source
+        .is_some_and(|source| Some(source.snapshot_revision()) != published_cursor_revision);
+    if snapshot_revision_unpublished {
+        return collect_full_and_post(
+            ctx,
+            uploader,
+            true,
+            state,
+            cursor_source,
+            lane_sync,
+            published_cursor_revision,
+        )
+        .await
+        .map(|revision| (true, revision));
+    }
+    collect_watch_and_post(
+        ctx,
+        uploader,
+        target_clients,
+        state,
+        cursor_source,
+        lane_sync,
+    )
+    .await
 }
 
 fn schedule_stable_events(
@@ -660,22 +716,8 @@ async fn run_source_catchup(
     state: &mut CollectionState,
     source_queue: &mut SourceSyncQueue,
     cursor_source: Option<&CursorUsageSource>,
+    published_cursor_revision: Option<u64>,
 ) -> Option<(bool, Option<u64>)> {
-    if due.iter().any(|client| client == "cursor") {
-        let context = current_cursor_context(ctx.env);
-        if let Err(error) = fence_cursor_lane_context(cursor_source, context.as_ref()).await {
-            eprintln!("Token Monitor agent Cursor refresh failed: {error}");
-            return None;
-        }
-        if let Some(source) = cursor_source {
-            drop(source.refresh(RefreshOptions {
-                context,
-                source: true,
-                min_interval_ms: state.self_sync_throttle.source_floor_ms("cursor"),
-                ..RefreshOptions::default()
-            }));
-        }
-    }
     if due.iter().any(|client| client == "antigravity") {
         let env_pairs = ctx.env.clone().into_iter().collect::<Vec<_>>();
         let arch = match std::env::consts::ARCH {
@@ -706,7 +748,24 @@ async fn run_source_catchup(
             }
         }
     }
-    match collect_watch_and_post(ctx, uploader, due.to_vec(), state, cursor_source, false).await {
+    let lane_sync = if cursor_selected_for_tick(due) {
+        CursorLaneSync::Source {
+            min_interval_ms: state.self_sync_throttle.source_floor_ms("cursor"),
+        }
+    } else {
+        CursorLaneSync::Skip
+    };
+    match collect_targeted_or_upgraded_and_post(
+        ctx,
+        uploader,
+        due.to_vec(),
+        state,
+        cursor_source,
+        lane_sync,
+        published_cursor_revision,
+    )
+    .await
+    {
         Ok(result) => Some(result),
         Err(error) => {
             eprintln!("Token Monitor agent source-sync catch-up tick failed: {error}");
@@ -779,8 +838,13 @@ pub async fn run_continuous(
                 match planned {
                     Ok((include_history, today_key)) => {
                         let include_history = include_history || force_history_once;
-                            force_history_once = false;
-                            match collect_full_and_post(&ctx, &mut uploader, include_history, &mut state, cursor_source.as_ref(), std::mem::take(&mut cursor_snapshot_refresh_once)).await {
+                        force_history_once = false;
+                        let lane_sync = if std::mem::take(&mut cursor_snapshot_refresh_once) {
+                            CursorLaneSync::Skip
+                        } else {
+                            CursorLaneSync::Ordinary
+                        };
+                        match collect_full_and_post(&ctx, &mut uploader, include_history, &mut state, cursor_source.as_ref(), lane_sync, published_cursor_revision).await {
                             Ok(scan_cursor_revision) => {
                                 published_cursor_revision = scan_cursor_revision;
                                 history_schedule.finish(today_key);
@@ -881,13 +945,19 @@ pub async fn run_continuous(
                     WatchFire::Rearm { delay_ms } => debounce_at = Some(timer_at(delay_ms)),
                     WatchFire::Fire { target_clients } => {
                         let cursor_selected = target_clients.iter().any(|client| client == "cursor");
-                        match collect_watch_and_post(
+                        let lane_sync = if cursor_selected_for_tick(&target_clients) {
+                            CursorLaneSync::Ordinary
+                        } else {
+                            CursorLaneSync::Skip
+                        };
+                        match collect_targeted_or_upgraded_and_post(
                             &ctx,
                             &mut uploader,
                             target_clients,
                             &mut state,
                             cursor_source.as_ref(),
-                            false,
+                            lane_sync,
+                            published_cursor_revision,
                         )
                         .await
                         {
@@ -934,6 +1004,7 @@ pub async fn run_continuous(
                     &mut state,
                     &mut source_queue,
                     cursor_source.as_ref(),
+                    published_cursor_revision,
                 )
                 .await
                     && (used_full_fallback || cursor_selected)
@@ -950,22 +1021,22 @@ pub async fn run_continuous(
             }
             publication = cursor_notify_rx.recv() => {
                 let Some(changed) = publication else { continue };
-                let publication_revision = cursor_source.as_ref().map(|source| source.snapshot_revision());
-                if publication_revision == published_cursor_revision {
-                    continue;
-                }
-                if changed {
+                let unpublished = cursor_source
+                    .as_ref()
+                    .is_some_and(|source| Some(source.snapshot_revision()) != published_cursor_revision);
+                if changed || unpublished {
                     force_history_once = true;
                     cursor_snapshot_refresh_once = true;
                     next_full_at = Some(Instant::now());
                 } else {
-                    match collect_watch_and_post(
+                    match collect_targeted_or_upgraded_and_post(
                         &ctx,
                         &mut uploader,
                         vec![String::from("cursor")],
                         &mut state,
                         cursor_source.as_ref(),
-                        true,
+                        CursorLaneSync::Skip,
+                        published_cursor_revision,
                     )
                     .await
                     {
@@ -1093,8 +1164,7 @@ mod tests {
         prepare_cursor_lane(
             Some(&source),
             Some(lane_context("2026-11-28")),
-            true,
-            300_000,
+            CursorLaneSync::Skip,
         )
         .await
         .unwrap();
@@ -1126,8 +1196,7 @@ mod tests {
         prepare_cursor_lane(
             Some(&source),
             Some(lane_context("2026-11-28")),
-            false,
-            300_000,
+            CursorLaneSync::Ordinary,
         )
         .await
         .unwrap();
