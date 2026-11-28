@@ -424,6 +424,66 @@ pub async fn run_scan(
     }
 }
 
+async fn run_graph_attempt(
+    command: &TokscaleCommand,
+    filter: &str,
+    time_zone: &str,
+    timeout_ms: u64,
+) -> Result<Value, crate::tokscale::TokscaleFailure> {
+    let args = vec![
+        String::from("graph"),
+        String::from("--bucket-timezone"),
+        time_zone.to_string(),
+        String::from("--client"),
+        filter.to_string(),
+        String::from("--no-spinner"),
+    ];
+    run_json_detailed(command, &args, timeout_ms).await
+}
+
+pub async fn run_graph_scan(
+    command: &TokscaleCommand,
+    clients: &str,
+    time_zone: &str,
+    timeout_ms: u64,
+) -> Result<Value, String> {
+    let requested = tokscale_client_filter(clients)?;
+    if requested.is_empty() {
+        return Ok(object(&[("contributions", Value::Array(vec![]))]));
+    }
+    let filter = match cached_capabilities(&command.identity) {
+        Some(Some(supported)) => filter_supported_clients(&requested, &supported)?,
+        _ => requested.clone(),
+    };
+    if filter.is_empty() {
+        return Ok(object(&[("contributions", Value::Array(vec![]))]));
+    }
+    match run_graph_attempt(command, &filter, time_zone, timeout_ms).await {
+        Ok(json) => Ok(json),
+        Err(error) if is_unknown_client(&error) => {
+            let supported = match probe_capabilities(command).await {
+                Ok(supported) => supported,
+                Err(_) => {
+                    remember_capabilities(&command.identity, None);
+                    return Err(error.message);
+                }
+            };
+            remember_capabilities(&command.identity, Some(supported.clone()));
+            let filtered = filter_supported_clients(&requested, &supported)?;
+            if filtered == requested {
+                return Err(error.message);
+            }
+            if filtered.is_empty() {
+                return Ok(object(&[("contributions", Value::Array(vec![]))]));
+            }
+            run_graph_attempt(command, &filtered, time_zone, timeout_ms)
+                .await
+                .map_err(|error| error.message)
+        }
+        Err(error) => Err(error.message),
+    }
+}
+
 pub async fn run_window_scan(
     command: &TokscaleCommand,
     clients: &str,

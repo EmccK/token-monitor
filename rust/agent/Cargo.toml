@@ -17,6 +17,7 @@ clientcatalog-rs = { path = "../clientcatalog-rs" }
 tokscalecapabilities-rs = { path = "../tokscalecapabilities-rs" }
 clienttracking-rs = { path = "../clienttracking-rs" }
 collectorclock-rs = { path = "../collectorclock-rs" }
+history-rs = { path = "../history-rs" }
 usage-rs = { path = "../usage-rs" }
 jiff = "0.2"
 jssemantics = { path = "../jssemantics" }

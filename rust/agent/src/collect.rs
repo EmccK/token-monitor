@@ -5,7 +5,8 @@ use std::path::Path;
 use crate::config::AgentConfig;
 use crate::scan::{
     can_use_window_scan, collection_clock_ms, compute_period_windows, extract_usage_bundle,
-    full_tick_windows, local_today_key, run_serial_scan, run_window_scan, system_time_zone,
+    full_tick_windows, local_today_key, run_graph_scan, run_serial_scan, run_window_scan,
+    system_time_zone,
 };
 use crate::seed::seed_agent_clients;
 use crate::tokscale::tokscale_command;
@@ -118,6 +119,32 @@ pub async fn collect_raw_usage_once(
     let today = period_from_report(prop(&windows_json, "today").unwrap_or(&Value::Null))?;
     let month = period_from_report(prop(&windows_json, "month").unwrap_or(&Value::Null))?;
     let all_time = period_from_report(prop(&windows_json, "allTime").unwrap_or(&Value::Null))?;
+    let history = if config.history_enabled {
+        match run_graph_scan(&command, &clients, &time_zone, 60_000).await {
+            Ok(graph) => {
+                let parsed = history_rs::port::parse_graph_result(graph)?;
+                let normalized = history_rs::port::normalize_history(
+                    parsed,
+                    serde_json::json!({"capDays": 370, "todayKey": today_key}),
+                )?;
+                let has_days = normalized
+                    .get("daily")
+                    .and_then(Value::as_array)
+                    .is_some_and(|days| !days.is_empty())
+                    || normalized
+                        .get("monthly")
+                        .and_then(Value::as_array)
+                        .is_some_and(|months| !months.is_empty());
+                if has_days { Some(normalized) } else { None }
+            }
+            Err(error) => {
+                eprintln!("tokscale graph failed: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut summary = object();
     summary.insert("deviceId".into(), Value::String(config.device_id.clone()));
     summary.insert("hostname".into(), Value::String(hostname.to_string()));
@@ -149,6 +176,9 @@ pub async fn collect_raw_usage_once(
         "historyAvailable".into(),
         Value::Bool(config.history_enabled),
     );
+    if let Some(history) = history {
+        summary.insert("history".into(), history);
+    }
     summary.insert("today".into(), today);
     summary.insert("month".into(), month);
     summary.insert("allTime".into(), all_time);
