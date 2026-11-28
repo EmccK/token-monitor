@@ -172,7 +172,22 @@ pub async fn collect_raw_usage_once(
         "platform".into(),
         Value::String(format!("{platform}-{arch}")),
     );
+    summary.insert(
+        "deviceKind".into(),
+        Value::String(crate::hostmeta::host_device_kind(platform).into()),
+    );
+    let (os_name, os_version) = crate::hostmeta::host_os_info(platform);
+    if !os_name.is_empty() {
+        summary.insert("osName".into(), Value::String(os_name));
+    }
+    if !os_version.is_empty() {
+        summary.insert("osVersion".into(), Value::String(os_version));
+    }
     summary.insert("updatedAt".into(), Value::String(iso_from_ms(collected_ms)));
+    summary.insert(
+        "agentVersion".into(),
+        Value::String(crate::hostmeta::app_version().into()),
+    );
     summary.insert(
         "agentRuntime".into(),
         Value::String("headless-agent".into()),

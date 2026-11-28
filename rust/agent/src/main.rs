@@ -49,6 +49,7 @@ async fn collect_and_post(
 #[tokio::main]
 async fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    token_monitor_agent::dotenv::load_dotenv();
     let env = process_env();
     let config = token_monitor_agent::config::config_from(&argv, &env, &hostname());
     let home = env

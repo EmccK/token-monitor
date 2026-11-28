@@ -1,5 +1,7 @@
 pub mod collect;
 pub mod config;
+pub mod dotenv;
+pub mod hostmeta;
 pub mod paths;
 pub mod pid;
 pub mod scan;
