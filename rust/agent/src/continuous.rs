@@ -484,7 +484,7 @@ async fn collect_full_and_post(
     include_history: bool,
     state: &mut CollectionState,
     cursor_source: Option<&CursorUsageSource>,
-) -> Result<(), String> {
+) -> Result<Option<u64>, String> {
     refresh_cursor_lane(cursor_source);
     if let Some(source) = cursor_source
         && state.cursor_snapshot_key.is_some()
@@ -506,7 +506,9 @@ async fn collect_full_and_post(
         snapshot.as_ref(),
     )
     .await?;
-    post_summary(ctx.config, uploader, summary).await
+    let revision = snapshot.as_ref().map(|snapshot| snapshot.revision);
+    post_summary(ctx.config, uploader, summary).await?;
+    Ok(revision)
 }
 
 async fn collect_watch_and_post(
@@ -515,7 +517,7 @@ async fn collect_watch_and_post(
     target_clients: Vec<String>,
     state: &mut CollectionState,
     cursor_source: Option<&CursorUsageSource>,
-) -> Result<bool, String> {
+) -> Result<(bool, Option<u64>), String> {
     refresh_cursor_lane(cursor_source);
     let snapshot = cursor_source.map(CursorUsageSource::snapshot);
     let mut used_full_fallback = false;
@@ -547,8 +549,9 @@ async fn collect_watch_and_post(
         }
         Err(error) => return Err(error),
     };
+    let revision = snapshot.as_ref().map(|snapshot| snapshot.revision);
     post_summary(ctx.config, uploader, summary).await?;
-    Ok(used_full_fallback)
+    Ok((used_full_fallback, revision))
 }
 
 fn schedule_stable_events(
@@ -701,6 +704,7 @@ pub async fn run_continuous(
     let mut stability_at: Option<Instant> = None;
     let mut source_sync_at: Option<Instant> = None;
     let mut force_history_once = false;
+    let mut published_cursor_revision: Option<u64> = None;
 
     loop {
         tokio::select! {
@@ -712,7 +716,8 @@ pub async fn run_continuous(
                         let include_history = include_history || force_history_once;
                             force_history_once = false;
                             match collect_full_and_post(&ctx, &mut uploader, include_history, &mut state, cursor_source.as_ref()).await {
-                            Ok(()) => {
+                            Ok(scan_cursor_revision) => {
+                                published_cursor_revision = scan_cursor_revision;
                                 history_schedule.finish(today_key);
                                 // A full scan covers all currently coalesced watch work.
                                 scheduler.take_watch_clients(&[]);
@@ -819,7 +824,7 @@ pub async fn run_continuous(
                         )
                         .await
                         {
-                            Ok(true) => {
+                            Ok((true, _scan_cursor_revision)) => {
                                 refresh_watch(
                                     &mut watch,
                                     &mut watched_directory_key,
@@ -828,7 +833,7 @@ pub async fn run_continuous(
                                 )
                                 .await
                             }
-                            Ok(false) => {}
+                            Ok((false, _scan_cursor_revision)) => {}
                             Err(error) => {
                                 scheduler.note_tick_failure();
                                 eprintln!("Token Monitor agent watch tick failed: {error}");
@@ -868,6 +873,10 @@ pub async fn run_continuous(
             }
             publication = cursor_notify_rx.recv() => {
                 let Some(changed) = publication else { continue };
+                let publication_revision = cursor_source.as_ref().map(|source| source.snapshot_revision());
+                if publication_revision == published_cursor_revision {
+                    continue;
+                }
                 if changed {
                     force_history_once = true;
                     next_full_at = Some(Instant::now());
@@ -881,14 +890,19 @@ pub async fn run_continuous(
                     )
                     .await
                     {
-                        Ok(true) => refresh_watch(
-                            &mut watch,
-                            &mut watched_directory_key,
-                            &mut preferred_polling,
-                            &ctx,
-                        )
-                        .await,
-                        Ok(false) => {}
+                        Ok((true, scan_cursor_revision)) => {
+                            published_cursor_revision = scan_cursor_revision;
+                            refresh_watch(
+                                &mut watch,
+                                &mut watched_directory_key,
+                                &mut preferred_polling,
+                                &ctx,
+                            )
+                            .await
+                        }
+                        Ok((false, scan_cursor_revision)) => {
+                            published_cursor_revision = scan_cursor_revision;
+                        }
                         Err(error) => eprintln!("Token Monitor agent cursor cache tick failed: {error}"),
                     }
                 }
