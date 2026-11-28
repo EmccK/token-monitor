@@ -22,6 +22,7 @@ pub mod sessionmeta;
 pub mod sessionpropagation;
 pub mod sources;
 pub mod syncprocess;
+pub mod tickschedule;
 pub mod tokscale;
 pub mod upload;
 pub mod watchdelta;

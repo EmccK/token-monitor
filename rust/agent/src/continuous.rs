@@ -17,6 +17,10 @@ use crate::cursorusagesource::{CursorUsageSource, RefreshOptions};
 use crate::runtime::{HistorySchedule, now_ms};
 use crate::seed::seed_agent_clients;
 use crate::selfsync::{SourceSyncQueue, maybe_sync_antigravity_source_event};
+use crate::tickschedule::{
+    SelfSyncSelection, TickExecution, TickRequest, TickRunScheduler, TickSubmit,
+    merge_self_sync_selection, self_sync_clients, self_sync_selected,
+};
 use crate::upload::SyncUploader;
 use crate::watchflow::{source_sync_clients_for_path, usage_clients_for_path};
 use crate::watchhost::WatchHost;
@@ -56,20 +60,13 @@ async fn shutdown_signal() {
 struct ActiveWatch {
     primitive: WatchHost,
     setup: Box<WatchSetup>,
-    clients: String,
     directory_key: String,
 }
 
 enum WatchPlan {
-    Ready {
-        clients: String,
-        setup: Box<WatchSetup>,
-    },
+    Ready { setup: Box<WatchSetup> },
     Disabled,
-    Refused {
-        code: &'static str,
-        message: String,
-    },
+    Refused { code: &'static str, message: String },
     Failed(String),
 }
 
@@ -99,7 +96,7 @@ fn plan_watch(ctx: &RuntimeContext<'_>, preferred_polling: bool) -> WatchPlan {
         false,
         WATCH_POLLING_ENTRY_LIMIT,
     ) {
-        Ok(WatchSetupOutcome::Ready(setup)) => WatchPlan::Ready { clients, setup },
+        Ok(WatchSetupOutcome::Ready(setup)) => WatchPlan::Ready { setup },
         Ok(WatchSetupOutcome::Refused(refusal)) => WatchPlan::Refused {
             code: refusal.code,
             message: refusal.message,
@@ -112,10 +109,7 @@ fn watch_directory_key(setup: &WatchSetup) -> String {
     format!("{:?}|polling={}", setup.dirs, setup.use_polling)
 }
 
-async fn install_watch(
-    clients: String,
-    setup: Box<WatchSetup>,
-) -> Result<ActiveWatch, WatchFailure> {
+async fn install_watch(setup: Box<WatchSetup>) -> Result<ActiveWatch, WatchFailure> {
     let directory_key = watch_directory_key(&setup);
     let primitive = WatchHost::start(&setup).await?;
     println!(
@@ -130,7 +124,6 @@ async fn install_watch(
     Ok(ActiveWatch {
         primitive,
         setup,
-        clients,
         directory_key,
     })
 }
@@ -189,7 +182,7 @@ async fn refresh_watch(
             }
             *watched_directory_key = Some(key);
         }
-        WatchPlan::Ready { clients, setup } => {
+        WatchPlan::Ready { setup } => {
             let directory_key = watch_directory_key(&setup);
             if watched_directory_key.as_deref() == Some(directory_key.as_str()) {
                 return;
@@ -223,7 +216,7 @@ async fn refresh_watch(
                 return;
             }
             let attempted_polling = setup.use_polling;
-            match install_watch(clients, setup).await {
+            match install_watch(setup).await {
                 Ok(active) => {
                     *watched_directory_key = Some(active.directory_key.clone());
                     *watch = Some(active);
@@ -489,24 +482,6 @@ enum CursorLaneSync {
     Source { min_interval_ms: i64 },
 }
 
-fn full_scan_due(
-    state: &CollectionState,
-    last_full_scan_at_ms: Option<i64>,
-    now_ms: i64,
-) -> Result<bool, String> {
-    let Some(anchor) = state.usage_anchor.as_ref() else {
-        return Ok(true);
-    };
-    let Some(last_full_scan_at_ms) = last_full_scan_at_ms else {
-        return Ok(true);
-    };
-    if last_full_scan_at_ms <= 0 || now_ms - last_full_scan_at_ms >= FULL_SCAN_INTERVAL_MS {
-        return Ok(true);
-    }
-    Ok(anchor.date_key != crate::scan::local_today_key(now_ms)?
-        || anchor.calendar_key != crate::scan::collection_calendar_key(now_ms)?)
-}
-
 fn settle_rollover_history(
     pending: &mut bool,
     retry_at: &mut Option<Instant>,
@@ -527,18 +502,8 @@ fn settle_rollover_history(
     }
 }
 
-fn note_rollover_detection(state: &CollectionState, pending: &mut bool, history_enabled: bool) {
-    if history_enabled && state.last_rollover_history_detected {
-        *pending = true;
-    }
-}
-
 fn scan_inputs_changed(error: &str) -> bool {
     error == PRICING_CHANGED_DURING_SCAN || error == SOURCES_CHANGED_DURING_SCAN
-}
-
-fn cursor_selected_for_tick(target_clients: &[String]) -> bool {
-    target_clients.is_empty() || target_clients.iter().any(|client| client == "cursor")
 }
 
 async fn fence_cursor_lane_context(
@@ -591,6 +556,7 @@ async fn prepare_cursor_lane(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn collect_full_and_post(
     ctx: &RuntimeContext<'_>,
     uploader: &mut SyncUploader,
@@ -599,7 +565,8 @@ async fn collect_full_and_post(
     cursor_source: Option<&CursorUsageSource>,
     lane_sync: CursorLaneSync,
     published_cursor_revision: Option<u64>,
-) -> Result<Option<u64>, String> {
+    input_replay_allowed: bool,
+) -> Result<(Option<u64>, bool), String> {
     let context = current_cursor_context(ctx.env);
     fence_cursor_lane_context(cursor_source, context.as_ref()).await?;
     if let Some(source) = cursor_source
@@ -637,7 +604,7 @@ async fn collect_full_and_post(
         )
         .await
         {
-            Err(error) if scan_inputs_changed(&error) && !replayed => {
+            Err(error) if scan_inputs_changed(&error) && input_replay_allowed && !replayed => {
                 replayed = true;
                 include_history = true;
                 let replay_context = current_cursor_context(ctx.env);
@@ -649,7 +616,7 @@ async fn collect_full_and_post(
     };
     let revision = snapshot.as_ref().map(|snapshot| snapshot.revision);
     post_summary(ctx.config, uploader, summary).await?;
-    Ok(revision)
+    Ok((revision, replayed))
 }
 
 async fn collect_watch_and_post(
@@ -708,7 +675,8 @@ async fn collect_targeted_or_upgraded_and_post(
     cursor_source: Option<&CursorUsageSource>,
     lane_sync: CursorLaneSync,
     published_cursor_revision: Option<u64>,
-) -> Result<(bool, Option<u64>), String> {
+    input_replay_allowed: bool,
+) -> Result<(bool, Option<u64>, bool), String> {
     fence_cursor_lane_context(cursor_source, current_cursor_context(ctx.env).as_ref()).await?;
     let snapshot_revision_unpublished = cursor_source
         .is_some_and(|source| Some(source.snapshot_revision()) != published_cursor_revision);
@@ -721,9 +689,10 @@ async fn collect_targeted_or_upgraded_and_post(
             cursor_source,
             lane_sync,
             published_cursor_revision,
+            input_replay_allowed,
         )
         .await
-        .map(|revision| (true, revision));
+        .map(|(revision, replayed)| (true, revision, replayed));
     }
     match collect_watch_and_post(
         ctx,
@@ -736,7 +705,7 @@ async fn collect_targeted_or_upgraded_and_post(
     )
     .await
     {
-        Err(error) if scan_inputs_changed(&error) => collect_full_and_post(
+        Err(error) if scan_inputs_changed(&error) && input_replay_allowed => collect_full_and_post(
             ctx,
             uploader,
             true,
@@ -744,10 +713,11 @@ async fn collect_targeted_or_upgraded_and_post(
             cursor_source,
             CursorLaneSync::Skip,
             published_cursor_revision,
+            false,
         )
         .await
-        .map(|revision| (true, revision)),
-        result => result,
+        .map(|(revision, _)| (true, revision, true)),
+        result => result.map(|(used_full, revision)| (used_full, revision, false)),
     }
 }
 
@@ -758,6 +728,7 @@ fn schedule_stable_events(
     scheduler: &mut WatchScheduler,
     source_queue: &mut SourceSyncQueue,
     now: i64,
+    tick_in_flight: bool,
 ) -> Option<u64> {
     let mut debounce_delay = None;
     for event in events {
@@ -778,97 +749,343 @@ fn schedule_stable_events(
                 source_queue.record(&client);
             }
         }
-        debounce_delay = Some(scheduler.schedule_event(&usage_clients, now, false));
+        debounce_delay = Some(scheduler.schedule_event(&usage_clients, now, tick_in_flight));
     }
     debounce_delay
 }
 
 fn arm_source_timer(
     source_queue: &SourceSyncQueue,
-    state: &CollectionState,
+    throttle: &crate::selfsync::SelfSyncThrottle,
     now: i64,
 ) -> Option<Instant> {
     source_queue
-        .next_delay_ms(&state.self_sync_throttle, now)
+        .next_delay_ms(throttle, now)
         .map(|delay| timer_at(delay.max(0) as u64))
 }
 
-struct SourceCatchupInput<'a> {
-    due: &'a [String],
-    clients_csv: &'a str,
-    include_history: bool,
-    published_cursor_revision: Option<u64>,
+#[derive(Clone)]
+struct OwnedRuntimeContext {
+    config: AgentConfig,
+    env: HashMap<String, String>,
+    data_dir: PathBuf,
+    hostname: String,
+    home: String,
+    platform: String,
 }
 
-async fn run_source_catchup(
-    input: SourceCatchupInput<'_>,
-    ctx: &RuntimeContext<'_>,
-    uploader: &mut SyncUploader,
-    state: &mut CollectionState,
-    source_queue: &mut SourceSyncQueue,
-    cursor_source: Option<&CursorUsageSource>,
-) -> Option<(bool, Option<u64>)> {
-    let due = input.due;
-    if due.iter().any(|client| client == "antigravity") {
-        let env_pairs = ctx.env.clone().into_iter().collect::<Vec<_>>();
-        let arch = match std::env::consts::ARCH {
-            "aarch64" => "arm64",
-            "x86_64" => "x64",
-            other => other,
-        };
-        if let Some(command) = crate::tokscale::tokscale_command(ctx.platform, arch, env_pairs) {
-            match maybe_sync_antigravity_source_event(
-                &command,
-                input.clients_csv,
-                ctx.home,
-                ctx.env,
-                ctx.platform,
-                &state.self_sync_throttle,
-                ctx.config.dry_run,
-            )
-            .await
-            {
-                Ok(true) if state.self_sync_throttle.status("antigravity")["state"] == "failed" => {
-                    source_queue.restore(due, "antigravity");
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    source_queue.restore(due, "antigravity");
-                    eprintln!("Token Monitor agent Antigravity source sync failed: {error}");
-                }
-            }
+impl OwnedRuntimeContext {
+    fn borrowed(&self) -> RuntimeContext<'_> {
+        RuntimeContext {
+            config: &self.config,
+            env: &self.env,
+            data_dir: &self.data_dir,
+            hostname: &self.hostname,
+            home: &self.home,
+            platform: &self.platform,
         }
     }
-    let lane_sync = if cursor_selected_for_tick(due) {
-        CursorLaneSync::Source {
+}
+
+#[derive(Debug)]
+struct TickOutcome {
+    request: TickRequest,
+    posted: bool,
+    input_changed: bool,
+    input_replay_used: bool,
+    used_full_scan: bool,
+    scan_cursor_revision: Option<u64>,
+    published_cursor_revision: Option<u64>,
+    include_history: bool,
+    history_scan_succeeded: bool,
+    rollover_detected: bool,
+    anchor_keys: Option<(String, String)>,
+    error: Option<String>,
+    consumed_source_clients: Vec<String>,
+    failed_source_clients: Vec<String>,
+}
+
+fn tick_cursor_selected(request: &TickRequest) -> bool {
+    !request.today_only
+        || request.target_clients.is_empty()
+        || request
+            .target_clients
+            .iter()
+            .any(|client| client == "cursor")
+        || self_sync_selected(request.force_self_sync.as_ref(), "cursor")
+        || self_sync_selected(request.source_self_sync.as_ref(), "cursor")
+        || self_sync_selected(request.acknowledged_source_sync.as_ref(), "cursor")
+}
+
+fn lane_sync_for_tick(request: &TickRequest, state: &CollectionState) -> CursorLaneSync {
+    if request.cursor_snapshot_refresh || !tick_cursor_selected(request) {
+        return CursorLaneSync::Skip;
+    }
+    if self_sync_selected(request.force_self_sync.as_ref(), "cursor") {
+        return CursorLaneSync::Source { min_interval_ms: 0 };
+    }
+    if self_sync_selected(request.source_self_sync.as_ref(), "cursor")
+        || self_sync_selected(request.acknowledged_source_sync.as_ref(), "cursor")
+    {
+        return CursorLaneSync::Source {
             min_interval_ms: state.self_sync_throttle.source_floor_ms("cursor"),
-        }
-    } else {
-        CursorLaneSync::Skip
+        };
+    }
+    CursorLaneSync::Ordinary
+}
+
+async fn sync_antigravity_for_tick(ctx: &RuntimeContext<'_>, state: &CollectionState) -> bool {
+    let env_pairs = ctx.env.clone().into_iter().collect::<Vec<_>>();
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        other => other,
     };
-    match collect_targeted_or_upgraded_and_post(
-        ctx,
-        uploader,
-        due.to_vec(),
-        input.include_history,
-        state,
-        cursor_source,
-        lane_sync,
-        input.published_cursor_revision,
+    let Some(command) = crate::tokscale::tokscale_command(ctx.platform, arch, env_pairs) else {
+        return false;
+    };
+    match maybe_sync_antigravity_source_event(
+        &command,
+        &ctx.config.clients,
+        ctx.home,
+        ctx.env,
+        ctx.platform,
+        &state.self_sync_throttle,
+        ctx.config.dry_run,
     )
     .await
     {
-        Ok(result) => Some(result),
+        Ok(true) if state.self_sync_throttle.status("antigravity")["state"] == "failed" => true,
+        Ok(_) => false,
         Err(error) => {
-            eprintln!("Token Monitor agent source-sync catch-up tick failed: {error}");
-            None
+            eprintln!("Token Monitor agent Antigravity source sync failed: {error}");
+            true
         }
     }
 }
 
-/// Continuous headless runtime. Full interval scans remain the authoritative
-/// anchor; stable native source events trigger today-only scans while a queue
-/// performs self-sync catch-up behind its shared floor.
+#[allow(clippy::too_many_arguments)]
+async fn execute_tick(
+    ctx: &RuntimeContext<'_>,
+    uploader: &mut SyncUploader,
+    state: &mut CollectionState,
+    cursor_source: Option<&CursorUsageSource>,
+    published_cursor_revision: &mut Option<u64>,
+    execution: TickExecution,
+) -> TickOutcome {
+    let request = execution.request;
+    let consumed_selection = merge_self_sync_selection(
+        request.source_self_sync.clone(),
+        request.acknowledged_source_sync.clone(),
+    );
+    let consumed_source_clients = self_sync_clients(consumed_selection.as_ref());
+    let mut failed_source_clients = Vec::new();
+    if self_sync_selected(request.source_self_sync.as_ref(), "antigravity")
+        && sync_antigravity_for_tick(ctx, state).await
+    {
+        failed_source_clients.push(String::from("antigravity"));
+    }
+    let lane_sync = lane_sync_for_tick(&request, state);
+    let result = if request.today_only {
+        collect_targeted_or_upgraded_and_post(
+            ctx,
+            uploader,
+            request.target_clients.clone(),
+            request.force_history,
+            state,
+            cursor_source,
+            lane_sync,
+            *published_cursor_revision,
+            execution.input_replay_allowed,
+        )
+        .await
+    } else {
+        collect_full_and_post(
+            ctx,
+            uploader,
+            request.force_history,
+            state,
+            cursor_source,
+            lane_sync,
+            *published_cursor_revision,
+            execution.input_replay_allowed,
+        )
+        .await
+        .map(|(revision, replayed)| (true, revision, replayed))
+    };
+
+    let mut outcome = TickOutcome {
+        request: request.clone(),
+        posted: false,
+        input_changed: false,
+        input_replay_used: false,
+        used_full_scan: !request.today_only,
+        scan_cursor_revision: None,
+        published_cursor_revision: *published_cursor_revision,
+        include_history: request.force_history,
+        history_scan_succeeded: state.last_history_scan_succeeded,
+        rollover_detected: state.last_rollover_history_detected,
+        anchor_keys: state
+            .usage_anchor
+            .as_ref()
+            .map(|anchor| (anchor.date_key.clone(), anchor.calendar_key.clone())),
+        error: None,
+        consumed_source_clients,
+        failed_source_clients,
+    };
+    match result {
+        Ok((used_full_fallback, revision, replayed)) => {
+            outcome.posted = true;
+            outcome.input_replay_used = replayed;
+            outcome.used_full_scan = !request.today_only || used_full_fallback;
+            outcome.scan_cursor_revision = revision;
+            if outcome.used_full_scan || tick_cursor_selected(&request) {
+                *published_cursor_revision = revision;
+            }
+            outcome.published_cursor_revision = *published_cursor_revision;
+            outcome.anchor_keys = state
+                .usage_anchor
+                .as_ref()
+                .map(|anchor| (anchor.date_key.clone(), anchor.calendar_key.clone()));
+        }
+        Err(error) if scan_inputs_changed(&error) => {
+            outcome.input_changed = true;
+            outcome.input_replay_used = execution.input_replay_allowed;
+        }
+        Err(error) => {
+            outcome.error = Some(error);
+        }
+    }
+    outcome.history_scan_succeeded = state.last_history_scan_succeeded;
+    outcome.rollover_detected = state.last_rollover_history_detected;
+    outcome.anchor_keys = state
+        .usage_anchor
+        .as_ref()
+        .map(|anchor| (anchor.date_key.clone(), anchor.calendar_key.clone()));
+    outcome
+}
+
+struct TickWorker {
+    sender: tokio::sync::mpsc::UnboundedSender<TickExecution>,
+    outcomes: tokio::sync::mpsc::UnboundedReceiver<TickOutcome>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+fn spawn_tick_worker(
+    owned: OwnedRuntimeContext,
+    cursor_source: Option<CursorUsageSource>,
+    mut state: CollectionState,
+) -> TickWorker {
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<TickExecution>();
+    let (outcome_sender, outcomes) = tokio::sync::mpsc::unbounded_channel::<TickOutcome>();
+    let task = tokio::spawn(async move {
+        let mut uploader = SyncUploader::default();
+        let mut published_cursor_revision = None;
+        while let Some(execution) = receiver.recv().await {
+            let ctx = owned.borrowed();
+            let outcome = execute_tick(
+                &ctx,
+                &mut uploader,
+                &mut state,
+                cursor_source.as_ref(),
+                &mut published_cursor_revision,
+                execution,
+            )
+            .await;
+            if outcome_sender.send(outcome).is_err() {
+                return;
+            }
+        }
+    });
+    TickWorker {
+        sender,
+        outcomes,
+        task,
+    }
+}
+
+fn acknowledge_force_sync(request: &mut TickRequest, source_queue: &mut SourceSyncQueue) {
+    let clients = self_sync_clients(request.force_self_sync.as_ref());
+    if clients.is_empty() {
+        return;
+    }
+    let acknowledged = source_queue.acknowledge(&clients);
+    if acknowledged.is_empty() {
+        return;
+    }
+    request.acknowledged_source_sync = merge_self_sync_selection(
+        request.acknowledged_source_sync.clone(),
+        Some(SelfSyncSelection::Clients(acknowledged)),
+    );
+}
+
+fn submit_tick(
+    scheduler: &mut TickRunScheduler,
+    worker: &TickWorker,
+    source_queue: &mut SourceSyncQueue,
+    request: TickRequest,
+) {
+    let TickSubmit::Start(mut execution) = scheduler.submit(request) else {
+        return;
+    };
+    acknowledge_force_sync(&mut execution.request, source_queue);
+    if worker.sender.send(execution).is_err() {
+        eprintln!("Token Monitor agent tick worker stopped");
+    }
+}
+
+fn full_scan_due_keys(
+    anchor_keys: Option<&(String, String)>,
+    last_full_scan_at_ms: Option<i64>,
+    now_ms: i64,
+) -> Result<bool, String> {
+    let Some((date_key, calendar_key)) = anchor_keys else {
+        return Ok(true);
+    };
+    let Some(last_full_scan_at_ms) = last_full_scan_at_ms else {
+        return Ok(true);
+    };
+    if last_full_scan_at_ms <= 0 || now_ms - last_full_scan_at_ms >= FULL_SCAN_INTERVAL_MS {
+        return Ok(true);
+    }
+    Ok(*date_key != crate::scan::local_today_key(now_ms)?
+        || *calendar_key != crate::scan::collection_calendar_key(now_ms)?)
+}
+
+struct MonotonicClock {
+    started: std::time::Instant,
+}
+
+impl MonotonicClock {
+    fn new() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+        }
+    }
+
+    fn now_ms(&self) -> i64 {
+        self.started.elapsed().as_millis() as i64
+    }
+}
+
+fn log_tick_failure(reason: &str, error: &str) {
+    match reason {
+        "interval" => eprintln!("Token Monitor agent tick failed: {error}"),
+        "watch" => eprintln!("Token Monitor agent watch tick failed: {error}"),
+        "source-sync" => {
+            eprintln!("Token Monitor agent source-sync catch-up tick failed: {error}")
+        }
+        "cursor-cache" => eprintln!("Token Monitor agent cursor cache tick failed: {error}"),
+        "history-rollover-retry" => {
+            eprintln!("Token Monitor agent history rollover retry failed: {error}")
+        }
+        _ => eprintln!("Token Monitor agent coalesced tick failed: {error}"),
+    }
+}
+
+/// Continuous headless runtime. Tick execution lives in a dedicated serial
+/// worker; the event actor below remains responsive while a scan is in flight,
+/// which is what makes the JS collector's re-arm/coalescing distinction real.
 pub async fn run_continuous(
     config: &AgentConfig,
     env: &HashMap<String, String>,
@@ -886,9 +1103,8 @@ pub async fn run_continuous(
         platform,
     };
     let (mut watch, mut watched_directory_key, mut preferred_polling) = start_watch(&ctx).await;
-    let mut uploader = SyncUploader::default();
     let mut history_schedule = HistorySchedule::default();
-    let mut state = CollectionState {
+    let state = CollectionState {
         cursor_snapshot_key: crate::collect::trusted_cursor_snapshot_key(
             data_dir,
             &config.clients,
@@ -899,125 +1115,139 @@ pub async fn run_continuous(
         ),
         ..CollectionState::default()
     };
+    let throttle = state.self_sync_throttle.clone();
     let (cursor_notify, mut cursor_notify_rx) = tokio::sync::mpsc::unbounded_channel();
     let (cursor_restore_tx, mut cursor_restore_rx) = tokio::sync::mpsc::unbounded_channel();
     let cursor_source = build_cursor_source(
         &ctx,
-        state.self_sync_throttle.clone(),
+        throttle.clone(),
         cursor_notify.clone(),
         cursor_restore_tx,
         state.cursor_snapshot_key.clone(),
     );
-    let mut scheduler = WatchScheduler::new(config.watch_debounce_ms, WATCH_MAX_WAIT_MS);
+    let mut worker_config = config.clone();
+    if let Ok(seeded_clients) = seed_agent_clients(&config.clients, data_dir, !config.dry_run) {
+        worker_config.clients = seeded_clients;
+    }
+    let owned = OwnedRuntimeContext {
+        config: worker_config,
+        env: env.clone(),
+        data_dir: data_dir.to_path_buf(),
+        hostname: hostname.to_string(),
+        home: home.to_string(),
+        platform: platform.to_string(),
+    };
+    let mut worker = spawn_tick_worker(owned, cursor_source.clone(), state);
+    let mut watch_scheduler = WatchScheduler::new(config.watch_debounce_ms, WATCH_MAX_WAIT_MS);
     let mut stability = WriteStability::new(
         WRITE_STABILITY_THRESHOLD_MS,
         WRITE_STABILITY_POLL_INTERVAL_MS,
     );
     let mut source_queue = SourceSyncQueue::default();
-    let mut next_full_at = Some(Instant::now());
+    let mut tick_scheduler = TickRunScheduler::default();
+    let mono_clock = MonotonicClock::new();
+    let mut next_interval_at = Some(Instant::now());
+    let mut interval_today_key: Option<String> = None;
     let mut debounce_at: Option<Instant> = None;
     let mut stability_at: Option<Instant> = None;
     let mut source_sync_at: Option<Instant> = None;
-    let mut force_history_once = false;
-    let mut force_full_once = false;
-    let mut cursor_snapshot_refresh_once = false;
+    let mut source_timer_busy_retry = false;
     let mut published_cursor_revision: Option<u64> = None;
     let mut last_full_scan_at_ms: Option<i64> = None;
+    let mut anchor_keys: Option<(String, String)> = None;
     let mut rollover_history_pending = false;
     let mut rollover_retry_at: Option<Instant> = None;
 
     loop {
         tokio::select! {
-            _ = wait_until(next_full_at) => {
+            outcome = worker.outcomes.recv() => {
+                let Some(outcome) = outcome else {
+                    return Err(String::from("tick worker stopped unexpectedly"));
+                };
+                let next_execution = tick_scheduler.finish(outcome.input_replay_used);
+                published_cursor_revision = outcome.published_cursor_revision;
+                anchor_keys = outcome.anchor_keys.clone();
+                if outcome.posted {
+                    if outcome.used_full_scan {
+                        last_full_scan_at_ms = Some(now_ms());
+                    }
+                    if outcome.request.includes_interval
+                        && let Some(today_key) = interval_today_key.clone()
+                    {
+                        history_schedule.finish(today_key);
+                    }
+                } else if !outcome.input_changed {
+                    watch_scheduler.note_tick_failure();
+                }
+                if let Some(error) = outcome.error.as_deref() {
+                    log_tick_failure(&outcome.request.reason, error);
+                }
+                if !outcome.input_changed {
+                    if outcome.rollover_detected && config.history_enabled {
+                        rollover_history_pending = true;
+                    }
+                    settle_rollover_history(
+                        &mut rollover_history_pending,
+                        &mut rollover_retry_at,
+                        outcome.include_history,
+                        outcome.history_scan_succeeded,
+                        outcome.request.rollover_history_retry,
+                        outcome.posted,
+                    );
+                }
+                if !outcome.failed_source_clients.is_empty() {
+                    for client in outcome.failed_source_clients {
+                        source_queue.restore(&outcome.consumed_source_clients, &client);
+                    }
+                    let now = now_ms();
+                    source_sync_at = arm_source_timer(&source_queue, &throttle, now);
+                    source_timer_busy_retry = false;
+                }
+                if outcome.request.includes_interval {
+                    interval_today_key = None;
+                    next_interval_at = Some(timer_at(config.interval_ms.max(1000.0) as u64));
+                }
+                if outcome.posted && outcome.used_full_scan {
+                    refresh_watch(&mut watch, &mut watched_directory_key, &mut preferred_polling, &ctx).await;
+                }
+                if let Some(mut execution) = next_execution {
+                    acknowledge_force_sync(&mut execution.request, &mut source_queue);
+                    if worker.sender.send(execution).is_err() {
+                        return Err(String::from("tick worker stopped unexpectedly"));
+                    }
+                }
+            }
+            _ = wait_until(next_interval_at) => {
+                next_interval_at = None;
                 let now = now_ms();
-                let forced_full_scan = std::mem::take(&mut force_full_once);
-                let full_scan_due = match full_scan_due(&state, last_full_scan_at_ms, now) {
-                    Ok(due) => due || forced_full_scan,
+                let full_scan_due = match full_scan_due_keys(anchor_keys.as_ref(), last_full_scan_at_ms, now) {
+                    Ok(due) => due,
                     Err(error) => {
                         eprintln!("Token Monitor agent tick failed: {error}");
-                        next_full_at = Some(timer_at(config.interval_ms.max(1000.0) as u64));
+                        next_interval_at = Some(timer_at(config.interval_ms.max(1000.0) as u64));
                         continue;
                     }
                 };
                 let previous_history_day = history_schedule.last_day_key().map(str::to_string);
-                let planned = history_schedule.plan(now, config.history_interval_ms, config.history_enabled);
-                let mut completed_full_scan = false;
-                let mut attempted_include_history = false;
-                let mut tick_succeeded = false;
-                match planned {
+                match history_schedule.plan(now, config.history_interval_ms, config.history_enabled) {
                     Ok((include_history, today_key)) => {
                         if config.history_enabled
                             && previous_history_day.as_deref().is_some_and(|previous| previous != today_key)
                         {
                             rollover_history_pending = true;
                         }
-                        let include_history = include_history || force_history_once || rollover_history_pending;
-                        attempted_include_history = include_history;
-                        force_history_once = false;
-                        let lane_sync = if std::mem::take(&mut cursor_snapshot_refresh_once) {
-                            CursorLaneSync::Skip
-                        } else {
-                            CursorLaneSync::Ordinary
-                        };
-                        if full_scan_due {
-                            match collect_full_and_post(&ctx, &mut uploader, include_history, &mut state, cursor_source.as_ref(), lane_sync, published_cursor_revision).await {
-                                Ok(scan_cursor_revision) => {
-                                    published_cursor_revision = scan_cursor_revision;
-                                    last_full_scan_at_ms = Some(now_ms());
-                                    completed_full_scan = true;
-                                    tick_succeeded = true;
-                                    history_schedule.finish(today_key);
-                                    // A full scan covers all currently coalesced watch work.
-                                    scheduler.take_watch_clients(&[]);
-                                    debounce_at = None;
-                                }
-                                Err(error) => eprintln!("Token Monitor agent tick failed: {error}"),
-                            }
-                        } else {
-                            match collect_targeted_or_upgraded_and_post(
-                                &ctx,
-                                &mut uploader,
-                                Vec::new(),
-                                include_history,
-                                &mut state,
-                                cursor_source.as_ref(),
-                                lane_sync,
-                                published_cursor_revision,
-                            )
-                            .await
-                            {
-                                Ok((used_full_fallback, scan_cursor_revision)) => {
-                                    published_cursor_revision = scan_cursor_revision;
-                                    if used_full_fallback {
-                                        last_full_scan_at_ms = Some(now_ms());
-                                        completed_full_scan = true;
-                                        scheduler.take_watch_clients(&[]);
-                                        debounce_at = None;
-                                    }
-                                    tick_succeeded = true;
-                                    history_schedule.finish(today_key);
-                                }
-                                Err(error) => eprintln!("Token Monitor agent tick failed: {error}"),
-                            }
-                        }
+                        interval_today_key = Some(today_key.to_string());
+                        let mut request = TickRequest::new("interval");
+                        request.today_only = !full_scan_due;
+                        request.force_history = include_history || rollover_history_pending;
+                        request.includes_interval = true;
+                        submit_tick(&mut tick_scheduler, &worker, &mut source_queue, request);
                     }
-                    Err(error) => eprintln!("Token Monitor agent tick failed: {error}"),
+                    Err(error) => {
+                        eprintln!("Token Monitor agent tick failed: {error}");
+                        next_interval_at = Some(timer_at(config.interval_ms.max(1000.0) as u64));
+                    }
                 }
-                note_rollover_detection(&state, &mut rollover_history_pending, config.history_enabled);
-                settle_rollover_history(
-                    &mut rollover_history_pending,
-                    &mut rollover_retry_at,
-                    attempted_include_history,
-                    state.last_history_scan_succeeded,
-                    false,
-                    tick_succeeded,
-                );
-                // Root discovery belongs to full scans; anchored today-only
-                // reconciliation deliberately does not rebuild the watcher.
-                if completed_full_scan || full_scan_due {
-                    refresh_watch(&mut watch, &mut watched_directory_key, &mut preferred_polling, &ctx).await;
-                }
-                next_full_at = Some(timer_at(config.interval_ms.max(1000.0) as u64));
             }
             batch = next_watch_batch(&mut watch) => {
                 let Some((events, errors)) = batch else {
@@ -1026,32 +1256,28 @@ pub async fn run_continuous(
                     watched_directory_key = None;
                     continue;
                 };
-                let descriptor_code = errors
-                    .iter()
-                    .find_map(|error| error.descriptor_code);
+                let descriptor_code = errors.iter().find_map(|error| error.descriptor_code);
                 for error in errors {
                     eprintln!("Token Monitor agent watcher error: {}", error.message);
                 }
                 let Some(active) = watch.as_ref() else { continue };
-                let now = now_ms();
+                let mono_now = mono_clock.now_ms();
                 let mut ready = Vec::new();
                 for event in events {
-                    ready.extend(stability.observe(event, now));
+                    ready.extend(stability.observe(event, mono_now));
                 }
                 if let Some(delay) = schedule_stable_events(
                     ready,
                     &active.setup,
                     &ctx,
-                    &mut scheduler,
+                    &mut watch_scheduler,
                     &mut source_queue,
-                    now,
+                    mono_now,
+                    tick_scheduler.is_busy(),
                 ) {
                     debounce_at = Some(timer_at(delay));
                 }
-                stability_at = stability.next_delay_ms(now).map(|delay| timer_at(delay.max(0) as u64));
-                if !source_queue.is_empty() {
-                    source_sync_at = arm_source_timer(&source_queue, &state, now);
-                }
+                stability_at = stability.next_delay_ms(mono_now).map(|delay| timer_at(delay.max(0) as u64));
                 if descriptor_code.is_some()
                     && !active.setup.use_polling
                     && !crate::watchpolicy::watch_polling_forbidden(ctx.env)
@@ -1074,8 +1300,8 @@ pub async fn run_continuous(
             _ = wait_until(stability_at) => {
                 stability_at = None;
                 if watch.is_none() { continue }
-                let now = now_ms();
-                let (ready, errors) = stability.process_due(now, file_size);
+                let mono_now = mono_clock.now_ms();
+                let (ready, errors) = stability.process_due(mono_now, file_size);
                 for error in errors {
                     eprintln!("Token Monitor agent write-stability check failed: {error}");
                 }
@@ -1084,74 +1310,32 @@ pub async fn run_continuous(
                     ready,
                     &active.setup,
                     &ctx,
-                    &mut scheduler,
+                    &mut watch_scheduler,
                     &mut source_queue,
-                    now,
+                    mono_now,
+                    tick_scheduler.is_busy(),
                 ) {
                     debounce_at = Some(timer_at(delay));
                 }
-                stability_at = stability.next_delay_ms(now).map(|delay| timer_at(delay.max(0) as u64));
-                if !source_queue.is_empty() {
-                    source_sync_at = arm_source_timer(&source_queue, &state, now);
-                }
+                stability_at = stability.next_delay_ms(mono_now).map(|delay| timer_at(delay.max(0) as u64));
             }
             _ = wait_until(debounce_at) => {
                 debounce_at = None;
-                match scheduler.fire(false) {
+                match watch_scheduler.fire(tick_scheduler.is_busy()) {
                     WatchFire::Rearm { delay_ms } => debounce_at = Some(timer_at(delay_ms)),
                     WatchFire::Fire { target_clients } => {
-                        let cursor_selected = target_clients.iter().any(|client| client == "cursor");
-                        let lane_sync = if cursor_selected_for_tick(&target_clients) {
-                            CursorLaneSync::Ordinary
-                        } else {
-                            CursorLaneSync::Skip
-                        };
-                        let include_history = rollover_history_pending && config.history_enabled;
-                        let mut tick_succeeded = false;
-                        match collect_targeted_or_upgraded_and_post(
-                            &ctx,
-                            &mut uploader,
-                            target_clients,
-                            include_history,
-                            &mut state,
-                            cursor_source.as_ref(),
-                            lane_sync,
-                            published_cursor_revision,
-                        )
-                        .await
-                        {
-                            Ok((true, scan_cursor_revision)) => {
-                                tick_succeeded = true;
-                                published_cursor_revision = scan_cursor_revision;
-                                last_full_scan_at_ms = Some(now_ms());
-                                refresh_watch(
-                                    &mut watch,
-                                    &mut watched_directory_key,
-                                    &mut preferred_polling,
-                                    &ctx,
-                                )
-                                .await
-                            }
-                            Ok((false, scan_cursor_revision)) => {
-                                tick_succeeded = true;
-                                if cursor_selected {
-                                    published_cursor_revision = scan_cursor_revision;
-                                }
-                            }
-                            Err(error) => {
-                                scheduler.note_tick_failure();
-                                eprintln!("Token Monitor agent watch tick failed: {error}");
-                            }
+                        let wall_now = now_ms();
+                        let due_sources = source_queue.take_due(&throttle, wall_now);
+                        source_sync_at = arm_source_timer(&source_queue, &throttle, wall_now);
+                        source_timer_busy_retry = false;
+                        let mut request = TickRequest::new("watch");
+                        request.today_only = true;
+                        request.target_clients = target_clients;
+                        request.force_history = rollover_history_pending && config.history_enabled;
+                        if !due_sources.is_empty() {
+                            request.source_self_sync = Some(SelfSyncSelection::Clients(due_sources));
                         }
-                        note_rollover_detection(&state, &mut rollover_history_pending, config.history_enabled);
-                        settle_rollover_history(
-                            &mut rollover_history_pending,
-                            &mut rollover_retry_at,
-                            include_history,
-                            state.last_history_scan_succeeded,
-                            false,
-                            tick_succeeded,
-                        );
+                        submit_tick(&mut tick_scheduler, &worker, &mut source_queue, request);
                     }
                 }
             }
@@ -1160,155 +1344,65 @@ pub async fn run_continuous(
                 if !rollover_history_pending {
                     continue;
                 }
-                let result = collect_targeted_or_upgraded_and_post(
-                    &ctx,
-                    &mut uploader,
-                    Vec::new(),
-                    true,
-                    &mut state,
-                    cursor_source.as_ref(),
-                    CursorLaneSync::Ordinary,
-                    published_cursor_revision,
-                )
-                .await;
-                if let Ok((used_full_fallback, scan_cursor_revision)) = result {
-                    published_cursor_revision = scan_cursor_revision;
-                    if used_full_fallback {
-                        last_full_scan_at_ms = Some(now_ms());
-                        refresh_watch(
-                            &mut watch,
-                            &mut watched_directory_key,
-                            &mut preferred_polling,
-                            &ctx,
-                        )
-                        .await;
-                    }
-                } else if let Err(error) = result {
-                    eprintln!("Token Monitor agent history rollover retry failed: {error}");
-                }
-                note_rollover_detection(&state, &mut rollover_history_pending, config.history_enabled);
-                settle_rollover_history(
-                    &mut rollover_history_pending,
-                    &mut rollover_retry_at,
-                    true,
-                    state.last_history_scan_succeeded,
-                    true,
-                    true,
-                );
+                let mut request = TickRequest::new("history-rollover-retry");
+                request.today_only = true;
+                request.force_history = true;
+                request.rollover_history_retry = true;
+                submit_tick(&mut tick_scheduler, &worker, &mut source_queue, request);
             }
             _ = wait_until(source_sync_at) => {
                 let now = now_ms();
-                let due = source_queue.take_due(&state.self_sync_throttle, now);
-                if due.is_empty() {
-                    source_sync_at = arm_source_timer(&source_queue, &state, now);
+                if tick_scheduler.is_busy() && !source_timer_busy_retry {
+                    source_sync_at = Some(timer_at(config.watch_debounce_ms.max(1.0) as u64));
+                    source_timer_busy_retry = true;
                     continue;
                 }
-                let sync_clients = watch
-                    .as_ref()
-                    .map(|active| active.clients.as_str())
-                    .unwrap_or(&config.clients);
-                let cursor_selected = due.iter().any(|client| client == "cursor");
-                let include_history = rollover_history_pending && config.history_enabled;
-                let mut tick_succeeded = false;
-                if let Some((used_full_fallback, scan_cursor_revision)) = run_source_catchup(
-                    SourceCatchupInput {
-                        due: &due,
-                        clients_csv: sync_clients,
-                        include_history,
-                        published_cursor_revision,
-                    },
-                    &ctx,
-                    &mut uploader,
-                    &mut state,
-                    &mut source_queue,
-                    cursor_source.as_ref(),
-                )
-                .await
-                {
-                    tick_succeeded = true;
-                    if used_full_fallback || cursor_selected {
-                        published_cursor_revision = scan_cursor_revision;
-                    }
-                    if used_full_fallback {
-                        last_full_scan_at_ms = Some(now_ms());
-                    }
+                if source_timer_busy_retry {
+                    source_timer_busy_retry = false;
+                    source_sync_at = arm_source_timer(&source_queue, &throttle, now)
+                        .or(Some(timer_at(1)));
+                    continue;
                 }
-                note_rollover_detection(&state, &mut rollover_history_pending, config.history_enabled);
-                settle_rollover_history(
-                    &mut rollover_history_pending,
-                    &mut rollover_retry_at,
-                    include_history,
-                    state.last_history_scan_succeeded,
-                    false,
-                    tick_succeeded,
-                );
-                let now = now_ms();
-                source_sync_at = arm_source_timer(&source_queue, &state, now);
+                let due = source_queue.take_due(&throttle, now);
+                source_sync_at = arm_source_timer(&source_queue, &throttle, now);
+                if due.is_empty() {
+                    continue;
+                }
+                let mut request = TickRequest::new("source-sync");
+                request.today_only = true;
+                request.target_clients = due.clone();
+                request.source_self_sync = Some(SelfSyncSelection::Clients(due));
+                submit_tick(&mut tick_scheduler, &worker, &mut source_queue, request);
             }
             _ = cursor_restore_rx.recv() => {
                 source_queue.restore(&[String::from("cursor")], "cursor");
                 let now = now_ms();
-                source_sync_at = arm_source_timer(&source_queue, &state, now);
+                source_sync_at = arm_source_timer(&source_queue, &throttle, now);
+                source_timer_busy_retry = false;
             }
             publication = cursor_notify_rx.recv() => {
                 let Some(changed) = publication else { continue };
                 let unpublished = cursor_source
                     .as_ref()
                     .is_some_and(|source| Some(source.snapshot_revision()) != published_cursor_revision);
+                let mut request = TickRequest::new("cursor-cache");
                 if changed || unpublished {
-                    force_history_once = true;
-                    force_full_once = true;
-                    cursor_snapshot_refresh_once = true;
-                    next_full_at = Some(Instant::now());
+                    request.today_only = false;
+                    request.force_history = true;
                 } else {
-                    let include_history = rollover_history_pending && config.history_enabled;
-                    let mut tick_succeeded = false;
-                    match collect_targeted_or_upgraded_and_post(
-                        &ctx,
-                        &mut uploader,
-                        vec![String::from("cursor")],
-                        include_history,
-                        &mut state,
-                        cursor_source.as_ref(),
-                        CursorLaneSync::Skip,
-                        published_cursor_revision,
-                    )
-                    .await
-                    {
-                        Ok((true, scan_cursor_revision)) => {
-                            tick_succeeded = true;
-                            published_cursor_revision = scan_cursor_revision;
-                            last_full_scan_at_ms = Some(now_ms());
-                            refresh_watch(
-                                &mut watch,
-                                &mut watched_directory_key,
-                                &mut preferred_polling,
-                                &ctx,
-                            )
-                            .await
-                        }
-                        Ok((false, scan_cursor_revision)) => {
-                            tick_succeeded = true;
-                            published_cursor_revision = scan_cursor_revision;
-                        }
-                        Err(error) => eprintln!("Token Monitor agent cursor cache tick failed: {error}"),
-                    }
-                    note_rollover_detection(&state, &mut rollover_history_pending, config.history_enabled);
-                    settle_rollover_history(
-                        &mut rollover_history_pending,
-                        &mut rollover_retry_at,
-                        include_history,
-                        state.last_history_scan_succeeded,
-                        false,
-                        tick_succeeded,
-                    );
+                    request.today_only = true;
+                    request.target_clients = vec![String::from("cursor")];
+                    request.force_history = rollover_history_pending && config.history_enabled;
                 }
+                request.cursor_snapshot_refresh = true;
+                submit_tick(&mut tick_scheduler, &worker, &mut source_queue, request);
             }
             _ = shutdown_signal() => {
                 if let Some(source) = &cursor_source {
                     source.stop();
                     source.when_idle().await;
                 }
+                worker.task.abort();
                 close_active_watch(&mut watch).await;
                 println!("Token Monitor agent stopped");
                 return Ok(());
@@ -1485,6 +1579,7 @@ mod tests {
             &mut scheduler,
             &mut queue,
             1_000,
+            false,
         );
         assert_eq!(delay, Some(1500));
         assert!(!queue.is_empty());
@@ -1507,6 +1602,7 @@ mod tests {
             &mut scheduler,
             &mut queue,
             1_000,
+            false,
         );
         assert_eq!(delay, None);
         assert!(queue.is_empty());
@@ -1528,6 +1624,7 @@ mod tests {
             &mut scheduler,
             &mut queue,
             1_000,
+            false,
         );
         assert_eq!(delay, Some(1500));
         assert!(queue.is_empty());
@@ -1538,26 +1635,13 @@ mod tests {
         let now = crate::runtime::now_ms();
         let today = crate::scan::local_today_key(now).unwrap();
         let calendar = crate::scan::collection_calendar_key(now).unwrap();
-        let mut state = CollectionState::default();
-        assert!(full_scan_due(&state, Some(now), now).unwrap());
-        state.usage_anchor = Some(crate::collect::UsageAnchor {
-            date_key: today.clone(),
-            calendar_key: calendar.clone(),
-            today: serde_json::json!({"entries": []}),
-            month: serde_json::json!({"entries": []}),
-            all_time: serde_json::json!({"entries": []}),
-            today_partitions: serde_json::json!({}),
-            cursor_snapshot_key: None,
-            native_past_ranges: None,
-            pricing_revision: String::new(),
-            source_revision: String::new(),
-            captured_at_ms: now,
-        });
-        assert!(!full_scan_due(&state, Some(now - 1000), now).unwrap());
-        assert!(full_scan_due(&state, None, now).unwrap());
-        assert!(full_scan_due(&state, Some(now - FULL_SCAN_INTERVAL_MS), now).unwrap());
-        state.usage_anchor.as_mut().unwrap().date_key = String::from("2000-01-01");
-        assert!(full_scan_due(&state, Some(now), now).unwrap());
+        assert!(full_scan_due_keys(None, Some(now), now).unwrap());
+        let keys = (today, calendar);
+        assert!(!full_scan_due_keys(Some(&keys), Some(now - 1000), now).unwrap());
+        assert!(full_scan_due_keys(Some(&keys), None, now).unwrap());
+        assert!(full_scan_due_keys(Some(&keys), Some(now - FULL_SCAN_INTERVAL_MS), now).unwrap());
+        let rolled = (String::from("2000-01-01"), keys.1.clone());
+        assert!(full_scan_due_keys(Some(&rolled), Some(now), now).unwrap());
     }
     #[test]
     fn rollover_history_retry_is_single_shot() {

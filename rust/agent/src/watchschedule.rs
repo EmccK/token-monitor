@@ -100,6 +100,7 @@ impl WatchScheduler {
     /// the active scan; there is deliberately no cooldown after completion.
     pub fn fire(&mut self, tick_in_flight: bool) -> WatchFire {
         if tick_in_flight {
+            self.deadline_at_ms = None;
             return WatchFire::Rearm {
                 delay_ms: self.debounce_ms,
             };
@@ -152,6 +153,16 @@ mod tests {
                 target_clients: vec![String::from("claude")]
             }
         );
+    }
+
+    #[test]
+    fn mid_tick_fire_pauses_the_max_wait_ceiling() {
+        let mut scheduler = WatchScheduler::new(1500.0, 5000.0);
+        let client = [String::from("claude")];
+        assert_eq!(scheduler.schedule_event(&client, 0, false), 1500);
+        assert_eq!(scheduler.fire(true), WatchFire::Rearm { delay_ms: 1500 });
+        assert_eq!(scheduler.schedule_event(&client, 2000, false), 1500);
+        assert_eq!(scheduler.schedule_event(&client, 3400, false), 1500);
     }
 
     #[test]
