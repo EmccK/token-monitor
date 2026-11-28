@@ -1,0 +1,427 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::oneshot;
+
+use crate::cursorlifecycle::CursorLifecycle;
+use crate::cursorsnapshot::{
+    CursorSnapshot, CursorSnapshotContext, CursorSnapshotRead, PublishOutcome,
+};
+
+pub type BoxedFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
+type ReadFn = Arc<
+    dyn Fn(CursorSnapshotContext) -> BoxedFuture<Result<CursorSnapshotRead, String>> + Send + Sync,
+>;
+type SyncFn = Arc<dyn Fn(SyncRequest) -> BoxedFuture<bool> + Send + Sync>;
+type ChangeFn = Arc<dyn Fn(bool) + Send + Sync>;
+type ErrorFn = Arc<dyn Fn(String) + Send + Sync>;
+
+#[derive(Clone, Debug)]
+pub struct SyncRequest {
+    pub force: bool,
+    pub source: bool,
+    pub min_interval_ms: i64,
+    pub timeout_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct RefreshOptions {
+    pub context: Option<CursorSnapshotContext>,
+    pub force: bool,
+    pub source: bool,
+    pub read_only: bool,
+    pub min_interval_ms: i64,
+    pub timeout_ms: u64,
+}
+
+impl Default for RefreshOptions {
+    fn default() -> Self {
+        Self {
+            context: None,
+            force: false,
+            source: false,
+            read_only: false,
+            min_interval_ms: 0,
+            timeout_ms: crate::cursorsync::CURSOR_EXPLICIT_SYNC_TIMEOUT_MS,
+        }
+    }
+}
+
+struct ContextWaiter {
+    context: CursorSnapshotContext,
+    sender: oneshot::Sender<Result<(), String>>,
+}
+
+struct LaneState {
+    snapshot: CursorSnapshot,
+    initialized: bool,
+    active: bool,
+    stopped: bool,
+    read_pending: bool,
+    force_pending: bool,
+    sync_pending: bool,
+    bootstrap_sync: bool,
+    pending_sync: Option<RefreshOptions>,
+    completion_waiters: Vec<oneshot::Sender<bool>>,
+    context_waiters: Vec<ContextWaiter>,
+}
+
+struct Shared {
+    state: Mutex<LaneState>,
+    lifecycle: CursorLifecycle,
+    read: ReadFn,
+    sync: SyncFn,
+    on_change: ChangeFn,
+    on_error: ErrorFn,
+}
+
+pub struct CursorUsageSource {
+    shared: Arc<Shared>,
+}
+
+impl CursorUsageSource {
+    pub fn new(
+        context: CursorSnapshotContext,
+        read: ReadFn,
+        sync: SyncFn,
+        on_change: ChangeFn,
+        on_error: ErrorFn,
+    ) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                state: Mutex::new(LaneState {
+                    snapshot: CursorSnapshot::empty(context),
+                    initialized: false,
+                    active: false,
+                    stopped: false,
+                    read_pending: false,
+                    force_pending: false,
+                    sync_pending: false,
+                    bootstrap_sync: false,
+                    pending_sync: None,
+                    completion_waiters: Vec::new(),
+                    context_waiters: Vec::new(),
+                }),
+                lifecycle: CursorLifecycle::default(),
+                read,
+                sync,
+                on_change,
+                on_error,
+            }),
+        }
+    }
+
+    pub fn snapshot_revision(&self) -> u64 {
+        self.shared.state.lock().unwrap().snapshot.revision
+    }
+
+    pub fn snapshot_usage_key(&self) -> Option<String> {
+        crate::cursorsnapshot::snapshot_usage_key(&self.shared.state.lock().unwrap().snapshot)
+    }
+
+    /// Queue a refresh. The returned receiver completes when the active lane
+    /// generation that observed this request finishes; callers that only need
+    /// publication may drop it, matching the collector's non-blocking watch path.
+    pub fn refresh(&self, options: RefreshOptions) -> oneshot::Receiver<bool> {
+        let (tx, rx) = oneshot::channel();
+        let mut spawn = false;
+        {
+            let mut state = self.shared.state.lock().unwrap();
+            if state.stopped {
+                drop(state);
+                let _ = tx.send(false);
+                return rx;
+            }
+            if let Some(context) = options.context.clone()
+                && state.snapshot.request_context(context)
+            {
+                state.read_pending = true;
+            }
+            state.force_pending |= options.force;
+            state.sync_pending |= options.source || !options.read_only;
+            if options.source || options.force || !options.read_only {
+                state.pending_sync = Some(options.clone());
+            }
+            state.completion_waiters.push(tx);
+            if !state.active {
+                state.active = true;
+                state.bootstrap_sync = !options.read_only;
+                spawn = true;
+            }
+        }
+        if spawn {
+            tokio::spawn(run_lane(self.shared.clone()));
+        }
+        rx
+    }
+
+    /// Wait until the offline cache has a complete read for this exact context.
+    pub fn read_cache(
+        &self,
+        context: CursorSnapshotContext,
+    ) -> oneshot::Receiver<Result<(), String>> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut state = self.shared.state.lock().unwrap();
+            if state.stopped {
+                let _ = tx.send(Err(String::from("Cursor usage source stopped")));
+                return rx;
+            }
+            state.context_waiters.push(ContextWaiter {
+                context: context.clone(),
+                sender: tx,
+            });
+            state.read_pending = true;
+        }
+        let _ = self.refresh(RefreshOptions {
+            context: Some(context),
+            read_only: true,
+            ..RefreshOptions::default()
+        });
+        rx
+    }
+
+    pub fn stop(&self) {
+        let mut state = self.shared.state.lock().unwrap();
+        state.stopped = true;
+        for waiter in state.completion_waiters.drain(..) {
+            let _ = waiter.send(false);
+        }
+        for waiter in state.context_waiters.drain(..) {
+            let _ = waiter
+                .sender
+                .send(Err(String::from("Cursor usage source stopped")));
+        }
+    }
+}
+
+struct Iteration {
+    current: CursorSnapshotContext,
+    force: bool,
+    wants_sync: bool,
+    sync_options: RefreshOptions,
+    needs_read: bool,
+}
+
+fn take_iteration(state: &mut LaneState) -> Iteration {
+    let force = state.force_pending;
+    state.force_pending = false;
+    let wants_sync = force || state.sync_pending || state.bootstrap_sync;
+    state.sync_pending = false;
+    state.bootstrap_sync = false;
+    let sync_options = state.pending_sync.take().unwrap_or_default();
+    let needs_read = !state.initialized || state.read_pending || state.snapshot.graph_failed;
+    state.read_pending = false;
+    Iteration {
+        current: state.snapshot.desired_context().clone(),
+        force,
+        wants_sync,
+        sync_options,
+        needs_read,
+    }
+}
+
+fn finish_context_waiters(
+    state: &mut LaneState,
+    current: &CursorSnapshotContext,
+    error: Option<&str>,
+) {
+    let waiters = std::mem::take(&mut state.context_waiters);
+    for waiter in waiters {
+        if let Some(error) = error {
+            let _ = waiter.sender.send(Err(error.to_string()));
+        } else if waiter.context == *current {
+            let _ = waiter.sender.send(Ok(()));
+        } else {
+            let _ = waiter
+                .sender
+                .send(Err(String::from("Cursor snapshot context superseded")));
+        }
+    }
+}
+
+async fn publish_read(shared: &Shared, current: &CursorSnapshotContext) -> Result<(), String> {
+    let read = shared.lifecycle.with(|| {
+        let read = shared.read.clone();
+        let current = current.clone();
+        async move { read(current).await }
+    });
+    let read = read.await?;
+    let outcome = {
+        let mut state = shared.state.lock().unwrap();
+        let outcome = state.snapshot.publish_read(current, read);
+        if matches!(outcome, PublishOutcome::Published { .. }) {
+            state.initialized = true;
+            finish_context_waiters(&mut state, current, None);
+        }
+        outcome
+    };
+    match outcome {
+        PublishOutcome::Published { changed } => (shared.on_change)(changed),
+        PublishOutcome::ContextSuperseded => {}
+    }
+    Ok(())
+}
+
+async fn run_lane(shared: Arc<Shared>) {
+    let mut successful = true;
+    loop {
+        let iteration = {
+            let mut state = shared.state.lock().unwrap();
+            if state.stopped {
+                break;
+            }
+            take_iteration(&mut state)
+        };
+        if iteration.needs_read
+            && let Err(error) = publish_read(&shared, &iteration.current).await
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.initialized = false;
+            finish_context_waiters(&mut state, &iteration.current, Some(&error));
+            drop(state);
+            (shared.on_error)(error);
+            successful = false;
+            break;
+        }
+        if iteration.wants_sync {
+            let attempted = (shared.sync)(SyncRequest {
+                force: iteration.force,
+                source: iteration.sync_options.source,
+                min_interval_ms: if iteration.force {
+                    0
+                } else {
+                    iteration.sync_options.min_interval_ms
+                },
+                timeout_ms: iteration.sync_options.timeout_ms,
+            })
+            .await;
+            if (attempted || iteration.force)
+                && let Err(error) = publish_read(&shared, &iteration.current).await
+            {
+                let mut state = shared.state.lock().unwrap();
+                state.initialized = false;
+                finish_context_waiters(&mut state, &iteration.current, Some(&error));
+                drop(state);
+                (shared.on_error)(error);
+                successful = false;
+                break;
+            }
+        }
+        let more = {
+            let state = shared.state.lock().unwrap();
+            !state.stopped && (state.force_pending || state.sync_pending || state.read_pending)
+        };
+        if !more {
+            break;
+        }
+    }
+    let mut state = shared.state.lock().unwrap();
+    state.active = false;
+    state.pending_sync = None;
+    for waiter in state.completion_waiters.drain(..) {
+        let _ = waiter.send(successful);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn context() -> CursorSnapshotContext {
+        CursorSnapshotContext {
+            day: String::from("2026-11-28"),
+            pricing: String::from("pricing-v1"),
+            calendar: String::from("UTC|gregory"),
+        }
+    }
+
+    fn read_result(tokens: i64) -> CursorSnapshotRead {
+        CursorSnapshotRead {
+            today: json!({ "entries": [{ "tokens": tokens }] }),
+            month: json!({ "entries": [] }),
+            all_time: json!({ "entries": [] }),
+            graph: serde_json::Value::Null,
+            days: None,
+            graph_failed: false,
+        }
+    }
+
+    fn source(read: ReadFn, sync: SyncFn, changes: Arc<Mutex<Vec<bool>>>) -> CursorUsageSource {
+        CursorUsageSource::new(
+            context(),
+            read,
+            sync,
+            Arc::new(move |changed| changes.lock().unwrap().push(changed)),
+            Arc::new(|_| {}),
+        )
+    }
+
+    #[tokio::test]
+    async fn initial_refresh_reads_syncs_and_rereads() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let read_calls = calls.clone();
+        let sync_calls = calls.clone();
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        let source = source(
+            Arc::new(move |_| {
+                let calls = read_calls.clone();
+                Box::pin(async move {
+                    calls.lock().unwrap().push("read");
+                    Ok(read_result(1))
+                })
+            }),
+            Arc::new(move |_| {
+                let calls = sync_calls.clone();
+                Box::pin(async move {
+                    calls.lock().unwrap().push("sync");
+                    true
+                })
+            }),
+            changes.clone(),
+        );
+        assert!(source.refresh(RefreshOptions::default()).await.unwrap());
+        assert_eq!(*calls.lock().unwrap(), vec!["read", "sync", "read"]);
+        assert_eq!(*changes.lock().unwrap(), vec![true, false]);
+        assert_eq!(source.snapshot_revision(), 1);
+        assert!(source.snapshot_usage_key().is_some());
+    }
+
+    #[tokio::test]
+    async fn read_only_refresh_does_not_sync_but_satisfies_context_waiter() {
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let syncs_fn = syncs.clone();
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        let source = source(
+            Arc::new(|_| Box::pin(async { Ok(read_result(1)) })),
+            Arc::new(move |_| {
+                let syncs = syncs_fn.clone();
+                Box::pin(async move {
+                    syncs.fetch_add(1, Ordering::SeqCst);
+                    true
+                })
+            }),
+            changes,
+        );
+        let waiter = source.read_cache(context());
+        assert_eq!(waiter.await.unwrap(), Ok(()));
+        assert_eq!(syncs.load(Ordering::SeqCst), 0);
+        assert_eq!(source.snapshot_revision(), 1);
+    }
+
+    #[tokio::test]
+    async fn read_failure_marks_lane_unsuccessful_and_rejects_waiter() {
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        let source = source(
+            Arc::new(|_| Box::pin(async { Err(String::from("scan failed")) })),
+            Arc::new(|_| Box::pin(async { true })),
+            changes,
+        );
+        let waiter = source.read_cache(context());
+        assert_eq!(waiter.await.unwrap(), Err(String::from("scan failed")));
+        assert_eq!(source.snapshot_revision(), 0);
+    }
+}

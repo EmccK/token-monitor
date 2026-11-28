@@ -6,6 +6,7 @@ pub mod cursorcache;
 pub mod cursorlifecycle;
 pub mod cursorsnapshot;
 pub mod cursorsync;
+pub mod cursorusagesource;
 pub mod dotenv;
 pub mod hostmeta;
 pub mod paths;
