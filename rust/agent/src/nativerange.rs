@@ -15,6 +15,43 @@ fn period_object<'a>(past_ranges: &'a Value, name: &str) -> Result<&'a Value, St
     Ok(period)
 }
 
+/// Build closed past-day ranges from one full scan, then decorate them from
+/// All Time. Day scans do not own the fully resolved project/title/parent
+/// metadata; the full scan's All Time rows are the authoritative donor here.
+pub fn native_past_ranges_from_days_with_identity(
+    native_days: &Value,
+    today_key: &str,
+    week_starts_on: i64,
+    all_time: &Value,
+    metadata: &mut PropagationMetadata,
+) -> Result<Value, String> {
+    let mut ranges =
+        crate::scan::native_past_ranges_from_days(native_days, today_key, week_starts_on)?;
+    let Some(periods) = ranges.get_mut("periods").and_then(Value::as_object_mut) else {
+        return Err(String::from("native past range periods are missing"));
+    };
+    metadata.projects_from_today = true;
+    let mut current = Map::new();
+    for name in ["week", "last7", "last30"] {
+        if let Some(period) = periods.get(name).cloned() {
+            current.insert(name.to_string(), period);
+        }
+    }
+    propagate_today_projects(all_time, &mut current, metadata);
+    for (name, period) in current {
+        periods.insert(name, period);
+    }
+    if let Some(yesterday) = periods.get("yesterday").cloned() {
+        let mut closed = Map::new();
+        closed.insert(String::from("yesterday"), yesterday);
+        propagate_identity(all_time, &mut closed, metadata);
+        if let Some(yesterday) = closed.remove("yesterday") {
+            periods.insert(String::from("yesterday"), yesterday);
+        }
+    }
+    Ok(ranges)
+}
+
 /// Compose renderer-facing native ranges from closed past-day ranges plus the
 /// live today period. WSL and Codex Dots have no day windows, so any usage from
 /// those sources suppresses native ranges rather than publishing incomplete rows.
@@ -166,6 +203,28 @@ mod tests {
         assert_eq!(
             composed["nativeRanges"]["yesterday"]["sessions"]["claude:s"]["contextWindow"],
             1000
+        );
+    }
+
+    #[test]
+    fn full_scan_past_ranges_take_identity_from_all_time() {
+        let days = json!({
+            "d2026-11-26": period(10, "Day title")
+        });
+        let all_time = period(100, "Resolved title");
+        let mut metadata = PropagationMetadata::default();
+        let ranges = native_past_ranges_from_days_with_identity(
+            &days,
+            "2026-11-27",
+            1,
+            &all_time,
+            &mut metadata,
+        )
+        .unwrap();
+        assert!(crate::scan::matching_native_past_ranges(&ranges, "2026-11-27", 1).is_some());
+        assert_eq!(
+            ranges["periods"]["yesterday"]["sessions"]["claude:s"]["title"],
+            "Resolved title"
         );
     }
 

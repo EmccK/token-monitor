@@ -104,10 +104,19 @@ pub struct UsageAnchor {
     pub all_time: Value,
     pub today_partitions: Value,
     pub cursor_snapshot_key: Option<String>,
+    pub native_past_ranges: Option<Value>,
     pub captured_at_ms: i64,
 }
 
-type NativePeriods = (Value, Value, Value, Value);
+#[derive(Clone)]
+struct NativePeriods {
+    today: Value,
+    month: Value,
+    all_time: Value,
+    today_partitions: Value,
+    native_days: serde_json::Map<String, Value>,
+    native_days_complete: bool,
+}
 
 struct ScanJob<'a> {
     command: &'a crate::tokscale::TokscaleCommand,
@@ -126,7 +135,16 @@ async fn scan_full_periods(
     all_time_since: &str,
     all_time_timeout_ms: u64,
 ) -> Result<NativePeriods, String> {
-    let reports = if can_use_window_scan(all_time_since) {
+    let empty_window_reports = |windows: &[crate::scan::ScanWindow]| {
+        let reports = windows
+            .iter()
+            .map(|window| (window.name.clone(), serde_json::json!({ "entries": [] })))
+            .collect::<serde_json::Map<_, _>>();
+        serde_json::json!({ "schemaVersion": 1, "windows": reports })
+    };
+    let reports = if job.scan_clients.is_empty() {
+        empty_window_reports(windows)
+    } else if can_use_window_scan(all_time_since) {
         match run_window_scan(
             job.command,
             job.scan_clients,
@@ -187,7 +205,42 @@ async fn scan_full_periods(
         prop(&today_bundle, "byClient").unwrap_or(&Value::Null),
         job.clients,
     )?;
-    Ok((today, month, all_time, today_partitions))
+    let mut native_days = serde_json::Map::new();
+    let mut native_days_complete = windows.len() > 3;
+    let scan_today_key = windows
+        .first()
+        .map(|window| window.since.as_str())
+        .unwrap_or_default();
+    let fallback_start = crate::scan::day_key_add_days(scan_today_key, -29).unwrap_or_default();
+    for window in windows.iter().skip(3) {
+        let key = window.since.clone();
+        let report = windows_json.get(&window.name).unwrap_or(&Value::Null);
+        let cursor_day = job.cursor_snapshot.and_then(|snapshot| {
+            snapshot
+                .days
+                .as_ref()
+                .and_then(|days| days.get(&window.name))
+        });
+        if report.get("entries").and_then(Value::as_array).is_none()
+            || (job.cursor_snapshot.is_some() && cursor_day.is_none())
+        {
+            if key >= fallback_start {
+                native_days_complete = false;
+            }
+            continue;
+        }
+        let bundle =
+            bundle_from_report_with_cursor(report, job.data_dir, job.workspaces, cursor_day)?;
+        native_days.insert(key, normalized_period_from_bundle(&bundle)?);
+    }
+    Ok(NativePeriods {
+        today,
+        month,
+        all_time,
+        today_partitions,
+        native_days,
+        native_days_complete,
+    })
 }
 
 fn normalized_target_clients(
@@ -339,7 +392,14 @@ async fn scan_watch_periods(
     );
     let month = derived.remove("month").unwrap_or(Value::Null);
     let all_time = derived.remove("allTime").unwrap_or(Value::Null);
-    Ok((today, month, all_time, today_partitions))
+    Ok(NativePeriods {
+        today,
+        month,
+        all_time,
+        today_partitions,
+        native_days: serde_json::Map::new(),
+        native_days_complete: false,
+    })
 }
 
 enum CollectionMode<'a> {
@@ -443,6 +503,9 @@ fn persist_usage_anchor(
     });
     if let Some(key) = &anchor.cursor_snapshot_key {
         record["cursorSnapshotKey"] = Value::String(key.clone());
+    }
+    if let Some(ranges) = &anchor.native_past_ranges {
+        record["nativePastRanges"] = ranges.clone();
     }
     std::fs::create_dir_all(data_dir).map_err(|error| error.to_string())?;
     std::fs::write(
@@ -587,7 +650,7 @@ async fn collect_usage_once(
     let collected_ms = collection_clock_ms();
     let today_key = local_today_key(collected_ms)?;
     let period_windows = compute_period_windows(collected_ms)?;
-    let windows = full_tick_windows(&today_key, &config.all_time_since, false, false);
+    let windows = full_tick_windows(&today_key, &config.all_time_since, true, false);
     let time_zone = prop(&period_windows, "timeZone")
         .and_then(Value::as_str)
         .map(str::to_string)
@@ -613,7 +676,7 @@ async fn collect_usage_once(
         workspaces: config.projects_enabled,
         data_dir,
     };
-    let (today, month, all_time, today_partitions) = if full_scan {
+    let periods = if full_scan {
         scan_full_periods(
             &scan_job,
             &windows,
@@ -644,6 +707,36 @@ async fn collect_usage_once(
         };
         scan_watch_periods(&scan_job, &target_clients, &anchor).await?
     };
+    let NativePeriods {
+        today,
+        month,
+        all_time,
+        today_partitions,
+        native_days,
+        native_days_complete,
+    } = periods;
+    let native_past_ranges = if full_scan {
+        if native_days_complete && !native_days.is_empty() {
+            let mut metadata = crate::sessionpropagation::PropagationMetadata::default();
+            Some(
+                crate::nativerange::native_past_ranges_from_days_with_identity(
+                    &Value::Object(native_days),
+                    &today_key,
+                    1,
+                    &all_time,
+                    &mut metadata,
+                )?,
+            )
+        } else {
+            None
+        }
+    } else {
+        state
+            .usage_anchor
+            .as_ref()
+            .and_then(|anchor| anchor.native_past_ranges.as_ref())
+            .and_then(|ranges| crate::scan::matching_native_past_ranges(ranges, &today_key, 1))
+    };
     if full_scan {
         let cursor_snapshot_key =
             active_cursor_snapshot.and_then(crate::cursorsnapshot::snapshot_usage_key);
@@ -655,6 +748,7 @@ async fn collect_usage_once(
             all_time: all_time.clone(),
             today_partitions,
             cursor_snapshot_key,
+            native_past_ranges: native_past_ranges.clone(),
             captured_at_ms: collected_ms,
         });
     } else {
@@ -729,6 +823,19 @@ async fn collect_usage_once(
         &state.self_sync_throttle.statuses_json(),
         &observed_at,
     )?;
+    let native_range_snapshot = if let Some(past_ranges) = &native_past_ranges {
+        let mut metadata = crate::sessionpropagation::PropagationMetadata::default();
+        crate::nativerange::compose_native_ranges(
+            past_ranges,
+            &today,
+            &config.all_time_since,
+            &Value::Null,
+            false,
+            &mut metadata,
+        )?
+    } else {
+        None
+    };
     let mut summary = object();
     summary.insert("deviceId".into(), Value::String(config.device_id.clone()));
     summary.insert("hostname".into(), Value::String(hostname.to_string()));
@@ -789,6 +896,11 @@ async fn collect_usage_once(
     summary.insert("today".into(), today);
     summary.insert("month".into(), month);
     summary.insert("allTime".into(), all_time);
+    if let Some(snapshot) = native_range_snapshot.and_then(|value| value.as_object().cloned()) {
+        for (key, value) in snapshot {
+            summary.insert(key, value);
+        }
+    }
     let finalized = finalize_summary(Value::Object(summary), config.projects_enabled)?;
     if let Some(anchor) = committed_anchor {
         match pricing_revision(env) {
@@ -1012,6 +1124,7 @@ print(json.dumps({'entries': entries}))
             all_time: usage_period(month_entries).unwrap(),
             today_partitions: usage_partitions(baseline_entries).unwrap(),
             cursor_snapshot_key: None,
+            native_past_ranges: None,
             captured_at_ms: 0,
         };
         let job = ScanJob {
@@ -1024,10 +1137,15 @@ print(json.dumps({'entries': entries}))
             workspaces: false,
             data_dir: &data_dir,
         };
-        let (today, month, all_time, partitions) =
-            scan_watch_periods(&job, &[String::from("claude")], &anchor)
-                .await
-                .unwrap();
+        let NativePeriods {
+            today,
+            month,
+            all_time,
+            today_partitions: partitions,
+            ..
+        } = scan_watch_periods(&job, &[String::from("claude")], &anchor)
+            .await
+            .unwrap();
         assert_eq!(today["totalTokens"], 35);
         assert_eq!(today["clients"]["claude"], 15);
         assert_eq!(today["clients"]["codex"], 20);
@@ -1088,6 +1206,7 @@ print(json.dumps({'entries': entries}))
             all_time: usage_period(baseline_entries.clone()).unwrap(),
             today_partitions: usage_partitions(baseline_entries).unwrap(),
             cursor_snapshot_key: None,
+            native_past_ranges: None,
             captured_at_ms: 0,
         };
         let job = ScanJob {
@@ -1100,10 +1219,13 @@ print(json.dumps({'entries': entries}))
             workspaces: false,
             data_dir: &data_dir,
         };
-        let (today, _, _, partitions) =
-            scan_watch_periods(&job, &[String::from("claude")], &anchor)
-                .await
-                .unwrap();
+        let NativePeriods {
+            today,
+            today_partitions: partitions,
+            ..
+        } = scan_watch_periods(&job, &[String::from("claude")], &anchor)
+            .await
+            .unwrap();
         assert_eq!(today["totalTokens"], 35);
         assert_eq!(today["clients"]["claude"], 15);
         assert_eq!(today["clients"]["codex"], 20);
@@ -1189,10 +1311,15 @@ print(json.dumps({{'schemaVersion': 1, 'windows': {{'today': report, 'month': re
             data_dir: &data_dir,
         };
         let windows = crate::scan::full_tick_windows("2026-11-28", "2024-01-01", false, false);
-        let (today, month, all_time, partitions) =
-            scan_full_periods(&job, &windows, "2024-01-01", 5_000)
-                .await
-                .unwrap();
+        let NativePeriods {
+            today,
+            month,
+            all_time,
+            today_partitions: partitions,
+            ..
+        } = scan_full_periods(&job, &windows, "2024-01-01", 5_000)
+            .await
+            .unwrap();
         assert_eq!(std::fs::read_to_string(&args_file).unwrap(), "claude");
         for period in [today, month, all_time] {
             assert_eq!(period["totalTokens"], 17);
@@ -1202,6 +1329,73 @@ print(json.dumps({{'schemaVersion': 1, 'windows': {{'today': report, 'month': re
         assert_eq!(partitions["cursor"]["totalTokens"], 7);
         let _ = std::fs::remove_dir_all(root);
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn full_scan_collects_native_day_windows() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-native-days-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let command = fake_tokscale(
+            r#"#!/usr/bin/env python3
+import json, sys
+windows = {}
+for index, arg in enumerate(sys.argv):
+    if arg == '--window' and index + 1 < len(sys.argv):
+        name = sys.argv[index + 1].split(':', 1)[0]
+        windows[name] = {'entries': [{'client': 'claude', 'sessionId': 's', 'totalTokens': 1, 'costUsd': 0, 'model': 'm', 'date': '2026-11-28'}]}
+print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+"#,
+            "native-days-test",
+        );
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let job = ScanJob {
+            command: &command,
+            clients: "claude",
+            scan_clients: "claude",
+            cursor_snapshot: None,
+            time_zone: "UTC",
+            timeout_ms: 5_000,
+            workspaces: false,
+            data_dir: &data_dir,
+        };
+        let windows = crate::scan::full_tick_windows("2026-11-28", "2024-01-01", true, false);
+        let periods = scan_full_periods(&job, &windows, "2024-01-01", 5_000)
+            .await
+            .unwrap();
+        assert!(periods.native_days_complete);
+        assert_eq!(periods.native_days.len(), 29);
+        assert!(periods.native_days.contains_key("2026-11-27"));
+        let mut metadata = crate::sessionpropagation::PropagationMetadata::default();
+        let ranges = crate::nativerange::native_past_ranges_from_days_with_identity(
+            &Value::Object(periods.native_days),
+            "2026-11-28",
+            1,
+            &periods.all_time,
+            &mut metadata,
+        )
+        .unwrap();
+        assert!(crate::scan::matching_native_past_ranges(&ranges, "2026-11-28", 1).is_some());
+        let snapshot = crate::nativerange::compose_native_ranges(
+            &ranges,
+            &periods.today,
+            "2024-01-01",
+            &Value::Null,
+            false,
+            &mut crate::sessionpropagation::PropagationMetadata::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(snapshot.get("nativeRanges").is_some());
+        assert_eq!(
+            snapshot["nativeRangeWindows"]["last30"]["end"],
+            "2026-11-28"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn cursor_restart_key_requires_current_pricing_revision() {
         let root =
