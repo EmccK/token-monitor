@@ -17,6 +17,9 @@ impl Default for CursorLifecycle {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LifecycleWaitCancelled;
+
 impl CursorLifecycle {
     pub async fn with<F, Fut, T>(&self, operation: F) -> T
     where
@@ -29,6 +32,29 @@ impl CursorLifecycle {
             .await
             .expect("cursor lifecycle semaphore closed");
         operation().await
+    }
+
+    /// Cancellation only abandons a queued wait. Once the FIFO permit is
+    /// acquired the operation owns the close barrier and runs to completion.
+    pub async fn with_cancellable<F, Fut, T>(
+        &self,
+        operation: F,
+        cancel: &crate::cancellation::CancellationToken,
+    ) -> Result<T, LifecycleWaitCancelled>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        if cancel.is_cancelled() {
+            return Err(LifecycleWaitCancelled);
+        }
+        let acquire = self.semaphore.acquire();
+        tokio::pin!(acquire);
+        let _permit = tokio::select! {
+            permit = &mut acquire => permit.expect("cursor lifecycle semaphore closed"),
+            _ = cancel.cancelled() => return Err(LifecycleWaitCancelled),
+        };
+        Ok(operation().await)
     }
 
     pub fn busy(&self) -> bool {

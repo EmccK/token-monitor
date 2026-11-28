@@ -10,7 +10,7 @@ use crate::collect::{CollectionState, PRICING_CHANGED_DURING_SCAN, SOURCES_CHANG
 use crate::config::AgentConfig;
 use crate::cursorcache::{CursorCacheReadInput, read_cursor_cache_snapshot};
 use crate::cursorsnapshot::CursorSnapshotContext;
-use crate::cursorusagesource::{CursorUsageSource, RefreshOptions};
+use crate::cursorusagesource::{CursorUsageSource, FailureCallback, MinIntervalMs, RefreshOptions};
 use crate::runtime::now_ms;
 use crate::seed::seed_agent_clients;
 use crate::selfsync::{SourceSyncQueue, maybe_sync_antigravity_source_event};
@@ -357,7 +357,6 @@ fn build_cursor_source(
     ctx: &RuntimeContext<'_>,
     throttle: crate::selfsync::SelfSyncThrottle,
     changed_notify: tokio::sync::mpsc::UnboundedSender<bool>,
-    restore_source: tokio::sync::mpsc::UnboundedSender<()>,
     restart_key: Option<String>,
 ) -> Option<CursorUsageSource> {
     if !crate::watchdelta::normalize_clients(&ctx.config.clients)
@@ -441,10 +440,10 @@ fn build_cursor_source(
                     timeout_ms: request.timeout_ms,
                     throttle: &throttle,
                     dry_run,
+                    on_failure: &request.on_failure,
                 },
             )
             .await
-            .unwrap_or(false)
         }) as crate::cursorusagesource::BoxedFuture<_>
     });
     let context = current_cursor_context(ctx.env)?;
@@ -465,18 +464,22 @@ fn build_cursor_source(
             }
         }),
         Arc::new(|error| eprintln!("cursor cache scan failed: {error}")),
-        Arc::new(move || {
-            let _ = restore_source.send(());
-        }),
         lifecycle,
     ))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum CursorLaneSync {
     Skip,
     Ordinary,
-    Source { min_interval_ms: i64 },
+    Force,
+    Source { min_interval_ms: MinIntervalMs },
+}
+
+#[derive(Clone)]
+struct CursorLanePlan {
+    sync: CursorLaneSync,
+    on_failure: Option<FailureCallback>,
 }
 
 fn settle_rollover_history(
@@ -521,16 +524,23 @@ async fn fence_cursor_lane_context(
 fn queue_cursor_lane_refresh(
     source: Option<&CursorUsageSource>,
     context: Option<CursorSnapshotContext>,
-    min_interval_ms: i64,
-    source_sync: bool,
+    lane_plan: CursorLanePlan,
 ) {
     let (Some(source), Some(context)) = (source, context) else {
         return;
     };
+    let (force, source_sync, min_interval_ms) = match lane_plan.sync {
+        CursorLaneSync::Skip => return,
+        CursorLaneSync::Ordinary => (false, false, MinIntervalMs::Fixed(300_000)),
+        CursorLaneSync::Force => (true, false, MinIntervalMs::Fixed(0)),
+        CursorLaneSync::Source { min_interval_ms } => (false, true, min_interval_ms),
+    };
     drop(source.refresh(RefreshOptions {
         context: Some(context),
+        force,
         source: source_sync,
         min_interval_ms,
+        on_failure: lane_plan.on_failure,
         ..RefreshOptions::default()
     }));
 }
@@ -538,16 +548,10 @@ fn queue_cursor_lane_refresh(
 async fn prepare_cursor_lane(
     source: Option<&CursorUsageSource>,
     context: Option<CursorSnapshotContext>,
-    lane_sync: CursorLaneSync,
+    lane_plan: CursorLanePlan,
 ) -> Result<(), String> {
     fence_cursor_lane_context(source, context.as_ref()).await?;
-    match lane_sync {
-        CursorLaneSync::Skip => {}
-        CursorLaneSync::Ordinary => queue_cursor_lane_refresh(source, context, 300_000, false),
-        CursorLaneSync::Source { min_interval_ms } => {
-            queue_cursor_lane_refresh(source, context, min_interval_ms, true);
-        }
-    }
+    queue_cursor_lane_refresh(source, context, lane_plan);
     Ok(())
 }
 
@@ -558,7 +562,7 @@ async fn collect_full_and_post(
     force_history: bool,
     state: &mut CollectionState,
     cursor_source: Option<&CursorUsageSource>,
-    lane_sync: CursorLaneSync,
+    lane_plan: CursorLanePlan,
     published_cursor_revision: Option<u64>,
 ) -> Result<Option<u64>, String> {
     let context = current_cursor_context(ctx.env);
@@ -572,15 +576,7 @@ async fn collect_full_and_post(
         let _ = source.read_cache(context).await;
         state.cursor_restart_read_done = true;
     }
-    match lane_sync {
-        CursorLaneSync::Skip => {}
-        CursorLaneSync::Ordinary => {
-            queue_cursor_lane_refresh(cursor_source, context, 300_000, false)
-        }
-        CursorLaneSync::Source { min_interval_ms } => {
-            queue_cursor_lane_refresh(cursor_source, context, min_interval_ms, true);
-        }
-    }
+    queue_cursor_lane_refresh(cursor_source, context, lane_plan);
     let cursor_revision_unpublished = cursor_source
         .is_some_and(|source| Some(source.snapshot_revision()) != published_cursor_revision);
     let snapshot = cursor_source.map(CursorUsageSource::snapshot);
@@ -606,9 +602,9 @@ async fn collect_watch_and_post(
     force_history: bool,
     state: &mut CollectionState,
     cursor_source: Option<&CursorUsageSource>,
-    lane_sync: CursorLaneSync,
+    lane_plan: CursorLanePlan,
 ) -> Result<(bool, Option<u64>), String> {
-    prepare_cursor_lane(cursor_source, current_cursor_context(ctx.env), lane_sync).await?;
+    prepare_cursor_lane(cursor_source, current_cursor_context(ctx.env), lane_plan).await?;
     let snapshot = cursor_source.map(CursorUsageSource::snapshot);
     let run = crate::collect::collect_watch_usage_run_with_cursor_and_history(
         ctx.config,
@@ -635,7 +631,7 @@ async fn collect_targeted_or_upgraded_and_post(
     force_history: bool,
     state: &mut CollectionState,
     cursor_source: Option<&CursorUsageSource>,
-    lane_sync: CursorLaneSync,
+    lane_plan: CursorLanePlan,
     published_cursor_revision: Option<u64>,
 ) -> Result<(bool, Option<u64>), String> {
     fence_cursor_lane_context(cursor_source, current_cursor_context(ctx.env).as_ref()).await?;
@@ -648,7 +644,7 @@ async fn collect_targeted_or_upgraded_and_post(
             true,
             state,
             cursor_source,
-            lane_sync,
+            lane_plan,
             published_cursor_revision,
         )
         .await
@@ -661,7 +657,7 @@ async fn collect_targeted_or_upgraded_and_post(
         force_history,
         state,
         cursor_source,
-        lane_sync,
+        lane_plan,
     )
     .await
 }
@@ -767,16 +763,42 @@ fn lane_sync_for_tick(request: &TickRequest, state: &CollectionState) -> CursorL
         return CursorLaneSync::Skip;
     }
     if self_sync_selected(request.force_self_sync.as_ref(), "cursor") {
-        return CursorLaneSync::Source { min_interval_ms: 0 };
+        return CursorLaneSync::Force;
     }
     if self_sync_selected(request.source_self_sync.as_ref(), "cursor")
         || self_sync_selected(request.acknowledged_source_sync.as_ref(), "cursor")
     {
+        let throttle = state.self_sync_throttle.clone();
         return CursorLaneSync::Source {
-            min_interval_ms: state.self_sync_throttle.source_floor_ms("cursor"),
+            min_interval_ms: MinIntervalMs::Dynamic(Arc::new(move || {
+                throttle.source_floor_ms("cursor")
+            })),
         };
     }
     CursorLaneSync::Ordinary
+}
+
+fn lane_plan_for_tick(
+    request: &TickRequest,
+    state: &CollectionState,
+    cursor_restore: &tokio::sync::mpsc::UnboundedSender<()>,
+) -> CursorLanePlan {
+    let consumed = merge_self_sync_selection(
+        request.source_self_sync.clone(),
+        request.acknowledged_source_sync.clone(),
+    );
+    let on_failure = if self_sync_selected(consumed.as_ref(), "cursor") {
+        let restore = cursor_restore.clone();
+        Some(Arc::new(move |_| {
+            let _ = restore.send(());
+        }) as FailureCallback)
+    } else {
+        None
+    };
+    CursorLanePlan {
+        sync: lane_sync_for_tick(request, state),
+        on_failure,
+    }
 }
 
 async fn sync_antigravity_for_tick(ctx: &RuntimeContext<'_>, state: &CollectionState) -> bool {
@@ -816,8 +838,9 @@ async fn scan_and_post_for_tick(
     cursor_source: Option<&CursorUsageSource>,
     published_cursor_revision: Option<u64>,
     request: &TickRequest,
+    cursor_restore: &tokio::sync::mpsc::UnboundedSender<()>,
 ) -> Result<(bool, Option<u64>), String> {
-    let lane_sync = lane_sync_for_tick(request, state);
+    let lane_plan = lane_plan_for_tick(request, state, cursor_restore);
     if request.today_only {
         collect_targeted_or_upgraded_and_post(
             ctx,
@@ -826,7 +849,7 @@ async fn scan_and_post_for_tick(
             request.force_history,
             state,
             cursor_source,
-            lane_sync,
+            lane_plan,
             published_cursor_revision,
         )
         .await
@@ -837,7 +860,7 @@ async fn scan_and_post_for_tick(
             request.force_history,
             state,
             cursor_source,
-            lane_sync,
+            lane_plan,
             published_cursor_revision,
         )
         .await
@@ -852,6 +875,7 @@ async fn execute_tick(
     cursor_source: Option<&CursorUsageSource>,
     published_cursor_revision: &mut Option<u64>,
     execution: TickExecution,
+    cursor_restore: &tokio::sync::mpsc::UnboundedSender<()>,
 ) -> TickOutcome {
     let mut request = execution.request;
     let consumed_selection = merge_self_sync_selection(
@@ -876,6 +900,7 @@ async fn execute_tick(
             cursor_source,
             *published_cursor_revision,
             &request,
+            cursor_restore,
         )
         .await;
         match result {
@@ -948,6 +973,7 @@ fn spawn_tick_worker(
     owned: OwnedRuntimeContext,
     cursor_source: Option<CursorUsageSource>,
     mut state: CollectionState,
+    cursor_restore: tokio::sync::mpsc::UnboundedSender<()>,
 ) -> TickWorker {
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<TickExecution>();
     let (outcome_sender, outcomes) = tokio::sync::mpsc::unbounded_channel::<TickOutcome>();
@@ -963,6 +989,7 @@ fn spawn_tick_worker(
                 cursor_source.as_ref(),
                 &mut published_cursor_revision,
                 execution,
+                &cursor_restore,
             )
             .await;
             if outcome_sender.send(outcome).is_err() {
@@ -1094,7 +1121,6 @@ pub async fn run_continuous(
         &ctx,
         throttle.clone(),
         cursor_notify.clone(),
-        cursor_restore_tx,
         state.cursor_snapshot_key.clone(),
     );
     let mut worker_config = config.clone();
@@ -1115,7 +1141,12 @@ pub async fn run_continuous(
         home: home.to_string(),
         platform: platform.to_string(),
     };
-    let mut worker = spawn_tick_worker(owned, cursor_source.clone(), state);
+    let mut worker = spawn_tick_worker(
+        owned,
+        cursor_source.clone(),
+        state,
+        cursor_restore_tx.clone(),
+    );
     let mut watch_scheduler = WatchScheduler::new(config.watch_debounce_ms, WATCH_MAX_WAIT_MS);
     let mut stability = WriteStability::new(
         WRITE_STABILITY_THRESHOLD_MS,
@@ -1447,17 +1478,19 @@ mod tests {
                 let syncs = syncs_fn.clone();
                 Box::pin(async move {
                     syncs.fetch_add(1, Ordering::SeqCst);
-                    true
+                    Ok(crate::cursorusagesource::SyncOutcome::Completed)
                 })
             }),
             Arc::new(|_, _| {}),
             Arc::new(|_| {}),
-            Arc::new(|| {}),
         );
         prepare_cursor_lane(
             Some(&source),
             Some(lane_context("2026-11-28")),
-            CursorLaneSync::Skip,
+            CursorLanePlan {
+                sync: CursorLaneSync::Skip,
+                on_failure: None,
+            },
         )
         .await
         .unwrap();
@@ -1479,22 +1512,55 @@ mod tests {
                 let syncs = syncs_fn.clone();
                 Box::pin(async move {
                     syncs.fetch_add(1, Ordering::SeqCst);
-                    true
+                    Ok(crate::cursorusagesource::SyncOutcome::Completed)
                 })
             }),
             Arc::new(|_, _| {}),
             Arc::new(|_| {}),
-            Arc::new(|| {}),
         );
         prepare_cursor_lane(
             Some(&source),
             Some(lane_context("2026-11-28")),
-            CursorLaneSync::Ordinary,
+            CursorLanePlan {
+                sync: CursorLaneSync::Ordinary,
+                on_failure: None,
+            },
         )
         .await
         .unwrap();
         source.when_idle().await;
         assert_eq!(syncs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn cursor_lane_plan_restores_only_consumed_cursor_source_events() {
+        let state = CollectionState::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let mut ordinary = TickRequest::new("interval");
+        let plan = lane_plan_for_tick(&ordinary, &state, &tx);
+        assert!(plan.on_failure.is_none());
+
+        ordinary.source_self_sync = Some(SelfSyncSelection::Clients(vec![String::from("cursor")]));
+        let plan = lane_plan_for_tick(&ordinary, &state, &tx);
+        let callback = plan.on_failure.expect("consumed cursor event must restore");
+        callback("cursor");
+        assert!(rx.try_recv().is_ok());
+
+        let mut manual = TickRequest::new("manual");
+        manual.force_self_sync = Some(SelfSyncSelection::Clients(vec![String::from("cursor")]));
+        let plan = lane_plan_for_tick(&manual, &state, &tx);
+        assert!(
+            plan.on_failure.is_none(),
+            "a bare manual force does not invent a pending event"
+        );
+        manual.acknowledged_source_sync =
+            Some(SelfSyncSelection::Clients(vec![String::from("cursor")]));
+        let plan = lane_plan_for_tick(&manual, &state, &tx);
+        assert!(
+            plan.on_failure.is_some(),
+            "a force that consumed a pending cursor event restores it"
+        );
     }
 
     #[test]

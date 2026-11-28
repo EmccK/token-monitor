@@ -316,4 +316,58 @@ mod tests {
         assert_eq!(snapshot.revision, 0);
         assert_eq!(snapshot_usage_key(&snapshot), None);
     }
+
+    #[test]
+    fn report_graph_status_and_context_dimensions_each_invalidate_snapshot() {
+        let mut requested = context();
+        let mut snapshot = CursorSnapshot::empty(requested.clone());
+        let mut graph_failed = false;
+        for step in 0..12 {
+            let mut next = read(json!([{ "id": "stable", "tokens": 1 }]));
+            next.graph = json!({
+                "meta": { "version": 1, "dateRange": { "start": "2026-11-28", "end": "2026-11-28" } },
+                "contributions": []
+            });
+            next.graph_failed = graph_failed;
+            match step {
+                0..=2 => {
+                    let report = match step {
+                        0 => &mut next.today,
+                        1 => &mut next.month,
+                        _ => &mut next.all_time,
+                    };
+                    report["totalTokens"] = json!(2);
+                }
+                3 => next.today["warnings"] = json!(["unpriced model"]),
+                4 => next.graph["contributions"] = json!([{ "date": "2025-01-01", "clients": [] }]),
+                5 => next.graph["meta"]["version"] = json!(2),
+                6 => {
+                    next.graph["meta"]["dateRange"] =
+                        json!({ "start": "2025-01-01", "end": "2026-11-28" })
+                }
+                7 => next.graph_failed = true,
+                8 => next.graph_failed = false,
+                9 => requested.day = String::from("2026-11-29"),
+                10 => requested.pricing = String::from("pricing-v2"),
+                11 => requested.calendar = String::from("Asia/Hong_Kong|-480"),
+                _ => {}
+            }
+            let before = snapshot.revision;
+            snapshot.request_context(requested.clone());
+            let outcome = snapshot.publish_read(&requested, next);
+            if step == 0 {
+                assert!(matches!(
+                    outcome,
+                    PublishOutcome::Published { changed: true }
+                ));
+            } else {
+                assert!(
+                    matches!(outcome, PublishOutcome::Published { changed: true }),
+                    "step {step}"
+                );
+            }
+            assert_eq!(snapshot.revision, before + 1, "step {step}");
+            graph_failed = snapshot.graph_failed;
+        }
+    }
 }

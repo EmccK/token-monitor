@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use crate::cursorusagesource::SyncOutcome;
 use crate::tokscale::TokscaleCommand;
 
 const SYNC_MIN_INTERVAL_MS: i64 = 300_000;
@@ -511,19 +512,23 @@ struct CursorSyncInput<'a> {
     cancel: Option<&'a crate::cancellation::CancellationToken>,
     timeout_ms: u64,
     dry_run: bool,
+    on_failure: Option<&'a crate::cursorusagesource::FailureCallback>,
 }
 
 async fn maybe_sync_cursor_inner(
     input: &CursorSyncInput<'_>,
     throttle: &SelfSyncThrottle,
     min_interval_ms: i64,
-) -> Result<bool, String> {
+) -> Result<SyncOutcome, String> {
+    if input.cancel.is_some_and(|cancel| cancel.is_cancelled()) {
+        return Ok(SyncOutcome::Cancelled);
+    }
     if !enabled(input.clients_csv, "cursor") {
-        return Ok(false);
+        return Ok(SyncOutcome::NotAttempted);
     }
     let now = crate::runtime::now_ms();
     if !throttle.claim("cursor", min_interval_ms, now) {
-        return Ok(false);
+        return Ok(SyncOutcome::NotAttempted);
     }
     let attempt = throttle.begin_attempt("cursor", now);
     let result = crate::cursorsync::run_cursor_sync_cancellable(
@@ -550,9 +555,11 @@ async fn maybe_sync_cursor_inner(
             );
         }
         Err(failure) => {
-            if failure.stage == "cancelled" {
+            if failure.stage == "cancelled"
+                || input.cancel.is_some_and(|cancel| cancel.is_cancelled())
+            {
                 throttle.cancel_attempt("cursor", attempt);
-                return Ok(false);
+                return Ok(SyncOutcome::Cancelled);
             }
             if input.dry_run {
                 eprintln!("cursor sync failed: {}", failure.code);
@@ -571,9 +578,12 @@ async fn maybe_sync_cursor_inner(
                     now_ms: finished_at,
                 },
             );
+            if let Some(on_failure) = input.on_failure {
+                on_failure("cursor");
+            }
         }
     }
-    Ok(true)
+    Ok(SyncOutcome::Completed)
 }
 
 /// Run the Cursor cache sync when this ordinary tick is allowed to. The
@@ -586,7 +596,7 @@ pub async fn maybe_sync_cursor(
     throttle: &SelfSyncThrottle,
     dry_run: bool,
 ) -> Result<bool, String> {
-    maybe_sync_cursor_inner(
+    let outcome = maybe_sync_cursor_inner(
         &CursorSyncInput {
             command,
             clients_csv,
@@ -594,11 +604,13 @@ pub async fn maybe_sync_cursor(
             cancel: None,
             timeout_ms: crate::cursorsync::CURSOR_BACKGROUND_SYNC_TIMEOUT_MS,
             dry_run,
+            on_failure: None,
         },
         throttle,
         SYNC_MIN_INTERVAL_MS,
     )
-    .await
+    .await?;
+    Ok(matches!(outcome, SyncOutcome::Completed))
 }
 
 pub struct CursorSyncControl<'a> {
@@ -607,6 +619,7 @@ pub struct CursorSyncControl<'a> {
     pub timeout_ms: u64,
     pub throttle: &'a SelfSyncThrottle,
     pub dry_run: bool,
+    pub on_failure: &'a crate::cursorusagesource::FailureCallback,
 }
 
 /// Cancellable Cursor sync entry used by the usage snapshot lane.
@@ -615,7 +628,7 @@ pub async fn maybe_sync_cursor_cancellable(
     clients_csv: &str,
     lifecycle: &crate::cursorlifecycle::CursorLifecycle,
     control: CursorSyncControl<'_>,
-) -> Result<bool, String> {
+) -> Result<SyncOutcome, String> {
     maybe_sync_cursor_inner(
         &CursorSyncInput {
             command,
@@ -624,6 +637,7 @@ pub async fn maybe_sync_cursor_cancellable(
             cancel: Some(control.cancel),
             timeout_ms: control.timeout_ms,
             dry_run: control.dry_run,
+            on_failure: Some(control.on_failure),
         },
         control.throttle,
         control.min_interval_ms,
@@ -640,7 +654,7 @@ pub async fn maybe_sync_cursor_source_event(
     dry_run: bool,
 ) -> Result<bool, String> {
     let floor = throttle.source_floor_ms("cursor");
-    maybe_sync_cursor_inner(
+    let outcome = maybe_sync_cursor_inner(
         &CursorSyncInput {
             command,
             clients_csv,
@@ -648,11 +662,13 @@ pub async fn maybe_sync_cursor_source_event(
             cancel: None,
             timeout_ms: crate::cursorsync::CURSOR_BACKGROUND_SYNC_TIMEOUT_MS,
             dry_run,
+            on_failure: None,
         },
         throttle,
         floor,
     )
-    .await
+    .await?;
+    Ok(matches!(outcome, SyncOutcome::Completed))
 }
 
 #[cfg(test)]

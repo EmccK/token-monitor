@@ -12,6 +12,7 @@ pub struct CancellationToken {
 struct Inner {
     cancelled: AtomicBool,
     notify: Notify,
+    parent: Option<CancellationToken>,
 }
 
 impl std::fmt::Debug for CancellationToken {
@@ -30,16 +31,42 @@ impl CancellationToken {
         }
     }
 
+    /// A child token is cancelled by its own caller or by the parent that
+    /// scoped it. Cancelling the child never cancels the parent.
+    pub fn linked_child(&self) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                cancelled: AtomicBool::new(false),
+                notify: Notify::new(),
+                parent: Some(self.clone()),
+            }),
+        }
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.inner.cancelled.load(Ordering::SeqCst)
+            || self
+                .inner
+                .parent
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
     }
 
     pub async fn cancelled(&self) {
-        let notified = self.inner.notify.notified();
         if self.is_cancelled() {
             return;
         }
-        notified.await;
+        let own = self.inner.notify.notified();
+        tokio::pin!(own);
+        if let Some(parent) = &self.inner.parent {
+            let parent_cancelled = Box::pin(parent.cancelled());
+            tokio::select! {
+                _ = own => {},
+                _ = parent_cancelled => {},
+            }
+        } else {
+            own.await;
+        }
     }
 }
 
