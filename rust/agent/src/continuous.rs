@@ -315,6 +315,7 @@ fn build_cursor_source(
     ctx: &RuntimeContext<'_>,
     throttle: crate::selfsync::SelfSyncThrottle,
     changed_notify: Arc<tokio::sync::Notify>,
+    restore_source: tokio::sync::mpsc::UnboundedSender<()>,
 ) -> Option<CursorUsageSource> {
     if !crate::watchdelta::normalize_clients(&ctx.config.clients)
         .ok()?
@@ -408,7 +409,9 @@ fn build_cursor_source(
             }
         }),
         Arc::new(|error| eprintln!("cursor cache scan failed: {error}")),
-        Arc::new(|| {}),
+        Arc::new(move || {
+            let _ = restore_source.send(());
+        }),
         lifecycle,
     ))
 }
@@ -420,6 +423,7 @@ fn refresh_cursor_lane(source: Option<&CursorUsageSource>) {
     };
     drop(source.refresh(RefreshOptions {
         context: Some(context),
+        min_interval_ms: 300_000,
         ..RefreshOptions::default()
     }));
 }
@@ -604,10 +608,12 @@ pub async fn run_continuous(
     let mut history_schedule = HistorySchedule::default();
     let mut state = CollectionState::default();
     let cursor_notify = Arc::new(tokio::sync::Notify::new());
+    let (cursor_restore_tx, mut cursor_restore_rx) = tokio::sync::mpsc::unbounded_channel();
     let cursor_source = build_cursor_source(
         &ctx,
         state.self_sync_throttle.clone(),
         cursor_notify.clone(),
+        cursor_restore_tx,
     );
     let mut scheduler = WatchScheduler::new(config.watch_debounce_ms, WATCH_MAX_WAIT_MS);
     let mut stability = WriteStability::new(
@@ -770,6 +776,11 @@ pub async fn run_continuous(
                     cursor_source.as_ref(),
                 )
                 .await;
+                let now = now_ms();
+                source_sync_at = arm_source_timer(&source_queue, &state, now);
+            }
+            _ = cursor_restore_rx.recv() => {
+                source_queue.restore(&[String::from("cursor")], "cursor");
                 let now = now_ms();
                 source_sync_at = arm_source_timer(&source_queue, &state, now);
             }
