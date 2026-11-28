@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::config::AgentConfig;
 use crate::scan::{
     can_use_window_scan, collection_clock_ms, compute_period_windows, extract_usage_bundle,
-    full_tick_windows, local_today_key, run_graph_scan, run_serial_scan, run_window_scan,
+    full_tick_windows, local_today_key, run_graph_scan, run_scan, run_serial_scan, run_window_scan,
     system_time_zone,
 };
 use crate::seed::seed_agent_clients;
@@ -29,8 +29,10 @@ fn bundle_from_report(
     extract_usage_bundle(report, true)
 }
 
-fn period_from_bundle(bundle: &Value) -> Value {
-    prop(bundle, "period").cloned().unwrap_or(Value::Null)
+fn normalized_period_from_bundle(bundle: &Value) -> Result<Value, String> {
+    usage_rs::port::normalize_period(Some(vec![
+        prop(bundle, "period").cloned().unwrap_or(Value::Null),
+    ]))
 }
 
 fn period_from_report(
@@ -38,11 +40,7 @@ fn period_from_report(
     data_dir: &Path,
     resolve_projects: bool,
 ) -> Result<Value, String> {
-    Ok(period_from_bundle(&bundle_from_report(
-        report,
-        data_dir,
-        resolve_projects,
-    )?))
+    normalized_period_from_bundle(&bundle_from_report(report, data_dir, resolve_projects)?)
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +51,214 @@ pub struct UsageAnchor {
     pub month: Value,
     pub all_time: Value,
     pub today_partitions: Value,
+}
+
+type NativePeriods = (Value, Value, Value, Value);
+
+struct ScanJob<'a> {
+    command: &'a crate::tokscale::TokscaleCommand,
+    clients: &'a str,
+    time_zone: &'a str,
+    timeout_ms: u64,
+    workspaces: bool,
+    data_dir: &'a Path,
+}
+
+async fn scan_full_periods(
+    job: &ScanJob<'_>,
+    windows: &[crate::scan::ScanWindow],
+    all_time_since: &str,
+    all_time_timeout_ms: u64,
+) -> Result<NativePeriods, String> {
+    let reports = if can_use_window_scan(all_time_since) {
+        match run_window_scan(
+            job.command,
+            job.clients,
+            windows,
+            job.time_zone,
+            all_time_timeout_ms,
+            job.workspaces,
+        )
+        .await?
+        {
+            Some(reports) => reports,
+            None => {
+                run_serial_scan(
+                    job.command,
+                    job.clients,
+                    all_time_since,
+                    job.time_zone,
+                    job.timeout_ms,
+                    all_time_timeout_ms,
+                    job.workspaces,
+                )
+                .await?
+            }
+        }
+    } else {
+        run_serial_scan(
+            job.command,
+            job.clients,
+            all_time_since,
+            job.time_zone,
+            job.timeout_ms,
+            all_time_timeout_ms,
+            job.workspaces,
+        )
+        .await?
+    };
+    let windows_json = prop(&reports, "windows").cloned().unwrap_or(Value::Null);
+    let today_bundle = bundle_from_report(
+        prop(&windows_json, "today").unwrap_or(&Value::Null),
+        job.data_dir,
+        job.workspaces,
+    )?;
+    let today = normalized_period_from_bundle(&today_bundle)?;
+    let month = period_from_report(
+        prop(&windows_json, "month").unwrap_or(&Value::Null),
+        job.data_dir,
+        job.workspaces,
+    )?;
+    let all_time = period_from_report(
+        prop(&windows_json, "allTime").unwrap_or(&Value::Null),
+        job.data_dir,
+        job.workspaces,
+    )?;
+    let today_partitions = crate::watchdelta::complete_today_partitions(
+        prop(&today_bundle, "byClient").unwrap_or(&Value::Null),
+        job.clients,
+    )?;
+    Ok((today, month, all_time, today_partitions))
+}
+
+fn normalized_target_clients(
+    clients: &str,
+    target_clients: &[String],
+) -> Result<Vec<String>, String> {
+    let tracked = crate::watchdelta::normalize_clients(clients)?
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
+    let mut seen = std::collections::HashSet::new();
+    let mut targets = Vec::new();
+    for client in crate::watchdelta::normalize_clients(&target_clients.join(","))? {
+        if tracked.contains(&client) && seen.insert(client.clone()) {
+            targets.push(client);
+        }
+    }
+    Ok(targets)
+}
+
+async fn scan_watch_periods(
+    job: &ScanJob<'_>,
+    target_clients: &[String],
+    anchor: &UsageAnchor,
+) -> Result<NativePeriods, String> {
+    let target_requested = !target_clients.is_empty();
+    let scan_clients = if target_requested {
+        target_clients.join(",")
+    } else {
+        job.clients.to_string()
+    };
+    let today_report = run_scan(
+        job.command,
+        &scan_clients,
+        &[String::from("--today")],
+        &[],
+        job.time_zone,
+        job.timeout_ms,
+        job.workspaces,
+    )
+    .await?;
+    let today_bundle = bundle_from_report(&today_report, job.data_dir, job.workspaces)?;
+    let mut fresh_partitions = prop(&today_bundle, "byClient")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let target_set = target_clients
+        .iter()
+        .cloned()
+        .collect::<std::collections::HashSet<_>>();
+    let missing_targets = if target_clients.len() > 1 {
+        target_clients
+            .iter()
+            .filter(|client| !fresh_partitions.contains_key(*client))
+            .cloned()
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let all_targets_missing =
+        !missing_targets.is_empty() && missing_targets.len() == target_clients.len();
+    let Some(anchor_partitions) = anchor.today_partitions.as_object() else {
+        return Err(String::from("watch anchor partitions are not an object"));
+    };
+    let mut unsafe_targeted = fresh_partitions
+        .get(crate::watchdelta::UNATTRIBUTED_USAGE_CLIENT)
+        .is_some_and(crate::watchdelta::period_has_usage)
+        || fresh_partitions.keys().any(|client| {
+            client != crate::watchdelta::UNATTRIBUTED_USAGE_CLIENT && !target_set.contains(client)
+        })
+        || all_targets_missing
+        || missing_targets.iter().any(|client| {
+            anchor_partitions
+                .get(client)
+                .is_some_and(crate::watchdelta::period_has_usage)
+        });
+    if !unsafe_targeted && !missing_targets.is_empty() {
+        let missing_report = run_scan(
+            job.command,
+            &missing_targets.join(","),
+            &[String::from("--today")],
+            &[],
+            job.time_zone,
+            job.timeout_ms,
+            job.workspaces,
+        )
+        .await?;
+        let missing_bundle = bundle_from_report(&missing_report, job.data_dir, job.workspaces)?;
+        unsafe_targeted =
+            crate::watchdelta::period_has_usage(&normalized_period_from_bundle(&missing_bundle)?);
+    }
+    let mut use_targeted_partitions = target_requested;
+    if target_requested && unsafe_targeted {
+        let full_report = run_scan(
+            job.command,
+            job.clients,
+            &[String::from("--today")],
+            &[],
+            job.time_zone,
+            job.timeout_ms,
+            job.workspaces,
+        )
+        .await?;
+        let full_bundle = bundle_from_report(&full_report, job.data_dir, job.workspaces)?;
+        fresh_partitions = prop(&full_bundle, "byClient")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        use_targeted_partitions = false;
+    } else if target_requested {
+        fresh_partitions.remove(crate::watchdelta::UNATTRIBUTED_USAGE_CLIENT);
+    }
+    let fresh = Value::Object(fresh_partitions);
+    let today_partitions = if use_targeted_partitions {
+        crate::watchdelta::replace_today_partitions(
+            &anchor.today_partitions,
+            &fresh,
+            target_clients,
+        )?
+    } else {
+        crate::watchdelta::complete_today_partitions(&fresh, job.clients)?
+    };
+    let today = crate::watchdelta::merge_today_partitions(&today_partitions)?;
+    let month = crate::watchdelta::apply_period_delta(&anchor.month, &today, &anchor.today)?;
+    let all_time = crate::watchdelta::apply_period_delta(&anchor.all_time, &today, &anchor.today)?;
+    Ok((today, month, all_time, today_partitions))
+}
+
+enum CollectionMode<'a> {
+    Full { include_history: bool },
+    Watch { target_clients: &'a [String] },
 }
 
 pub struct CollectionState {
@@ -71,17 +277,23 @@ impl Default for CollectionState {
     }
 }
 
-/// First raw-usage vertical slice. This deliberately does not claim collector
-/// parity: Cursor lifecycle, WSL, session archive and watch runtime are still
-/// shell work ahead.
-pub async fn collect_raw_usage_once(
+async fn collect_usage_once(
     config: &AgentConfig,
     env: &HashMap<String, String>,
     data_dir: &Path,
     hostname: &str,
-    include_history: bool,
+    mode: CollectionMode<'_>,
     state: &mut CollectionState,
 ) -> Result<Value, String> {
+    let include_history = matches!(
+        mode,
+        CollectionMode::Full {
+            include_history: true
+        }
+    );
+    let full_scan = matches!(mode, CollectionMode::Full { .. });
+    let mut committed_anchor = None;
+    let mut committed_anchor_partitions = None;
     let clients = seed_agent_clients(&config.clients, data_dir, !config.dry_run)?;
     if clients.is_empty() {
         return Err(String::from("no tracked clients configured"));
@@ -126,72 +338,57 @@ pub async fn collect_raw_usage_once(
         .map(str::to_string)
         .unwrap_or_else(system_time_zone);
     let timeout_ms = config.command_timeout_ms.max(1.0) as u64;
-    let reports = if can_use_window_scan(&config.all_time_since) {
-        match run_window_scan(
-            &command,
-            &clients,
-            &windows,
-            &time_zone,
-            config.all_time_timeout_ms.max(1.0) as u64,
-            config.projects_enabled,
-        )
-        .await?
-        {
-            Some(reports) => reports,
-            None => {
-                run_serial_scan(
-                    &command,
-                    &clients,
-                    &config.all_time_since,
-                    &time_zone,
-                    timeout_ms,
-                    config.all_time_timeout_ms.max(1.0) as u64,
-                    config.projects_enabled,
-                )
-                .await?
-            }
-        }
-    } else {
-        run_serial_scan(
-            &command,
-            &clients,
-            &config.all_time_since,
-            &time_zone,
-            timeout_ms,
-            config.all_time_timeout_ms.max(1.0) as u64,
-            config.projects_enabled,
-        )
-        .await?
+    let scan_job = ScanJob {
+        command: &command,
+        clients: &clients,
+        time_zone: &time_zone,
+        timeout_ms,
+        workspaces: config.projects_enabled,
+        data_dir,
     };
-    let windows_json = prop(&reports, "windows").cloned().unwrap_or(Value::Null);
-    let today_bundle = bundle_from_report(
-        prop(&windows_json, "today").unwrap_or(&Value::Null),
-        data_dir,
-        config.projects_enabled,
-    )?;
-    let today = period_from_bundle(&today_bundle);
-    let month = period_from_report(
-        prop(&windows_json, "month").unwrap_or(&Value::Null),
-        data_dir,
-        config.projects_enabled,
-    )?;
-    let all_time = period_from_report(
-        prop(&windows_json, "allTime").unwrap_or(&Value::Null),
-        data_dir,
-        config.projects_enabled,
-    )?;
-    let today_partitions = crate::watchdelta::complete_today_partitions(
-        prop(&today_bundle, "byClient").unwrap_or(&Value::Null),
-        &clients,
-    )?;
-    state.usage_anchor = Some(UsageAnchor {
-        date_key: today_key.clone(),
-        calendar_key: crate::scan::collection_calendar_key(collected_ms)?,
-        today: today.clone(),
-        month: month.clone(),
-        all_time: all_time.clone(),
-        today_partitions,
-    });
+    let (today, month, all_time, today_partitions) = if full_scan {
+        scan_full_periods(
+            &scan_job,
+            &windows,
+            &config.all_time_since,
+            config.all_time_timeout_ms.max(1.0) as u64,
+        )
+        .await?
+    } else {
+        let CollectionMode::Watch { target_clients } = mode else {
+            unreachable!()
+        };
+        let requested_targets = normalized_target_clients(&clients, target_clients)?;
+        let calendar_key = crate::scan::collection_calendar_key(collected_ms)?;
+        let anchor = state
+            .usage_anchor
+            .clone()
+            .filter(|anchor| anchor.date_key == today_key && anchor.calendar_key == calendar_key);
+        let Some(anchor) = anchor else {
+            return Err(String::from("watch anchor unavailable"));
+        };
+        let target_clients = if crate::watchdelta::can_target_today_partitions(
+            &anchor.today_partitions,
+            &requested_targets,
+        ) {
+            requested_targets
+        } else {
+            Vec::new()
+        };
+        scan_watch_periods(&scan_job, &target_clients, &anchor).await?
+    };
+    if full_scan {
+        committed_anchor = Some(UsageAnchor {
+            date_key: today_key.clone(),
+            calendar_key: crate::scan::collection_calendar_key(collected_ms)?,
+            today: today.clone(),
+            month: month.clone(),
+            all_time: all_time.clone(),
+            today_partitions,
+        });
+    } else {
+        committed_anchor_partitions = Some(today_partitions);
+    }
     let history = if config.history_enabled && include_history {
         match run_graph_scan(&command, &clients, &time_zone, 60_000).await {
             Ok(graph) => {
@@ -300,7 +497,56 @@ pub async fn collect_raw_usage_once(
     summary.insert("today".into(), today);
     summary.insert("month".into(), month);
     summary.insert("allTime".into(), all_time);
-    finalize_summary(Value::Object(summary), config.projects_enabled)
+    let finalized = finalize_summary(Value::Object(summary), config.projects_enabled)?;
+    if let Some(anchor) = committed_anchor {
+        state.usage_anchor = Some(anchor);
+    } else if let Some(today_partitions) = committed_anchor_partitions
+        && let Some(anchor) = state.usage_anchor.as_mut()
+    {
+        anchor.today_partitions = today_partitions;
+    }
+    Ok(finalized)
+}
+
+/// First raw-usage vertical slice. This deliberately does not claim collector
+/// parity: Cursor lifecycle, WSL, session archive and watch runtime are still
+/// shell work ahead.
+pub async fn collect_raw_usage_once(
+    config: &AgentConfig,
+    env: &HashMap<String, String>,
+    data_dir: &Path,
+    hostname: &str,
+    include_history: bool,
+    state: &mut CollectionState,
+) -> Result<Value, String> {
+    collect_usage_once(
+        config,
+        env,
+        data_dir,
+        hostname,
+        CollectionMode::Full { include_history },
+        state,
+    )
+    .await
+}
+
+pub async fn collect_watch_usage_once(
+    config: &AgentConfig,
+    env: &HashMap<String, String>,
+    data_dir: &Path,
+    hostname: &str,
+    target_clients: &[String],
+    state: &mut CollectionState,
+) -> Result<Value, String> {
+    collect_usage_once(
+        config,
+        env,
+        data_dir,
+        hostname,
+        CollectionMode::Watch { target_clients },
+        state,
+    )
+    .await
 }
 
 fn finalize_summary(summary: Value, projects_enabled: bool) -> Result<Value, String> {
@@ -314,6 +560,189 @@ fn finalize_summary(summary: Value, projects_enabled: bool) -> Result<Value, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn fake_tokscale(script: &str, identity: &str) -> crate::tokscale::TokscaleCommand {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!(
+            "token-monitor-agent-collect-{}-{}",
+            identity,
+            std::process::id()
+        ));
+        std::fs::write(&path, script).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        crate::tokscale::TokscaleCommand {
+            bin: path,
+            prefix_args: vec![],
+            env: vec![],
+            identity: identity.into(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn usage_period(entries: Value) -> Result<Value, String> {
+        let bundle =
+            crate::scan::extract_usage_bundle(serde_json::json!({"entries": entries}), true)?;
+        usage_rs::port::normalize_period(Some(vec![
+            prop(&bundle, "period").cloned().unwrap_or(Value::Null),
+        ]))
+    }
+
+    #[cfg(unix)]
+    fn usage_partitions(entries: Value) -> Result<Value, String> {
+        let bundle =
+            crate::scan::extract_usage_bundle(serde_json::json!({"entries": entries}), true)?;
+        crate::watchdelta::complete_today_partitions(
+            prop(&bundle, "byClient").unwrap_or(&Value::Null),
+            "claude,codex",
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn targeted_watch_scan_replaces_partition_and_applies_exact_delta() {
+        let command = fake_tokscale(
+            r#"#!/usr/bin/env python3
+import json, sys
+clients = ''
+for index, arg in enumerate(sys.argv):
+    if arg == '--client' and index + 1 < len(sys.argv):
+        clients = sys.argv[index + 1]
+def row(client, tokens, session):
+    return {
+        'client': client,
+        'sessionId': session,
+        'totalTokens': tokens,
+        'costUsd': 0,
+        'model': 'm',
+        'date': '2026-11-28'
+    }
+entries = []
+if clients == 'claude':
+    entries = [row('claude', 15, 'c')]
+elif clients == 'codex':
+    entries = [row('codex', 20, 'x')]
+elif clients == 'claude,codex':
+    entries = [row('claude', 15, 'c'), row('codex', 20, 'x')]
+print(json.dumps({'entries': entries}))
+"#,
+            "targeted-delta-test",
+        );
+        let data_dir = std::env::temp_dir().join(format!(
+            "token-monitor-agent-collect-data-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let baseline_entries = serde_json::json!([
+            {"client":"claude","sessionId":"c","totalTokens":10,"costUsd":0,"model":"m","date":"2026-11-28"},
+            {"client":"codex","sessionId":"x","totalTokens":20,"costUsd":0,"model":"m","date":"2026-11-28"}
+        ]);
+        let month_entries = serde_json::json!([
+            {"client":"claude","sessionId":"c","totalTokens":40,"costUsd":0,"model":"m","date":"2026-11-28"},
+            {"client":"codex","sessionId":"x","totalTokens":60,"costUsd":0,"model":"m","date":"2026-11-28"}
+        ]);
+        let anchor = UsageAnchor {
+            date_key: String::from("2026-11-28"),
+            calendar_key: String::from("unused-in-helper"),
+            today: usage_period(baseline_entries.clone()).unwrap(),
+            month: usage_period(month_entries.clone()).unwrap(),
+            all_time: usage_period(month_entries).unwrap(),
+            today_partitions: usage_partitions(baseline_entries).unwrap(),
+        };
+        let job = ScanJob {
+            command: &command,
+            clients: "claude,codex",
+            time_zone: "UTC",
+            timeout_ms: 5_000,
+            workspaces: false,
+            data_dir: &data_dir,
+        };
+        let (today, month, all_time, partitions) =
+            scan_watch_periods(&job, &[String::from("claude")], &anchor)
+                .await
+                .unwrap();
+        assert_eq!(today["totalTokens"], 35);
+        assert_eq!(today["clients"]["claude"], 15);
+        assert_eq!(today["clients"]["codex"], 20);
+        assert_eq!(month["totalTokens"], 105);
+        assert_eq!(month["clients"]["claude"], 45);
+        assert_eq!(month["clients"]["codex"], 60);
+        assert_eq!(all_time["totalTokens"], 105);
+        assert_eq!(partitions["claude"]["totalTokens"], 15);
+        assert_eq!(partitions["codex"]["totalTokens"], 20);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cross_attributed_target_scan_falls_back_to_full_today() {
+        let command = fake_tokscale(
+            r#"#!/usr/bin/env python3
+import json, sys
+clients = ''
+for index, arg in enumerate(sys.argv):
+    if arg == '--client' and index + 1 < len(sys.argv):
+        clients = sys.argv[index + 1]
+def row(client, tokens, session):
+    return {
+        'client': client,
+        'sessionId': session,
+        'totalTokens': tokens,
+        'costUsd': 0,
+        'model': 'm',
+        'date': '2026-11-28'
+    }
+if clients == 'claude':
+    entries = [row('codex', 999, 'cross')]
+elif clients == 'claude,codex':
+    entries = [row('claude', 15, 'c'), row('codex', 20, 'x')]
+else:
+    entries = []
+print(json.dumps({'entries': entries}))
+"#,
+            "cross-attribution-test",
+        );
+        let data_dir = std::env::temp_dir().join(format!(
+            "token-monitor-agent-cross-data-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let baseline_entries = serde_json::json!([
+            {"client":"claude","sessionId":"c","totalTokens":10,"costUsd":0,"model":"m","date":"2026-11-28"},
+            {"client":"codex","sessionId":"x","totalTokens":20,"costUsd":0,"model":"m","date":"2026-11-28"}
+        ]);
+        let anchor = UsageAnchor {
+            date_key: String::from("2026-11-28"),
+            calendar_key: String::from("unused-in-helper"),
+            today: usage_period(baseline_entries.clone()).unwrap(),
+            month: usage_period(baseline_entries.clone()).unwrap(),
+            all_time: usage_period(baseline_entries.clone()).unwrap(),
+            today_partitions: usage_partitions(baseline_entries).unwrap(),
+        };
+        let job = ScanJob {
+            command: &command,
+            clients: "claude,codex",
+            time_zone: "UTC",
+            timeout_ms: 5_000,
+            workspaces: false,
+            data_dir: &data_dir,
+        };
+        let (today, _, _, partitions) =
+            scan_watch_periods(&job, &[String::from("claude")], &anchor)
+                .await
+                .unwrap();
+        assert_eq!(today["totalTokens"], 35);
+        assert_eq!(today["clients"]["claude"], 15);
+        assert_eq!(today["clients"]["codex"], 20);
+        assert_eq!(partitions["claude"]["totalTokens"], 15);
+        assert_eq!(partitions["codex"]["totalTokens"], 20);
+        assert!(
+            partitions
+                .get(crate::watchdelta::UNATTRIBUTED_USAGE_CLIENT)
+                .is_none()
+        );
+    }
 
     #[test]
     fn projects_enabled_summary_gets_project_rollup() {
