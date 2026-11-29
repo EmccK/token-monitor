@@ -408,6 +408,7 @@ mod tests {
         assert_eq!(config.hub_url, "http://flag");
         assert_eq!(config.device_id, "mac-studio");
         assert!(!config.history_enabled);
+        assert!(config.session_usage_archive_enabled);
         assert_eq!(config.interval_ms, 300_000.0);
         assert_eq!(config.limits_refresh_ms, 300_000.0);
     }
@@ -426,6 +427,13 @@ mod tests {
         );
         assert_eq!(config.limits_refresh_mode, "adaptive");
         assert!(!config.watch_enabled);
+
+        let env = env(&[("TOKEN_MONITOR_SESSION_USAGE_ARCHIVE_ENABLED", "0")]);
+        assert!(!config_from(&[], &env, "host").session_usage_archive_enabled);
+        assert!(
+            config_from(&["--sessionArchive".into(), "1".into()], &env, "host")
+                .session_usage_archive_enabled
+        );
     }
     #[test]
     fn all_time_timeout_defaults_to_five_minutes() {

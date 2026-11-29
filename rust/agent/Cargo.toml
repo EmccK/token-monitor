@@ -43,5 +43,6 @@ libc = "0.2"
 dotenvy = "0.15"
 notify = "9.0.0"
 getrandom = "0.4"
+rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"] }
 
 [workspace]

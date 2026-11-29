@@ -1220,6 +1220,7 @@ mod tests {
         let summary = serde_json::json!({
             "deviceId": "d",
             "nativeRanges": {"x": 1},
+            "nativeRangeDays": {"2026-11-27": {"sessions": {}}},
             "allTime": {"totalTokens": 2, "sessions": {"a": {"title": "secret"}}, "projects": {"repo": {"tokens": 2}}},
             "today": {"sessions": {"a": {"title": "secret", "totalTokens": 1}}, "projects": {"repo": {"tokens": 1}}},
             "month": {"sessions": {}, "projects": {"repo": {"tokens": 1}}}
@@ -1230,6 +1231,7 @@ mod tests {
         assert!(payload["today"].get("projects").is_none());
         assert!(payload["month"].get("projects").is_none());
         assert!(payload.get("nativeRanges").is_none());
+        assert!(payload.get("nativeRangeDays").is_none());
         assert!(payload["today"]["sessions"]["a"].get("title").is_none());
     }
 

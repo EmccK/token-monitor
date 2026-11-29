@@ -679,6 +679,7 @@ pub struct CollectionState {
     pub last_include_history: bool,
     pub last_history_scan_succeeded: bool,
     pub last_rollover_history_detected: bool,
+    pub session_archive: Option<crate::sessionarchiveruntime::SessionUsageArchiveRuntime>,
 }
 
 impl Default for CollectionState {
@@ -694,6 +695,7 @@ impl Default for CollectionState {
             last_include_history: false,
             last_history_scan_succeeded: false,
             last_rollover_history_detected: false,
+            session_archive: None,
         }
     }
 }
@@ -907,7 +909,7 @@ async fn collect_usage_once_with_command(
             let mut metadata = crate::sessionpropagation::PropagationMetadata::default();
             Some(
                 crate::nativerange::native_past_ranges_from_days_with_identity(
-                    &Value::Object(native_days),
+                    &Value::Object(native_days.clone()),
                     &today_key,
                     1,
                     &all_time,
@@ -1091,15 +1093,33 @@ async fn collect_usage_once_with_command(
     summary.insert("wslStatus".into(), Value::Null);
     summary.insert("clientStatus".into(), client_status);
     summary.insert("clientHealth".into(), client_health);
+    summary.insert("sessionUsageArchiveFullScan".into(), Value::Bool(full_scan));
     summary.insert("today".into(), today);
     summary.insert("month".into(), month);
     summary.insert("allTime".into(), all_time);
-    if let Some(snapshot) = native_range_snapshot.and_then(|value| value.as_object().cloned()) {
+    if let Some(snapshot) = native_range_snapshot
+        .as_ref()
+        .and_then(|value| value.as_object().cloned())
+    {
         for (key, value) in snapshot {
             summary.insert(key, value);
         }
     }
-    let finalized = finalize_summary(Value::Object(summary), config.projects_enabled)?;
+    if native_range_snapshot.is_some() && full_scan && native_days_complete {
+        let days = native_days
+            .iter()
+            .map(|(key, period)| {
+                let mut day = object();
+                day.insert(
+                    String::from("sessions"),
+                    period.get("sessions").cloned().unwrap_or(Value::Null),
+                );
+                (key.clone(), Value::Object(day))
+            })
+            .collect::<Map<_, _>>();
+        summary.insert(String::from("nativeRangeDays"), Value::Object(days));
+    }
+    let finalized = Value::Object(summary);
     if let Some(anchor) = committed_anchor {
         if let Err(error) = persist_usage_anchor(
             data_dir,
@@ -1275,14 +1295,6 @@ pub(crate) async fn collect_watch_usage_run_with_cursor_and_history(
         cursor_snapshot,
     )
     .await
-}
-
-fn finalize_summary(summary: Value, projects_enabled: bool) -> Result<Value, String> {
-    if projects_enabled {
-        usage_rs::port::apply_project_rollups(Some(vec![summary]))
-    } else {
-        Ok(summary)
-    }
 }
 
 #[cfg(test)]
@@ -1562,18 +1574,6 @@ print(json.dumps({'entries': entries}))
         assert_eq!(partitions["codex"]["totalTokens"], 20);
     }
 
-    #[test]
-    fn projects_enabled_summary_gets_project_rollup() {
-        let summary = serde_json::json!({
-            "month": {"sessions": {"claude:s": {
-                "client": "claude", "sessionId": "s", "projectId": "p", "projectLabel": "Repo", "totalTokens": 3
-            }}}
-        });
-        let finalized = finalize_summary(summary, true).unwrap();
-        assert_eq!(finalized["month"]["projects"]["repo"]["tokens"], 3);
-        let unchanged = finalize_summary(finalized.clone(), false).unwrap();
-        assert_eq!(unchanged, finalized);
-    }
     #[cfg(unix)]
     #[tokio::test]
     async fn full_scan_excludes_cursor_and_merges_snapshot_periods() {
@@ -2023,7 +2023,7 @@ elif '--window' in args:
     while index < len(args):
         if args[index] == '--window' and index + 1 < len(args):
             name = args[index + 1].split(':', 1)[0]
-            windows[name] = {'entries': [row] if name in ('today', 'month', 'allTime') else []}
+            windows[name] = {'entries': [row]}
             index += 2
         else:
             index += 1
@@ -2081,6 +2081,20 @@ else:
         .await
         .unwrap();
         assert!(run.used_full_scan);
+        assert_eq!(
+            run.summary["sessionUsageArchiveFullScan"],
+            Value::Bool(true)
+        );
+        let native_days = run.summary["nativeRangeDays"]
+            .as_object()
+            .unwrap_or_else(|| panic!("full scan must retain archive day input: {}", run.summary));
+        assert_eq!(native_days.len(), 29);
+        for day in native_days.values() {
+            assert_eq!(
+                day.as_object().unwrap().keys().collect::<Vec<_>>(),
+                ["sessions"]
+            );
+        }
         assert!(state.last_rollover_history_detected);
         assert!(state.last_include_history);
         assert!(state.last_history_scan_succeeded);
@@ -2109,6 +2123,29 @@ else:
             invocations.contains("--window"),
             "fake tokscale log: {invocations}"
         );
+
+        let watch = collect_usage_once_with_command(
+            &config,
+            &env,
+            &data_dir,
+            "rollover-test-host",
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            &mut state,
+            None,
+            &command,
+            collected_ms + 1_000,
+        )
+        .await
+        .unwrap();
+        assert!(!watch.used_full_scan);
+        assert_eq!(
+            watch.summary["sessionUsageArchiveFullScan"],
+            Value::Bool(false)
+        );
+        assert!(watch.summary.get("nativeRangeDays").is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -256,6 +256,10 @@ impl CursorUsageSource {
         self.shared.state.lock().unwrap().snapshot.revision
     }
 
+    pub fn lifecycle_busy(&self) -> bool {
+        self.shared.lifecycle.busy()
+    }
+
     pub fn snapshot_usage_key(&self) -> Option<String> {
         crate::cursorsnapshot::snapshot_usage_key(&self.shared.state.lock().unwrap().snapshot)
     }

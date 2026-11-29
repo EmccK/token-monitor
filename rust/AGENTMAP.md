@@ -63,7 +63,7 @@
 
 ### wave 2+ — 状态机/IO/网络(暂不进 napi 单元循环)
 
-orderedSink、deviceState、usageRuntime、deviceRuntime、collector tick 状态机、watcherHost、selfSyncThrottle、sessionUsageArchiveStore、syncPayload、titleSync、limitsRuntime。这些按 rust-anything 既有纪律属于 shell/glue 或异步状态机:用 Rust shell 手写,单元 crate 只承接其中可抽出的纯函数,最终由 agent 行为对照证明。Antigravity 普通 tick self-sync 已按该方式落成首个竖切；session usage archive 的 normalize/update/capture/apply 纯函数核心与 Cursor/Proma/OMP helper 接线已在 `rust/agent/src/sessionarchive.rs` 落地并有 deterministic 单测，但 SQLite store/migration/revision、post path 与 collector 标记仍未接。
+orderedSink、deviceState、usageRuntime、deviceRuntime、collector tick 状态机、watcherHost、selfSyncThrottle、sessionUsageArchiveStore、syncPayload、titleSync、limitsRuntime。这些按 rust-anything 既有纪律属于 shell/glue 或异步状态机:用 Rust shell 手写,单元 crate 只承接其中可抽出的纯函数,最终由 agent 行为对照证明。Antigravity 普通 tick self-sync 已按该方式落成首个竖切；session usage archive 的 normalize/update/capture/apply 纯函数核心与 Cursor/Proma/OMP helper 接线已在 `rust/agent/src/sessionarchive.rs` 落地，`sessionarchivestore.rs` 已接 SQLite store/migration/revision，`sessionarchiveruntime.rs` 已接 agent post 路径与 dry-run read-only fallback，collector 已发射/剥离 `sessionUsageArchiveFullScan` 与 `nativeRangeDays`；daily history archive、`applySessionDayArchive` nativeRanges 投影与其余 collector parity 仍未接。
 
 ## 验证策略
 

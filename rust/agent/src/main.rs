@@ -32,6 +32,12 @@ async fn collect_and_post(
         state,
     )
     .await?;
+    let archive = state
+        .session_archive
+        .as_ref()
+        .ok_or_else(|| String::from("session archive runtime is unavailable"))?;
+    let summary =
+        archive.transform_summary(summary, token_monitor_agent::scan::collection_clock_ms())?;
     uploader
         .post_usage(&config.hub_url, &config.secret, &summary)
         .await?;
@@ -137,7 +143,12 @@ async fn main() {
     if config.once {
         if config.dry_run {
             let mut collection_state = token_monitor_agent::collect::CollectionState::default();
-            match token_monitor_agent::collect::collect_raw_usage_once(
+            let archive_runtime =
+                token_monitor_agent::sessionarchiveruntime::SessionUsageArchiveRuntime::new(
+                    &config, &data_dir, &env, &home, platform, None,
+                );
+            collection_state.session_archive = Some(archive_runtime.clone());
+            let result = token_monitor_agent::collect::collect_raw_usage_once(
                 &config,
                 &env,
                 &data_dir,
@@ -146,8 +157,13 @@ async fn main() {
                 &mut collection_state,
             )
             .await
-            {
-                Ok(summary) => {
+            .and_then(|summary| {
+                archive_runtime
+                    .transform_summary(summary, token_monitor_agent::scan::collection_clock_ms())
+            });
+            let close_result = archive_runtime.close();
+            match (result, close_result) {
+                (Ok(summary), Ok(())) => {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&summary)
@@ -155,15 +171,24 @@ async fn main() {
                     );
                     return;
                 }
-                Err(error) => {
+                (Err(error), _) => {
                     eprintln!("Token Monitor agent collection failed: {error}");
+                    std::process::exit(1);
+                }
+                (Ok(_), Err(error)) => {
+                    eprintln!("[session-archive] close failed: {error}");
                     std::process::exit(1);
                 }
             }
         }
         let mut uploader = token_monitor_agent::upload::SyncUploader::default();
         let mut collection_state = token_monitor_agent::collect::CollectionState::default();
-        match collect_and_post(
+        let archive_runtime =
+            token_monitor_agent::sessionarchiveruntime::SessionUsageArchiveRuntime::new(
+                &config, &data_dir, &env, &home, platform, None,
+            );
+        collection_state.session_archive = Some(archive_runtime.clone());
+        let result = collect_and_post(
             &config,
             &env,
             &data_dir,
@@ -172,11 +197,16 @@ async fn main() {
             true,
             &mut collection_state,
         )
-        .await
-        {
-            Ok(()) => return,
-            Err(error) => {
+        .await;
+        let close_result = archive_runtime.close();
+        match (result, close_result) {
+            (Ok(()), Ok(())) => return,
+            (Err(error), _) => {
                 eprintln!("Token Monitor agent failed: {error}");
+                std::process::exit(1);
+            }
+            (Ok(()), Err(error)) => {
+                eprintln!("[session-archive] close failed: {error}");
                 std::process::exit(1);
             }
         }

@@ -670,7 +670,24 @@ async fn scan_once_and_post(
     };
     let revision = snapshot.as_ref().map(|snapshot| snapshot.revision);
     let used_full_scan = run.used_full_scan;
-    post_summary(ctx.config, uploader, run.summary).await?;
+    if state.session_archive.is_none() {
+        state.session_archive = Some(
+            crate::sessionarchiveruntime::SessionUsageArchiveRuntime::new(
+                ctx.config,
+                ctx.data_dir,
+                ctx.env,
+                ctx.home,
+                ctx.platform,
+                cursor_source,
+            ),
+        );
+    }
+    let summary = state
+        .session_archive
+        .as_ref()
+        .expect("session archive runtime initialized above")
+        .transform_summary(run.summary, now_ms())?;
+    post_summary(ctx.config, uploader, summary).await?;
     if let Some(revision) = revision {
         state.cursor_integration.publish(revision);
     }
@@ -1125,12 +1142,23 @@ pub async fn run_continuous(
         cursor_notify.clone(),
         cursor_integration.clone(),
     );
+    state.session_archive = Some(
+        crate::sessionarchiveruntime::SessionUsageArchiveRuntime::new(
+            config,
+            data_dir,
+            env,
+            home,
+            platform,
+            cursor_source.as_ref(),
+        ),
+    );
     crate::collect::initialize_runtime_input_revisions(
         &mut state,
         &worker_config.clients,
         env,
         home,
     )?;
+    let session_archive = state.session_archive.clone();
     let owned = OwnedRuntimeContext {
         config: worker_config,
         env: env.clone(),
@@ -1379,6 +1407,11 @@ pub async fn run_continuous(
                     source.when_idle().await;
                 }
                 worker.task.abort();
+                if let Some(runtime) = &session_archive
+                    && let Err(error) = runtime.close()
+                {
+                    eprintln!("[session-archive] close failed: {error}");
+                }
                 close_active_watch(&mut watch).await;
                 println!("Token Monitor agent stopped");
                 return Ok(());
@@ -1655,6 +1688,10 @@ mod tests {
         .await;
 
         assert!(outcome.posted, "tick failed: {:?}", outcome.error);
+        assert!(
+            !data_dir.join("session-usage-archive.sqlite").exists(),
+            "dry-run archive capture must not create SQLite state"
+        );
         assert!(
             !outcome.used_full_scan,
             "matching restart cache must not force the warm tick full"
