@@ -1751,6 +1751,7 @@ mod tests {
                 all_time: empty,
                 t3_titles: Value::Null,
                 catalog_title_sources: Value::Null,
+                catalog_projects: serde_json::json!({"today":{},"month":{},"allTime":{},"labels":{}}),
                 today_partitions: Value::Null,
                 cursor_snapshot_key: Some(trusted_key),
                 native_past_ranges: None,

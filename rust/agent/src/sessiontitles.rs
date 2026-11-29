@@ -1094,7 +1094,7 @@ impl SessionTitleState {
         crate::sessionpropagation::PropagationMetadata {
             catalog_projects: Value::Object(catalog_projects),
             metadata_cache: self.metadata_cache.clone(),
-            projects_from_today: true,
+            projects_from_today: false,
             scan_title_clears: HashSet::new(),
             invalidated_title_keys: self.invalidated_title_keys.clone(),
             t3_titles: self

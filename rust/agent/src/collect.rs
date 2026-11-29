@@ -1,5 +1,5 @@
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::config::AgentConfig;
@@ -110,6 +110,7 @@ pub struct UsageAnchor {
     pub all_time: Value,
     pub t3_titles: Value,
     pub catalog_title_sources: Value,
+    pub catalog_projects: Value,
     pub today_partitions: Value,
     pub cursor_snapshot_key: Option<String>,
     pub native_past_ranges: Option<Value>,
@@ -128,6 +129,7 @@ struct NativePeriods {
     scan_title_fallbacks: HashMap<String, String>,
     native_days: serde_json::Map<String, Value>,
     native_days_complete: bool,
+    scan_title_clears: HashSet<String>,
 }
 
 struct ScanJob<'a> {
@@ -139,6 +141,179 @@ struct ScanJob<'a> {
     timeout_ms: u64,
     workspaces: bool,
     data_dir: &'a Path,
+}
+
+fn empty_catalog_projects() -> Value {
+    serde_json::json!({"today":{},"month":{},"allTime":{},"labels":{}})
+}
+
+fn normalized_catalog_projects(value: Option<&Value>) -> Value {
+    let mut normalized = serde_json::Map::new();
+    for period in ["today", "month", "allTime", "labels"] {
+        let entries = value
+            .and_then(|catalog| catalog.get(period))
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        normalized.insert(String::from(period), Value::Object(entries));
+    }
+    Value::Object(normalized)
+}
+
+fn collect_pi_scan_title_clears(report: &Value, clears: &mut HashSet<String>) {
+    let Some(sessions) = report.get("sessions").and_then(Value::as_array) else {
+        return;
+    };
+    for session in sessions {
+        if session.get("client").and_then(Value::as_str) != Some("pi") {
+            continue;
+        }
+        let Some(session_id) = session.get("sessionId").and_then(Value::as_str) else {
+            continue;
+        };
+        if !session_id.is_empty() && session.get("title").and_then(Value::as_str) == Some("") {
+            clears.insert(format!("pi:{session_id}"));
+        }
+    }
+}
+
+fn ledger_or_empty(value: &Value) -> Value {
+    value
+        .as_object()
+        .cloned()
+        .map(Value::Object)
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+fn catalog_project_value<'a>(catalog: &'a Value, period: &str, key: &str) -> Option<&'a Value> {
+    catalog
+        .get(period)
+        .and_then(Value::as_object)
+        .and_then(|entries| entries.get(key))
+}
+
+fn harvest_catalog_project_labels(catalog: &mut Value, periods: &[(&str, &Value)]) {
+    let Some(catalog_object) = catalog.as_object_mut() else {
+        return;
+    };
+    for period in ["today", "month", "allTime"] {
+        let keys = catalog_object
+            .get(period)
+            .and_then(Value::as_object)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|(key, project_id)| {
+                        project_id.as_str().map(|id| (key.clone(), id.to_string()))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if keys.is_empty() {
+            continue;
+        }
+        let Some(period_value) = periods
+            .iter()
+            .find(|(name, _)| *name == period)
+            .map(|(_, value)| value)
+        else {
+            continue;
+        };
+        let Some(sessions) = period_value.get("sessions").and_then(Value::as_object) else {
+            continue;
+        };
+        for (key, project_id) in keys {
+            let Some(label) = sessions
+                .get(&key)
+                .and_then(|session| session.get("projectLabel"))
+                .and_then(Value::as_str)
+                .filter(|label| !label.is_empty())
+            else {
+                continue;
+            };
+            if let Some(labels) = catalog_object
+                .entry(String::from("labels"))
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+            {
+                labels.insert(project_id, Value::String(String::from(label)));
+            }
+        }
+    }
+}
+
+fn apply_catalog_projects_to_anchor(
+    anchor: &mut UsageAnchor,
+    catalog_projects: &Value,
+    current_periods: &[(&str, &Value)],
+) {
+    let Some(today_sessions) = current_periods
+        .iter()
+        .find(|(name, _)| *name == "today")
+        .and_then(|(_, period)| period.get("sessions"))
+        .and_then(Value::as_object)
+    else {
+        return;
+    };
+    let keys = today_sessions.keys().cloned().collect::<Vec<_>>();
+    for key in keys {
+        let today_project_id = today_sessions
+            .get(&key)
+            .and_then(|session| session.get("projectId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        for period_name in ["today", "month", "allTime"] {
+            let anchor_period = match period_name {
+                "today" => &mut anchor.today,
+                "month" => &mut anchor.month,
+                _ => &mut anchor.all_time,
+            };
+            let Some(target) = anchor_period
+                .get_mut("sessions")
+                .and_then(Value::as_object_mut)
+                .and_then(|sessions| sessions.get_mut(&key))
+            else {
+                continue;
+            };
+            let target_project_id = target
+                .get("projectId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let old_source = catalog_project_value(&anchor.catalog_projects, period_name, &key);
+            let owned = json_truthy(old_source)
+                && target_project_id == old_source.and_then(Value::as_str).unwrap_or("");
+            if !target_project_id.is_empty() && !owned {
+                continue;
+            }
+            let current_session = current_periods
+                .iter()
+                .find(|(name, _)| *name == period_name)
+                .and_then(|(_, period)| period.get("sessions"))
+                .and_then(Value::as_object)
+                .and_then(|sessions| sessions.get(&key));
+            let Some(target_object) = target.as_object_mut() else {
+                continue;
+            };
+            if !today_project_id.is_empty() {
+                if let Some(project_id) =
+                    current_session.and_then(|session| session.get("projectId"))
+                {
+                    target_object.insert(String::from("projectId"), project_id.clone());
+                } else {
+                    target_object.remove("projectId");
+                }
+                if let Some(label) = current_session.and_then(|session| session.get("projectLabel"))
+                {
+                    target_object.insert(String::from("projectLabel"), label.clone());
+                } else {
+                    target_object.remove("projectLabel");
+                }
+            } else if !json_truthy(catalog_project_value(catalog_projects, period_name, &key)) {
+                target_object.remove("projectId");
+                target_object.remove("projectLabel");
+            }
+        }
+    }
 }
 
 fn scan_title_fallbacks_from_period(period: &Value) -> HashMap<String, String> {
@@ -225,6 +400,11 @@ async fn scan_full_periods(
         .await?
     };
     let windows_json = prop(&reports, "windows").cloned().unwrap_or(Value::Null);
+    let mut scan_title_clears = HashSet::new();
+    collect_pi_scan_title_clears(
+        windows_json.get("today").unwrap_or(&Value::Null),
+        &mut scan_title_clears,
+    );
     let today_bundle = bundle_from_report_with_cursor(
         prop(&windows_json, "today").unwrap_or(&Value::Null),
         job.data_dir,
@@ -285,6 +465,7 @@ async fn scan_full_periods(
         scan_title_fallbacks,
         native_days,
         native_days_complete,
+        scan_title_clears,
     })
 }
 
@@ -323,7 +504,10 @@ fn daily_session_periods_from_past_days(
         days.insert(key.clone(), period.clone());
     }
     crate::sessionpropagation::revoke_t3_session_links(&mut days, metadata);
-    crate::sessionpropagation::propagate_identity(all_time, &mut days, metadata);
+    let mut identity_metadata = metadata.clone();
+    identity_metadata.projects_from_today = true;
+    identity_metadata.scan_title_clears.clear();
+    crate::sessionpropagation::propagate_identity(all_time, &mut days, &mut identity_metadata);
     days.insert(today_key.to_string(), today.clone());
     Ok(Some(Value::Object(days)))
 }
@@ -373,6 +557,8 @@ async fn scan_watch_periods(
         job.workspaces,
     )
     .await?;
+    let mut scan_title_clears = HashSet::new();
+    collect_pi_scan_title_clears(&today_report, &mut scan_title_clears);
     let today_bundle = bundle_from_report_with_cursor(
         &today_report,
         job.data_dir,
@@ -436,6 +622,7 @@ async fn scan_watch_periods(
             job.workspaces,
         )
         .await?;
+        collect_pi_scan_title_clears(&missing_report, &mut scan_title_clears);
         let missing_bundle = bundle_from_report(&missing_report, job.data_dir, job.workspaces)?;
         unsafe_targeted =
             crate::watchdelta::period_has_usage(&normalized_period_from_bundle(&missing_bundle)?);
@@ -452,6 +639,7 @@ async fn scan_watch_periods(
             job.workspaces,
         )
         .await?;
+        collect_pi_scan_title_clears(&full_report, &mut scan_title_clears);
         let full_bundle = bundle_from_report(&full_report, job.data_dir, job.workspaces)?;
         fresh_partitions = prop(&full_bundle, "byClient")
             .and_then(Value::as_object)
@@ -477,7 +665,10 @@ async fn scan_watch_periods(
     let mut derived = serde_json::Map::new();
     derived.insert(String::from("month"), month);
     derived.insert(String::from("allTime"), all_time);
-    let mut propagation_metadata = crate::sessionpropagation::PropagationMetadata::default();
+    let mut propagation_metadata = crate::sessionpropagation::PropagationMetadata {
+        scan_title_clears: scan_title_clears.clone(),
+        ..crate::sessionpropagation::PropagationMetadata::default()
+    };
     crate::sessionpropagation::propagate_today_projects(
         &today,
         &mut derived,
@@ -494,6 +685,7 @@ async fn scan_watch_periods(
         scan_title_fallbacks,
         native_days: serde_json::Map::new(),
         native_days_complete: false,
+        scan_title_clears,
     })
 }
 
@@ -631,6 +823,7 @@ fn persist_usage_anchor(
         "t3Titles": anchor.t3_titles,
         "todayT3Titles": anchor.t3_titles,
         "catalogTitleSources": anchor.catalog_title_sources,
+        "catalogProjects": anchor.catalog_projects,
         "configFingerprint": anchor_config_fingerprint(clients, all_time_since, projects_enabled, pricing_revision, &anchor.source_revision)?,
         "fullScanAt": crate::runtime::iso_from_ms(anchor.captured_at_ms),
     });
@@ -801,6 +994,7 @@ fn trusted_usage_anchor_with_revision(
             .get("catalogTitleSources")
             .cloned()
             .unwrap_or(Value::Null),
+        catalog_projects: normalized_catalog_projects(saved.get("catalogProjects")),
         // Per-client partitions are deliberately rebuilt by the first anchored
         // all-client tick after restart; they may have changed while the agent
         // was down. `null` is therefore the correct restored in-memory shape.
@@ -1194,6 +1388,7 @@ async fn collect_usage_once_with_command(
         scan_title_fallbacks,
         native_days,
         native_days_complete,
+        scan_title_clears,
     } = periods;
     let title_fallback_anchor = watch_anchor.as_ref().or(state.usage_anchor.as_ref());
     let mut title_state = crate::sessiontitles::SessionTitleState::from_anchor(
@@ -1224,6 +1419,10 @@ async fn collect_usage_once_with_command(
         all_time = value;
     }
     let mut propagation_metadata = title_state.propagation_metadata();
+    propagation_metadata.scan_title_clears = scan_title_clears;
+    propagation_metadata.catalog_projects = title_fallback_anchor
+        .map(|anchor| normalized_catalog_projects(Some(&anchor.catalog_projects)))
+        .unwrap_or_else(empty_catalog_projects);
     if !full_scan {
         let mut derived_periods = serde_json::Map::new();
         derived_periods.insert(String::from("month"), month);
@@ -1241,10 +1440,13 @@ async fn collect_usage_once_with_command(
         for (client, period) in partitions {
             partition_periods.insert(client, period);
         }
+        let mut partition_metadata = propagation_metadata.clone();
+        partition_metadata.projects_from_today = true;
+        partition_metadata.scan_title_clears.clear();
         crate::sessionpropagation::propagate_today_projects(
             &today,
             &mut partition_periods,
-            &mut propagation_metadata,
+            &mut partition_metadata,
         );
         today_partitions = Value::Object(partition_periods);
     }
@@ -1281,6 +1483,7 @@ async fn collect_usage_once_with_command(
             all_time: all_time.clone(),
             t3_titles,
             catalog_title_sources,
+            catalog_projects: propagation_metadata.catalog_projects.clone(),
             today_partitions,
             cursor_snapshot_key,
             native_past_ranges: native_past_ranges.clone(),
@@ -1559,8 +1762,13 @@ async fn collect_usage_once_with_command(
     } else {
         state.last_daily_live_capture = None;
     }
+    harvest_catalog_project_labels(
+        &mut propagation_metadata.catalog_projects,
+        &[("today", &today), ("month", &month), ("allTime", &all_time)],
+    );
     let finalized = Value::Object(summary);
-    if let Some(anchor) = committed_anchor {
+    if let Some(mut anchor) = committed_anchor {
+        anchor.catalog_projects = propagation_metadata.catalog_projects.clone();
         if let Err(error) = persist_usage_anchor(
             data_dir,
             &anchor,
@@ -1579,14 +1787,39 @@ async fn collect_usage_once_with_command(
         && let Some(anchor) = state.usage_anchor.as_mut()
     {
         let (t3_titles, catalog_title_sources) = title_state.ledger_values();
+        let catalog_projects = propagation_metadata.catalog_projects.clone();
+        let titles_changed = ledger_or_empty(&anchor.t3_titles) != ledger_or_empty(&t3_titles);
+        let sources_changed = ledger_or_empty(&anchor.catalog_title_sources)
+            != ledger_or_empty(&catalog_title_sources);
+        let projects_changed = anchor.catalog_projects != catalog_projects;
         apply_title_ledger_to_anchor(
             anchor,
             &t3_titles,
             &[("today", &today), ("month", &month), ("allTime", &all_time)],
         );
+        if projects_changed {
+            apply_catalog_projects_to_anchor(
+                anchor,
+                &catalog_projects,
+                &[("today", &today), ("month", &month), ("allTime", &all_time)],
+            );
+        }
         anchor.t3_titles = t3_titles;
         anchor.catalog_title_sources = catalog_title_sources;
+        anchor.catalog_projects = catalog_projects;
         anchor.today_partitions = today_partitions;
+        if (titles_changed || sources_changed || projects_changed)
+            && let Err(error) = persist_usage_anchor(
+                data_dir,
+                anchor,
+                &clients,
+                &config.all_time_since,
+                config.projects_enabled,
+                &tick_pricing_revision,
+            )
+        {
+            eprintln!("collector anchor write failed: {error}");
+        }
     }
     Ok(CollectionRun {
         summary: finalized,
@@ -1839,6 +2072,376 @@ mod tests {
         )
     }
 
+    #[test]
+    fn pi_scan_title_clears_require_an_explicit_empty_string() {
+        let mut clears = HashSet::new();
+        collect_pi_scan_title_clears(
+            &serde_json::json!({"sessions": [
+                {"client":"pi","sessionId":"clear","title":""},
+                {"client":"pi","sessionId":"missing"},
+                {"client":"pi","sessionId":"null","title":null},
+                {"client":"pi","sessionId":"","title":""},
+                {"client":"claude","sessionId":"not-pi","title":""}
+            ]}),
+            &mut clears,
+        );
+        assert_eq!(clears, HashSet::from([String::from("pi:clear")]));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pi_empty_scan_title_clears_only_pi_rows_across_watch_periods() {
+        let command = fake_tokscale(
+            r#"#!/usr/bin/env python3
+import json
+entries = [
+    {'client': 'pi', 'sessionId': 'clear', 'totalTokens': 10, 'costUsd': 0, 'model': 'm', 'date': '2026-11-28'},
+    {'client': 'pi', 'sessionId': 'keep', 'totalTokens': 10, 'costUsd': 0, 'model': 'm', 'date': '2026-11-28'},
+    {'client': 'claude', 'sessionId': 'c', 'totalTokens': 10, 'costUsd': 0, 'model': 'm', 'date': '2026-11-28'}
+]
+sessions = [
+    {'client': 'pi', 'sessionId': 'clear', 'title': ''},
+    {'client': 'pi', 'sessionId': 'keep'},
+    {'client': 'claude', 'sessionId': 'c', 'title': ''}
+]
+print(json.dumps({'entries': entries, 'sessions': sessions}))
+"#,
+            "pi-title-clear-test",
+        );
+        let data_dir = std::env::temp_dir().join(format!(
+            "token-monitor-agent-pi-clear-data-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let baseline_entries = serde_json::json!([
+            {"client":"pi","sessionId":"clear","totalTokens":5,"costUsd":0,"model":"m","date":"2026-11-28","sessionTitle":"Pi title"},
+            {"client":"pi","sessionId":"keep","totalTokens":5,"costUsd":0,"model":"m","date":"2026-11-28","sessionTitle":"Keep title"},
+            {"client":"claude","sessionId":"c","totalTokens":5,"costUsd":0,"model":"m","date":"2026-11-28","sessionTitle":"Claude title"}
+        ]);
+        let month_entries = serde_json::json!([
+            {"client":"pi","sessionId":"clear","totalTokens":15,"costUsd":0,"model":"m","date":"2026-11-28","sessionTitle":"Pi title"},
+            {"client":"pi","sessionId":"keep","totalTokens":15,"costUsd":0,"model":"m","date":"2026-11-28","sessionTitle":"Keep title"},
+            {"client":"claude","sessionId":"c","totalTokens":15,"costUsd":0,"model":"m","date":"2026-11-28","sessionTitle":"Claude title"}
+        ]);
+        let bundle = crate::scan::extract_usage_bundle(
+            serde_json::json!({"entries": baseline_entries.clone()}),
+            true,
+        )
+        .unwrap();
+        let anchor = UsageAnchor {
+            date_key: String::from("2026-11-28"),
+            calendar_key: String::from("unused-in-helper"),
+            today: usage_period(baseline_entries).unwrap(),
+            month: usage_period(month_entries.clone()).unwrap(),
+            all_time: usage_period(month_entries).unwrap(),
+            t3_titles: Value::Null,
+            catalog_title_sources: Value::Null,
+            catalog_projects: empty_catalog_projects(),
+            today_partitions: crate::watchdelta::complete_today_partitions(
+                prop(&bundle, "byClient").unwrap_or(&Value::Null),
+                "pi,claude",
+            )
+            .unwrap(),
+            cursor_snapshot_key: None,
+            native_past_ranges: None,
+            daily_session_past_days: None,
+            pricing_revision: String::from("test-pricing"),
+            source_revision: String::from("test-source"),
+            captured_at_ms: 0,
+        };
+        let job = ScanJob {
+            command: &command,
+            clients: "pi,claude",
+            scan_clients: "pi,claude",
+            cursor_snapshot: None,
+            time_zone: "UTC",
+            timeout_ms: 5_000,
+            workspaces: false,
+            data_dir: &data_dir,
+        };
+        let periods = scan_watch_periods(&job, &[], &anchor).await.unwrap();
+        assert_eq!(
+            periods.scan_title_clears,
+            HashSet::from([String::from("pi:clear")])
+        );
+        for period in [&periods.month, &periods.all_time] {
+            let sessions = period.get("sessions").and_then(Value::as_object).unwrap();
+            assert!(sessions["pi:clear"].get("title").is_none());
+            assert_eq!(sessions["pi:keep"]["title"], "Keep title");
+            assert_eq!(sessions["claude:c"]["title"], "Claude title");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collect_watch_pipeline_applies_pi_scan_title_clears() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-pi-pipeline-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let collected_ms = collection_clock_ms();
+        let today_key = local_today_key(collected_ms).unwrap();
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+today = '__TODAY__'
+entries = [
+    {'client': 'pi', 'sessionId': 'clear', 'totalTokens': 10, 'costUsd': 0, 'model': 'm', 'date': today},
+    {'client': 'pi', 'sessionId': 'keep', 'totalTokens': 10, 'costUsd': 0, 'model': 'm', 'date': today}
+]
+sessions = [
+    {'client': 'pi', 'sessionId': 'clear', 'title': ''},
+    {'client': 'pi', 'sessionId': 'keep'}
+]
+if '--help' in args or '-h' in args:
+    print('Usage: tokscale [options] [command]\n--client <clients> [possible values: pi]')
+else:
+    print(json.dumps({'entries': entries, 'sessions': sessions}))
+"#
+        .replace("__TODAY__", &today_key);
+        let command = fake_tokscale(&script, "pi-pipeline-title-clear-test");
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let argv = vec![
+            String::from("--clients"),
+            String::from("pi"),
+            String::from("--projects"),
+            String::from("0"),
+            String::from("--history"),
+            String::from("0"),
+        ];
+        let config = crate::config::config_from(&argv, &env, "pi-pipeline-test");
+        let baseline_entries = serde_json::json!([
+            {"client":"pi","sessionId":"clear","totalTokens":5,"costUsd":0,"model":"m","date":today_key,"sessionTitle":"Pi title"},
+            {"client":"pi","sessionId":"keep","totalTokens":5,"costUsd":0,"model":"m","date":today_key,"sessionTitle":"Keep title"}
+        ]);
+        let month_entries = serde_json::json!([
+            {"client":"pi","sessionId":"clear","totalTokens":15,"costUsd":0,"model":"m","date":today_key,"sessionTitle":"Pi title"},
+            {"client":"pi","sessionId":"keep","totalTokens":15,"costUsd":0,"model":"m","date":today_key,"sessionTitle":"Keep title"}
+        ]);
+        let bundle = crate::scan::extract_usage_bundle(
+            serde_json::json!({"entries": baseline_entries.clone()}),
+            true,
+        )
+        .unwrap();
+        let mut state = CollectionState {
+            usage_anchor: Some(UsageAnchor {
+                date_key: today_key.clone(),
+                calendar_key: crate::scan::collection_calendar_key(collected_ms).unwrap(),
+                today: usage_period(baseline_entries).unwrap(),
+                month: usage_period(month_entries.clone()).unwrap(),
+                all_time: usage_period(month_entries).unwrap(),
+                t3_titles: Value::Null,
+                catalog_title_sources: Value::Null,
+                catalog_projects: empty_catalog_projects(),
+                today_partitions: crate::watchdelta::complete_today_partitions(
+                    prop(&bundle, "byClient").unwrap_or(&Value::Null),
+                    "pi",
+                )
+                .unwrap(),
+                cursor_snapshot_key: None,
+                native_past_ranges: None,
+                daily_session_past_days: None,
+                pricing_revision: String::from("test-pricing"),
+                source_revision: String::from("test-source"),
+                captured_at_ms: collected_ms,
+            }),
+            ..CollectionState::default()
+        };
+        let run = collect_usage_once_with_command(
+            &config,
+            &env,
+            &data_dir,
+            "pi-pipeline-host",
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            &mut state,
+            None,
+            &command,
+            collected_ms,
+            None,
+        )
+        .await
+        .unwrap();
+        for period in ["today", "month", "allTime"] {
+            let sessions = run.summary[period]["sessions"].as_object().unwrap();
+            if period == "today" {
+                assert_eq!(sessions["pi:clear"]["title"].as_str().unwrap_or(""), "");
+                assert_eq!(sessions["pi:keep"]["title"].as_str().unwrap_or(""), "");
+            } else {
+                assert_eq!(sessions["pi:clear"]["title"].as_str().unwrap_or(""), "");
+                assert_eq!(sessions["pi:keep"]["title"], "Keep title");
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watch_pipeline_moves_catalog_owned_project_and_persists_frozen_anchor() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-project-watch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        let workspace = root.join("new-project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let collected_ms = collection_clock_ms();
+        let today_key = local_today_key(collected_ms).unwrap();
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+today = '__TODAY__'
+workspace = '__WORKSPACE__'
+entry = {
+    'client': 'claude', 'sessionId': 's', 'workspaceKey': 'w',
+    'totalTokens': 10, 'costUsd': 0, 'model': 'm', 'date': today
+}
+native_entry = {
+    'client': 'claude', 'sessionId': 'native', 'workspaceKey': 'w',
+    'totalTokens': 10, 'costUsd': 0, 'model': 'm', 'date': today
+}
+if '--help' in args or '-h' in args:
+    print('Usage: tokscale [options] [command]\n--client <clients> [possible values: claude]')
+else:
+    print(json.dumps({
+        'entries': [entry, native_entry],
+        'workspaces': [{'workspaceKey': 'w', 'path': workspace, 'label': 'new-project'}]
+    }))
+"#
+        .replace("__TODAY__", &today_key)
+        .replace("__WORKSPACE__", &workspace.to_string_lossy());
+        let command = fake_tokscale(&script, "catalog-project-watch-test");
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let argv = vec![
+            String::from("--clients"),
+            String::from("claude"),
+            String::from("--history"),
+            String::from("0"),
+        ];
+        let config = crate::config::config_from(&argv, &env, "catalog-project-watch-test");
+        let new_identity =
+            crate::sessionmeta::project_identity(&workspace.to_string_lossy(), &data_dir);
+        let new_project_id = new_identity["projectId"].as_str().unwrap().to_string();
+        let key = "claude:s";
+        let baseline_entries = serde_json::json!([
+            {"client":"claude","sessionId":"s","totalTokens":5,"costUsd":0,"model":"m","date":today_key,"projectId":"project-old","projectLabel":"Old project"},
+            {"client":"claude","sessionId":"native","totalTokens":5,"costUsd":0,"model":"m","date":today_key,"projectId":"native-old","projectLabel":"Native old"}
+        ]);
+        let month_entries = serde_json::json!([
+            {"client":"claude","sessionId":"s","totalTokens":15,"costUsd":0,"model":"m","date":today_key,"projectId":"project-old","projectLabel":"Old project"},
+            {"client":"claude","sessionId":"native","totalTokens":15,"costUsd":0,"model":"m","date":today_key,"projectId":"native-old","projectLabel":"Native old"}
+        ]);
+        let bundle = crate::scan::extract_usage_bundle(
+            serde_json::json!({"entries": baseline_entries.clone()}),
+            true,
+        )
+        .unwrap();
+        let mut state = CollectionState {
+            usage_anchor: Some(UsageAnchor {
+                date_key: today_key.clone(),
+                calendar_key: crate::scan::collection_calendar_key(collected_ms).unwrap(),
+                today: usage_period(baseline_entries).unwrap(),
+                month: usage_period(month_entries.clone()).unwrap(),
+                all_time: usage_period(month_entries).unwrap(),
+                t3_titles: Value::Null,
+                catalog_title_sources: Value::Null,
+                catalog_projects: serde_json::json!({
+                    "today":{key:new_project_id},
+                    "month":{key:"project-old"},
+                    "allTime":{key:"project-old"},
+                    "labels":{"project-old":"Old project"}
+                }),
+                today_partitions: crate::watchdelta::complete_today_partitions(
+                    prop(&bundle, "byClient").unwrap_or(&Value::Null),
+                    "claude",
+                )
+                .unwrap(),
+                cursor_snapshot_key: None,
+                native_past_ranges: None,
+                daily_session_past_days: None,
+                pricing_revision: String::from("test-pricing"),
+                source_revision: String::from("test-source"),
+                captured_at_ms: collected_ms,
+            }),
+            ..CollectionState::default()
+        };
+        let run = collect_usage_once_with_command(
+            &config,
+            &env,
+            &data_dir,
+            "catalog-project-watch-host",
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            &mut state,
+            None,
+            &command,
+            collected_ms,
+            None,
+        )
+        .await
+        .unwrap();
+        for period in ["today", "month", "allTime"] {
+            let session = &run.summary[period]["sessions"][key];
+            assert_eq!(session["projectId"], new_project_id);
+            assert_eq!(session["projectLabel"], "new-project");
+        }
+        let native_key = "claude:native";
+        assert_eq!(
+            run.summary["today"]["sessions"][native_key]["projectId"],
+            new_project_id
+        );
+        for period in ["month", "allTime"] {
+            let session = &run.summary[period]["sessions"][native_key];
+            assert_eq!(session["projectId"], "native-old");
+            assert_eq!(session["projectLabel"], "Native old");
+        }
+        assert_eq!(run.summary["month"]["totalTokens"], 40);
+        let anchor = state.usage_anchor.as_ref().unwrap();
+        assert_eq!(anchor.catalog_projects["month"][key], new_project_id);
+        assert_eq!(anchor.catalog_projects["allTime"][key], new_project_id);
+        assert_eq!(
+            anchor.catalog_projects["labels"][new_project_id.as_str()],
+            "new-project"
+        );
+        assert_eq!(anchor.month["sessions"][key]["projectId"], new_project_id);
+        assert_eq!(anchor.month["totalTokens"], 30);
+        assert_eq!(
+            anchor.month["sessions"][native_key]["projectId"],
+            "native-old"
+        );
+        let saved_anchor: Value = serde_json::from_str(
+            &std::fs::read_to_string(data_dir.join("collector-anchor.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            saved_anchor["catalogProjects"]["month"][key],
+            new_project_id
+        );
+        assert_eq!(
+            saved_anchor["month"]["sessions"][key]["projectId"],
+            new_project_id
+        );
+        assert_eq!(saved_anchor["month"]["totalTokens"], 30);
+        assert_eq!(
+            saved_anchor["month"]["sessions"][native_key]["projectId"],
+            "native-old"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn targeted_watch_scan_replaces_partition_and_applies_exact_delta() {
@@ -1899,6 +2502,7 @@ print(json.dumps({'entries': entries}))
             all_time: usage_period(month_entries).unwrap(),
             t3_titles: Value::Null,
             catalog_title_sources: Value::Null,
+            catalog_projects: empty_catalog_projects(),
             today_partitions: usage_partitions(baseline_entries).unwrap(),
             cursor_snapshot_key: None,
             native_past_ranges: None,
@@ -1986,6 +2590,7 @@ print(json.dumps({'entries': entries}))
             all_time: usage_period(baseline_entries.clone()).unwrap(),
             t3_titles: Value::Null,
             catalog_title_sources: Value::Null,
+            catalog_projects: empty_catalog_projects(),
             today_partitions: usage_partitions(baseline_entries).unwrap(),
             cursor_snapshot_key: None,
             native_past_ranges: None,
@@ -2054,6 +2659,7 @@ print(json.dumps({'entries': entries}))
             all_time: usage_period(baseline_entries).unwrap(),
             t3_titles: Value::Null,
             catalog_title_sources: Value::Null,
+            catalog_projects: empty_catalog_projects(),
             today_partitions: Value::Null,
             cursor_snapshot_key: None,
             native_past_ranges: None,
@@ -2538,6 +3144,160 @@ print(json.dumps({'schemaVersion': 1, 'windows': windows}))
     }
 
     #[test]
+    fn catalog_projects_anchor_round_trips_and_missing_shape_normalizes() {
+        let root = std::env::temp_dir().join(format!(
+            "tm-catalog-projects-roundtrip-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let now = crate::runtime::now_ms();
+        let catalog_projects = serde_json::json!({
+            "today": {"antigravity:s":"project-a"},
+            "month": {"antigravity:s":"project-a"},
+            "allTime": {},
+            "labels": {"project-a":"Project A"}
+        });
+        let anchor = UsageAnchor {
+            date_key: local_today_key(now).unwrap(),
+            calendar_key: crate::scan::collection_calendar_key(now).unwrap(),
+            today: serde_json::json!({"sessions":{}}),
+            month: serde_json::json!({"sessions":{}}),
+            all_time: serde_json::json!({"sessions":{}}),
+            t3_titles: Value::Null,
+            catalog_title_sources: Value::Null,
+            catalog_projects: catalog_projects.clone(),
+            today_partitions: Value::Null,
+            cursor_snapshot_key: None,
+            native_past_ranges: None,
+            daily_session_past_days: None,
+            pricing_revision: String::from("pricing-v1"),
+            source_revision: String::from("source-v1"),
+            captured_at_ms: now,
+        };
+        persist_usage_anchor(
+            &root,
+            &anchor,
+            "antigravity",
+            "2024-01-01",
+            true,
+            "pricing-v1",
+        )
+        .unwrap();
+        let saved: Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("collector-anchor.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["catalogProjects"], catalog_projects);
+        let loaded = trusted_usage_anchor_with_revision(
+            &root,
+            "antigravity",
+            "2024-01-01",
+            true,
+            "pricing-v1",
+            "source-v1",
+            now,
+        )
+        .unwrap();
+        assert_eq!(loaded.catalog_projects, catalog_projects);
+
+        let mut without_catalog = saved.as_object().cloned().unwrap();
+        without_catalog.remove("catalogProjects");
+        std::fs::write(
+            root.join("collector-anchor.json"),
+            serde_json::to_string(&Value::Object(without_catalog)).unwrap(),
+        )
+        .unwrap();
+        let loaded = trusted_usage_anchor_with_revision(
+            &root,
+            "antigravity",
+            "2024-01-01",
+            true,
+            "pricing-v1",
+            "source-v1",
+            now,
+        )
+        .unwrap();
+        assert_eq!(loaded.catalog_projects, empty_catalog_projects());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn watch_anchor_catalog_projects_update_only_owned_rows() {
+        let move_key = "antigravity:move";
+        let drop_key = "antigravity:drop";
+        let keep_key = "antigravity:keep";
+        let session = |project_id: Option<&str>| {
+            if let Some(project_id) = project_id {
+                serde_json::json!({"projectId": project_id, "projectLabel": project_id})
+            } else {
+                serde_json::json!({})
+            }
+        };
+        let mut anchor = UsageAnchor {
+            date_key: String::from("2026-11-28"),
+            calendar_key: String::from("UTC|gregory"),
+            today: serde_json::json!({"sessions": {
+                move_key: {}, drop_key: {}, keep_key: {}
+            }}),
+            month: serde_json::json!({"sessions": {
+                move_key: session(Some("p1")),
+                drop_key: session(Some("p1")),
+                keep_key: {"projectId":"native","projectLabel":"Native"}
+            }}),
+            all_time: serde_json::json!({"sessions": {}}),
+            t3_titles: Value::Null,
+            catalog_title_sources: Value::Null,
+            catalog_projects: serde_json::json!({
+                "today":{},
+                "month":{move_key:"p1",drop_key:"p1",keep_key:"p1"},
+                "allTime":{},
+                "labels":{}
+            }),
+            today_partitions: Value::Null,
+            cursor_snapshot_key: None,
+            native_past_ranges: None,
+            daily_session_past_days: None,
+            pricing_revision: String::from("pricing"),
+            source_revision: String::from("source"),
+            captured_at_ms: 0,
+        };
+        let current_today = serde_json::json!({"sessions": {
+            move_key: session(Some("p2")),
+            drop_key: session(None),
+            keep_key: session(Some("p2"))
+        }});
+        let current_month = serde_json::json!({"sessions": {
+            move_key: session(Some("p2")),
+            drop_key: session(None),
+            keep_key: session(Some("p2"))
+        }});
+        let current_all_time = serde_json::json!({"sessions": {}});
+        let new_catalog = serde_json::json!({
+            "today":{},
+            "month":{move_key:"p2"},
+            "allTime":{},
+            "labels":{"p2":"p2"}
+        });
+        apply_catalog_projects_to_anchor(
+            &mut anchor,
+            &new_catalog,
+            &[
+                ("today", &current_today),
+                ("month", &current_month),
+                ("allTime", &current_all_time),
+            ],
+        );
+        let sessions = anchor.month["sessions"].as_object().unwrap();
+        assert_eq!(sessions[move_key]["projectId"], "p2");
+        assert_eq!(sessions[move_key]["projectLabel"], "p2");
+        assert!(sessions[drop_key].get("projectId").is_none());
+        assert!(sessions[drop_key].get("projectLabel").is_none());
+        assert_eq!(sessions[keep_key]["projectId"], "native");
+        assert_eq!(sessions[keep_key]["projectLabel"], "Native");
+    }
+
+    #[test]
     fn input_invalidation_clears_anchor_and_shared_trusted_key() {
         let mut state = CollectionState::default();
         state
@@ -2551,6 +3311,7 @@ print(json.dumps({'schemaVersion': 1, 'windows': windows}))
             all_time: serde_json::json!({}),
             t3_titles: Value::Null,
             catalog_title_sources: Value::Null,
+            catalog_projects: empty_catalog_projects(),
             today_partitions: Value::Null,
             cursor_snapshot_key: Some(String::from("cursor-key")),
             native_past_ranges: None,
@@ -2653,6 +3414,7 @@ else:
                 all_time: empty,
                 t3_titles: Value::Null,
                 catalog_title_sources: Value::Null,
+                catalog_projects: empty_catalog_projects(),
                 today_partitions: usage_partitions(serde_json::json!([])).unwrap(),
                 cursor_snapshot_key: None,
                 native_past_ranges: None,
@@ -2947,6 +3709,12 @@ else:
             state.usage_anchor.as_ref().unwrap().t3_titles["claude:native"],
             Value::String(String::from("Late T3 title"))
         );
+        let saved_anchor: Value = serde_json::from_str(
+            &std::fs::read_to_string(data_dir.join("collector-anchor.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved_anchor["t3Titles"]["claude:native"], "Late T3 title");
+        assert!(saved_anchor["catalogProjects"].get("today").is_some());
         let yesterday_key = crate::scan::day_key_add_days(&today_key, -1).unwrap();
         assert_eq!(
             watch.summary["dailySessionPeriods"][&yesterday_key]["sessions"]["claude:native"]["title"],

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct PropagationMetadata {
     pub catalog_projects: Value,
     pub metadata_cache: HashMap<String, Value>,
@@ -209,7 +209,7 @@ pub fn propagate_today_projects(
                     .get_mut(period_name)
                     .and_then(Value::as_object_mut)
                 {
-                    if catalog_today_has_key && !session_project_id.is_empty() {
+                    if catalog_today_has_key {
                         sources.insert(key.clone(), Value::String(session_project_id.clone()));
                     } else {
                         sources.remove(key);
@@ -603,5 +603,69 @@ mod tests {
         assert_eq!(row["contextWindow"], 0);
         assert_eq!(row["contextTokens"], 0);
         assert!(row.get("turnEnded").is_none());
+    }
+
+    #[test]
+    fn watch_project_identity_does_not_overwrite_non_catalog_rows() {
+        let today = json!({"sessions": {"claude:s": {
+            "client": "claude", "projectId": "p2", "projectLabel": "New"
+        }}});
+        let mut periods = periods(json!({"month": {"sessions": {"claude:s": {
+            "client": "claude", "projectId": "p1", "projectLabel": "Old"
+        }}}}));
+        let mut metadata = PropagationMetadata {
+            projects_from_today: false,
+            catalog_projects: json!({"today":{},"month":{},"allTime":{},"labels":{}}),
+            ..PropagationMetadata::default()
+        };
+        propagate_today_projects(&today, &mut periods, &mut metadata);
+        let row = &periods["month"]["sessions"]["claude:s"];
+        assert_eq!(row["projectId"], "p1");
+        assert_eq!(row["projectLabel"], "Old");
+    }
+
+    #[test]
+    fn catalog_owned_project_follows_fresh_scan_and_updates_sources() {
+        let key = "antigravity:s";
+        let today = json!({"sessions": {key: {
+            "client": "antigravity", "projectId": "p2", "projectLabel": "New"
+        }}});
+        let mut periods = periods(json!({"month": {"sessions": {key: {
+            "client": "antigravity", "projectId": "p1", "projectLabel": "Old"
+        }}}}));
+        let mut metadata = PropagationMetadata {
+            projects_from_today: false,
+            catalog_projects: json!({
+                "today":{key:"p1"},"month":{key:"p1"},"allTime":{},"labels":{}
+            }),
+            ..PropagationMetadata::default()
+        };
+        propagate_today_projects(&today, &mut periods, &mut metadata);
+        let row = &periods["month"]["sessions"][key];
+        assert_eq!(row["projectId"], "p2");
+        assert_eq!(row["projectLabel"], "New");
+        assert_eq!(metadata.catalog_projects["month"][key], "p2");
+    }
+
+    #[test]
+    fn confirmed_catalog_project_removal_clears_owned_rows_and_sources() {
+        let key = "antigravity:s";
+        let today = json!({"sessions": {key: {"client": "antigravity"}}});
+        let mut periods = periods(json!({"month": {"sessions": {key: {
+            "client": "antigravity", "projectId": "p1", "projectLabel": "Old"
+        }}}}));
+        let mut metadata = PropagationMetadata {
+            projects_from_today: false,
+            catalog_projects: json!({"today":{},"month":{key:"p1"},"allTime":{},"labels":{}}),
+            ..PropagationMetadata::default()
+        };
+        metadata
+            .metadata_cache
+            .insert(String::from(key), json!({"catalogProjectResolved": true}));
+        propagate_today_projects(&today, &mut periods, &mut metadata);
+        let row = &periods["month"]["sessions"][key];
+        assert!(row.get("projectId").is_none());
+        assert!(row.get("projectLabel").is_none());
+        assert!(metadata.catalog_projects["month"].get(key).is_none());
     }
 }

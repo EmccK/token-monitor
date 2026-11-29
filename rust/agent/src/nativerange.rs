@@ -30,7 +30,12 @@ pub fn native_past_ranges_from_days_with_identity(
     let Some(periods) = ranges.get_mut("periods").and_then(Value::as_object_mut) else {
         return Err(String::from("native past range periods are missing"));
     };
-    metadata.projects_from_today = true;
+    // JS passes a fresh metadata object here: `projectsFromToday` is true and
+    // the Pi scan-clear set is not part of this construction call.
+    let mut construction_metadata = metadata.clone();
+    construction_metadata.projects_from_today = true;
+    construction_metadata.scan_title_clears.clear();
+    let metadata = &mut construction_metadata;
     let mut current = Map::new();
     for name in ["week", "last7", "last30"] {
         if let Some(period) = periods.get(name).cloned() {
