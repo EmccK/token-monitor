@@ -94,6 +94,8 @@ def rows(scan):
             'messageCount': 3,
             'model': 'claude-test-model',
             'sessionTitle': 'integration session title %04d' % index,
+            'firstUserMessage': 'private first prompt %04d' % index,
+            'customTitle': 'private custom title %04d' % index,
             'date': today,
             'startedAt': today + 'T01:00:00.000Z',
             'lastUsedAt': today + 'T02:00:00.000Z',
@@ -150,6 +152,36 @@ fn install_fake_tokscale(root: &Path) {
         let mut permissions = std::fs::metadata(&bin).unwrap().permissions();
         permissions.set_mode(0o755);
         std::fs::set_permissions(&bin, permissions).unwrap();
+    }
+}
+
+fn install_t3_titles(root: &Path) {
+    let dir = root.join("home").join(".t3").join("userdata");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = rusqlite::Connection::open(dir.join("statev2.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, deleted_at TEXT, updated_at TEXT);\
+         CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, driver TEXT, provider TEXT, payload_json TEXT);",
+    )
+    .unwrap();
+    for index in 0..40 {
+        let native_id = format!("sess-{index:04}-{}", "x".repeat(6000));
+        let title = format!("t3 integration title {index:04}");
+        let thread = format!("app-{index}");
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, NULL, '2026-01-01')",
+            rusqlite::params![thread, title],
+        )
+        .unwrap();
+        let payload = serde_json::json!({
+            "nativeThreadRef": {"driver": "claudeAgent", "nativeId": native_id}
+        })
+        .to_string();
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, 'claudeAgent', NULL, ?)",
+            rusqlite::params![thread, payload],
+        )
+        .unwrap();
     }
 }
 
@@ -545,6 +577,7 @@ fn agent_publishes_full_then_delta_fixed_ranges_to_the_real_hub() {
     let root = fixture_root();
     let agent_binary = install_agent_copy(&root);
     install_fake_tokscale(&root);
+    install_t3_titles(&root);
     let mut hub = spawn_hub(&root);
     let proxy = start_proxy(hub.port);
     let mut agent = spawn_agent(&root, &agent_binary, proxy.port);
@@ -759,11 +792,14 @@ fn agent_publishes_full_then_delta_fixed_ranges_to_the_real_hub() {
             .and_then(serde_json::Value::as_object)
             .is_some_and(|sessions| sessions.values().any(|session| {
                 session.get("title").and_then(serde_json::Value::as_str)
-                    == Some("integration session title 0000")
+                    == Some("t3 integration title 0000")
             })),
-        "ordinary ingest must preserve the negotiated canonical title"
+        "ordinary ingest must carry the resolver canonical title rather than the scan label"
     );
     assert!(!ingest_wire.contains("firstUserMessage"));
+    assert!(!ingest_wire.contains("private first prompt 0000"));
+    assert!(!ingest_wire.contains("customTitle"));
+    assert!(!ingest_wire.contains("private custom title 0000"));
     assert!(
         puts.iter().any(|exchange| {
             json_body(&exchange.request_body)
@@ -883,7 +919,7 @@ fn agent_publishes_full_then_delta_fixed_ranges_to_the_real_hub() {
             .get(3)
             .and_then(|detail| detail.get("title"))
             .and_then(serde_json::Value::as_str),
-        Some("integration session title 0000"),
+        Some("t3 integration title 0000"),
         "the real hub must retain the acknowledged fixed-range session title"
     );
 

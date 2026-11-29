@@ -223,10 +223,17 @@ pub fn propagate_today_projects(
                     session.get("title").cloned().unwrap(),
                 );
             } else if metadata.scan_title_clears.contains(key)
-                || (metadata.invalidated_title_keys.contains(key)
-                    && metadata.t3_titles.get(key).is_some_and(|title| {
-                        target.get("title").and_then(Value::as_str) == Some(title.as_str())
-                    }))
+                || (metadata.invalidated_title_keys.contains(key) && {
+                    let invalidated_title = metadata
+                        .metadata_cache
+                        .get(key)
+                        .and_then(|entry| entry.get("invalidatedTitle"))
+                        .and_then(Value::as_str);
+                    let ledger_title = metadata.t3_titles.get(key).map(String::as_str);
+                    invalidated_title.or(ledger_title).is_some_and(|title| {
+                        target.get("title").and_then(Value::as_str) == Some(title)
+                    })
+                })
             {
                 target.remove("title");
             }
@@ -405,7 +412,7 @@ pub fn revoke_t3_session_links(days: &mut Map<String, Value>, metadata: &Propaga
             .metadata_cache
             .get(&key)
             .and_then(|entry| entry.get("invalidatedTitle"))
-            == Some(&Value::Bool(true));
+            .is_some_and(|value| truthy(Some(value)));
         if !invalidated {
             continue;
         }

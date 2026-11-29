@@ -108,6 +108,8 @@ pub struct UsageAnchor {
     pub today: Value,
     pub month: Value,
     pub all_time: Value,
+    pub t3_titles: Value,
+    pub catalog_title_sources: Value,
     pub today_partitions: Value,
     pub cursor_snapshot_key: Option<String>,
     pub native_past_ranges: Option<Value>,
@@ -123,6 +125,7 @@ struct NativePeriods {
     month: Value,
     all_time: Value,
     today_partitions: Value,
+    scan_title_fallbacks: HashMap<String, String>,
     native_days: serde_json::Map<String, Value>,
     native_days_complete: bool,
 }
@@ -136,6 +139,37 @@ struct ScanJob<'a> {
     timeout_ms: u64,
     workspaces: bool,
     data_dir: &'a Path,
+}
+
+fn scan_title_fallbacks_from_period(period: &Value) -> HashMap<String, String> {
+    period
+        .get("sessions")
+        .and_then(Value::as_object)
+        .map(|sessions| {
+            sessions
+                .iter()
+                .filter_map(|(key, session)| {
+                    session
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .filter(|title| !title.is_empty())
+                        .map(|title| (key.clone(), title.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn scan_title_fallbacks_from_partitions(partitions: &Value) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if let Some(periods) = partitions.as_object() {
+        for period in periods.values() {
+            for (key, title) in scan_title_fallbacks_from_period(period) {
+                out.entry(key).or_insert(title);
+            }
+        }
+    }
+    out
 }
 
 async fn scan_full_periods(
@@ -242,11 +276,13 @@ async fn scan_full_periods(
             bundle_from_report_with_cursor(report, job.data_dir, job.workspaces, cursor_day)?;
         native_days.insert(key, normalized_period_from_bundle(&bundle)?);
     }
+    let scan_title_fallbacks = scan_title_fallbacks_from_period(&today);
     Ok(NativePeriods {
         today,
         month,
         all_time,
         today_partitions,
+        scan_title_fallbacks,
         native_days,
         native_days_complete,
     })
@@ -264,6 +300,7 @@ fn daily_session_periods_from_past_days(
     all_time_since: &str,
     all_time: &Value,
     today: &Value,
+    metadata: &mut crate::sessionpropagation::PropagationMetadata,
 ) -> Result<Option<Value>, String> {
     let day_keys = crate::scan::native_range_past_days(today_key, true)?;
     let Some(oldest) = day_keys.last() else {
@@ -285,13 +322,8 @@ fn daily_session_periods_from_past_days(
         }
         days.insert(key.clone(), period.clone());
     }
-    let metadata = crate::sessionpropagation::PropagationMetadata::default();
-    crate::sessionpropagation::revoke_t3_session_links(&mut days, &metadata);
-    let mut metadata = crate::sessionpropagation::PropagationMetadata {
-        projects_from_today: true,
-        ..crate::sessionpropagation::PropagationMetadata::default()
-    };
-    crate::sessionpropagation::propagate_identity(all_time, &mut days, &mut metadata);
+    crate::sessionpropagation::revoke_t3_session_links(&mut days, metadata);
+    crate::sessionpropagation::propagate_identity(all_time, &mut days, metadata);
     days.insert(today_key.to_string(), today.clone());
     Ok(Some(Value::Object(days)))
 }
@@ -453,11 +485,13 @@ async fn scan_watch_periods(
     );
     let month = derived.remove("month").unwrap_or(Value::Null);
     let all_time = derived.remove("allTime").unwrap_or(Value::Null);
+    let scan_title_fallbacks = scan_title_fallbacks_from_partitions(&fresh);
     Ok(NativePeriods {
         today,
         month,
         all_time,
         today_partitions,
+        scan_title_fallbacks,
         native_days: serde_json::Map::new(),
         native_days_complete: false,
     })
@@ -594,6 +628,9 @@ fn persist_usage_anchor(
         "today": anchor.today,
         "month": anchor.month,
         "allTime": anchor.all_time,
+        "t3Titles": anchor.t3_titles,
+        "todayT3Titles": anchor.t3_titles,
+        "catalogTitleSources": anchor.catalog_title_sources,
         "configFingerprint": anchor_config_fingerprint(clients, all_time_since, projects_enabled, pricing_revision, &anchor.source_revision)?,
         "fullScanAt": crate::runtime::iso_from_ms(anchor.captured_at_ms),
     });
@@ -612,6 +649,63 @@ fn persist_usage_anchor(
         serde_json::to_string(&record).map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())
+}
+
+fn apply_title_ledger_to_anchor(
+    anchor: &mut UsageAnchor,
+    new_titles: &Value,
+    current_periods: &[(&str, &Value)],
+) {
+    let old_titles = anchor.t3_titles.clone();
+    let mut keys = std::collections::HashSet::new();
+    if let Some(entries) = old_titles.as_object() {
+        keys.extend(entries.keys().cloned());
+    }
+    if let Some(entries) = new_titles.as_object() {
+        keys.extend(entries.keys().cloned());
+    }
+    for key in keys {
+        let new_title = new_titles.get(&key).and_then(Value::as_str);
+        let old_title = old_titles.get(&key).and_then(Value::as_str);
+        for (period_name, current_period) in current_periods {
+            let anchor_period = match *period_name {
+                "today" => &mut anchor.today,
+                "month" => &mut anchor.month,
+                _ => &mut anchor.all_time,
+            };
+            let Some(row) = anchor_period
+                .get_mut("sessions")
+                .and_then(Value::as_object_mut)
+                .and_then(|sessions| sessions.get_mut(&key))
+                .and_then(Value::as_object_mut)
+            else {
+                continue;
+            };
+            if let Some(title) = new_title {
+                row.insert(String::from("title"), Value::String(title.to_string()));
+                continue;
+            }
+            let was_confirmed_removal = new_titles.get(&key).is_some_and(Value::is_null);
+            if !was_confirmed_removal
+                || old_title.is_none_or(|old| row.get("title").and_then(Value::as_str) != Some(old))
+            {
+                continue;
+            }
+            let fallback = current_period
+                .get("sessions")
+                .and_then(Value::as_object)
+                .and_then(|sessions| sessions.get(&key))
+                .and_then(|session| session.get("title"))
+                .and_then(Value::as_str)
+                .filter(|title| Some(*title) != old_title)
+                .map(str::to_string);
+            if let Some(title) = fallback {
+                row.insert(String::from("title"), Value::String(title));
+            } else {
+                row.remove("title");
+            }
+        }
+    }
 }
 
 fn json_truthy(value: Option<&Value>) -> bool {
@@ -698,6 +792,15 @@ fn trusted_usage_anchor_with_revision(
         today: saved.get("today").cloned()?,
         month: saved.get("month").cloned()?,
         all_time: saved.get("allTime").cloned()?,
+        t3_titles: saved
+            .get("todayT3Titles")
+            .or_else(|| saved.get("t3Titles"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        catalog_title_sources: saved
+            .get("catalogTitleSources")
+            .cloned()
+            .unwrap_or(Value::Null),
         // Per-client partitions are deliberately rebuilt by the first anchored
         // all-client tick after restart; they may have changed while the agent
         // was down. `null` is therefore the correct restored in-memory shape.
@@ -1084,23 +1187,76 @@ async fn collect_usage_once_with_command(
         scan_watch_periods(&scan_job, &target_clients, anchor).await?
     };
     let NativePeriods {
-        today,
-        month,
-        all_time,
-        today_partitions,
+        mut today,
+        mut month,
+        mut all_time,
+        mut today_partitions,
+        scan_title_fallbacks,
         native_days,
         native_days_complete,
     } = periods;
+    let title_fallback_anchor = watch_anchor.as_ref().or(state.usage_anchor.as_ref());
+    let mut title_state = crate::sessiontitles::SessionTitleState::from_anchor(
+        title_fallback_anchor.map(|anchor| &anchor.t3_titles),
+        title_fallback_anchor.map(|anchor| &anchor.catalog_title_sources),
+    );
+    title_state.seed_scan_title_fallbacks(scan_title_fallbacks);
+    let mut title_periods = serde_json::Map::new();
+    title_periods.insert(String::from("today"), today.clone());
+    if full_scan {
+        title_periods.insert(String::from("month"), month.clone());
+        title_periods.insert(String::from("allTime"), all_time.clone());
+    }
+    crate::sessiontitles::apply_session_title_metadata(
+        &mut title_periods,
+        Path::new(&home),
+        env,
+        &mut title_state,
+        full_scan,
+    );
+    if let Some(value) = title_periods.remove("today") {
+        today = value;
+    }
+    if let Some(value) = title_periods.remove("month") {
+        month = value;
+    }
+    if let Some(value) = title_periods.remove("allTime") {
+        all_time = value;
+    }
+    let mut propagation_metadata = title_state.propagation_metadata();
+    if !full_scan {
+        let mut derived_periods = serde_json::Map::new();
+        derived_periods.insert(String::from("month"), month);
+        derived_periods.insert(String::from("allTime"), all_time);
+        crate::sessionpropagation::propagate_today_projects(
+            &today,
+            &mut derived_periods,
+            &mut propagation_metadata,
+        );
+        month = derived_periods.remove("month").unwrap_or(Value::Null);
+        all_time = derived_periods.remove("allTime").unwrap_or(Value::Null);
+    }
+    if let Some(partitions) = today_partitions.as_object().cloned() {
+        let mut partition_periods = serde_json::Map::new();
+        for (client, period) in partitions {
+            partition_periods.insert(client, period);
+        }
+        crate::sessionpropagation::propagate_today_projects(
+            &today,
+            &mut partition_periods,
+            &mut propagation_metadata,
+        );
+        today_partitions = Value::Object(partition_periods);
+    }
     let native_past_ranges = if full_scan {
         if native_days_complete && !native_days.is_empty() {
-            let mut metadata = crate::sessionpropagation::PropagationMetadata::default();
             Some(
                 crate::nativerange::native_past_ranges_from_days_with_identity(
                     &Value::Object(native_days.clone()),
                     &today_key,
                     1,
                     &all_time,
-                    &mut metadata,
+                    &mut propagation_metadata,
                 )?,
             )
         } else {
@@ -1116,12 +1272,15 @@ async fn collect_usage_once_with_command(
     if full_scan {
         let cursor_snapshot_key =
             active_cursor_snapshot.and_then(crate::cursorsnapshot::snapshot_usage_key);
+        let (t3_titles, catalog_title_sources) = title_state.ledger_values();
         committed_anchor = Some(UsageAnchor {
             date_key: today_key.clone(),
             calendar_key,
             today: today.clone(),
             month: month.clone(),
             all_time: all_time.clone(),
+            t3_titles,
+            catalog_title_sources,
             today_partitions,
             cursor_snapshot_key,
             native_past_ranges: native_past_ranges.clone(),
@@ -1275,14 +1434,13 @@ async fn collect_usage_once_with_command(
         &observed_at,
     )?;
     let native_range_snapshot = if let Some(past_ranges) = &native_past_ranges {
-        let mut metadata = crate::sessionpropagation::PropagationMetadata::default();
         crate::nativerange::compose_native_ranges(
             past_ranges,
             &today,
             &config.all_time_since,
             &Value::Null,
             false,
-            &mut metadata,
+            &mut propagation_metadata,
         )?
     } else {
         None
@@ -1346,7 +1504,7 @@ async fn collect_usage_once_with_command(
     summary.insert("clientHealth".into(), client_health);
     summary.insert("sessionUsageArchiveFullScan".into(), Value::Bool(full_scan));
     summary.insert("today".into(), today.clone());
-    summary.insert("month".into(), month);
+    summary.insert("month".into(), month.clone());
     summary.insert("allTime".into(), all_time.clone());
     if let Some(snapshot) = native_range_snapshot
         .as_ref()
@@ -1385,6 +1543,7 @@ async fn collect_usage_once_with_command(
                 &config.all_time_since,
                 &all_time,
                 &today,
+                &mut propagation_metadata,
             )?
         {
             summary.insert(String::from("dailySessionPeriods"), daily_periods);
@@ -1419,6 +1578,14 @@ async fn collect_usage_once_with_command(
     } else if let Some(today_partitions) = committed_anchor_partitions
         && let Some(anchor) = state.usage_anchor.as_mut()
     {
+        let (t3_titles, catalog_title_sources) = title_state.ledger_values();
+        apply_title_ledger_to_anchor(
+            anchor,
+            &t3_titles,
+            &[("today", &today), ("month", &month), ("allTime", &all_time)],
+        );
+        anchor.t3_titles = t3_titles;
+        anchor.catalog_title_sources = catalog_title_sources;
         anchor.today_partitions = today_partitions;
     }
     Ok(CollectionRun {
@@ -1730,6 +1897,8 @@ print(json.dumps({'entries': entries}))
             today: usage_period(baseline_entries.clone()).unwrap(),
             month: usage_period(month_entries.clone()).unwrap(),
             all_time: usage_period(month_entries).unwrap(),
+            t3_titles: Value::Null,
+            catalog_title_sources: Value::Null,
             today_partitions: usage_partitions(baseline_entries).unwrap(),
             cursor_snapshot_key: None,
             native_past_ranges: None,
@@ -1815,6 +1984,8 @@ print(json.dumps({'entries': entries}))
             today: usage_period(baseline_entries.clone()).unwrap(),
             month: usage_period(baseline_entries.clone()).unwrap(),
             all_time: usage_period(baseline_entries.clone()).unwrap(),
+            t3_titles: Value::Null,
+            catalog_title_sources: Value::Null,
             today_partitions: usage_partitions(baseline_entries).unwrap(),
             cursor_snapshot_key: None,
             native_past_ranges: None,
@@ -1881,6 +2052,8 @@ print(json.dumps({'entries': entries}))
             today: usage_period(baseline_entries.clone()).unwrap(),
             month: usage_period(baseline_entries.clone()).unwrap(),
             all_time: usage_period(baseline_entries).unwrap(),
+            t3_titles: Value::Null,
+            catalog_title_sources: Value::Null,
             today_partitions: Value::Null,
             cursor_snapshot_key: None,
             native_past_ranges: None,
@@ -2121,6 +2294,7 @@ print(json.dumps({'schemaVersion': 1, 'windows': windows}))
                     "2024-01-01",
                     &periods.all_time,
                     &periods.today,
+                    &mut crate::sessionpropagation::PropagationMetadata::default(),
                 )
                 .unwrap()
                 .is_none(),
@@ -2198,6 +2372,9 @@ print(json.dumps({'schemaVersion': 1, 'windows': windows}))
             "month": {"entries": [{"client":"cursor","totalTokens":8}]},
             "allTime": {"entries": [{"client":"cursor","totalTokens":9}]},
             "todayPartitions": {"cursor": {"totalTokens": 7}},
+            "t3Titles": {"claude:native": "Remembered"},
+            "todayT3Titles": {"claude:native": "Remembered"},
+            "catalogTitleSources": {"claude:native": "t3"},
             "cursorSnapshotKey": "cursor-key",
             "nativePastRanges": {"cursor": {"days": {}}},
             "fullScanAt": "2000-01-01T00:00:00.000Z"
@@ -2251,6 +2428,8 @@ print(json.dumps({'schemaVersion': 1, 'windows': windows}))
         assert!(anchor.captured_at_ms > 0);
         assert_eq!(anchor.cursor_snapshot_key.as_deref(), Some("cursor-key"));
         assert!(anchor.native_past_ranges.is_some());
+        assert_eq!(anchor.t3_titles["claude:native"], "Remembered");
+        assert_eq!(anchor.catalog_title_sources["claude:native"], "t3");
 
         write_trusted_anchor_fixture(
             &root,
@@ -2370,6 +2549,8 @@ print(json.dumps({'schemaVersion': 1, 'windows': windows}))
             today: serde_json::json!({}),
             month: serde_json::json!({}),
             all_time: serde_json::json!({}),
+            t3_titles: Value::Null,
+            catalog_title_sources: Value::Null,
             today_partitions: Value::Null,
             cursor_snapshot_key: Some(String::from("cursor-key")),
             native_past_ranges: None,
@@ -2470,6 +2651,8 @@ else:
                 today: empty.clone(),
                 month: empty.clone(),
                 all_time: empty,
+                t3_titles: Value::Null,
+                catalog_title_sources: Value::Null,
                 today_partitions: usage_partitions(serde_json::json!([])).unwrap(),
                 cursor_snapshot_key: None,
                 native_past_ranges: None,
@@ -2632,6 +2815,218 @@ else:
             watch_daily[&today_key]["sessions"]["claude:rollover-session"]["lastUsedAt"],
             Value::String(format!("{today_key}T01:00:00.000Z")),
             "Today must still come from the live watch scan: {watch_daily:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watch_propagates_t3_title_renames_misses_and_invalidation() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-t3-watch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let collected_ms = collection_clock_ms();
+        let today_key = local_today_key(collected_ms).unwrap();
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+today = '__TODAY__'
+row = {
+    'client': 'claude',
+    'sessionId': 'native',
+    'totalTokens': 10,
+    'inputTokens': 6,
+    'outputTokens': 4,
+    'cacheReadTokens': 0,
+    'cacheCreationTokens': 0,
+    'costUsd': 0,
+    'messageCount': 1,
+    'model': 'claude-test-model',
+    'sessionTitle': 'Scan label',
+    'date': today,
+    'lastUsedAt': today + 'T01:00:00.000Z'
+}
+if '--help' in args or '-h' in args:
+    print('Usage: tokscale [options] [command]\n--client <clients> [possible values: claude]')
+elif '--window' in args:
+    windows = {}
+    index = 0
+    while index < len(args):
+        if args[index] == '--window' and index + 1 < len(args):
+            name = args[index + 1].split(':', 1)[0]
+            windows[name] = {'entries': [dict(row)]}
+            index += 2
+        else:
+            index += 1
+    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+else:
+    print(json.dumps({'entries': [row]}))
+"#
+        .replace("__TODAY__", &today_key);
+        let command = fake_tokscale(&script, "t3-watch-metadata-test");
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let argv = vec![
+            String::from("--clients"),
+            String::from("claude"),
+            String::from("--projects"),
+            String::from("0"),
+            String::from("--history"),
+            String::from("0"),
+        ];
+        let config = crate::config::config_from(&argv, &env, "t3-watch-test");
+        let mut state = CollectionState::default();
+        let t3_dir = home.join(".t3/userdata");
+        std::fs::create_dir_all(&t3_dir).unwrap();
+        let t3_file = t3_dir.join("statev2.sqlite");
+        let db = rusqlite::Connection::open(&t3_file).unwrap();
+        db.execute_batch("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, deleted_at TEXT, updated_at TEXT);CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, driver TEXT, provider TEXT, payload_json TEXT);").unwrap();
+        drop(db);
+
+        let initial = collect_usage_once_with_command(
+            &config,
+            &env,
+            &data_dir,
+            "t3-watch-host",
+            CollectionMode::Full {
+                force_history: false,
+            },
+            &mut state,
+            None,
+            &command,
+            collected_ms,
+            Some("UTC"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            initial.summary["today"]["sessions"]["claude:native"]["title"],
+            "Scan label"
+        );
+
+        let db = rusqlite::Connection::open(&t3_file).unwrap();
+        db.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('app','Late T3 title',NULL,'2026-01-01')", []).unwrap();
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('app','claudeAgent',NULL,?)",
+            [String::from("{\"nativeThreadRef\":{\"driver\":\"claudeAgent\",\"nativeId\":\"native\"}}")],
+        ).unwrap();
+        drop(db);
+        let watch = collect_usage_once_with_command(
+            &config,
+            &env,
+            &data_dir,
+            "t3-watch-host",
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            &mut state,
+            None,
+            &command,
+            collected_ms + 1_000,
+            Some("UTC"),
+        )
+        .await
+        .unwrap();
+        for period in ["today", "month", "allTime"] {
+            assert_eq!(
+                watch.summary[period]["sessions"]["claude:native"]["title"],
+                "Late T3 title"
+            );
+            assert_eq!(
+                watch.summary[period]["totalTokens"],
+                initial.summary[period]["totalTokens"]
+            );
+        }
+        assert_eq!(
+            state.usage_anchor.as_ref().unwrap().t3_titles["claude:native"],
+            Value::String(String::from("Late T3 title"))
+        );
+        let yesterday_key = crate::scan::day_key_add_days(&today_key, -1).unwrap();
+        assert_eq!(
+            watch.summary["dailySessionPeriods"][&yesterday_key]["sessions"]["claude:native"]["title"],
+            "Late T3 title",
+            "closed daily rows receive the title identity without rewriting their usage"
+        );
+
+        let hidden = t3_dir.join("statev2.sqlite.hidden");
+        std::fs::rename(&t3_file, &hidden).unwrap();
+        let missed = collect_usage_once_with_command(
+            &config,
+            &env,
+            &data_dir,
+            "t3-watch-host",
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            &mut state,
+            None,
+            &command,
+            collected_ms + 2_000,
+            Some("UTC"),
+        )
+        .await
+        .unwrap();
+        for period in ["today", "month", "allTime"] {
+            assert_eq!(
+                missed.summary[period]["sessions"]["claude:native"]["title"],
+                "Late T3 title"
+            );
+        }
+        assert_eq!(
+            missed.summary["dailySessionPeriods"][&yesterday_key]["sessions"]["claude:native"]["title"],
+            "Late T3 title"
+        );
+
+        std::fs::rename(&hidden, &t3_file).unwrap();
+        let db = rusqlite::Connection::open(&t3_file).unwrap();
+        db.execute("UPDATE orchestration_v2_projection_threads SET deleted_at = '2026-01-02' WHERE thread_id = 'app'", []).unwrap();
+        drop(db);
+        let invalidated = collect_usage_once_with_command(
+            &config,
+            &env,
+            &data_dir,
+            "t3-watch-host",
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            &mut state,
+            None,
+            &command,
+            collected_ms + 3_000,
+            Some("UTC"),
+        )
+        .await
+        .unwrap();
+        for period in ["today", "month", "allTime"] {
+            assert_eq!(
+                invalidated.summary[period]["sessions"]["claude:native"]["title"],
+                "Scan label"
+            );
+            assert_eq!(
+                invalidated.summary[period]["totalTokens"],
+                initial.summary[period]["totalTokens"]
+            );
+        }
+        assert_eq!(
+            invalidated.summary["dailySessionPeriods"][&yesterday_key]["sessions"]["claude:native"]
+                ["title"],
+            "Scan label"
+        );
+        assert_eq!(
+            invalidated.summary["today"]["sessions"]["claude:native"].get("t3Title"),
+            None
+        );
+        assert_eq!(
+            state.usage_anchor.as_ref().unwrap().t3_titles["claude:native"],
+            Value::Null
         );
         let _ = std::fs::remove_dir_all(root);
     }

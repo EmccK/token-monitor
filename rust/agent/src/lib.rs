@@ -69,6 +69,7 @@ pub mod sessionarchiveruntime;
 pub mod sessionarchivestore;
 pub mod sessionmeta;
 pub mod sessionpropagation;
+pub mod sessiontitles;
 pub mod sources;
 pub mod syncprocess;
 pub mod tickschedule;

@@ -1749,6 +1749,8 @@ mod tests {
                 today: empty.clone(),
                 month: empty.clone(),
                 all_time: empty,
+                t3_titles: Value::Null,
+                catalog_title_sources: Value::Null,
                 today_partitions: Value::Null,
                 cursor_snapshot_key: Some(trusted_key),
                 native_past_ranges: None,
