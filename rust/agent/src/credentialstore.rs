@@ -174,10 +174,10 @@ pub fn read_regular_file_no_follow(file_path: &Path, description: &str) -> Resul
             return Err(std::io::Error::last_os_error().to_string());
         }
     }
-    let mut raw = String::new();
-    file.read_to_string(&mut raw)
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)
         .map_err(|error| error.to_string())?;
-    Ok(raw)
+    Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
 fn normalize_document(value: &Value) -> Result<Value, String> {
@@ -207,14 +207,34 @@ fn normalize_document(value: &Value) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+#[cfg(test)]
+type WriteFailure = std::sync::Arc<dyn Fn(&Value) -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub struct CredentialStore {
     pub file_path: PathBuf,
+    #[cfg(test)]
+    write_failure: Option<WriteFailure>,
 }
 
 impl CredentialStore {
     pub fn new(file_path: PathBuf) -> Self {
-        Self { file_path }
+        Self {
+            file_path,
+            #[cfg(test)]
+            write_failure: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_write_failure(
+        file_path: PathBuf,
+        write_failure: impl Fn(&Value) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            file_path,
+            write_failure: Some(std::sync::Arc::new(write_failure)),
+        }
     }
 
     pub fn read_document(&self) -> Result<Value, String> {
@@ -230,6 +250,14 @@ impl CredentialStore {
     }
 
     pub fn write_document(&self, document: &Value) -> Result<Value, String> {
+        #[cfg(test)]
+        if self
+            .write_failure
+            .as_ref()
+            .is_some_and(|failure| failure(document))
+        {
+            return Err(String::from("injected credential write failure"));
+        }
         // Saving through an existing store first validates the on-disk
         // document; malformed or future-version credentials are never reset.
         if self.file_path.exists() {
@@ -257,6 +285,7 @@ mod tests {
     fn malformed_and_unknown_versions_are_never_rewritten() {
         for contents in [
             "{broken",
+            "{\"version\":0,\"credentials\":{},\"migrations\":{}}\n",
             "{\"version\":2,\"credentials\":{},\"migrations\":{}}\n",
         ] {
             let root = tempdir("malformed");
@@ -269,6 +298,21 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&file).unwrap(), contents);
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    #[test]
+    fn invalid_utf8_is_malformed_and_never_rewritten() {
+        let root = tempdir("invalid-utf8");
+        let file = root.join("agent-sync-credentials.json");
+        let bytes = [
+            b'{', b'"', b'v', b'e', b'r', b's', b'i', b'o', b'n', b'"', b':', 0xff, b'}',
+        ];
+        std::fs::write(&file, bytes).unwrap();
+        let store = CredentialStore::new(file.clone());
+        assert!(store.read_document().is_err());
+        assert!(store.write_document(&empty_document()).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]

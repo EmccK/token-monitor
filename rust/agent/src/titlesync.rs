@@ -90,9 +90,13 @@ fn validate_row(row: &Value) -> Result<(), String> {
         .get("deviceId")
         .and_then(Value::as_str)
         .ok_or_else(|| String::from("invalid_journal"))?;
-    let auth_value = row
-        .get("headers")
-        .and_then(|headers| headers.get("authorization"));
+    let Some(headers) = row.get("headers") else {
+        return Err(String::from("invalid_journal"));
+    };
+    if !headers.is_object() {
+        return Err(String::from("invalid_journal"));
+    }
+    let auth_value = headers.get("authorization");
     if let Some(auth) = auth_value
         && auth.as_str().is_none_or(str::is_empty)
     {
@@ -450,7 +454,22 @@ impl AgentTitleSync {
         is_alive: AliveProbe,
         logger: Logger,
     ) -> Self {
-        let store = CredentialStore::new(data_dir.join("agent-sync-credentials.json"));
+        Self::from_parts(
+            CredentialStore::new(data_dir.join("agent-sync-credentials.json")),
+            timeout_ms,
+            refresh_ms,
+            is_alive,
+            logger,
+        )
+    }
+
+    fn from_parts(
+        store: CredentialStore,
+        timeout_ms: u64,
+        refresh_ms: i64,
+        is_alive: AliveProbe,
+        logger: Logger,
+    ) -> Self {
         Self {
             store,
             negotiator: TitleNegotiator::new(timeout_ms, refresh_ms),
@@ -464,6 +483,17 @@ impl AgentTitleSync {
             is_alive,
             logger,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_store_parts(
+        store: CredentialStore,
+        timeout_ms: u64,
+        refresh_ms: i64,
+        is_alive: AliveProbe,
+        logger: Logger,
+    ) -> Self {
+        Self::from_parts(store, timeout_ms, refresh_ms, is_alive, logger)
     }
 
     pub fn invalidate(&self) {
@@ -488,15 +518,11 @@ impl AgentTitleSync {
             let mut control = self.control.lock().unwrap();
             if control.requested != context || control.requested_enabled != enabled {
                 control.epoch += 1;
-                drop(control);
                 self.negotiator.invalidate();
-                let mut control = self.control.lock().unwrap();
                 control.requested = context.clone();
                 control.requested_enabled = enabled;
-                control.epoch
-            } else {
-                control.epoch
             }
+            control.epoch
         };
         let _lane = self.lane.lock().await;
         if version != self.current_epoch() {
@@ -565,7 +591,7 @@ impl AgentTitleSync {
                 self.negotiator.invalidate();
             }
         }
-        self.cleanup(&mut operation).await;
+        self.cleanup(&mut operation).await?;
         if version != self.current_epoch() {
             return Ok(disabled());
         }
@@ -606,7 +632,7 @@ impl AgentTitleSync {
         Ok(result)
     }
 
-    async fn cleanup(&self, operation: &mut Operation) {
+    async fn cleanup(&self, operation: &mut Operation) -> Result<(), String> {
         for row in pending_rows(&operation.state).into_iter().take(4) {
             let mut acknowledged = false;
             if let (Some(hub), Some(device)) = (
@@ -632,9 +658,7 @@ impl AgentTitleSync {
                 active_row(&operation.state).unwrap_or(Value::Null),
                 remaining,
             );
-            if save(operation, next).is_err() {
-                return;
-            }
+            save(operation, next)?;
         }
         let pending = pending_rows(&operation.state).len();
         if pending > 0 {
@@ -642,6 +666,7 @@ impl AgentTitleSync {
                 "[title-sync] {pending} cleanup request(s) pending; retrying on later uploads."
             ));
         }
+        Ok(())
     }
 }
 
@@ -694,18 +719,21 @@ mod tests {
         requests: Receiver<(String, String, String)>,
     }
 
-    fn hub(responses: Vec<&str>) -> Hub {
+    fn hub_with_status(responses: Vec<(&str, &str)>) -> Hub {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let (sender, receiver) = channel();
-        let bodies: Vec<String> = responses.into_iter().map(str::to_string).collect();
+        let bodies: Vec<(String, String)> = responses
+            .into_iter()
+            .map(|(status, body)| (status.to_string(), body.to_string()))
+            .collect();
         std::thread::spawn(move || {
-            for body in bodies {
+            for (status, body) in bodies {
                 let (mut stream, _) = listener.accept().unwrap();
                 sender.send(read_request(&mut stream)).unwrap();
                 write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 )
                 .unwrap();
@@ -715,6 +743,10 @@ mod tests {
             url: format!("http://{address}"),
             requests: receiver,
         }
+    }
+
+    fn hub(responses: Vec<&str>) -> Hub {
+        hub_with_status(responses.into_iter().map(|body| ("200 OK", body)).collect())
     }
 
     const CAPABILITY: &str =
@@ -731,6 +763,53 @@ mod tests {
     fn journal(root: &Path) -> Value {
         let raw = std::fs::read_to_string(root.join("agent-sync-credentials.json")).unwrap();
         serde_json::from_str(&raw).unwrap()
+    }
+
+    fn journal_state(root: &Path) -> Value {
+        journal(root)["credentials"]["hub"]["titleSync"].clone()
+    }
+
+    fn write_title_state(root: &Path, state: Value) {
+        let store = CredentialStore::new(root.join("agent-sync-credentials.json"));
+        store
+            .write_document(&serde_json::json!({
+                "version":1,
+                "credentials":{"hub":{"titleSync":state}},
+                "migrations":{}
+            }))
+            .unwrap();
+    }
+
+    fn pending_row(
+        hub_url: &str,
+        device_id: &str,
+        authorization: Option<&str>,
+        index: usize,
+    ) -> Value {
+        let mut headers = Map::new();
+        if let Some(authorization) = authorization {
+            headers.insert(
+                String::from("authorization"),
+                Value::String(authorization.to_string()),
+            );
+        }
+        serde_json::json!({
+            "hubUrl":hub_url,
+            "deviceId":device_id,
+            "headers":Value::Object(headers),
+            "id":format!("00000000-0000-4000-8000-{index:012x}")
+        })
+    }
+
+    fn controller_with_store(_root: &Path, store: CredentialStore) -> AgentTitleSync {
+        AgentTitleSync::with_store_parts(store, 500, 60_000, Arc::new(|_| false), Arc::new(|_| {}))
+    }
+
+    fn store_with_failure(
+        root: &Path,
+        failure: impl Fn(&Value) -> bool + Send + Sync + 'static,
+    ) -> CredentialStore {
+        CredentialStore::with_write_failure(root.join("agent-sync-credentials.json"), failure)
     }
 
     #[tokio::test]
@@ -819,6 +898,482 @@ mod tests {
         let raw = std::fs::read_to_string(root.join("agent-sync-credentials.json")).unwrap();
         assert!(!raw.contains("Bearer new"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn admission_write_failure_never_sends_on_and_recovers_when_writable() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = tempdir("admission-write-failure");
+        let server = hub(vec![
+            CAPABILITY,
+            CAPABILITY,
+            "{\"ok\":true,\"enabled\":true,\"generation\":8}",
+        ]);
+        let failing = Arc::new(AtomicBool::new(true));
+        let failure_flag = failing.clone();
+        let store = store_with_failure(&root, move |_| failure_flag.load(Ordering::SeqCst));
+        let sync = controller_with_store(&root, store);
+        assert_eq!(
+            sync.negotiate(&server.url, "device", Some("Bearer secret"), true)
+                .await,
+            TitleSyncOptions::disabled()
+        );
+        let first = recv(&server);
+        assert!(first.0.starts_with("GET /api/sync/content"));
+        assert!(
+            server
+                .requests
+                .recv_timeout(Duration::from_millis(80))
+                .is_err(),
+            "a failed admission write must stop before the ON PUT"
+        );
+        failing.store(false, Ordering::SeqCst);
+        assert_eq!(
+            sync.negotiate(&server.url, "device", Some("Bearer secret"), true)
+                .await,
+            TitleSyncOptions::enabled(8)
+        );
+        recv(&server);
+        let on = recv(&server);
+        assert_eq!(on.2, "{\"enabled\":true}");
+        assert_eq!(journal_state(&root)["active"]["deviceId"], "device");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn active_commit_write_failure_leaves_restart_revocable_pending_row() {
+        let root = tempdir("commit-write-failure");
+        let server = hub(vec![
+            CAPABILITY,
+            "{\"ok\":true,\"enabled\":true,\"generation\":8}",
+            "{\"ok\":true,\"enabled\":false,\"generation\":9}",
+        ]);
+        let store = store_with_failure(&root, |document| {
+            !document["credentials"]["hub"]["titleSync"]["active"].is_null()
+        });
+        let sync = controller_with_store(&root, store);
+        assert_eq!(
+            sync.negotiate(&server.url, "device", Some("Bearer secret"), true)
+                .await,
+            TitleSyncOptions::disabled()
+        );
+        recv(&server);
+        let on = recv(&server);
+        assert_eq!(on.2, "{\"enabled\":true}");
+        let state = journal_state(&root);
+        assert!(state["active"].is_null());
+        assert_eq!(state["pending"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            sync.negotiate(&server.url, "device", Some("Bearer secret"), false)
+                .await,
+            TitleSyncOptions::disabled()
+        );
+        let off = recv(&server);
+        assert_eq!(off.2, "{\"enabled\":false}");
+        assert_eq!(journal_state(&root)["pending"].as_array().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn off_row_removal_write_failure_is_retried_until_durable() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = tempdir("off-removal-failure");
+        let server = hub(vec![
+            CAPABILITY,
+            "{\"ok\":true,\"enabled\":true,\"generation\":8}",
+            "{\"ok\":true,\"enabled\":false,\"generation\":9}",
+            "{\"ok\":true,\"enabled\":false,\"generation\":10}",
+        ]);
+        let failing = Arc::new(AtomicBool::new(false));
+        let failure_flag = failing.clone();
+        let store = store_with_failure(&root, move |document| {
+            let state = &document["credentials"]["hub"]["titleSync"];
+            failure_flag.load(Ordering::SeqCst)
+                && state["active"].is_null()
+                && state["pending"].as_array().is_some_and(Vec::is_empty)
+        });
+        let sync = controller_with_store(&root, store);
+        assert_eq!(
+            sync.negotiate(&server.url, "device", Some("Bearer secret"), true)
+                .await,
+            TitleSyncOptions::enabled(8)
+        );
+        recv(&server);
+        recv(&server);
+        failing.store(true, Ordering::SeqCst);
+        assert_eq!(
+            sync.negotiate(&server.url, "device", Some("Bearer secret"), false)
+                .await,
+            TitleSyncOptions::disabled()
+        );
+        assert_eq!(recv(&server).2, "{\"enabled\":false}");
+        assert_eq!(journal_state(&root)["pending"].as_array().unwrap().len(), 1);
+        failing.store(false, Ordering::SeqCst);
+        assert_eq!(
+            sync.negotiate(&server.url, "device", Some("Bearer secret"), false)
+                .await,
+            TitleSyncOptions::disabled()
+        );
+        assert_eq!(recv(&server).2, "{\"enabled\":false}");
+        assert_eq!(journal_state(&root)["pending"].as_array().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn cleanup_write_failure_blocks_unrelated_new_admission() {
+        let root = tempdir("cleanup-write-failure");
+        let server = hub(vec![
+            "{\"ok\":true,\"enabled\":false,\"generation\":4}",
+            CAPABILITY,
+            "{\"ok\":true,\"enabled\":true,\"generation\":5}",
+        ]);
+        write_title_state(
+            &root,
+            serde_json::json!({
+                "version":1,
+                "active":null,
+                "pending":[pending_row(&server.url, "old", None, 1)]
+            }),
+        );
+        let store = store_with_failure(&root, |document| {
+            let state = &document["credentials"]["hub"]["titleSync"];
+            state["pending"].as_array().is_some_and(Vec::is_empty)
+        });
+        let sync = controller_with_store(&root, store);
+        assert_eq!(
+            sync.negotiate(&server.url, "new-device", None, true).await,
+            TitleSyncOptions::disabled()
+        );
+        assert_eq!(recv(&server).2, "{\"enabled\":false}");
+        assert!(
+            server
+                .requests
+                .recv_timeout(Duration::from_millis(80))
+                .is_err(),
+            "a failed cleanup commit must fail closed before capability negotiation"
+        );
+        let state = journal_state(&root);
+        assert_eq!(state["pending"].as_array().unwrap().len(), 1);
+        assert!(state["active"].is_null());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn bounded_cleanup_processes_four_rows_per_round_and_rotates_failures() {
+        let root = tempdir("bounded-cleanup");
+        let rows: Vec<Value> = (0..5)
+            .map(|index| {
+                pending_row(
+                    "http://cleanup.example",
+                    &format!("old-{index}"),
+                    None,
+                    index + 1,
+                )
+            })
+            .collect();
+        // Replace the placeholder host after allocating the live hub, without
+        // hand-writing five rows in the test body.
+        let server = hub_with_status(vec![
+            ("500 Error", "{}"),
+            ("500 Error", "{}"),
+            ("500 Error", "{}"),
+            ("500 Error", "{}"),
+            ("200 OK", CAPABILITY),
+            ("200 OK", "{\"ok\":true,\"enabled\":true,\"generation\":5}"),
+            ("200 OK", "{\"ok\":true,\"enabled\":false,\"generation\":6}"),
+            ("200 OK", "{\"ok\":true,\"enabled\":false,\"generation\":7}"),
+            ("200 OK", "{\"ok\":true,\"enabled\":false,\"generation\":8}"),
+            ("200 OK", "{\"ok\":true,\"enabled\":false,\"generation\":9}"),
+        ]);
+        let rows: Vec<Value> = rows
+            .iter()
+            .map(|row| {
+                let mut row = row.clone();
+                row["hubUrl"] = Value::String(server.url.clone());
+                row
+            })
+            .collect();
+        write_title_state(
+            &root,
+            serde_json::json!({"version":1,"active":null,"pending":rows}),
+        );
+        let sync = controller(&root);
+        assert_eq!(
+            sync.negotiate(&server.url, "new-device", None, true).await,
+            TitleSyncOptions::enabled(5)
+        );
+        let state = journal_state(&root);
+        let pending = state["pending"].as_array().unwrap();
+        assert_eq!(pending[0]["deviceId"], "old-4");
+        assert_eq!(pending.len(), 5);
+        assert_eq!(
+            sync.negotiate(&server.url, "new-device", None, true).await,
+            TitleSyncOptions::enabled(5)
+        );
+        let mut requests = Vec::new();
+        for _ in 0..10 {
+            requests.push(recv(&server).0);
+        }
+        let cleanup_order: Vec<String> = requests
+            .iter()
+            .filter(|line| line.contains("/api/sync/titles/old-"))
+            .map(|line| {
+                line.split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            cleanup_order,
+            vec![
+                "old-0", "old-1", "old-2", "old-3", "old-4", "old-0", "old-1", "old-2"
+            ]
+        );
+        let pending = journal_state(&root)["pending"].as_array().unwrap().clone();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["deviceId"], "old-3");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn full_pending_journal_never_admits_a_thousand_first_row() {
+        let root = tempdir("journal-full");
+        let live = hub(vec![CAPABILITY]);
+        let dead_port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener);
+            port
+        };
+        let rows: Vec<Value> = (0..1000)
+            .map(|index| {
+                pending_row(
+                    &format!("http://127.0.0.1:{dead_port}"),
+                    &format!("old-{index}"),
+                    None,
+                    index + 1,
+                )
+            })
+            .collect();
+        write_title_state(
+            &root,
+            serde_json::json!({"version":1,"active":null,"pending":rows}),
+        );
+        let sync = controller(&root);
+        assert_eq!(
+            sync.negotiate(&live.url, "new-device", None, true).await,
+            TitleSyncOptions::disabled()
+        );
+        let capability = recv(&live);
+        assert!(capability.0.starts_with("GET /api/sync/content"));
+        assert!(
+            live.requests
+                .recv_timeout(Duration::from_millis(80))
+                .is_err(),
+            "journal_full must stop before the admission PUT"
+        );
+        assert_eq!(
+            journal_state(&root)["pending"].as_array().unwrap().len(),
+            1000
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn device_rotation_revokes_old_device_before_admitting_replacement() {
+        let root = tempdir("device-rotation");
+        let server = hub(vec![
+            CAPABILITY,
+            "{\"ok\":true,\"enabled\":true,\"generation\":8}",
+            "{\"ok\":true,\"enabled\":false,\"generation\":9}",
+            CAPABILITY,
+            "{\"ok\":true,\"enabled\":true,\"generation\":10}",
+        ]);
+        let first = controller(&root);
+        assert_eq!(
+            first.negotiate(&server.url, "one", None, true).await,
+            TitleSyncOptions::enabled(8)
+        );
+        drop(first);
+        let replacement = controller(&root);
+        assert_eq!(
+            replacement.negotiate(&server.url, "two", None, true).await,
+            TitleSyncOptions::enabled(10)
+        );
+        let requests: Vec<String> = (0..5).map(|_| recv(&server).0).collect();
+        assert!(requests[2].starts_with("PUT /api/sync/titles/one"));
+        assert!(requests[3].starts_with("GET /api/sync/content"));
+        assert!(requests[4].starts_with("PUT /api/sync/titles/two"));
+        let state = journal_state(&root);
+        assert_eq!(state["active"]["deviceId"], "two");
+        assert_eq!(state["pending"].as_array().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn failed_old_hub_cleanup_does_not_block_new_hub_and_recovers_later() {
+        let root = tempdir("offline-new-hub");
+        let old = hub_with_status(vec![
+            ("200 OK", CAPABILITY),
+            ("200 OK", "{\"ok\":true,\"enabled\":true,\"generation\":8}"),
+            ("500 Error", "{}"),
+            ("200 OK", "{\"ok\":true,\"enabled\":false,\"generation\":9}"),
+        ]);
+        let new = hub(vec![
+            CAPABILITY,
+            "{\"ok\":true,\"enabled\":true,\"generation\":3}",
+        ]);
+        assert_eq!(
+            controller(&root)
+                .negotiate(&old.url, "device", Some("Bearer old"), true)
+                .await,
+            TitleSyncOptions::enabled(8)
+        );
+        recv(&old);
+        recv(&old);
+        let replacement = controller(&root);
+        assert_eq!(
+            replacement
+                .negotiate(&new.url, "device", Some("Bearer new"), true)
+                .await,
+            TitleSyncOptions::enabled(3)
+        );
+        assert_eq!(recv(&old).2, "{\"enabled\":false}");
+        recv(&new);
+        recv(&new);
+        assert_eq!(journal_state(&root)["pending"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            replacement
+                .negotiate(&new.url, "device", Some("Bearer new"), true)
+                .await,
+            TitleSyncOptions::enabled(3)
+        );
+        assert_eq!(recv(&old).2, "{\"enabled\":false}");
+        assert_eq!(journal_state(&root)["pending"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            journal_state(&root)["active"]["headers"]["authorization"],
+            "Bearer new"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn acknowledged_local_off_is_fresh_forever_at_the_agent_boundary() {
+        let root = tempdir("agent-off-cache");
+        let server = hub(vec![
+            CAPABILITY,
+            "{\"ok\":true,\"enabled\":true,\"generation\":8}",
+            "{\"ok\":true,\"enabled\":false,\"generation\":9}",
+            CAPABILITY,
+            "{\"ok\":true,\"enabled\":false,\"generation\":10}",
+            CAPABILITY,
+            "{\"ok\":true,\"enabled\":false,\"generation\":11}",
+        ]);
+        let sync = controller(&root);
+        assert_eq!(
+            sync.negotiate(&server.url, "device", None, true).await,
+            TitleSyncOptions::enabled(8)
+        );
+        assert_eq!(
+            sync.negotiate(&server.url, "device", None, false).await,
+            TitleSyncOptions::disabled()
+        );
+        for _ in 0..5 {
+            recv(&server);
+        }
+        assert_eq!(
+            sync.negotiate(&server.url, "device", None, false).await,
+            TitleSyncOptions::disabled()
+        );
+        assert!(
+            server
+                .requests
+                .recv_timeout(Duration::from_millis(80))
+                .is_err(),
+            "an acknowledged local OFF must not revalidate on a TTL"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn cross_controller_replacement_invalidates_the_cached_generation() {
+        let root = tempdir("cross-controller-generation");
+        let server = hub(vec![
+            CAPABILITY,
+            "{\"ok\":true,\"enabled\":true,\"generation\":1}",
+            "{\"ok\":true,\"enabled\":false,\"generation\":2}",
+            CAPABILITY,
+            "{\"ok\":true,\"enabled\":false,\"generation\":3}",
+            CAPABILITY,
+            "{\"ok\":true,\"enabled\":true,\"generation\":4}",
+            CAPABILITY,
+            "{\"ok\":true,\"enabled\":true,\"generation\":4}",
+        ]);
+        let first = controller(&root);
+        assert_eq!(
+            first.negotiate(&server.url, "device", None, true).await,
+            TitleSyncOptions::enabled(1)
+        );
+        let replacement = controller(&root);
+        assert_eq!(
+            replacement
+                .negotiate(&server.url, "device", None, false)
+                .await,
+            TitleSyncOptions::disabled()
+        );
+        assert_eq!(
+            replacement
+                .negotiate(&server.url, "device", None, true)
+                .await,
+            TitleSyncOptions::enabled(4)
+        );
+        assert_eq!(
+            first.negotiate(&server.url, "device", None, true).await,
+            TitleSyncOptions::enabled(4),
+            "the first controller must not reuse its stale cached generation"
+        );
+        for _ in 0..9 {
+            recv(&server);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn malformed_title_journal_shapes_are_rejected_without_rewriting() {
+        let good = pending_row("http://hub.example", "device", None, 1);
+        let mut missing_headers = good.clone();
+        missing_headers.as_object_mut().unwrap().remove("headers");
+        let mut null_headers = good.clone();
+        null_headers["headers"] = Value::Null;
+        let mut bad_device = good.clone();
+        bad_device["deviceId"] = Value::from("");
+        let mut bad_hub = good.clone();
+        bad_hub["hubUrl"] = Value::from("http://hub.example/#fragment");
+        let mut bad_id = good.clone();
+        bad_id["id"] = Value::from("not-a-uuid");
+        for row in [missing_headers, null_headers, bad_device, bad_hub, bad_id] {
+            assert!(
+                validate_state(&serde_json::json!({
+                    "version":1,
+                    "active":null,
+                    "pending":[row]
+                }))
+                .is_err()
+            );
+        }
+        assert!(
+            validate_state(&serde_json::json!({
+                "version":1,
+                "active":null,
+                "pending":[good.clone(),good]
+            }))
+            .is_err(),
+            "duplicate admission ids must invalidate the journal"
+        );
     }
 
     #[tokio::test]

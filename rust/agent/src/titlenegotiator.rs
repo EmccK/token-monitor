@@ -41,8 +41,8 @@ impl TitleDestination {
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()
             || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
+            || url.query().is_some_and(|query| !query.is_empty())
+            || url.fragment().is_some_and(|fragment| !fragment.is_empty())
             || device_id.is_empty()
         {
             return Err(String::from("invalid_destination"));
@@ -164,10 +164,6 @@ impl TitleNegotiator {
         self.cache.lock().unwrap().clear();
         control.destination_key = None;
         control.version += 1;
-    }
-
-    fn current_version(&self) -> u64 {
-        self.control.lock().unwrap().version
     }
 
     fn prepare(
@@ -302,7 +298,11 @@ impl TitleNegotiator {
         else {
             return disabled;
         };
-        if acknowledged && self.current_version() == version {
+        let control = self.control.lock().unwrap();
+        if control.version != version {
+            return disabled;
+        }
+        if acknowledged {
             let expires_at = if !enabled {
                 i64::MAX
             } else {
@@ -317,11 +317,7 @@ impl TitleNegotiator {
                 },
             );
         }
-        if self.current_version() == version {
-            result
-        } else {
-            disabled
-        }
+        result
     }
 
     pub async fn negotiate(
@@ -409,6 +405,22 @@ mod tests {
         hub.requests
             .recv_timeout(Duration::from_secs(2))
             .expect("mock hub request")
+    }
+
+    #[test]
+    fn destination_validation_matches_empty_query_and_fragment_truthiness() {
+        for url in ["http://hub.example/?", "http://hub.example/#"] {
+            assert!(TitleDestination::new(url, "device", None).is_ok());
+        }
+        for url in [
+            "ftp://hub.example/",
+            "http://user@hub.example/",
+            "http://hub.example/?x=1",
+            "http://hub.example/#x",
+        ] {
+            assert!(TitleDestination::new(url, "device", None).is_err());
+        }
+        assert!(TitleDestination::new("http://hub.example/", "", None).is_err());
     }
 
     #[tokio::test]
@@ -610,6 +622,59 @@ mod tests {
                 .recv_timeout(Duration::from_millis(50))
                 .is_err()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalidate_during_inflight_discards_the_ack_and_refuses_to_cache_it() {
+        let capability = "{\"ok\":true,\"version\":1,\"sharedSettings\":true,\"sessionTitles\":{\"enabled\":true}}";
+        let ack = "{\"ok\":true,\"enabled\":true,\"generation\":7}";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (request_sender, requests) = channel();
+        let (release_sender, release) = channel::<()>();
+        std::thread::spawn(move || {
+            let respond = |stream: &mut std::net::TcpStream, body: &str| {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            };
+            let (mut stream, _) = listener.accept().unwrap();
+            request_sender.send(read_request(&mut stream)).unwrap();
+            respond(&mut stream, capability);
+            let (mut stream, _) = listener.accept().unwrap();
+            request_sender.send(read_request(&mut stream)).unwrap();
+            release.recv().unwrap();
+            respond(&mut stream, ack);
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                request_sender.send(read_request(&mut stream)).unwrap();
+                respond(&mut stream, if index == 0 { capability } else { ack });
+            }
+        });
+        let negotiator = Arc::new(TitleNegotiator::new(500, 60_000));
+        let inflight = {
+            let negotiator = negotiator.clone();
+            let url = format!("http://{address}");
+            tokio::spawn(async move { negotiator.negotiate(&destination(&url), true).await })
+        };
+        requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        let in_flight_put = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(in_flight_put.0.starts_with("PUT /api/sync/titles/"));
+        negotiator.invalidate();
+        release_sender.send(()).unwrap();
+        assert_eq!(inflight.await.unwrap(), TitleSyncOptions::disabled());
+        assert_eq!(
+            negotiator
+                .negotiate(&destination(&format!("http://{address}")), true)
+                .await,
+            TitleSyncOptions::enabled(7),
+            "the invalidated acknowledgement must not become a cache entry"
+        );
+        requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        requests.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 
     #[tokio::test]

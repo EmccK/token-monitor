@@ -3097,6 +3097,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compact_ingest_never_leaks_titles_for_invalid_generation() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for index in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_http_request_full(&mut stream);
+                requests.push(request);
+                let response = match index {
+                    0 => {
+                        "{\"ok\":true,\"deviceId\":\"d\",\"fixedRanges\":1,\"fixedRangeDelta\":1,\"fixedRangeBatch\":1,\"fixedRangeIndexDelta\":1,\"dailySessionRanges\":1,\"upload\":{\"version\":1,\"revision\":\"ordinary-r1\"}}"
+                    }
+                    1 => "{\"complete\":true}",
+                    _ => "{\"ok\":true,\"deviceId\":\"d\",\"compactAck\":true}",
+                };
+                write_test_response(&mut stream, "200 OK", response);
+            }
+            requests
+        });
+        let mut summary = compact_fixture_summary();
+        for section in ["today", "month"] {
+            for session in summary[section]["sessions"]
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+            {
+                session["title"] = Value::from("compact private title");
+                session["firstUserMessage"] = Value::from("compact private prompt");
+            }
+        }
+        let mut uploader = SyncUploader::default();
+        uploader
+            .post_usage_with_titles(
+                &format!("http://{address}"),
+                "",
+                &summary,
+                TitleSyncOptions {
+                    sync_session_titles: true,
+                    session_title_sync_generation: Some(0),
+                },
+            )
+            .await
+            .unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.path.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "/api/ingest",
+                "/api/fixed-ranges?deviceId=d",
+                "/api/ingest/compact"
+            ]
+        );
+        for request in requests {
+            assert!(!request.body.contains("sessionTitleSyncGeneration"));
+            assert!(!request.body.contains("compact private title"));
+            assert!(!request.body.contains("compact private prompt"));
+        }
+    }
+
+    #[tokio::test]
     async fn failed_compact_ingest_is_retried_without_mixing_baselines() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -3419,6 +3483,21 @@ mod tests {
         assert!(disabled[0].get("sessionTitleSyncGeneration").is_none());
         let disabled_wire = jssemantics::stringify(&Value::Array(disabled));
         assert!(!disabled_wire.contains("fixed title"));
+        for generation in [None, Some(0), Some(MAX_SAFE_INTEGER + 1)] {
+            let invalid = fixed_range_full_pages(
+                &record,
+                TitleSyncOptions {
+                    sync_session_titles: true,
+                    session_title_sync_generation: generation,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let invalid_wire = jssemantics::stringify(&Value::Array(invalid));
+            assert!(!invalid_wire.contains("sessionTitleSyncGeneration"));
+            assert!(!invalid_wire.contains("fixed title"));
+            assert!(!invalid_wire.contains("private prompt"));
+        }
 
         let mut next = enabled.clone();
         next[0]["sessionTitleSyncGeneration"] = Value::from(8);

@@ -1535,6 +1535,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dry_run_post_summary_neither_negotiates_nor_touches_the_title_journal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = std::env::temp_dir().join(format!("tm-dry-run-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hit_count = hits.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_millis(150);
+            while std::time::Instant::now() < deadline {
+                if listener.accept().is_ok() {
+                    hit_count.fetch_add(1, Ordering::SeqCst);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let env = HashMap::new();
+        let mut config = crate::config::config_from(
+            &[
+                String::from("--hub"),
+                format!("http://{address}"),
+                String::from("--dry-run"),
+            ],
+            &env,
+            "test-host",
+        );
+        config.sync_session_titles = true;
+        let title_sync = Some(Arc::new(AgentTitleSync::new(&root)));
+        let mut uploader = SyncUploader::default();
+        post_summary(
+            &title_sync,
+            &config,
+            &mut uploader,
+            serde_json::json!({"deviceId":"d","today":{"sessions":{}},"month":{"sessions":{}},"allTime":{"sessions":{}}}),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(170)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(!root.join("agent-sync-credentials.json").exists());
+        assert!(!root.join("agent-sync-credentials.json.locks").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn cursor_prepare_waits_for_context_and_snapshot_refresh_skips_sync() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let reads = Arc::new(AtomicUsize::new(0));

@@ -250,17 +250,17 @@ mod tests {
             )
             .await
         });
+        let mut pid = None;
         for _ in 0..100 {
-            if pid_file.exists() {
+            if let Ok(contents) = std::fs::read_to_string(&pid_file)
+                && let Ok(parsed) = contents.trim().parse::<i32>()
+            {
+                pid = Some(parsed);
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        let pid = std::fs::read_to_string(&pid_file)
-            .unwrap()
-            .trim()
-            .parse::<i32>()
-            .unwrap();
+        let pid = pid.expect("child pid file");
         cancel.cancel();
         let failure = task.await.unwrap().unwrap_err();
         assert_eq!(failure.stage, "cancelled");
