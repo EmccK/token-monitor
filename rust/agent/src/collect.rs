@@ -797,8 +797,74 @@ async fn collect_usage_once(
         cursor_snapshot,
         &command,
         collection_clock_ms(),
+        None,
     )
     .await
+}
+
+fn zoned_for_zone(ms: i64, zone: &str) -> Result<jiff::Zoned, String> {
+    let timezone = jiff::tz::TimeZone::get(zone)
+        .map_err(|error| format!("invalid time zone {zone}: {error}"))?;
+    Ok(jiff::Timestamp::from_millisecond(ms)
+        .map_err(|_| String::from("Invalid time value"))?
+        .to_zoned(timezone))
+}
+
+fn local_today_key_in_zone(ms: i64, zone: &str) -> Result<String, String> {
+    let date = zoned_for_zone(ms, zone)?.date();
+    Ok(format!(
+        "{}-{:02}-{:02}",
+        date.year(),
+        date.month(),
+        date.day()
+    ))
+}
+
+fn collection_calendar_key_in_zone(ms: i64, zone: &str) -> Result<String, String> {
+    let zoned = zoned_for_zone(ms, zone)?;
+    let offset = -f64::from(zoned.offset().seconds()) / 60.0;
+    Ok(format!(
+        "{}|{}",
+        zone,
+        jssemantics::number_to_string(offset)
+    ))
+}
+
+fn compute_period_windows_in_zone(ms: i64, zone: &str) -> Result<Value, String> {
+    let zoned = zoned_for_zone(ms, zone)?;
+    let date = zoned.date();
+    let timezone = zoned.time_zone();
+    let tomorrow = date
+        .checked_add(jiff::Span::new().days(1))
+        .map_err(|error| format!("Invalid time value: {error}"))?;
+    let (next_month_year, next_month) = if date.month() == 12 {
+        (date.year() + 1, 1)
+    } else {
+        (date.year(), date.month() + 1)
+    };
+    let day_end = tomorrow
+        .at(0, 0, 0, 0)
+        .to_zoned(timezone.clone())
+        .map_err(|error| format!("Invalid time value: {error}"))?
+        .timestamp()
+        .as_millisecond();
+    let month_end = jiff::civil::date(next_month_year, next_month, 1)
+        .at(0, 0, 0, 0)
+        .to_zoned(timezone.clone())
+        .map_err(|error| format!("Invalid time value: {error}"))?
+        .timestamp()
+        .as_millisecond();
+    Ok(serde_json::json!({
+        "timeZone": zone,
+        "today": {
+            "key": local_today_key_in_zone(ms, zone)?,
+            "endsAt": crate::runtime::iso_from_ms(day_end),
+        },
+        "month": {
+            "key": format!("{}-{:02}", date.year(), date.month()),
+            "endsAt": crate::runtime::iso_from_ms(month_end),
+        }
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -812,6 +878,7 @@ async fn collect_usage_once_with_command(
     cursor_snapshot: Option<&CursorSnapshot>,
     command: &crate::tokscale::TokscaleCommand,
     collected_ms: i64,
+    time_zone_override: Option<&str>,
 ) -> Result<CollectionRun, String> {
     state.last_include_history = false;
     state.last_rollover_history_detected = false;
@@ -840,7 +907,18 @@ async fn collect_usage_once_with_command(
         .usage_anchor
         .as_ref()
         .map(|anchor| (anchor.date_key.clone(), anchor.calendar_key.clone()));
-    let history_plan = state.history_execution.plan(
+    let (clock_today_key, clock_calendar_key) = if let Some(zone) = time_zone_override {
+        (
+            local_today_key_in_zone(collected_ms, zone)?,
+            collection_calendar_key_in_zone(collected_ms, zone)?,
+        )
+    } else {
+        (
+            local_today_key(collected_ms)?,
+            crate::scan::collection_calendar_key(collected_ms)?,
+        )
+    };
+    let history_plan = state.history_execution.plan_for_keys(
         collected_ms,
         config.history_interval_ms,
         config.history_enabled,
@@ -851,6 +929,8 @@ async fn collect_usage_once_with_command(
             .map(|(_, calendar_key)| calendar_key.as_str()),
         &tick_pricing_revision,
         &tick_source_revision,
+        &clock_today_key,
+        &clock_calendar_key,
     )?;
     if history_plan.inputs_invalidated {
         clear_input_invalidated_anchor(state);
@@ -872,7 +952,11 @@ async fn collect_usage_once_with_command(
     .await?;
     let today_key = history_plan.today_key.clone();
     let calendar_key = history_plan.calendar_key.clone();
-    let period_windows = compute_period_windows(collected_ms)?;
+    let period_windows = if let Some(zone) = time_zone_override {
+        compute_period_windows_in_zone(collected_ms, zone)?
+    } else {
+        compute_period_windows(collected_ms)?
+    };
     let windows = full_tick_windows(&today_key, &config.all_time_since, true, false);
     let time_zone = prop(&period_windows, "timeZone")
         .and_then(Value::as_str)
@@ -1023,10 +1107,7 @@ async fn collect_usage_once_with_command(
                     live_days: Some(state.daily_history_live_days.clone()),
                 };
                 let retain_options = crate::dailyhistoryarchive::RetainOptions {
-                    path: crate::dailyhistoryarchive::daily_history_archive_path(
-                        data_dir,
-                        Some(&time_zone),
-                    ),
+                    path: crate::dailyhistoryarchive::ArchivePath::derived(data_dir),
                     capture,
                     write_enabled: crate::dailyhistoryarchive::WriteEnabled::Bool(!config.dry_run),
                     read_json: None,
@@ -1260,6 +1341,8 @@ pub fn capture_transformed_daily_live(
     state: &mut CollectionState,
     visible_summary: &Value,
 ) {
+    #[cfg(test)]
+    crate::testprobe::record("capture-transformed-daily-live");
     let Some(context) = state.last_daily_live_capture.clone() else {
         return;
     };
@@ -1274,10 +1357,7 @@ pub fn capture_transformed_daily_live(
         live_days: Some(state.daily_history_live_days.clone()),
     };
     let options = crate::dailyhistoryarchive::RetainOptions {
-        path: crate::dailyhistoryarchive::daily_history_archive_path(
-            data_dir,
-            Some(&context.time_zone),
-        ),
+        path: crate::dailyhistoryarchive::ArchivePath::derived(data_dir),
         capture,
         write_enabled: crate::dailyhistoryarchive::WriteEnabled::Bool(
             !config.dry_run && context.write_enabled,
@@ -1456,6 +1536,7 @@ pub(crate) async fn collect_watch_usage_run_with_cursor_and_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[cfg(unix)]
     fn fake_tokscale(script: &str, identity: &str) -> crate::tokscale::TokscaleCommand {
@@ -2233,6 +2314,7 @@ else:
             None,
             &command,
             collected_ms,
+            None,
         )
         .await
         .unwrap();
@@ -2293,6 +2375,7 @@ else:
             None,
             &command,
             collected_ms + 1_000,
+            None,
         )
         .await
         .unwrap();
@@ -2303,5 +2386,446 @@ else:
         );
         assert!(watch.summary.get("nativeRangeDays").is_none());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    fn utc_noon_ms(year: i16, month: i8, day: i8) -> i64 {
+        jiff::civil::date(year, month, day)
+            .at(12, 0, 0, 0)
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp()
+            .as_millisecond()
+    }
+
+    #[cfg(unix)]
+    fn day_key_back(date: &str, days: i64) -> String {
+        jiff::civil::Date::strptime("%Y-%m-%d", date)
+            .unwrap()
+            .checked_add(jiff::Span::new().days(-days))
+            .unwrap()
+            .to_string()
+    }
+
+    #[cfg(unix)]
+    fn graph_contribution(date: &str, tokens: i64) -> Value {
+        serde_json::json!({
+            "date": date,
+            "activeTimeMs": 0,
+            "clients": [{
+                "client": "claude",
+                "modelId": "opus",
+                "tokens": {"input": tokens, "output": 0, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0},
+                "cost": 0,
+                "messages": 1
+            }]
+        })
+    }
+
+    #[cfg(unix)]
+    fn usage_entry(date: &str, tokens: i64) -> Value {
+        serde_json::json!({
+            "client": "claude",
+            "sessionId": "daily-history-session",
+            "totalTokens": tokens,
+            "inputTokens": tokens,
+            "outputTokens": 0,
+            "costUsd": 0,
+            "messageCount": 1,
+            "model": "opus",
+            "date": date,
+            "lastUsedAt": format!("{date}T01:00:00.000Z")
+        })
+    }
+
+    #[cfg(unix)]
+    fn write_daily_scan_scenario(
+        path: &Path,
+        contributions: Value,
+        entries: Value,
+        graph_error: bool,
+    ) {
+        std::fs::write(
+            path,
+            serde_json::to_string(&serde_json::json!({
+                "contributions": contributions,
+                "entries": entries,
+                "graphError": graph_error
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn daily_fake_tokscale(
+        scenario_path: &Path,
+        identity: &str,
+    ) -> crate::tokscale::TokscaleCommand {
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+scenario_file = '__SCENARIO__'
+with open(scenario_file) as handle:
+    scenario = json.load(handle)
+args = sys.argv[1:]
+if '--help' in args or '-h' in args:
+    print('Usage: tokscale [options] [command]\n--client <clients> [possible values: claude]')
+elif 'graph' in args:
+    if scenario.get('graphError'):
+        print('forced graph failure', file=sys.stderr)
+        sys.exit(7)
+    print(json.dumps({'contributions': scenario.get('contributions', [])}))
+elif '--window' in args:
+    windows = {}
+    index = 0
+    while index < len(args):
+        if args[index] == '--window' and index + 1 < len(args):
+            name = args[index + 1].split(':', 1)[0]
+            windows[name] = {'entries': scenario.get('entries', [])}
+            index += 2
+        else:
+            index += 1
+    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+else:
+    print(json.dumps({'entries': scenario.get('entries', [])}))
+"#
+        .replace("__SCENARIO__", &scenario_path.display().to_string());
+        fake_tokscale(&script, identity)
+    }
+
+    #[cfg(unix)]
+    struct DailyCollectionFixture {
+        root: PathBuf,
+        data_dir: PathBuf,
+        env: HashMap<String, String>,
+        config: crate::config::AgentConfig,
+        command: crate::tokscale::TokscaleCommand,
+        scenario_path: PathBuf,
+    }
+
+    #[cfg(unix)]
+    fn daily_collection_fixture(identity: &str, dry_run: bool) -> DailyCollectionFixture {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-daily-{identity}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let scenario_path = root.join("scenario.json");
+        let command = daily_fake_tokscale(&scenario_path, identity);
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let mut argv = vec![
+            String::from("--clients"),
+            String::from("claude"),
+            String::from("--projects"),
+            String::from("0"),
+        ];
+        if dry_run {
+            argv.push(String::from("--dry-run"));
+        }
+        let config = crate::config::config_from(&argv, &env, identity);
+        DailyCollectionFixture {
+            root,
+            data_dir,
+            env,
+            config,
+            command,
+            scenario_path,
+        }
+    }
+
+    #[cfg(unix)]
+    async fn collect_daily_fixture(
+        fixture: &DailyCollectionFixture,
+        state: &mut CollectionState,
+        collected_ms: i64,
+    ) -> CollectionRun {
+        collect_usage_once_with_command(
+            &fixture.config,
+            &fixture.env,
+            &fixture.data_dir,
+            "daily-history-test-host",
+            CollectionMode::Full {
+                force_history: true,
+            },
+            state,
+            None,
+            &fixture.command,
+            collected_ms,
+            Some("UTC"),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collector_daily_archive_writes_once_until_the_graph_changes() {
+        let fixture = daily_collection_fixture("write-suppression", false);
+        let collected_ms = utc_noon_ms(2026, 6, 7);
+        write_daily_scan_scenario(
+            &fixture.scenario_path,
+            serde_json::json!([graph_contribution("2026-06-06", 100)]),
+            serde_json::json!([]),
+            false,
+        );
+        let archive_path = fixture.data_dir.join("daily-history-calendars.json");
+        let before = crate::dailyhistoryarchive::archive_write_count(&archive_path);
+        let mut state = CollectionState::default();
+
+        collect_daily_fixture(&fixture, &mut state, collected_ms).await;
+        let after_first = crate::dailyhistoryarchive::archive_write_count(&archive_path);
+        assert_eq!(after_first, before + 1);
+
+        collect_daily_fixture(&fixture, &mut state, collected_ms + 1_000).await;
+        assert_eq!(
+            crate::dailyhistoryarchive::archive_write_count(&archive_path),
+            after_first,
+            "an unchanged graph capture must be suppressed at the collector boundary"
+        );
+
+        write_daily_scan_scenario(
+            &fixture.scenario_path,
+            serde_json::json!([graph_contribution("2026-06-06", 120)]),
+            serde_json::json!([]),
+            false,
+        );
+        collect_daily_fixture(&fixture, &mut state, collected_ms + 2_000).await;
+        assert_eq!(
+            crate::dailyhistoryarchive::archive_write_count(&archive_path),
+            after_first + 1,
+            "a changed graph must produce exactly one additional archive write"
+        );
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collector_daily_history_caps_output_but_retains_full_archive_totals() {
+        let fixture = daily_collection_fixture("cap-output", false);
+        let collected_ms = utc_noon_ms(2026, 6, 7);
+        let contributions = (0..376)
+            .map(|index| graph_contribution(&day_key_back("2026-06-07", 375 - index), 1))
+            .collect::<Vec<_>>();
+        write_daily_scan_scenario(
+            &fixture.scenario_path,
+            Value::Array(contributions),
+            serde_json::json!([]),
+            false,
+        );
+        let mut state = CollectionState::default();
+        let run = collect_daily_fixture(&fixture, &mut state, collected_ms).await;
+        let history = &run.summary["history"];
+        assert_eq!(history["daily"].as_array().unwrap().len(), 370);
+        assert_eq!(history["summary"]["totalTokens"], serde_json::json!(376));
+        let monthly_tokens: i64 = history["monthly"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|month| month["tokens"].as_i64().unwrap())
+            .sum();
+        assert_eq!(monthly_tokens, 376);
+        let stored: Value = serde_json::from_str(
+            &std::fs::read_to_string(fixture.data_dir.join("daily-history-calendars.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            stored["calendars"]["UTC"]["days"]
+                .as_object()
+                .unwrap()
+                .len(),
+            376
+        );
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collector_graph_failure_uses_archive_rows_and_recovers_complete_flag() {
+        let fixture = daily_collection_fixture("graph-failure", false);
+        let collected_ms = utc_noon_ms(2026, 6, 7);
+        let contributions = serde_json::json!([graph_contribution("2026-06-06", 100)]);
+        write_daily_scan_scenario(
+            &fixture.scenario_path,
+            contributions.clone(),
+            serde_json::json!([]),
+            false,
+        );
+        let archive_path = fixture.data_dir.join("daily-history-calendars.json");
+        let mut state = CollectionState::default();
+        let first = collect_daily_fixture(&fixture, &mut state, collected_ms).await;
+        assert_eq!(
+            first.summary["history"]["summary"]["activeDaysComplete"],
+            true
+        );
+        let writes_after_first = crate::dailyhistoryarchive::archive_write_count(&archive_path);
+        assert_eq!(writes_after_first, 1);
+
+        write_daily_scan_scenario(
+            &fixture.scenario_path,
+            contributions.clone(),
+            serde_json::json!([]),
+            true,
+        );
+        let failed = collect_daily_fixture(&fixture, &mut state, collected_ms + 1_000).await;
+        assert_eq!(
+            failed.summary["history"]["daily"][0]["tokens"],
+            serde_json::json!(100)
+        );
+        assert_eq!(
+            failed.summary["history"]["summary"]["activeDaysComplete"],
+            false
+        );
+        assert_eq!(
+            crate::dailyhistoryarchive::archive_write_count(&archive_path),
+            writes_after_first,
+            "a failed graph scan must not rewrite or erase the durable archive"
+        );
+
+        write_daily_scan_scenario(
+            &fixture.scenario_path,
+            contributions,
+            serde_json::json!([]),
+            false,
+        );
+        let recovered = collect_daily_fixture(&fixture, &mut state, collected_ms + 2_000).await;
+        assert_eq!(
+            recovered.summary["history"]["summary"]["activeDaysComplete"],
+            true
+        );
+        assert_eq!(
+            crate::dailyhistoryarchive::archive_write_count(&archive_path),
+            writes_after_first,
+            "rediscovering unchanged archive contents stays write-suppressed"
+        );
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collector_live_rollover_keeps_the_monotonic_maximum_end_to_end() {
+        let fixture = daily_collection_fixture("rollover-maximum", false);
+        let collected_ms = utc_noon_ms(2026, 8, 5);
+        let live_period = serde_json::json!({
+            "totalTokens": 645_957_554,
+            "costUsd": 62.42,
+            "clients": {"claude": 645_957_554},
+            "clientCosts": {"claude": 62.42},
+            "models": {"opus": 645_957_554},
+            "modelCosts": {"opus": 62.42},
+            "clientModels": {"claude": {"opus": 645_957_554}},
+            "clientModelCosts": {"claude": {"opus": 62.42}}
+        });
+        let seeded = crate::dailyhistoryarchive::capture_live_daily_history(
+            &serde_json::json!({}),
+            &live_period,
+            &crate::dailyhistoryarchive::CaptureOptions {
+                today_key: Some(String::from("2026-08-05")),
+                time_zone: Some(String::from("UTC")),
+                pricing_revision: Some(String::from("test-pricing")),
+                reprice: false,
+                live_days: None,
+            },
+        );
+        let archive_path = fixture.data_dir.join("daily-history-calendars.json");
+        crate::dailyhistoryarchive::write_daily_history_archive(&archive_path, &seeded).unwrap();
+        write_daily_scan_scenario(
+            &fixture.scenario_path,
+            serde_json::json!([graph_contribution("2026-08-05", 507_800_000)]),
+            serde_json::json!([usage_entry("2026-08-05", 507_800_000)]),
+            false,
+        );
+        let mut state = CollectionState::default();
+        let run = collect_daily_fixture(&fixture, &mut state, collected_ms).await;
+        assert_eq!(
+            run.summary["history"]["daily"][0]["tokens"],
+            serde_json::json!(645_957_554),
+            "the archive-visible graph must prefer the larger pre-rollover live snapshot"
+        );
+
+        let platform = if cfg!(target_os = "macos") {
+            "darwin"
+        } else {
+            "linux"
+        };
+        let home = fixture.env.get("HOME").cloned().unwrap_or_default();
+        let archive = crate::sessionarchiveruntime::SessionUsageArchiveRuntime::new(
+            &fixture.config,
+            &fixture.data_dir,
+            &fixture.env,
+            &home,
+            platform,
+            None,
+        );
+        let transformed = archive
+            .transform_summary(run.summary, collected_ms)
+            .unwrap();
+        capture_transformed_daily_live(
+            &fixture.config,
+            &fixture.data_dir,
+            &mut state,
+            &transformed,
+        );
+        let stored: Value =
+            serde_json::from_str(&std::fs::read_to_string(&archive_path).unwrap()).unwrap();
+        let live_tokens = stored["calendars"]["UTC"]["liveDays"]["2026-08-05"]["observations"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|row| row["tokens"].as_f64().unwrap())
+            .fold(0.0, |total, tokens| total + tokens);
+        assert_eq!(live_tokens, 645_957_554.0);
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collector_dry_run_leaves_no_daily_history_archive_side_effect() {
+        let fixture = daily_collection_fixture("dry-run", true);
+        let collected_ms = utc_noon_ms(2026, 6, 7);
+        write_daily_scan_scenario(
+            &fixture.scenario_path,
+            serde_json::json!([graph_contribution("2026-06-06", 100)]),
+            serde_json::json!([usage_entry("2026-06-07", 10)]),
+            false,
+        );
+        let mut state = CollectionState::default();
+        let run = collect_daily_fixture(&fixture, &mut state, collected_ms).await;
+        assert!(run.summary.get("history").is_some());
+        let platform = if cfg!(target_os = "macos") {
+            "darwin"
+        } else {
+            "linux"
+        };
+        let home = fixture.env.get("HOME").cloned().unwrap_or_default();
+        let archive = crate::sessionarchiveruntime::SessionUsageArchiveRuntime::new(
+            &fixture.config,
+            &fixture.data_dir,
+            &fixture.env,
+            &home,
+            platform,
+            None,
+        );
+        let transformed = archive
+            .transform_summary(run.summary, collected_ms)
+            .unwrap();
+        capture_transformed_daily_live(
+            &fixture.config,
+            &fixture.data_dir,
+            &mut state,
+            &transformed,
+        );
+        assert!(
+            !fixture
+                .data_dir
+                .join("daily-history-calendars.json")
+                .exists()
+        );
+        assert!(!fixture.data_dir.join("daily-history-archive.json").exists());
+        let _ = std::fs::remove_dir_all(&fixture.root);
     }
 }

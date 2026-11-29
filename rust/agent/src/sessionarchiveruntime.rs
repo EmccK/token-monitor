@@ -101,6 +101,8 @@ impl SessionUsageArchiveRuntime {
     }
 
     pub fn transform_summary(&self, summary: Value, fallback_now_ms: i64) -> Result<Value, String> {
+        #[cfg(test)]
+        crate::testprobe::record("transform-summary");
         if !self.enabled {
             let mut visible = without_native_range_days(summary);
             if let Value::Object(object) = &mut visible {

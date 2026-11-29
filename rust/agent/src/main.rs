@@ -235,3 +235,21 @@ async fn main() {
         std::process::exit(1);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn once_post_pipeline_orders_transform_capture_and_upload() {
+        let source = include_str!("main.rs");
+        let collect = source.find("collect_raw_usage_once(").unwrap();
+        let transform = source.find(".transform_summary(summary").unwrap();
+        let capture = source
+            .find("capture_transformed_daily_live(config, data_dir, state, &summary)")
+            .unwrap();
+        let post = source.find(".post_usage(&config.hub_url").unwrap();
+        assert!(
+            collect < transform && transform < capture && capture < post,
+            "once must collect, transform, capture the transformed live row, then upload"
+        );
+    }
+}

@@ -42,6 +42,34 @@ impl HistoryExecutionState {
         tick_pricing_revision: &str,
         tick_source_revision: &str,
     ) -> Result<HistoryExecutionPlan, String> {
+        self.plan_for_keys(
+            now_ms,
+            interval_ms,
+            enabled,
+            force_history,
+            anchor_date_key,
+            anchor_calendar_key,
+            tick_pricing_revision,
+            tick_source_revision,
+            &local_today_key(now_ms)?,
+            &collection_calendar_key(now_ms)?,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_for_keys(
+        &mut self,
+        now_ms: i64,
+        interval_ms: f64,
+        enabled: bool,
+        force_history: bool,
+        anchor_date_key: Option<&str>,
+        anchor_calendar_key: Option<&str>,
+        tick_pricing_revision: &str,
+        tick_source_revision: &str,
+        today_key: &str,
+        calendar_key: &str,
+    ) -> Result<HistoryExecutionPlan, String> {
         // A collector runtime starts with no observed input revision. The first
         // execution initializes that baseline; later executions compare against
         // it. Continuous mode performs the same initialization explicitly at
@@ -51,8 +79,6 @@ impl HistoryExecutionState {
         self.source_revision
             .get_or_insert_with(|| tick_source_revision.to_string());
 
-        let today_key = local_today_key(now_ms)?;
-        let calendar_key = collection_calendar_key(now_ms)?;
         let timezone_changed = anchor_calendar_key.is_some_and(|saved| saved != calendar_key);
         let pricing_changed = self.pricing_revision.as_deref() != Some(tick_pricing_revision);
         let sources_changed = self.source_revision.as_deref() != Some(tick_source_revision);
@@ -87,8 +113,8 @@ impl HistoryExecutionState {
             self.last_history_at_ms = now_ms;
         }
         Ok(HistoryExecutionPlan {
-            today_key,
-            calendar_key,
+            today_key: today_key.to_string(),
+            calendar_key: calendar_key.to_string(),
             include_history,
             local_day_rolled_over,
             inputs_invalidated,

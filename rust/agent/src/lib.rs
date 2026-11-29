@@ -1,3 +1,40 @@
+#[cfg(test)]
+pub mod testprobe {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::thread::ThreadId;
+
+    fn events() -> &'static Mutex<HashMap<ThreadId, Vec<&'static str>>> {
+        static EVENTS: OnceLock<Mutex<HashMap<ThreadId, Vec<&'static str>>>> = OnceLock::new();
+        EVENTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub fn record(event: &'static str) {
+        events()
+            .lock()
+            .unwrap()
+            .entry(std::thread::current().id())
+            .or_default()
+            .push(event);
+    }
+
+    pub fn clear() {
+        events()
+            .lock()
+            .unwrap()
+            .remove(&std::thread::current().id());
+    }
+
+    pub fn snapshot() -> Vec<&'static str> {
+        events()
+            .lock()
+            .unwrap()
+            .get(&std::thread::current().id())
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
 pub mod archivehelpers;
 pub mod cancellation;
 pub mod clienthealth;

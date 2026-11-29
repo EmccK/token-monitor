@@ -1091,7 +1091,7 @@ fn day_tokens(day: &Value) -> f64 {
         .map(|rows| {
             rows.values()
                 .map(|observation| num(prop(observation, "tokens")))
-                .sum()
+                .fold(0.0, |total, tokens| total + tokens)
         })
         .unwrap_or(0.0)
 }
@@ -1102,7 +1102,7 @@ fn day_cost(day: &Value) -> f64 {
         .map(|rows| {
             rows.values()
                 .map(|observation| num(prop(observation, "cost")))
-                .sum()
+                .fold(0.0, |total, cost| total + cost)
         })
         .unwrap_or(0.0)
 }
@@ -1319,11 +1319,11 @@ fn period_live_day(period: &Value, date: &str) -> Option<Value> {
     let observed_tokens = observations
         .values()
         .map(|observation| num(prop(observation, "tokens")))
-        .sum::<f64>();
+        .fold(0.0, |total, tokens| total + tokens);
     let observed_cost = observations
         .values()
         .map(|observation| num(prop(observation, "cost")))
-        .sum::<f64>();
+        .fold(0.0, |total, cost| total + cost);
     if total_tokens > observed_tokens || total_cost > observed_cost {
         period_add_observation(
             &mut observations,
@@ -1573,7 +1573,9 @@ fn graph_contribution(day: &Value) -> Value {
         .and_then(Value::as_object)
         .map(|rows| rows.values().cloned().collect::<Vec<_>>())
         .unwrap_or_default();
-    observations.sort_by_key(observation_key);
+    observations.sort_by(|left, right| {
+        jssemantics::utf16_cmp(&observation_key(left), &observation_key(right))
+    });
     let clients = observations
         .iter()
         .map(|observation| {
@@ -1707,7 +1709,7 @@ pub fn graph_from_daily_history_archive(
         let active_time = contributions
             .iter()
             .map(|row| num(prop(row, "activeTimeMs")))
-            .sum::<f64>();
+            .fold(0.0, |total, active| total + active);
         let mut out = visible.as_object().cloned().unwrap_or_default();
         out.insert(String::from("contributions"), Value::Array(contributions));
         if let Some(metrics) = graph_time_metrics(graphs, active_time) {
@@ -1768,7 +1770,7 @@ pub fn graph_from_daily_history_archive(
     let active_time = contributions
         .iter()
         .map(|row| num(prop(row, "activeTimeMs")))
-        .sum::<f64>();
+        .fold(0.0, |total, active| total + active);
     let mut out = object();
     out.insert(String::from("contributions"), Value::Array(contributions));
     if let Some(metrics) = graph_time_metrics(graphs, active_time) {
@@ -1860,13 +1862,11 @@ pub fn daily_history_archive_path(data_dir: &Path, time_zone: Option<&str>) -> P
     }
 }
 
-fn default_read_json(path: &Path) -> Result<Value, String> {
+fn read_json_document(path: &Path) -> Result<Option<Value>, String> {
     let display = path.display();
     let content = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Value::Object(object()));
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(format!(
                 "Could not read daily history archive {display}: {error}"
@@ -1878,7 +1878,7 @@ fn default_read_json(path: &Path) -> Result<Value, String> {
             "Could not parse JSON in {display}: archive is empty"
         ));
     }
-    serde_json::from_str(&content).map_err(|error| {
+    serde_json::from_str(&content).map(Some).map_err(|error| {
         // V8 reports truncated input as "Unexpected end of JSON input"; other
         // malformations keep the serde wording (documented approximation).
         let message = if error.to_string().starts_with("EOF while parsing") {
@@ -1888,6 +1888,14 @@ fn default_read_json(path: &Path) -> Result<Value, String> {
         };
         format!("Could not parse JSON in {display}: {message}")
     })
+}
+
+fn empty_archive() -> Value {
+    Value::Object(object())
+}
+
+fn default_read_json(path: &Path) -> Result<Value, String> {
+    Ok(read_json_document(path)?.unwrap_or_else(empty_archive))
 }
 
 /// `JSON.stringify(value, null, 2)` byte semantics: insertion-order keys,
@@ -1967,7 +1975,33 @@ fn js_json_string(value: &Value, indent: usize, out: &mut String) {
     }
 }
 
+#[cfg(test)]
+fn archive_write_counts() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, usize>> {
+    static COUNTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
+    > = std::sync::OnceLock::new();
+    COUNTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn archive_write_count(path: &Path) -> usize {
+    archive_write_counts()
+        .lock()
+        .unwrap()
+        .get(path)
+        .copied()
+        .unwrap_or(0)
+}
+
 fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        *archive_write_counts()
+            .lock()
+            .unwrap()
+            .entry(path.to_path_buf())
+            .or_insert(0) += 1;
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("Failed to create {}: {error}", parent.display()))?;
@@ -1994,12 +2028,75 @@ pub fn write_daily_history_archive(path: &Path, archive: &Value) -> Result<(), S
     write_json_atomic(path, archive)
 }
 
-pub fn clear_daily_history_archive(path: &Path) -> Result<(), String> {
+/// The path selection part of the reference options object. `Derived` is the
+/// shared-data location (and is therefore eligible for the one-time legacy
+/// calendar import); `Explicit` is the caller's exact file and never falls back.
+#[derive(Clone, Debug)]
+pub enum ArchivePath {
+    Derived { data_dir: PathBuf },
+    Explicit(PathBuf),
+}
+
+impl ArchivePath {
+    pub fn derived(data_dir: impl Into<PathBuf>) -> Self {
+        Self::Derived {
+            data_dir: data_dir.into(),
+        }
+    }
+
+    pub fn explicit(path: impl Into<PathBuf>) -> Self {
+        Self::Explicit(path.into())
+    }
+
+    fn resolve(&self, time_zone: Option<&str>) -> PathBuf {
+        match self {
+            Self::Derived { data_dir } => daily_history_archive_path(data_dir, time_zone),
+            Self::Explicit(path) => path.clone(),
+        }
+    }
+
+    fn legacy_fallback(&self, time_zone: Option<&str>) -> Option<PathBuf> {
+        match self {
+            Self::Derived { data_dir } if time_zone.is_some() => {
+                Some(daily_history_archive_path(data_dir, None))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn remove_archive_file(path: &Path) -> Result<bool, String> {
     match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(format!("Failed to remove {}: {error}", path.display())),
     }
+}
+
+/// `clearDailyHistoryArchive`: an explicit path removes only that file; the
+/// derived shared-data location clears both the legacy and calendar archives.
+pub fn clear_daily_history_archive(path: &ArchivePath) -> Result<bool, String> {
+    match path {
+        ArchivePath::Explicit(path) => remove_archive_file(path),
+        ArchivePath::Derived { data_dir } => {
+            let legacy = remove_archive_file(&daily_history_archive_path(data_dir, None))?;
+            let calendars =
+                remove_archive_file(&daily_history_archive_path(data_dir, Some("UTC")))?;
+            Ok(legacy || calendars)
+        }
+    }
+}
+
+fn number_deep_equal(left: &serde_json::Number, right: &serde_json::Number) -> bool {
+    let Some(left) = left.as_f64() else {
+        return false;
+    };
+    let Some(right) = right.as_f64() else {
+        return false;
+    };
+    // `isDeepStrictEqual` compares numeric values as IEEE doubles: the JSON
+    // spellings 1 and 1.0 are one value, while +0 and -0 stay distinct.
+    left == right && (left != 0.0 || left.is_sign_negative() == right.is_sign_negative())
 }
 
 fn json_deep_equal(left: &Value, right: &Value) -> bool {
@@ -2019,6 +2116,7 @@ fn json_deep_equal(left: &Value, right: &Value) -> bool {
                     .zip(right)
                     .all(|(left, right)| json_deep_equal(left, right))
         }
+        (Value::Number(left), Value::Number(right)) => number_deep_equal(left, right),
         _ => left == right,
     }
 }
@@ -2041,7 +2139,7 @@ impl WriteEnabled<'_> {
 }
 
 pub struct RetainOptions<'a> {
-    pub path: PathBuf,
+    pub path: ArchivePath,
     pub capture: CaptureOptions,
     pub write_enabled: WriteEnabled<'a>,
     pub read_json: Option<ReadJsonCallback<'a>>,
@@ -2049,22 +2147,24 @@ pub struct RetainOptions<'a> {
 }
 
 fn read_with_options<'a>(options: &RetainOptions<'a>) -> Result<Value, String> {
-    let use_legacy = options.path.file_name().and_then(|name| name.to_str())
-        == Some("daily-history-calendars.json")
-        && !options.path.exists()
-        && options
-            .path
-            .with_file_name("daily-history-archive.json")
-            .exists();
-    let read_path = if use_legacy {
-        options.path.with_file_name("daily-history-archive.json")
-    } else {
-        options.path.clone()
-    };
+    let time_zone = options.capture.time_zone.as_deref();
+    let mut read_path = options.path.resolve(time_zone);
     let raw = if let Some(read_json) = options.read_json {
+        // Injected readers replace the filesystem branch wholesale in the
+        // reference implementation; they do not participate in legacy import.
         read_json(&read_path)?
     } else {
-        default_read_json(&read_path)?
+        match read_json_document(&read_path)? {
+            Some(raw) => raw,
+            None => {
+                if let Some(legacy) = options.path.legacy_fallback(time_zone) {
+                    read_path = legacy;
+                    read_json_document(&read_path)?.unwrap_or_else(empty_archive)
+                } else {
+                    empty_archive()
+                }
+            }
+        }
     };
     let valid = validate_archive(&raw, &read_path)?;
     Ok(normalize_daily_history_archive(&valid, true))
@@ -2074,10 +2174,11 @@ fn write_with_options<'a>(options: &RetainOptions<'a>, archive: &Value) -> Resul
     // The reference re-normalizes at the write boundary, so reconciled live
     // rows reach disk in canonical shape even when the in-memory capture was not.
     let normalized = normalize_daily_history_archive(archive, true);
+    let path = options.path.resolve(options.capture.time_zone.as_deref());
     if let Some(write) = options.write_json_atomic {
-        write(&options.path, &normalized)
+        write(&path, &normalized)
     } else {
-        write_json_atomic(&options.path, &normalized)
+        write_json_atomic(&path, &normalized)
     }
 }
 
@@ -2181,7 +2282,7 @@ mod tests {
 
     fn options<'a>(path: PathBuf, capture: CaptureOptions, write: bool) -> RetainOptions<'a> {
         RetainOptions {
-            path,
+            path: ArchivePath::explicit(path),
             capture,
             write_enabled: WriteEnabled::Bool(write),
             read_json: None,
@@ -2624,5 +2725,338 @@ mod tests {
   \"version\": 1
 }";
         assert_eq!(out, node_like);
+    }
+
+    fn capture_opts(today: &str, zone: Option<&str>) -> CaptureOptions {
+        CaptureOptions {
+            today_key: Some(today.into()),
+            time_zone: zone.map(str::to_string),
+            pricing_revision: None,
+            reprice: false,
+            live_days: None,
+        }
+    }
+
+    fn graph_client(client: &str, model: &str, tokens: i64, cost: f64, reasoning: i64) -> Value {
+        json!({
+            "client": client,
+            "modelId": model,
+            "tokens": {"input": tokens, "output": 0, "cacheRead": 0, "cacheWrite": 0, "reasoning": reasoning},
+            "cost": cost,
+            "messages": 1
+        })
+    }
+
+    fn graph_row(date: &str, clients: Vec<Value>) -> Value {
+        json!({"contributions":[{"date":date,"activeTimeMs":0,"clients":clients}]})
+    }
+
+    #[test]
+    fn strict_validation_rejects_nested_scope_and_reports_exact_causes() {
+        let file = Path::new("archive.json");
+        let nested = json!({"calendars":{"UTC":{"since":"2026-01-01","calendars":{"X":{"since":"2026-01-01"}}}}});
+        assert_eq!(
+            validate_archive(&nested, file).unwrap_err(),
+            "Could not parse JSON in archive.json: invalid calendar scope UTC"
+        );
+        let nested_active =
+            json!({"calendars":{"UTC":{"since":"2026-01-01","activeCalendar":"UTC"}}});
+        assert_eq!(
+            validate_archive(&nested_active, file).unwrap_err(),
+            "Could not parse JSON in archive.json: active calendar is missing"
+        );
+        let bad_since = json!({"calendars":{"UTC":{"since":"2026-01"}}});
+        assert_eq!(
+            validate_archive(&bad_since, file).unwrap_err(),
+            "Could not parse JSON in archive.json: invalid calendar scope UTC"
+        );
+        let bad_selection = json!({
+            "calendars":{"UTC":{"since":"2026-01-01"}},
+            "selectedCalendars":{"2026-01-01":"Missing/Zone"}
+        });
+        assert_eq!(
+            validate_archive(&bad_selection, file).unwrap_err(),
+            "Could not parse JSON in archive.json: invalid calendar selection 2026-01-01"
+        );
+        let bad_zone = json!({"calendars":{"Invalid/Zone":{"since":"2026-01-01"}}});
+        assert_eq!(
+            validate_archive(&bad_zone, file).unwrap_err(),
+            "Could not parse JSON in archive.json: invalid calendar timezone Invalid/Zone"
+        );
+    }
+
+    #[test]
+    fn derived_timezone_read_imports_legacy_but_explicit_path_does_not() {
+        let root = temp_root("legacy-import");
+        let date = "2026-11-07";
+        let legacy =
+            capture_daily_history_archive(&json!({}), &graph(date, 100), &capture_opts(date, None));
+        std::fs::write(
+            root.join("daily-history-archive.json"),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+        let derived = RetainOptions {
+            path: ArchivePath::derived(&root),
+            capture: capture_opts(date, Some("UTC")),
+            write_enabled: WriteEnabled::Bool(true),
+            read_json: None,
+            write_json_atomic: None,
+        };
+        let (visible, _) = retain_daily_history(&json!({"contributions":[]}), &derived).unwrap();
+        assert_eq!(visible["contributions"][0]["date"], json!(date));
+        assert!(root.join("daily-history-calendars.json").exists());
+        assert!(
+            root.join("daily-history-archive.json").exists(),
+            "the legacy file is imported but never overwritten or removed"
+        );
+
+        let explicit_path = root.join("explicit-calendars.json");
+        let explicit = RetainOptions {
+            path: ArchivePath::explicit(&explicit_path),
+            capture: capture_opts(date, Some("UTC")),
+            write_enabled: WriteEnabled::Bool(true),
+            read_json: None,
+            write_json_atomic: None,
+        };
+        let (empty_visible, _) =
+            retain_daily_history(&json!({"contributions":[]}), &explicit).unwrap();
+        assert_eq!(empty_visible["contributions"].as_array().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn selected_calendar_first_assignment_is_not_rewritten_by_later_activation() {
+        let root = temp_root("calendar-selection");
+        let file = root.join("history.json");
+        let capture_live = |zone: &str, today: &str, tokens: i64| {
+            let options = RetainOptions {
+                path: ArchivePath::explicit(&file),
+                capture: CaptureOptions {
+                    today_key: Some(today.into()),
+                    time_zone: Some(zone.into()),
+                    pricing_revision: None,
+                    reprice: false,
+                    live_days: None,
+                },
+                write_enabled: WriteEnabled::Bool(true),
+                read_json: None,
+                write_json_atomic: None,
+            };
+            retain_live_daily_history(
+                &json!({"totalTokens":tokens,"clients":{"claude":tokens},"clientModels":{"claude":{"m":tokens}}}),
+                &options,
+            )
+            .unwrap();
+        };
+        capture_live("Asia/Taipei", "2026-11-07", 100);
+        capture_live("America/Los_Angeles", "2026-11-07", 200);
+        capture_live("Asia/Taipei", "2026-11-09", 300);
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            stored["selectedCalendars"]["2026-11-07"],
+            json!("America/Los_Angeles")
+        );
+        let options = RetainOptions {
+            path: ArchivePath::explicit(&file),
+            capture: capture_opts("2026-11-09", Some("Asia/Taipei")),
+            write_enabled: WriteEnabled::Bool(true),
+            read_json: None,
+            write_json_atomic: None,
+        };
+        let (visible, _) = retain_daily_history(&json!({"contributions":[]}), &options).unwrap();
+        let row = visible["contributions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["date"] == "2026-11-07")
+            .unwrap();
+        assert_eq!(
+            row["clients"][0]["tokens"]["input"].as_f64().unwrap(),
+            200.0
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn capture_drops_future_days_and_keeps_old_days_beyond_cap_window() {
+        let seeded = json!({"days":{
+            "2024-01-01":{"date":"2024-01-01","observations":[{"client":"claude","modelId":"m","tokens":10,"cost":1,"messages":1}]},
+            "2026-07-19":{"date":"2026-07-19","observations":[{"client":"claude","modelId":"m","tokens":40,"cost":4,"messages":1}]}
+        }});
+        let archive = capture_daily_history_archive(
+            &seeded,
+            &json!([
+                {"contributions":[{"date":"2026-07-17","activeTimeMs":0,"clients":[graph_client("claude","m",20,2.0,0)]}]},
+                {"contributions":[{"date":"2026-07-20","activeTimeMs":0,"clients":[graph_client("claude","m",50,5.0,0)]}]}
+            ]),
+            &capture_opts("2026-07-18", None),
+        );
+        let mut dates = archive["days"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        dates.sort();
+        assert_eq!(dates, ["2024-01-01", "2026-07-17"]);
+    }
+
+    #[test]
+    fn cursor_auto_antigravity_and_reasoning_reconstruction_match_reference_rules() {
+        let cursor_archive = capture_daily_history_archive(
+            &json!({"days":{"2026-09-27":{"observations":[
+                {"client":"cursor","modelId":"default","tokens":5,"cost":0.01},
+                {"client":"claude","modelId":"default","tokens":11,"cost":0.03}
+            ]}}}),
+            &graph_row(
+                "2026-09-27",
+                vec![graph_client("cursor", "default", 5, 0.01, 0)],
+            ),
+            &capture_opts("2026-09-28", None),
+        );
+        let visible = graph_from_daily_history_archive(
+            &Value::Null,
+            &cursor_archive,
+            &capture_opts("2026-09-28", None),
+        );
+        let rows = visible["contributions"][0]["clients"].as_array().unwrap();
+        assert_eq!(
+            rows.iter().find(|row| row["client"] == "cursor").unwrap()["modelId"],
+            json!("cursor-auto")
+        );
+        assert_eq!(
+            rows.iter().find(|row| row["client"] == "claude").unwrap()["modelId"],
+            json!("default")
+        );
+
+        let merged = capture_daily_history_archive(
+            &json!({}),
+            &graph_row(
+                "2026-07-18",
+                vec![
+                    graph_client("antigravity", "gemini-3.8-flash", 10, 1.0, 0),
+                    graph_client("antigravity-cli", "gemini-3.8-flash", 20, 2.0, 0),
+                ],
+            ),
+            &capture_opts("2026-07-18", None),
+        );
+        let observations = merged["days"]["2026-07-18"]["observations"]
+            .as_object()
+            .unwrap();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(
+            observations.values().next().unwrap()["client"],
+            json!("antigravity")
+        );
+        assert_eq!(observations.values().next().unwrap()["tokens"], json!(30));
+
+        let reasoning = capture_daily_history_archive(
+            &json!({}),
+            &graph_row(
+                "2026-07-18",
+                vec![
+                    graph_client("codex", "gpt", 100, 1.0, 30),
+                    graph_client("dsh", "deepseek", 50, 1.0, 20),
+                    graph_client("claude", "opus", 100, 1.0, 30),
+                ],
+            ),
+            &capture_opts("2026-07-18", None),
+        );
+        let reconstructed = graph_from_daily_history_archive(
+            &Value::Null,
+            &reasoning,
+            &capture_opts("2026-07-18", None),
+        );
+        let rows = reconstructed["contributions"][0]["clients"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["tokens"]["reasoning"].as_f64().unwrap() as i64)
+                .sum::<i64>(),
+            0
+        );
+        let total_input_output: i64 = rows
+            .iter()
+            .map(|row| {
+                row["tokens"]["input"].as_f64().unwrap() as i64
+                    + row["tokens"]["output"].as_f64().unwrap() as i64
+                    + row["tokens"]["cacheRead"].as_f64().unwrap() as i64
+                    + row["tokens"]["cacheWrite"].as_f64().unwrap() as i64
+            })
+            .sum();
+        assert_eq!(
+            total_input_output, 300,
+            "archived output-family rows must not recount reasoning"
+        );
+    }
+
+    #[test]
+    fn graph_rows_merge_in_graph_order_and_contribution_shape_is_exact() {
+        let first = json!({"contributions":[{"date":"2026-01-02","activeTimeMs":3,"clients":[graph_client("claude","m",10,1.0,0)]}]});
+        let second = json!({"contributions":[{"date":"2026-01-02","activeTimeMs":4,"clients":[graph_client("claude","m",20,2.0,0)]}]});
+        let archive = capture_daily_history_archive(
+            &json!({}),
+            &json!([first, second]),
+            &capture_opts("2026-01-03", None),
+        );
+        let visible = graph_from_daily_history_archive(
+            &Value::Null,
+            &archive,
+            &capture_opts("2026-01-03", None),
+        );
+        let row = &visible["contributions"][0];
+        assert_eq!(row["activeTimeMs"], json!(7));
+        let client = &row["clients"][0];
+        assert_eq!(
+            client.as_object().unwrap().keys().collect::<Vec<_>>(),
+            [
+                "client",
+                "modelId",
+                "tokens",
+                "tokenComponentsAvailable",
+                "cost",
+                "messages"
+            ]
+        );
+        assert_eq!(
+            client["tokens"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["input", "output", "cacheRead", "cacheWrite", "reasoning"]
+        );
+        assert_eq!(client["tokens"]["input"].as_f64().unwrap(), 30.0);
+        assert_eq!(client["cost"].as_f64().unwrap(), 3.0);
+    }
+
+    #[test]
+    fn json_deep_equality_follows_js_numeric_identity() {
+        assert!(json_deep_equal(&json!(1), &json!(1.0)));
+        assert!(json_deep_equal(&json!({"x":1}), &json!({"x":1.0})));
+        assert!(!json_deep_equal(&json!(0.0), &json!(-0.0)));
+    }
+
+    #[test]
+    fn clear_removes_both_derived_archives_but_only_one_explicit_file() {
+        let root = temp_root("clear");
+        let legacy = root.join("daily-history-archive.json");
+        let calendars = root.join("daily-history-calendars.json");
+        std::fs::write(&legacy, "{}").unwrap();
+        std::fs::write(&calendars, "{}").unwrap();
+        assert!(clear_daily_history_archive(&ArchivePath::derived(&root)).unwrap());
+        assert!(!legacy.exists());
+        assert!(!calendars.exists());
+        assert!(!clear_daily_history_archive(&ArchivePath::derived(&root)).unwrap());
+
+        std::fs::write(&legacy, "{}").unwrap();
+        let explicit = root.join("explicit.json");
+        std::fs::write(&explicit, "{}").unwrap();
+        assert!(clear_daily_history_archive(&ArchivePath::explicit(&explicit)).unwrap());
+        assert!(!explicit.exists());
+        assert!(legacy.exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

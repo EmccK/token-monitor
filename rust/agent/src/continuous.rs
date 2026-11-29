@@ -326,6 +326,8 @@ async fn post_summary(
     uploader: &mut SyncUploader,
     summary: Value,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    crate::testprobe::record("post-summary");
     if config.dry_run {
         println!(
             "{}",
@@ -1675,6 +1677,7 @@ mod tests {
         let (restore_tx, _restore_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut uploader = SyncUploader::default();
 
+        crate::testprobe::clear();
         let outcome = execute_tick(
             &ctx,
             &mut uploader,
@@ -1689,6 +1692,15 @@ mod tests {
         .await;
 
         assert!(outcome.posted, "tick failed: {:?}", outcome.error);
+        assert_eq!(
+            crate::testprobe::snapshot(),
+            vec![
+                "transform-summary",
+                "capture-transformed-daily-live",
+                "post-summary"
+            ],
+            "continuous ticks must transform, capture the transformed live row, then post"
+        );
         assert!(
             !data_dir.join("session-usage-archive.sqlite").exists(),
             "dry-run archive capture must not create SQLite state"
