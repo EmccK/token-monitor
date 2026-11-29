@@ -564,11 +564,16 @@ fn serialize_sync_payload(
     Ok((payload, body))
 }
 
-/// Budget-aware upload payload for the current agent shape. History ACK
-/// reconciliation and delta ingest are implemented for the current shape;
-/// fixed ranges and title negotiation remain upload-shell work ahead.
+/// Budget-aware upload payload for the current agent shape. Title negotiation
+/// remains outside this headless upload slice.
 pub fn build_upload_payload(summary: &Value) -> Result<Value, String> {
     Ok(serialize_sync_payload(summary, SYNC_PAYLOAD_BUDGET_BYTES, BuildOptions::default())?.0)
+}
+
+fn fetch_redirect_error(status: reqwest::StatusCode) -> bool {
+    // `redirect: "error"` rejects only the fetch redirect statuses. Other 3xx
+    // responses (notably 300 and 304) remain ordinary HTTP responses.
+    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
 }
 
 async fn post_body(
@@ -592,6 +597,9 @@ async fn post_body(
     }
     let response = request.send().await.map_err(|error| error.to_string())?;
     let status = response.status();
+    if fetch_redirect_error(status) {
+        return Err(String::from("unexpected redirect"));
+    }
     let text = response.text().await.map_err(|error| error.to_string())?;
     Ok((status, text))
 }
@@ -645,7 +653,7 @@ fn history_key(history: &Value) -> String {
 
 fn valid_upload_revision(value: Option<&Value>) -> Option<String> {
     let revision = value?.as_str()?;
-    if !revision.is_empty() && revision.len() <= 128 {
+    if !revision.is_empty() && revision.encode_utf16().count() <= 128 {
         Some(revision.to_string())
     } else {
         None
@@ -961,23 +969,31 @@ async fn send_fixed_range_bodies(
         let mut request = client
             .put(url)
             .header("content-type", "application/json")
+            .header("x-token-monitor-response", "minimal")
             .body(body);
         if !secret.is_empty() {
             request = request.header("authorization", format!("Bearer {secret}"));
         }
         let response = request.send().await.map_err(|error| error.to_string())?;
-        if response.status().is_success() {
-            let text = response.text().await.map_err(|error| error.to_string())?;
-            if serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|value| value.get("complete").and_then(Value::as_bool))
-                == Some(true)
-            {
+        let status = response.status();
+        if fetch_redirect_error(status) {
+            return Err(String::from("unexpected redirect"));
+        }
+        if status.is_success() {
+            let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+            let text = String::from_utf8_lossy(&bytes);
+            let value: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+            if value.is_null() {
+                return Err(String::from(
+                    "Cannot read properties of null (reading 'complete')",
+                ));
+            }
+            if value.get("complete").and_then(Value::as_bool) == Some(true) {
                 return Ok(200);
             }
         } else {
-            let status = response.status().as_u16();
-            let _ = response.text().await;
+            let status = status.as_u16();
+            response.bytes().await.map_err(|error| error.to_string())?;
             if [400, 404, 405, 409, 413].contains(&status) {
                 return Ok(status);
             }
@@ -1044,19 +1060,23 @@ fn daily_session_ranges_requested(ack: &Value, summary: &Value) -> bool {
 }
 
 fn fixed_ranges_acknowledged(ack: &Value, summary: &Value) -> bool {
-    ack.get("ok") == Some(&Value::Bool(true))
+    ack.get("ok").is_some_and(jssemantics::truthy)
         && json_one(ack.get("fixedRanges"))
         && ack.get("deviceId") == summary.get("deviceId")
         && summary.get("nativeRanges").is_some_and(Value::is_object)
 }
 
-fn urlencoding_simple(value: &str) -> String {
+fn url_search_params_encode(value: &str) -> String {
+    // URLSearchParams serialization: space is '+', only ASCII alphanumerics
+    // and '*', '-', '.', '_' stay literal, and every other UTF-8 byte is hex
+    // escaped (so '~' is '%7E', unlike RFC 3986's unreserved set).
     value
         .bytes()
         .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
                 (byte as char).to_string()
             }
+            b' ' => String::from("+"),
             _ => format!("%{byte:02X}"),
         })
         .collect()
@@ -1076,10 +1096,10 @@ async fn post_compact_ingest(
     let Some(original_object) = original.as_object() else {
         return Ok(None);
     };
-    if original_object
+    if !original_object
         .get("summary")
         .and_then(|summary| summary.get("activeDaysComplete"))
-        != Some(&Value::Bool(true))
+        .is_some_and(jssemantics::truthy)
         || !original_object
             .get("dailyTotals")
             .is_some_and(Value::is_array)
@@ -1149,6 +1169,9 @@ async fn post_compact_ingest(
     }
     let response = request.send().await.map_err(|error| error.to_string())?;
     let status = response.status();
+    if fetch_redirect_error(status) {
+        return Err(String::from("unexpected redirect"));
+    }
     let text = response.text().await.map_err(|error| error.to_string())?;
     Ok(status.is_success().then_some((status, text)))
 }
@@ -1198,10 +1221,18 @@ impl SyncUploader {
         let url = format!("{}/api/ingest", hub_url.trim_end_matches('/'));
         self.bind(&url, secret, summary);
         let result = self.post_usage_inner(&url, secret, summary).await;
-        if result.is_err() {
-            self.clear_ingest_confirmation();
-        }
-        result
+        let response_text = match result {
+            Ok(text) => text,
+            Err(error) => {
+                self.clear_ingest_confirmation();
+                return Err(error);
+            }
+        };
+        // The final response.json() read belongs to the agent caller, outside
+        // the shared uploader's state machine. A malformed compact response can
+        // therefore fail the visible post without discarding the baselines that
+        // the valid ordinary ACK already established.
+        serde_json::from_str(&response_text).map_err(|error| error.to_string())
     }
 
     async fn post_usage_inner(
@@ -1209,7 +1240,7 @@ impl SyncUploader {
         url: &str,
         secret: &str,
         summary: &Value,
-    ) -> Result<Value, String> {
+    ) -> Result<String, String> {
         let started_at = now_ms();
         let mut options = BuildOptions::default();
         if self.delta_baseline.is_none()
@@ -1247,7 +1278,6 @@ impl SyncUploader {
             }
         }
 
-        let mut response_status = posted.status;
         let mut response_text = posted.text.clone();
         let daily = ack
             .as_ref()
@@ -1269,8 +1299,7 @@ impl SyncUploader {
             && let Some(baseline) = self.delta_baseline.clone()
         {
             match post_compact_ingest(url, secret, summary, &posted.payload, &baseline).await {
-                Ok(Some((status, text))) => {
-                    response_status = status;
+                Ok(Some((_, text))) => {
                     response_text = text;
                 }
                 Ok(None) => {}
@@ -1285,11 +1314,7 @@ impl SyncUploader {
                 posted.text.chars().take(300).collect::<String>()
             ));
         }
-        if response_status.is_success() {
-            Ok(serde_json::from_str(&response_text).unwrap_or(Value::Null))
-        } else {
-            Ok(ack.unwrap_or(Value::Null))
-        }
+        Ok(response_text)
     }
 
     async fn post_serialized(
@@ -1426,12 +1451,11 @@ impl SyncUploader {
             .trim_end_matches('/');
         let device_id = summary
             .get("deviceId")
-            .or_else(|| summary.get("id"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
+            .map(jssemantics::string_convert)
+            .unwrap_or_else(|| String::from("undefined"));
         let url = format!(
             "{base}/api/fixed-ranges?deviceId={}",
-            urlencoding_simple(device_id)
+            url_search_params_encode(&device_id)
         );
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -1507,7 +1531,7 @@ impl SyncUploader {
             .and_then(Value::as_str)
             .unwrap_or("");
         let valid = ack.is_some_and(|ack| {
-            ack.get("ok").and_then(Value::as_bool) == Some(true)
+            ack.get("ok").is_some_and(jssemantics::truthy)
                 && ack.get("deviceId").and_then(Value::as_str) == Some(device_id)
         });
         if !valid {
@@ -1862,7 +1886,262 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fixed_range_ack_triggers_page_upload_after_ingest() {
+    async fn rejected_delta_resends_full_and_remembers_the_new_baseline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for index in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (path, body) = read_http_request(&mut stream);
+                requests.push((path, body));
+                let (status, response) = match index {
+                    0 => (
+                        "200 OK",
+                        "{\"ok\":true,\"deviceId\":\"d\",\"upload\":{\"version\":1,\"revision\":\"r1\"}}".to_string(),
+                    ),
+                    1 => ("409 Conflict", "{\"error\":\"revision_mismatch\"}".to_string()),
+                    2 => (
+                        "200 OK",
+                        "{\"ok\":true,\"deviceId\":\"d\",\"upload\":{\"version\":1,\"revision\":\"r2\"}}".to_string(),
+                    ),
+                    _ => (
+                        "200 OK",
+                        "{\"ok\":true,\"deviceId\":\"d\",\"upload\":{\"version\":1,\"revision\":\"r3\"}}".to_string(),
+                    ),
+                };
+                write_test_response(&mut stream, status, &response);
+            }
+            requests
+        });
+        let hub = format!("http://{address}");
+        let padding = "x".repeat(4000);
+        let summary = |tokens: u64| {
+            serde_json::json!({
+                "deviceId":"d",
+                "updatedAt":"2026-11-28T00:00:00.000Z",
+                "padding":padding,
+                "today":{"totalTokens":tokens,"sessions":{}},
+                "month":{"totalTokens":tokens,"sessions":{}},
+                "allTime":{"totalTokens":tokens,"sessions":{}},
+                "history":{"daily":[],"summary":{"totalTokens":tokens}}
+            })
+        };
+        let mut uploader = SyncUploader::default();
+        uploader.post_usage(&hub, "", &summary(1)).await.unwrap();
+        uploader.post_usage(&hub, "", &summary(2)).await.unwrap();
+        uploader.post_usage(&hub, "", &summary(3)).await.unwrap();
+
+        let requests = server.join().unwrap();
+        let paths: Vec<&str> = requests.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/api/ingest",
+                "/api/ingest/delta",
+                "/api/ingest",
+                "/api/ingest/delta"
+            ]
+        );
+        let resent_full: Value = serde_json::from_str(&requests[2].1).unwrap();
+        assert!(resent_full.get("baseRevision").is_none());
+        assert!(resent_full.get("padding").is_some());
+        let next_delta: Value = serde_json::from_str(&requests[3].1).unwrap();
+        assert_eq!(next_delta["baseRevision"], "r2");
+    }
+
+    async fn fixed_range_response(status: &str, body: &str) -> Result<u16, String> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let status = status.to_string();
+        let body = body.to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_http_request(&mut stream);
+            write_test_response(&mut stream, &status, &body);
+        });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let result = send_fixed_range_bodies(
+            &client,
+            &format!("http://{address}/api/fixed-ranges?deviceId=d"),
+            "s",
+            vec![String::from("{}")],
+        )
+        .await;
+        server.join().unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn fixed_range_non_success_statuses_follow_the_recoverable_boundary() {
+        assert_eq!(
+            fixed_range_response("200 OK", "{\"complete\":false}").await,
+            Ok(0),
+            "exhausting every page without complete=true is not a commit"
+        );
+        for status in [400, 404, 405, 409, 413] {
+            assert_eq!(
+                fixed_range_response(&format!("{status} Error"), "{}").await,
+                Ok(status),
+                "status {status} must be returned for fixed-range recovery logic"
+            );
+        }
+        for (status, expected) in [
+            (300, "Fixed range upload failed (300)"),
+            (304, "Fixed range upload failed (304)"),
+            (500, "Fixed range upload failed (500)"),
+        ] {
+            assert_eq!(
+                fixed_range_response(&format!("{status} Error"), "{}").await,
+                Err(String::from(expected)),
+                "status {status} is outside the recoverable set"
+            );
+        }
+        for status in [301, 302, 303, 307, 308] {
+            assert_eq!(
+                fixed_range_response(&format!("{status} Redirect"), "").await,
+                Err(String::from("unexpected redirect")),
+                "fetch redirect:error rejects status {status}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fixed_range_incomplete_success_continues_to_the_next_body() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (_, body) = read_http_request(&mut stream);
+                bodies.push(body);
+                let response = if index == 0 {
+                    "{\"complete\":false}"
+                } else {
+                    "{\"complete\":true}"
+                };
+                write_test_response(&mut stream, "200 OK", response);
+            }
+            bodies
+        });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let result = send_fixed_range_bodies(
+            &client,
+            &format!("http://{address}/api/fixed-ranges?deviceId=d"),
+            "s",
+            vec![String::from("first"), String::from("second")],
+        )
+        .await;
+        assert_eq!(result, Ok(200));
+        assert_eq!(server.join().unwrap(), vec!["first", "second"]);
+    }
+
+    async fn fixed_range_bad_success_body_result(body: &str) -> Result<u16, String> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = body.to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_http_request(&mut stream);
+            write_test_response(&mut stream, "200 OK", &body);
+        });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let result = send_fixed_range_bodies(
+            &client,
+            &format!("http://{address}/api/fixed-ranges?deviceId=d"),
+            "s",
+            vec![String::from("first"), String::from("second")],
+        )
+        .await;
+        server.join().unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn fixed_range_success_response_must_be_valid_non_null_json() {
+        let malformed_error = fixed_range_bad_success_body_result("not json")
+            .await
+            .unwrap_err();
+        assert!(
+            malformed_error.contains("line 1 column"),
+            "malformed JSON must abort before the next page, not surface a second-connection error: {malformed_error}"
+        );
+        assert_eq!(
+            fixed_range_bad_success_body_result("null").await,
+            Err(String::from(
+                "Cannot read properties of null (reading 'complete')"
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn fixed_range_json_uses_lossy_utf8_before_parsing_like_response_json() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_http_request(&mut stream);
+            let mut body = b"{\"complete\":true,\"x\":\"".to_vec();
+            body.push(0xff);
+            body.extend_from_slice(b"\"}");
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let result = send_fixed_range_bodies(
+            &client,
+            &format!("http://{address}/api/fixed-ranges?deviceId=d"),
+            "s",
+            vec![String::from("{}")],
+        )
+        .await;
+        assert_eq!(result, Ok(200));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn upload_revision_length_uses_js_utf16_units() {
+        let revision = "x".repeat(128);
+        assert_eq!(
+            valid_upload_revision(Some(&Value::String(revision.clone()))).as_deref(),
+            Some(revision.as_str())
+        );
+        assert!(valid_upload_revision(Some(&Value::String("x".repeat(129)))).is_none());
+        assert!(
+            valid_upload_revision(Some(&Value::String("😀".repeat(64)))).is_some(),
+            "64 astral characters are 128 UTF-16 code units in JS"
+        );
+        assert!(valid_upload_revision(Some(&Value::String("😀".repeat(65)))).is_none());
+    }
+
+    #[test]
+    fn fixed_range_device_id_uses_urlsearchparams_encoding() {
+        assert_eq!(
+            url_search_params_encode("d x~*+中文"),
+            "d+x%7E*%2B%E4%B8%AD%E6%96%87"
+        );
+    }
+
+    #[tokio::test]
+    async fn truthy_ingest_ack_establishes_the_delta_baseline_like_js() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -1872,23 +2151,200 @@ mod tests {
                 let (path, body) = read_http_request(&mut stream);
                 requests.push((path, body));
                 let response = if index == 0 {
-                    "{\"ok\":true,\"deviceId\":\"d\",\"fixedRanges\":1,\"fixedRangeDelta\":1,\"fixedRangeBatch\":1,\"fixedRangeIndexDelta\":1}".to_string()
+                    "{\"ok\":1,\"deviceId\":\"d\",\"upload\":{\"version\":1,\"revision\":\"r1\"}}"
                 } else {
-                    "{\"complete\":true}".to_string()
+                    "{\"ok\":true,\"deviceId\":\"d\",\"upload\":{\"version\":1,\"revision\":\"r2\"}}"
                 };
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                    response.len(),
-                    response
-                )
-                .unwrap();
+                write_test_response(&mut stream, "200 OK", response);
+            }
+            requests
+        });
+        let hub = format!("http://{address}");
+        let padding = "x".repeat(4000);
+        let summary = |tokens: u64| {
+            serde_json::json!({
+                "deviceId":"d",
+                "padding":padding,
+                "today":{"totalTokens":tokens,"sessions":{}},
+                "month":{"totalTokens":tokens,"sessions":{}},
+                "allTime":{"totalTokens":tokens,"sessions":{}},
+                "history":{"daily":[],"summary":{}}
+            })
+        };
+        let mut uploader = SyncUploader::default();
+        uploader.post_usage(&hub, "", &summary(1)).await.unwrap();
+        uploader.post_usage(&hub, "", &summary(2)).await.unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests[1].0, "/api/ingest/delta");
+        let delta: Value = serde_json::from_str(&requests[1].1).unwrap();
+        assert_eq!(delta["baseRevision"], "r1");
+    }
+
+    #[tokio::test]
+    async fn malformed_successful_ingest_ack_is_an_error_and_clears_delta_state() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (path, body) = read_http_request(&mut stream);
+                requests.push((path, body));
+                let response = if index == 0 {
+                    "not json"
+                } else {
+                    "{\"ok\":true,\"deviceId\":\"d\",\"upload\":{\"version\":1,\"revision\":\"r2\"}}"
+                };
+                write_test_response(&mut stream, "200 OK", response);
             }
             requests
         });
         let hub = format!("http://{address}");
         let summary = serde_json::json!({
             "deviceId":"d",
+            "today":{"totalTokens":1,"sessions":{}},
+            "month":{"totalTokens":1,"sessions":{}},
+            "allTime":{"totalTokens":1,"sessions":{}},
+            "history":{"daily":[],"summary":{}}
+        });
+        let mut uploader = SyncUploader::default();
+        assert!(uploader.post_usage(&hub, "", &summary).await.is_err());
+        uploader.post_usage(&hub, "", &summary).await.unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests[0].0, "/api/ingest");
+        assert_eq!(requests[1].0, "/api/ingest");
+    }
+
+    #[tokio::test]
+    async fn redirect_error_is_not_followed_for_ingest() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (path, _) = read_http_request(&mut stream);
+            write_test_response(&mut stream, "301 Moved Permanently", "");
+            path
+        });
+        let hub = format!("http://{address}");
+        let summary = serde_json::json!({"deviceId":"d","today":{"sessions":{}}});
+        let mut uploader = SyncUploader::default();
+        let error = uploader.post_usage(&hub, "", &summary).await.unwrap_err();
+        assert_eq!(error, "unexpected redirect");
+        assert_eq!(server.join().unwrap(), "/api/ingest");
+    }
+
+    #[tokio::test]
+    async fn legacy_413_retry_only_happens_when_reduction_changes_the_body() {
+        let unchanged_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let unchanged_address = unchanged_listener.local_addr().unwrap();
+        let unchanged_server = std::thread::spawn(move || {
+            let (mut stream, _) = unchanged_listener.accept().unwrap();
+            let request = read_http_request(&mut stream);
+            write_test_response(&mut stream, "413 Payload Too Large", "{}");
+            request
+        });
+        let unchanged_summary = serde_json::json!({
+            "deviceId":"d",
+            "today":{"totalTokens":1,"sessions":{}},
+            "month":{"totalTokens":1,"sessions":{}},
+            "allTime":{"totalTokens":1,"sessions":{}},
+            "history":{"daily":[],"summary":{}}
+        });
+        let mut unchanged_uploader = SyncUploader::default();
+        let unchanged_error = unchanged_uploader
+            .post_usage(
+                &format!("http://{unchanged_address}"),
+                "",
+                &unchanged_summary,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            unchanged_error.starts_with("Hub responded 413"),
+            "an unchanged body must expose the original 413 instead of retrying: {unchanged_error}"
+        );
+        assert_eq!(unchanged_server.join().unwrap().0, "/api/ingest");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (path, body) = read_http_request(&mut stream);
+                requests.push((path, body));
+                if index == 0 {
+                    write_test_response(&mut stream, "413 Payload Too Large", "{}");
+                } else {
+                    write_test_response(
+                        &mut stream,
+                        "200 OK",
+                        "{\"ok\":true,\"deviceId\":\"d\",\"upload\":{\"version\":1,\"revision\":\"r1\"}}",
+                    );
+                }
+            }
+            requests
+        });
+        let reduced_summary = serde_json::json!({
+            "deviceId":"d",
+            "periodWindows":{"today":{"key":"2026-11-28"},"timeZone":"UTC"},
+            "today":{"totalTokens":1,"sessions":{},"modelThroughput":{"m":{"timedTokens":1,"timedOutputTokens":1,"timedDurationMs":1}}},
+            "month":{"totalTokens":1,"sessions":{}},
+            "allTime":{"totalTokens":1,"sessions":{},"projects":{"repo":{"tokens":1,"clients":{"claude":1}}}},
+            "history":{"daily":[{"date":"2026-11-28","tokens":1,"inputTokens":1,"outputTokens":0,"tokenComponentsAvailable":true}],"summary":{}}
+        });
+        let mut uploader = SyncUploader::default();
+        uploader
+            .post_usage(&format!("http://{address}"), "", &reduced_summary)
+            .await
+            .unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "a changed reduced body must be retried once"
+        );
+        assert_eq!(requests[0].0, "/api/ingest");
+        assert_eq!(requests[1].0, "/api/ingest");
+        let original: Value = serde_json::from_str(&requests[0].1).unwrap();
+        let reduced: Value = serde_json::from_str(&requests[1].1).unwrap();
+        assert!(original["history"]["daily"][0].get("inputTokens").is_some());
+        assert!(
+            reduced["history"]["daily"][0]
+                .get("tokenComponentsAvailable")
+                .is_none()
+        );
+        assert!(reduced["history"]["daily"][0].get("outputTokens").is_none());
+        assert!(reduced["today"].get("modelThroughput").is_none());
+        assert_eq!(reduced["allTimeProjectsOmitted"], true);
+    }
+
+    #[tokio::test]
+    async fn fixed_range_ack_triggers_page_upload_after_ingest() {
+        let device_id = "d x~*+中文";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_http_request_full(&mut stream);
+                requests.push(request);
+                let response = if index == 0 {
+                    format!(
+                        "{{\"ok\":true,\"deviceId\":{},\"fixedRanges\":1,\"fixedRangeDelta\":1,\"fixedRangeBatch\":1,\"fixedRangeIndexDelta\":1}}",
+                        serde_json::to_string(device_id).unwrap()
+                    )
+                } else {
+                    "{\"complete\":true}".to_string()
+                };
+                write_test_response(&mut stream, "200 OK", &response);
+            }
+            requests
+        });
+        let hub = format!("http://{address}");
+        let summary = serde_json::json!({
+            "deviceId":device_id,
             "updatedAt":"2026-11-28T00:00:00.000Z",
             "today":{"totalTokens":2,"sessions":{}},
             "month":{"totalTokens":2,"sessions":{}},
@@ -1897,11 +2353,37 @@ mod tests {
             "nativeRanges":{"week":{"totalTokens":2,"clients":{},"projects":{},"sessions":{"claude:s":{"client":"claude","sessionId":"s","totalTokens":2,"costUsd":0,"model":"m","date":"2026-11-28"}}}}
         });
         let mut uploader = SyncUploader::default();
-        uploader.post_usage(&hub, "", &summary).await.unwrap();
+        uploader
+            .post_usage(&hub, "fixed-secret", &summary)
+            .await
+            .unwrap();
         let requests = server.join().unwrap();
-        assert_eq!(requests[0].0, "/api/ingest");
-        assert_eq!(requests[1].0, "/api/fixed-ranges?deviceId=d");
-        let page: Value = serde_json::from_str(&requests[1].1).unwrap();
+        assert_eq!(requests[0].path, "/api/ingest");
+        assert_eq!(requests[0].header("content-type"), Some("application/json"));
+        assert_eq!(
+            requests[0].header("authorization"),
+            Some("Bearer fixed-secret")
+        );
+        assert_eq!(
+            requests[0].header("x-token-monitor-response"),
+            Some("minimal")
+        );
+        assert_eq!(requests[0].header("x-token-monitor-upload"), Some("1"));
+        assert_eq!(
+            requests[0].header("x-token-monitor-fixed-ranges"),
+            Some("1")
+        );
+        assert_eq!(
+            requests[1].path,
+            "/api/fixed-ranges?deviceId=d+x%7E*%2B%E4%B8%AD%E6%96%87"
+        );
+        let put = &requests[1];
+        assert_eq!(put.header("content-type"), Some("application/json"));
+        assert_eq!(put.header("authorization"), Some("Bearer fixed-secret"));
+        assert_eq!(put.header("x-token-monitor-response"), Some("minimal"));
+        assert_eq!(put.header("x-token-monitor-upload"), None);
+        assert_eq!(put.header("x-token-monitor-fixed-ranges"), None);
+        let page: Value = serde_json::from_str(&put.body).unwrap();
         assert!(page.get("revision").is_some());
         assert_eq!(page["totalPages"], 1);
         assert!(page["ranges"]["week"].is_object());
@@ -1963,6 +2445,104 @@ mod tests {
         assert!(
             second.get("delta").is_some() || second.get("indexDelta").is_some(),
             "expected an incremental fixed-range body: {second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_fixed_range_delta_resends_a_new_full_revision() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            let mut first_revision = String::new();
+            for index in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (path, body) = read_http_request(&mut stream);
+                if index == 1 {
+                    first_revision = serde_json::from_str::<Value>(&body).unwrap()["revision"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                }
+                requests.push((path, body));
+                let (status, response) = match index {
+                    0 => (
+                        "200 OK",
+                        "{\"ok\":true,\"deviceId\":\"d\",\"fixedRanges\":1,\"fixedRangeDelta\":1,\"fixedRangeBatch\":1,\"fixedRangeIndexDelta\":1}".to_string(),
+                    ),
+                    1 => ("200 OK", "{\"complete\":true}".to_string()),
+                    2 => (
+                        "200 OK",
+                        format!("{{\"ok\":true,\"deviceId\":\"d\",\"fixedRanges\":1,\"fixedRangeDelta\":1,\"fixedRangeBatch\":1,\"fixedRangeIndexDelta\":1,\"fixedRangeRevision\":\"{first_revision}\"}}"),
+                    ),
+                    3 => ("409 Conflict", "{\"error\":\"fixed_range_revision_mismatch\"}".to_string()),
+                    _ => ("200 OK", "{\"complete\":true}".to_string()),
+                };
+                write_test_response(&mut stream, status, &response);
+            }
+            (requests, first_revision)
+        });
+        let hub = format!("http://{address}");
+        let mut sessions = serde_json::Map::new();
+        for index in 0..24 {
+            sessions.insert(
+                format!("claude:s{index}"),
+                serde_json::json!({"client":"claude","sessionId":format!("s{index}"),"totalTokens":100,"costUsd":0,"model":"m","date":"2026-11-28","padding":"xxxxxxxxxxxxxxxxxxxxxxxx"}),
+            );
+        }
+        let range = |updated: &str, tokens: u64| {
+            let mut range_sessions = sessions.clone();
+            if let Some(first) = range_sessions.get_mut("claude:s0") {
+                first["totalTokens"] = Value::from(tokens);
+            }
+            serde_json::json!({
+                "deviceId":"d", "updatedAt":updated,
+                "today":{"totalTokens":tokens,"sessions":{}}, "month":{"totalTokens":tokens,"sessions":{}}, "allTime":{"totalTokens":tokens,"sessions":{}},
+                "nativeRangeWindows":{"week":{"start":"2026-11-23","end":"2026-11-28"}},
+                "nativeRanges":{"week":{"totalTokens":tokens*24,"clients":{},"projects":{},"sessions":range_sessions}}
+            })
+        };
+        let mut uploader = SyncUploader::default();
+        uploader
+            .post_usage(&hub, "", &range("2026-11-28T00:00:00.000Z", 100))
+            .await
+            .unwrap();
+        uploader
+            .post_usage(&hub, "", &range("2026-11-28T00:01:00.000Z", 101))
+            .await
+            .unwrap();
+        let (requests, first_revision) = server.join().unwrap();
+        let paths: Vec<&str> = requests.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/api/ingest",
+                "/api/fixed-ranges?deviceId=d",
+                "/api/ingest",
+                "/api/fixed-ranges?deviceId=d",
+                "/api/fixed-ranges?deviceId=d"
+            ]
+        );
+        let rejected_delta: Value = serde_json::from_str(&requests[3].1).unwrap();
+        assert!(
+            rejected_delta.get("delta").is_some() || rejected_delta.get("indexDelta").is_some(),
+            "the rejected publication must be incremental: {rejected_delta}"
+        );
+        let nested_base = rejected_delta
+            .pointer("/delta/baseRevision")
+            .or_else(|| rejected_delta.pointer("/indexDelta/baseRevision"))
+            .and_then(Value::as_str)
+            .unwrap();
+        assert_eq!(nested_base, first_revision);
+        let resent_full: Value = serde_json::from_str(&requests[4].1).unwrap();
+        assert!(resent_full.get("firstPage").is_none());
+        assert!(resent_full.get("delta").is_none());
+        assert!(resent_full.get("indexDelta").is_none());
+        assert_ne!(resent_full["revision"].as_str().unwrap(), first_revision);
+        assert!(
+            resent_full["rows"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
         );
     }
 
@@ -2511,6 +3091,60 @@ mod tests {
 
         let second_delta: Value = serde_json::from_str(&requests[3].body).unwrap();
         assert_eq!(second_delta["baseRevision"], "ordinary-r1");
+    }
+
+    #[tokio::test]
+    async fn malformed_compact_response_is_a_caller_error_without_clearing_baselines() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            let mut fixed_revision = String::new();
+            for index in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (path, body) = read_http_request(&mut stream);
+                if index == 1 {
+                    fixed_revision = serde_json::from_str::<Value>(&body).unwrap()["revision"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                }
+                requests.push((path, body));
+                let response = match index {
+                    0 => "{\"ok\":true,\"deviceId\":\"d\",\"fixedRanges\":1,\"fixedRangeDelta\":1,\"fixedRangeBatch\":1,\"fixedRangeIndexDelta\":1,\"dailySessionRanges\":1,\"upload\":{\"version\":1,\"revision\":\"ordinary-r1\"}}".to_string(),
+                    1 => "{\"complete\":true}".to_string(),
+                    2 => "not json".to_string(),
+                    3 => format!("{{\"ok\":true,\"deviceId\":\"d\",\"fixedRanges\":1,\"fixedRangeDelta\":1,\"fixedRangeBatch\":1,\"fixedRangeIndexDelta\":1,\"fixedRangeRevision\":\"{fixed_revision}\",\"dailySessionRanges\":1,\"upload\":{{\"version\":1,\"revision\":\"ordinary-r2\"}}}}"),
+                    _ => "{\"ok\":true,\"compactAck\":true}".to_string(),
+                };
+                write_test_response(&mut stream, "200 OK", &response);
+            }
+            requests
+        });
+        let hub = format!("http://{address}");
+        let summary = compact_fixture_summary();
+        let mut uploader = SyncUploader::default();
+        assert!(uploader.post_usage(&hub, "", &summary).await.is_err());
+        let second = uploader.post_usage(&hub, "", &summary).await.unwrap();
+        assert_eq!(second.get("compactAck"), Some(&Value::Bool(true)));
+
+        let requests = server.join().unwrap();
+        let paths: Vec<&str> = requests.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/api/ingest",
+                "/api/fixed-ranges?deviceId=d",
+                "/api/ingest/compact",
+                "/api/ingest/delta",
+                "/api/ingest/compact"
+            ]
+        );
+        let second_delta: Value = serde_json::from_str(&requests[3].1).unwrap();
+        assert_eq!(
+            second_delta["baseRevision"], "ordinary-r1",
+            "the malformed final compact body is outside the uploader state machine"
+        );
     }
 
     #[tokio::test]

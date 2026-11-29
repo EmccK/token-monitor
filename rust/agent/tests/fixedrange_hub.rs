@@ -969,6 +969,39 @@ async fn sync_uploader_compact_restores_history_on_the_real_hub() {
         "the confirmed fixed-range key must not be published again"
     );
     assert_eq!(
+        request_header(&ingest[0].request_head, "x-token-monitor-upload"),
+        Some(String::from("1"))
+    );
+    assert_eq!(
+        request_header(&ingest[0].request_head, "x-token-monitor-fixed-ranges"),
+        Some(String::from("1"))
+    );
+    assert_eq!(
+        request_header(&ingest[0].request_head, "x-token-monitor-response"),
+        Some(String::from("minimal"))
+    );
+    for put in &fixed {
+        assert_eq!(
+            request_header(&put.request_head, "x-token-monitor-response"),
+            Some(String::from("minimal")),
+            "the fixed-range PUT inherits the agent response negotiation header"
+        );
+        assert_eq!(
+            request_header(&put.request_head, "x-token-monitor-upload"),
+            None,
+            "the upload baseline header is scoped to ingest requests"
+        );
+        assert_eq!(
+            request_header(&put.request_head, "x-token-monitor-fixed-ranges"),
+            None,
+            "the fixed-range capability header is scoped to ingest/compact requests"
+        );
+        assert_eq!(
+            request_header(&put.request_head, "authorization"),
+            Some(format!("Bearer {SECRET}"))
+        );
+    }
+    assert_eq!(
         compact.len(),
         1,
         "compact ingest must run once and then be suppressed by historyCalendarRetained"
