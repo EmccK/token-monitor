@@ -876,6 +876,158 @@ fn daily_range_batches(pages: &[Value]) -> Vec<String> {
     out
 }
 
+const FIXED_RANGE_ROW_BUDGET_ERROR: &str = "fixed range detail row exceeds page budget";
+
+fn fixed_range_full_pages(record: &Value) -> Result<Option<Vec<Value>>, String> {
+    let encoded = match fixedrangesync_rs::port::encode_fixed_range_snapshot(Some(vec![
+        record.clone(),
+        serde_json::json!({"maxPageBytes":512*1024,"preserveSessionTitles":false}),
+    ])) {
+        Ok(encoded) => encoded,
+        Err(error)
+            if error == FIXED_RANGE_ROW_BUDGET_ERROR
+                && record
+                    .get("dailySessionPeriods")
+                    .is_some_and(Value::is_object) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let ranges = encoded
+        .get("ranges")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let encoded_pages = encoded
+        .get("pages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let daily = record
+        .get("dailySessionPeriods")
+        .is_some_and(Value::is_object);
+    if ranges.is_empty() || encoded_pages.len() > if daily { 64 } else { 32 } {
+        return Ok(None);
+    }
+    let rows_pages = if encoded_pages.is_empty() {
+        vec![Value::Array(vec![])]
+    } else {
+        encoded_pages
+    };
+    let revision = uuid_v4();
+    let total_pages =
+        if rows_pages.len() == 1 && rows_pages[0].as_array().is_some_and(|rows| rows.is_empty()) {
+            0
+        } else {
+            rows_pages.len()
+        };
+    let mut full = Vec::new();
+    for (page, rows) in rows_pages.iter().enumerate() {
+        let mut body = serde_json::json!({
+            "observedAt": record.get("updatedAt").cloned().unwrap_or(Value::Null),
+            "revision": revision,
+            "page": page,
+            "rows": rows,
+        });
+        if page == 0 {
+            body["ranges"] = Value::Object(ranges.clone());
+            body["totalPages"] = serde_json::json!(total_pages);
+        }
+        full.push(body);
+    }
+    Ok(Some(full))
+}
+
+async fn send_fixed_range_bodies(
+    client: &reqwest::Client,
+    url: &str,
+    secret: &str,
+    bodies: Vec<String>,
+) -> Result<u16, String> {
+    for body in bodies {
+        let mut request = client
+            .put(url)
+            .header("content-type", "application/json")
+            .body(body);
+        if !secret.is_empty() {
+            request = request.header("authorization", format!("Bearer {secret}"));
+        }
+        let response = request.send().await.map_err(|error| error.to_string())?;
+        if response.status().is_success() {
+            let text = response.text().await.map_err(|error| error.to_string())?;
+            if serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|value| value.get("complete").and_then(Value::as_bool))
+                == Some(true)
+            {
+                return Ok(200);
+            }
+        } else {
+            let status = response.status().as_u16();
+            let _ = response.text().await;
+            if [400, 404, 405, 409, 413].contains(&status) {
+                return Ok(status);
+            }
+            return Err(format!("Fixed range upload failed ({status})"));
+        }
+    }
+    Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_fixed_range_version(
+    client: &reqwest::Client,
+    url: &str,
+    secret: &str,
+    record: &Value,
+    previous: &[Value],
+    batch_supported: bool,
+    index_delta_supported: bool,
+) -> Result<Option<Vec<Value>>, String> {
+    let Some(mut full) = fixed_range_full_pages(record)? else {
+        return Ok(None);
+    };
+    let row_pages = fixed_range_delta_pages(previous, &full)?;
+    let pages = if index_delta_supported {
+        fixed_range_index_delta(&row_pages, previous)?
+    } else {
+        row_pages
+    };
+    let has_delta = pages
+        .iter()
+        .any(|page| page.get("delta").is_some() || page.get("indexDelta").is_some());
+    let daily = record
+        .get("dailySessionPeriods")
+        .is_some_and(Value::is_object);
+    let bodies = if batch_supported && daily {
+        daily_range_batches(&pages)
+    } else if batch_supported && has_delta {
+        fixed_range_batches(&pages)
+    } else {
+        pages
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?
+    };
+    let mut status = send_fixed_range_bodies(client, url, secret, bodies).await?;
+    if [400, 409, 413].contains(&status) && has_delta {
+        // A new revision abandons any pages staged before the baseline was rejected.
+        let revision = uuid_v4();
+        for page in &mut full {
+            page["revision"] = Value::String(revision.clone());
+        }
+        let bodies = full
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        status = send_fixed_range_bodies(client, url, secret, bodies).await?;
+    }
+    Ok((status == 200).then_some(full))
+}
+
 fn urlencoding_simple(value: &str) -> String {
     value
         .bytes()
@@ -1073,7 +1225,7 @@ impl SyncUploader {
         summary: &Value,
         ack: Option<&Value>,
     ) -> Result<(), String> {
-        let mut daily = ack
+        let daily = ack
             .and_then(|ack| ack.get("dailySessionRanges"))
             .and_then(Value::as_u64)
             == Some(1)
@@ -1082,6 +1234,9 @@ impl SyncUploader {
                 .is_some_and(Value::is_object);
         let key = serde_json::to_string(&serde_json::json!([
             summary.get("updatedAt").cloned().unwrap_or(Value::Null),
+            // Title negotiation is not part of the current headless slice; JS
+            // JSON.stringify turns its absent generation into null here.
+            Value::Null,
             summary.get("projectsEnabled").and_then(Value::as_bool) != Some(false),
             summary
                 .get("nativeRangeWindows")
@@ -1090,76 +1245,23 @@ impl SyncUploader {
             daily,
         ]))
         .map_err(|error| error.to_string())?;
+        let ack_has_revision = ack
+            .and_then(Value::as_object)
+            .is_some_and(|object| object.contains_key("fixedRangeRevision"));
         let ack_revision = ack
             .and_then(|ack| ack.get("fixedRangeRevision"))
             .and_then(Value::as_str);
-        if self.fixed_range_key.as_deref() == Some(key.as_str())
-            && (ack_revision.is_none() || ack_revision == self.fixed_range_revision.as_deref())
-        {
+        let revision_confirmed = !ack_has_revision
+            || match (ack_revision, self.fixed_range_revision.as_deref()) {
+                (Some(ack), Some(committed)) => ack == committed,
+                _ => false,
+            };
+        if self.fixed_range_key.as_deref() == Some(key.as_str()) && revision_confirmed {
             return Ok(());
         }
         let mut record = summary.clone();
         if !daily && let Value::Object(object) = &mut record {
             object.remove("dailySessionPeriods");
-        }
-        let mut encoded = fixedrangesync_rs::port::encode_fixed_range_snapshot(Some(vec![
-            record.clone(),
-            serde_json::json!({"maxPageBytes":512*1024,"preserveSessionTitles":false}),
-        ]))?;
-        let mut ranges = encoded
-            .get("ranges")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let mut encoded_pages = encoded
-            .get("pages")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if daily && (ranges.is_empty() || encoded_pages.len() > 64) {
-            daily = false;
-            if let Value::Object(object) = &mut record {
-                object.remove("dailySessionPeriods");
-            }
-            encoded = fixedrangesync_rs::port::encode_fixed_range_snapshot(Some(vec![
-                record,
-                serde_json::json!({"maxPageBytes":512*1024,"preserveSessionTitles":false}),
-            ]))?;
-            ranges = encoded
-                .get("ranges")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            encoded_pages = encoded
-                .get("pages")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-        }
-        if ranges.is_empty() || encoded_pages.len() > if daily { 64 } else { 32 } {
-            return Ok(());
-        }
-        let rows_pages = if encoded_pages.is_empty() {
-            vec![Value::Array(vec![])]
-        } else {
-            encoded_pages
-        };
-        let revision = uuid_v4();
-        let total_pages = if rows_pages.len() == 1
-            && rows_pages[0].as_array().is_some_and(|rows| rows.is_empty())
-        {
-            0
-        } else {
-            rows_pages.len()
-        };
-        let mut full = Vec::new();
-        for (page, rows) in rows_pages.iter().enumerate() {
-            let mut body = serde_json::json!({"observedAt":summary.get("updatedAt").cloned().unwrap_or(Value::Null),"revision":revision,"page":page,"rows":rows});
-            if page == 0 {
-                body["ranges"] = Value::Object(ranges.clone());
-                body["totalPages"] = serde_json::json!(total_pages);
-            }
-            full.push(body);
         }
         let previous = if ack
             .and_then(|ack| ack.get("fixedRangeDelta"))
@@ -1170,34 +1272,14 @@ impl SyncUploader {
         } else {
             Vec::new()
         };
-        let row_pages = fixed_range_delta_pages(&previous, &full)?;
-        let pages = if ack
-            .and_then(|ack| ack.get("fixedRangeIndexDelta"))
-            .and_then(Value::as_u64)
-            == Some(1)
-        {
-            fixed_range_index_delta(&row_pages, &previous)?
-        } else {
-            row_pages
-        };
-        let has_delta = pages
-            .iter()
-            .any(|page| page.get("delta").is_some() || page.get("indexDelta").is_some());
         let batch_supported = ack
             .and_then(|ack| ack.get("fixedRangeBatch"))
             .and_then(Value::as_u64)
             == Some(1);
-        let bodies = if batch_supported && daily {
-            daily_range_batches(&pages)
-        } else if batch_supported && has_delta {
-            fixed_range_batches(&pages)
-        } else {
-            pages
-                .iter()
-                .map(serde_json::to_string)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?
-        };
+        let index_delta_supported = ack
+            .and_then(|ack| ack.get("fixedRangeIndexDelta"))
+            .and_then(Value::as_u64)
+            == Some(1);
         let base = ingest_url
             .strip_suffix("/api/ingest")
             .unwrap_or(ingest_url)
@@ -1215,69 +1297,62 @@ impl SyncUploader {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| error.to_string())?;
-        let send = |bodies: Vec<String>| {
-            let client = &client;
-            let url = &url;
-            async move {
-                for body in bodies {
-                    let mut request = client
-                        .put(url)
-                        .header("content-type", "application/json")
-                        .body(body);
-                    if !secret.is_empty() {
-                        request = request.header("authorization", format!("Bearer {secret}"));
-                    }
-                    let response = request.send().await.map_err(|error| error.to_string())?;
-                    if response.status().is_success() {
-                        let text = response.text().await.map_err(|error| error.to_string())?;
-                        if serde_json::from_str::<Value>(&text)
-                            .ok()
-                            .and_then(|v| v.get("complete").and_then(Value::as_bool))
-                            == Some(true)
-                        {
-                            return Ok(200u16);
-                        }
-                    } else {
-                        let status = response.status().as_u16();
-                        let _ = response.text().await;
-                        if [400, 404, 405, 409, 413].contains(&status) {
-                            return Ok(status);
-                        }
-                        return Err(format!("Fixed range upload failed ({status})"));
-                    }
-                }
-                Ok(0u16)
+        let mut committed = upload_fixed_range_version(
+            &client,
+            &url,
+            secret,
+            &record,
+            &previous,
+            batch_supported,
+            index_delta_supported,
+        )
+        .await?;
+        let mut ready = committed.is_some();
+        if committed.is_none() && daily {
+            // The compatibility retry intentionally starts from an empty
+            // baseline and uses individual legacy pages. Reusing daily deltas,
+            // an index delta, or a daily batch envelope here would mix formats.
+            ready = false;
+            let mut legacy = summary.clone();
+            if let Value::Object(object) = &mut legacy {
+                object.remove("dailySessionPeriods");
             }
-        };
-        let mut status = send(bodies).await?;
-        if [400, 409, 413].contains(&status) && has_delta {
-            let revision2 = uuid_v4();
-            for page in &mut full {
-                page["revision"] = Value::String(revision2.clone());
-            }
-            let bodies = full
-                .iter()
-                .map(serde_json::to_string)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
-            status = send(bodies).await?;
+            committed =
+                upload_fixed_range_version(&client, &url, secret, &legacy, &[], false, false)
+                    .await?;
         }
-        if status == 200 {
-            self.fixed_range_key = Some(key);
-            self.fixed_range_revision = full
-                .first()
-                .and_then(|page| page.get("revision"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
+        if let Some(full) = committed {
             self.fixed_range_baseline = if ack
                 .and_then(|ack| ack.get("fixedRangeDelta"))
                 .and_then(Value::as_u64)
                 == Some(1)
             {
-                Some(full)
+                Some(full.clone())
             } else {
                 None
             };
+            if ready {
+                self.fixed_range_key = Some(key);
+                self.fixed_range_revision = if self.fixed_range_baseline.is_some() {
+                    full.first()
+                        .and_then(|page| page.get("revision"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                } else {
+                    // Without a delta-capable Hub the client retains no page
+                    // baseline. JS therefore cannot confirm an acknowledged
+                    // revision and must publish again when the Hub reports one.
+                    None
+                };
+            } else {
+                // A legacy compatibility commit is useful as the Hub's actual
+                // baseline, but it is not confirmation of the daily key. The
+                // next ingest retries the daily publication, exactly as the
+                // shared JS uploader does by leaving acknowledgedFixedRangeAt
+                // null.
+                self.fixed_range_key = None;
+                self.fixed_range_revision = None;
+            }
         }
         Ok(())
     }
@@ -1336,6 +1411,7 @@ mod tests {
             "deviceId": "d",
             "nativeRanges": {"x": 1},
             "nativeRangeDays": {"2026-11-27": {"sessions": {}}},
+            "dailySessionPeriods": {"2026-11-27": {"sessions": {}}},
             "allTime": {"totalTokens": 2, "sessions": {"a": {"title": "secret"}}, "projects": {"repo": {"tokens": 2}}},
             "today": {"sessions": {"a": {"title": "secret", "totalTokens": 1}}, "projects": {"repo": {"tokens": 1}}},
             "month": {"sessions": {}, "projects": {"repo": {"tokens": 1}}}
@@ -1347,6 +1423,7 @@ mod tests {
         assert!(payload["month"].get("projects").is_none());
         assert!(payload.get("nativeRanges").is_none());
         assert!(payload.get("nativeRangeDays").is_none());
+        assert!(payload.get("dailySessionPeriods").is_none());
         assert!(payload["today"]["sessions"]["a"].get("title").is_none());
     }
 
@@ -1369,6 +1446,85 @@ mod tests {
                 .as_array()
                 .is_some_and(|pages| !pages.is_empty())
         );
+    }
+
+    #[test]
+    fn fixed_range_wire_indexes_and_page_rows_use_deterministic_range_order() {
+        let period = |name: &str| {
+            serde_json::json!({
+                "totalTokens": 1,
+                "clients": {},
+                "projects": {},
+                "sessions": {format!("claude:s-{name}"): {"client":"claude","sessionId":format!("s-{name}"),"totalTokens":1,"costUsd":0,"model":"m","date":"2026-10-31"}}
+            })
+        };
+        let mut daily_periods = serde_json::Map::new();
+        daily_periods.insert(String::from("2026-10-31"), period("2026-10-31"));
+        daily_periods.insert(String::from("2026-10-29"), period("2026-10-29"));
+        daily_periods.insert(String::from("2026-10-30"), period("2026-10-30"));
+        let encoded_daily = fixedrangesync_rs::port::encode_fixed_range_snapshot(Some(vec![
+            serde_json::json!({
+                "projectsEnabled": false,
+                "dailySessionPeriods": Value::Object(daily_periods)
+            }),
+            serde_json::json!({"maxPageBytes":512*1024,"preserveSessionTitles":false}),
+        ]))
+        .unwrap();
+        assert_eq!(
+            encoded_daily["ranges"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["2026-10-29", "2026-10-30", "2026-10-31"]
+        );
+        let daily_row_order: Vec<_> = encoded_daily["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|page| page.as_array().unwrap().iter())
+            .map(|row| row[0].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(daily_row_order, ["2026-10-29", "2026-10-30", "2026-10-31"]);
+
+        let mut ranges = serde_json::Map::new();
+        let mut windows = serde_json::Map::new();
+        for (name, start, end) in [
+            ("week", "2026-10-26", "2026-10-31"),
+            ("yesterday", "2026-10-30", "2026-10-30"),
+            ("last30", "2026-10-02", "2026-10-31"),
+            ("last7", "2026-10-25", "2026-10-31"),
+        ] {
+            windows.insert(name.into(), serde_json::json!({"start":start,"end":end}));
+            ranges.insert(name.into(), period(name));
+        }
+        let encoded_legacy = fixedrangesync_rs::port::encode_fixed_range_snapshot(Some(vec![
+            serde_json::json!({
+                "projectsEnabled": false,
+                "nativeRangeWindows": Value::Object(windows),
+                "nativeRanges": Value::Object(ranges)
+            }),
+            serde_json::json!({"maxPageBytes":512*1024,"preserveSessionTitles":false}),
+        ]))
+        .unwrap();
+        assert_eq!(
+            encoded_legacy["ranges"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["yesterday", "week", "last7", "last30"]
+        );
+        let legacy_row_order: Vec<_> = encoded_legacy["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|page| page.as_array().unwrap().iter())
+            .map(|row| row[0].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(legacy_row_order, ["yesterday", "week", "last7", "last30"]);
     }
 
     #[test]
@@ -1631,6 +1787,213 @@ mod tests {
         assert!(
             second.get("delta").is_some() || second.get("indexDelta").is_some(),
             "expected an incremental fixed-range body: {second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_null_fixed_range_revision_does_not_confirm_the_key() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for index in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (path, body) = read_http_request(&mut stream);
+                requests.push((path.clone(), body));
+                let response = if path == "/api/ingest" {
+                    "{\"ok\":true,\"deviceId\":\"d\",\"fixedRanges\":1,\"fixedRangeDelta\":1,\"fixedRangeRevision\":null}".to_string()
+                } else {
+                    "{\"complete\":true}".to_string()
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    response.len(),
+                    response
+                )
+                .unwrap();
+                assert!(index < 3 || path.starts_with("/api/fixed-ranges"));
+            }
+            requests
+        });
+        let hub = format!("http://{address}");
+        let summary = serde_json::json!({
+            "deviceId":"d",
+            "updatedAt":"2026-11-28T00:00:00.000Z",
+            "today":{"totalTokens":2,"sessions":{}},
+            "month":{"totalTokens":2,"sessions":{}},
+            "allTime":{"totalTokens":2,"sessions":{}},
+            "nativeRangeWindows":{"week":{"start":"2026-11-23","end":"2026-11-28"}},
+            "nativeRanges":{"week":{"totalTokens":2,"clients":{},"projects":{},"sessions":{"claude:s":{"client":"claude","sessionId":"s","totalTokens":2,"costUsd":0,"model":"m","date":"2026-11-28"}}}}
+        });
+        let mut uploader = SyncUploader::default();
+        uploader.post_usage(&hub, "", &summary).await.unwrap();
+        uploader.post_usage(&hub, "", &summary).await.unwrap();
+        let requests = server.join().unwrap();
+        let puts = requests
+            .iter()
+            .filter(|(path, _)| path.starts_with("/api/fixed-ranges"))
+            .count();
+        assert_eq!(
+            puts, 2,
+            "explicit null is not a missing revision: {requests:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_daily_fixed_range_encoding_is_a_fallback_candidate() {
+        let mut days = serde_json::Map::new();
+        for index in 0..65 {
+            let day = jiff::civil::date(2026, 11, 1)
+                .checked_add(jiff::Span::new().days(index))
+                .unwrap()
+                .to_string();
+            days.insert(
+                day.clone(),
+                serde_json::json!({
+                    "totalTokens":1,
+                    "clients":{},
+                    "projects":{},
+                    "sessions":{format!("claude:s{index}"):{"client":"claude","sessionId":format!("s{index}"),"totalTokens":1,"costUsd":0,"model":"m","date":day}}
+                }),
+            );
+        }
+        let too_many_pages = serde_json::json!({
+            "updatedAt":"2026-11-30T00:00:00.000Z",
+            "dailySessionPeriods": Value::Object(days)
+        });
+        let encoded = fixed_range_full_pages(&too_many_pages).unwrap();
+        assert!(
+            encoded.is_none(),
+            "65 non-empty daily ranges must exceed the daily page cap: {encoded:?}"
+        );
+
+        let mut one_day = serde_json::Map::new();
+        one_day.insert(String::from("2026-11-30"), serde_json::json!({
+            "totalTokens":1,
+            "clients":{},
+            "projects":{},
+            "sessions":{"claude:s":{"client":"claude","sessionId":"x".repeat(520*1024),"totalTokens":1,"costUsd":0,"model":"m","date":"2026-11-30","padding":"x".repeat(520*1024)}}
+        }));
+        let oversized = serde_json::json!({
+            "updatedAt":"2026-11-30T00:00:00.000Z",
+            "dailySessionPeriods": Value::Object(one_day)
+        });
+        assert!(fixed_range_full_pages(&oversized).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn rejected_daily_fixed_ranges_fall_back_to_legacy_then_recover_daily_ack() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            let mut current_revision = String::new();
+            let mut daily_attempts = 0usize;
+            for _ in 0..6 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (path, body) = read_http_request(&mut stream);
+                requests.push((path.clone(), body.clone()));
+                let (status, response) = if path == "/api/ingest" {
+                    let revision = if current_revision.is_empty() {
+                        "null".to_string()
+                    } else {
+                        serde_json::to_string(&current_revision).unwrap()
+                    };
+                    (
+                        "200 OK",
+                        format!(
+                            "{{\"ok\":true,\"deviceId\":\"d\",\"fixedRanges\":1,\"fixedRangeDelta\":1,\"fixedRangeBatch\":1,\"fixedRangeIndexDelta\":1,\"dailySessionRanges\":1,\"fixedRangeRevision\":{revision}}}"
+                        ),
+                    )
+                } else if path.starts_with("/api/fixed-ranges") {
+                    let json: Value = serde_json::from_str(&body).unwrap();
+                    if json.get("firstPage").is_some() {
+                        daily_attempts += 1;
+                        if daily_attempts == 1 {
+                            (
+                                "413 Payload Too Large",
+                                "{\"error\":\"payload_too_large\"}".to_string(),
+                            )
+                        } else {
+                            current_revision = json["revision"].as_str().unwrap().to_string();
+                            ("200 OK", "{\"complete\":true}".to_string())
+                        }
+                    } else {
+                        current_revision = json["revision"].as_str().unwrap().to_string();
+                        ("200 OK", "{\"complete\":true}".to_string())
+                    }
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    response.len(),
+                    response
+                )
+                .unwrap();
+            }
+            requests
+        });
+
+        let mut daily = serde_json::Map::new();
+        let day = |offset: i64| {
+            jiff::civil::date(2026, 10, 31)
+                .checked_add(jiff::Span::new().days(-offset))
+                .unwrap()
+                .to_string()
+        };
+        for offset in (1..=30).rev() {
+            let key = day(offset);
+            daily.insert(key, serde_json::json!({
+                "totalTokens": 1,
+                "clients": {"claude": 1},
+                "projects": {},
+                "sessions": {"claude:s": {"client":"claude","sessionId":"s","totalTokens":1,"costUsd":0,"model":"m","date":"2026-10-31"}}
+            }));
+        }
+        let summary = serde_json::json!({
+            "deviceId":"d",
+            "updatedAt":"2026-10-31T12:00:00.000Z",
+            "periodWindows":{"today":{"key":"2026-10-31"}},
+            "today":{"totalTokens":1,"sessions":{}},
+            "month":{"totalTokens":1,"sessions":{}},
+            "allTime":{"totalTokens":1,"sessions":{}},
+            "nativeRangeWindows":{"yesterday":{"start":"2026-10-30","end":"2026-10-30"}},
+            "nativeRanges":{"yesterday":{"totalTokens":1,"clients":{},"projects":{},"sessions":{"claude:s":{"client":"claude","sessionId":"s","totalTokens":1,"costUsd":0,"model":"m","date":"2026-10-30"}}}},
+            "dailySessionPeriods": Value::Object(daily)
+        });
+        let hub = format!("http://{address}");
+        let mut uploader = SyncUploader::default();
+        for _ in 0..3 {
+            uploader.post_usage(&hub, "", &summary).await.unwrap();
+        }
+        let requests = server.join().unwrap();
+        let puts: Vec<&String> = requests
+            .iter()
+            .filter(|(path, _)| path.starts_with("/api/fixed-ranges"))
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(
+            puts.len(),
+            3,
+            "third confirmed ack must not reupload: {requests:?}"
+        );
+        let first_daily: Value = serde_json::from_str(puts[0]).unwrap();
+        let legacy: Value = serde_json::from_str(puts[1]).unwrap();
+        let recovered_daily: Value = serde_json::from_str(puts[2]).unwrap();
+        assert!(first_daily.get("firstPage").is_some());
+        assert!(legacy.get("firstPage").is_none());
+        assert!(legacy.get("delta").is_none());
+        assert!(legacy.get("indexDelta").is_none());
+        assert!(legacy["ranges"].get("yesterday").is_some());
+        assert!(legacy["ranges"].get("2026-10-30").is_none());
+        assert!(recovered_daily.get("firstPage").is_some());
+        assert_ne!(
+            first_daily["revision"].as_str().unwrap(),
+            legacy["revision"].as_str().unwrap(),
+            "the fallback legacy publication must be its own revision"
         );
     }
 

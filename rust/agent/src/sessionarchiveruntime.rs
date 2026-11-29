@@ -688,6 +688,35 @@ mod tests {
     }
 
     #[test]
+    fn malformed_daily_period_or_sessions_is_removed_by_the_coverage_gate() {
+        for mutate in [
+            Box::new(|input: &mut Value| {
+                input["dailySessionPeriods"]["2026-01-09"] = Value::Null;
+            }) as Box<dyn Fn(&mut Value)>,
+            Box::new(|input: &mut Value| {
+                input["dailySessionPeriods"]["2026-01-09"]["sessions"] = json!("malformed");
+            }),
+        ] {
+            let root = temp_root("daily-malformed");
+            let env = HashMap::from([(
+                String::from("HOME"),
+                root.join("home").to_string_lossy().into_owned(),
+            )]);
+            let config = config(&["--clients", "claude", "--projects", "1"], &env);
+            let archive = runtime(&config, &root, &env);
+            let mut input = daily_projection_input(false, 40);
+            mutate(&mut input);
+            let visible = archive.transform_summary(input, 1).unwrap();
+            assert!(
+                visible.get("dailySessionPeriods").is_none(),
+                "malformed daily input must stay on the ordinary usage fallback: {visible}"
+            );
+            archive.close().unwrap();
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
     fn disabled_archive_still_strips_the_private_marker_without_opening_sqlite() {
         let root = temp_root("disabled");
         let env = HashMap::from([(

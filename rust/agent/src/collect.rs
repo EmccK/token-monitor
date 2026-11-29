@@ -12,6 +12,12 @@ use crate::scan::{
 use crate::seed::seed_agent_clients;
 use crate::tokscale::tokscale_command;
 
+// `nativeRangesEnabled` is hard-coded on the JS headless agent. Daily paging
+// uses the collector capability gate rather than a new CLI/env surface; see
+// rust/DECISIONS.md ADR-014 for why the Rust port keeps it enabled.
+const NATIVE_RANGES_ENABLED: bool = true;
+const DAILY_SESSION_SYNC_ENABLED: bool = true;
+
 fn object() -> Map<String, Value> {
     Map::new()
 }
@@ -704,10 +710,14 @@ fn trusted_usage_anchor_with_revision(
             .get("nativePastRanges")
             .filter(|ranges| ranges.is_object())
             .cloned(),
-        daily_session_past_days: saved
-            .get("dailySessionPastDays")
-            .and_then(Value::as_object)
-            .cloned(),
+        daily_session_past_days: if DAILY_SESSION_SYNC_ENABLED {
+            saved
+                .get("dailySessionPastDays")
+                .and_then(Value::as_object)
+                .cloned()
+        } else {
+            None
+        },
         pricing_revision: pricing_revision.to_string(),
         source_revision: source_revision.to_string(),
         captured_at_ms,
@@ -1009,7 +1019,12 @@ async fn collect_usage_once_with_command(
     } else {
         compute_period_windows(collected_ms)?
     };
-    let windows = full_tick_windows(&today_key, &config.all_time_since, true, true);
+    let windows = full_tick_windows(
+        &today_key,
+        &config.all_time_since,
+        NATIVE_RANGES_ENABLED,
+        DAILY_SESSION_SYNC_ENABLED,
+    );
     let time_zone = prop(&period_windows, "timeZone")
         .and_then(Value::as_str)
         .map(str::to_string)
@@ -1110,7 +1125,10 @@ async fn collect_usage_once_with_command(
             today_partitions,
             cursor_snapshot_key,
             native_past_ranges: native_past_ranges.clone(),
-            daily_session_past_days: if native_days_complete && !native_days.is_empty() {
+            daily_session_past_days: if DAILY_SESSION_SYNC_ENABLED
+                && native_days_complete
+                && !native_days.is_empty()
+            {
                 Some(native_days.clone())
             } else {
                 None
@@ -1352,7 +1370,7 @@ async fn collect_usage_once_with_command(
             .collect::<Map<_, _>>();
         summary.insert(String::from("nativeRangeDays"), Value::Object(days));
     }
-    if native_range_snapshot.is_some() {
+    if DAILY_SESSION_SYNC_ENABLED && native_range_snapshot.is_some() {
         let past = if full_scan && native_days_complete && !native_days.is_empty() {
             Some(native_days.clone())
         } else {
@@ -2037,6 +2055,81 @@ print(json.dumps({'schemaVersion': 1, 'windows': windows}))
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_native_boundary_or_recent_day_matches_publication_gate() {
+        for (omit_day, expect_ranges) in [
+            ("2026-10-29", true),  // extra Month-boundary day: optional for legacy ranges
+            ("2026-11-13", false), // one of the required recent 29 days
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "token-monitor-agent-missing-day-{omit_day}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let script = r#"#!/usr/bin/env python3
+import json, sys
+omit = 'd__OMIT__'
+windows = {}
+for index, arg in enumerate(sys.argv):
+    if arg == '--window' and index + 1 < len(sys.argv):
+        name = sys.argv[index + 1].split(':', 1)[0]
+        if name != omit:
+            windows[name] = {'entries': [{'client': 'claude', 'sessionId': 's', 'totalTokens': 1, 'costUsd': 0, 'model': 'm', 'date': '2026-11-28'}]}
+print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+"#
+            .replace("__OMIT__", omit_day);
+            let command = fake_tokscale(&script, &format!("missing-day-{omit_day}"));
+            let data_dir = root.join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            let job = ScanJob {
+                command: &command,
+                clients: "claude",
+                scan_clients: "claude",
+                cursor_snapshot: None,
+                time_zone: "UTC",
+                timeout_ms: 5_000,
+                workspaces: false,
+                data_dir: &data_dir,
+            };
+            let windows = crate::scan::full_tick_windows("2026-11-28", "2024-01-01", true, true);
+            let periods = scan_full_periods(&job, &windows, "2024-01-01", 5_000)
+                .await
+                .unwrap();
+            assert_eq!(periods.native_days.len(), 29);
+            assert!(!periods.native_days.contains_key(omit_day));
+            assert_eq!(periods.native_days_complete, expect_ranges);
+            if expect_ranges {
+                let mut metadata = crate::sessionpropagation::PropagationMetadata::default();
+                let ranges = crate::nativerange::native_past_ranges_from_days_with_identity(
+                    &Value::Object(periods.native_days.clone()),
+                    "2026-11-28",
+                    1,
+                    &periods.all_time,
+                    &mut metadata,
+                )
+                .unwrap();
+                assert!(
+                    crate::scan::matching_native_past_ranges(&ranges, "2026-11-28", 1).is_some()
+                );
+            }
+            assert!(
+                daily_session_periods_from_past_days(
+                    &periods.native_days,
+                    "2026-11-28",
+                    "2024-01-01",
+                    &periods.all_time,
+                    &periods.today,
+                )
+                .unwrap()
+                .is_none(),
+                "any missing daily input must suppress daily publication"
+            );
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
     #[test]
     fn cursor_restart_key_requires_current_pricing_revision() {
         let root =
@@ -2341,7 +2434,12 @@ elif '--window' in args:
     while index < len(args):
         if args[index] == '--window' and index + 1 < len(args):
             name = args[index + 1].split(':', 1)[0]
-            windows[name] = {'entries': [row]}
+            window_row = dict(row)
+            if name.startswith('d') and len(name) == 11:
+                day = name[1:]
+                window_row['date'] = day
+                window_row['lastUsedAt'] = day + 'T01:00:00.000Z'
+            windows[name] = {'entries': [window_row]}
             index += 2
         else:
             index += 1
@@ -2515,6 +2613,26 @@ else:
             Value::Bool(false)
         );
         assert!(watch.summary.get("nativeRangeDays").is_none());
+        let watch_daily = watch.summary["dailySessionPeriods"]
+            .as_object()
+            .unwrap_or_else(|| {
+                panic!(
+                    "warm scan must reuse persisted daily rows: {}",
+                    watch.summary
+                )
+            });
+        assert_eq!(watch_daily.len(), 31);
+        let yesterday = crate::scan::day_key_add_days(&today_key, -1).unwrap();
+        assert_eq!(
+            watch_daily[&yesterday]["sessions"]["claude:rollover-session"]["lastUsedAt"],
+            Value::String(format!("{yesterday}T01:00:00.000Z")),
+            "closed days must come from the persisted full-scan rows: {watch_daily:?}"
+        );
+        assert_eq!(
+            watch_daily[&today_key]["sessions"]["claude:rollover-session"]["lastUsedAt"],
+            Value::String(format!("{today_key}T01:00:00.000Z")),
+            "Today must still come from the live watch scan: {watch_daily:?}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

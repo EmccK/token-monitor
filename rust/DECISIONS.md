@@ -79,3 +79,9 @@ Status: accepted (2026-11-27)
 Context: ADR-001 曾明确排除 agent,原因是闭包 267 文件/约 6.5 万行且 OS 集成面大。hub 已完成并验证后,用户要求继续 Rust 化。agent 是下一个有独立部署价值的组件:它是无头进程,理论上可像 hub 一样交付单二进制;但其闭包实测 266 文件/64782 行,171 个 provider 文件,复杂度远高于 hub。`rust/app` 与 `rust/app-cases` 已被 hub 占用,rust-anything 当前单仓库单 app 的假设不能直接复用。
 Decision: 扩展范围,启动 headless agent(`node src/agent/agent.js`)移植,最终目标是纯 Rust 替代二进制;widget、Worker、原生 UI 组件仍不在范围内。tokscale 扫描器本身已是 Rust 二进制,作为外部 pinned 子进程调用,不重写。等价标准仍是受控夹具下外部可观察行为字节级一致:stdout/stderr/exit code、HTTP effect、写盘文件与 wire payload;墙钟/pid/临时路径等噪声必须显式 normalizer。采用阶段路线:先做配置/身份/collector 纯函数切片,再做 usage-only `--once` 骨架,随后按 AGENTMAP 的 runtime、archive、watch、sync、limits、OS/WSL 阶段扩展。agent shell 与行为 harness 放 `rust/agent`,不覆盖 hub 的 `rust/app`。
 Consequences: 这不是单个大爆炸重写;每个阶段必须有可重复对照证据。由于完整 provider/limits/OS 面积极大,不能以“agent 已启动”宣称迁移完成;完成标准以 AGENTMAP 阶段出口与最终全功能对照为准。若上游 rust-anything 未来支持一仓库多 app,可重评是否把 agent harness 纳入 `app record/replay`。
+
+## ADR-014: Rust headless 暂启用 daily session sync 能力,记录与现行 JS headless 的受控差异
+Status: accepted (2026-11-29)
+Context: `src/agent/agent.js` 显式传入 `nativeRangesEnabled: true`,但没有传入 `dailySessionSyncEnabled`;因此现行 JS headless 实际只扫描 29 个过去日并发布 legacy fixed ranges。`#1667` 说明作者明确知道 headless 需要单独 opt-in native ranges,而 `#1682` 的说明与实现把验证范围写成 Electron Hub producers。另一方面,代码和架构文档没有把 headless 定义为不支持的 producer;`dailySessionRanges` 是 Hub 按 ack 协商的 producer 能力,普通 ingest 永远剥离 `dailySessionPeriods`,且不支持该能力的 producer 本来就会落到 legacy。没有证据表明这是永久的 headless 排除契约;更合理的解释是上游修复 Electron 上传上限时的 rollout 范围/遗漏。
+Decision: Rust agent 以内部常量启用 collector 的 daily session sync 能力,不新增 CLI/env 配置面,并在此明确记录它与现行 JS headless 的差异。daily 记录只在 Hub ack `dailySessionRanges: 1` 后使用;否则必须走 legacy fixed-range record,daily 未 committed 时也必须按 JS 用干净 legacy record 重试。
+Consequences: Rust 会多扫描一个月末边界日,并可能在支持 daily 的 Hub 上发布 JS headless 目前不会发布的 daily pages。这是有意的移植完成决策,不是逐字节 parity 声明;若上游之后明确 headless 应长期禁用,需要用新 ADR 反转。测试必须固定 warm anchor、缺失日、legacy fallback、格式隔离和 ack 恢复行为。
