@@ -34,7 +34,11 @@ fn without_key(value: &Value, omitted: &str) -> Value {
 }
 
 fn json_bytes(value: &Value) -> usize {
-    serde_json::to_string(value).map_or(0, |body| body.len())
+    jssemantics::stringify(value).len()
+}
+
+fn json_stringify(value: &Value) -> String {
+    jssemantics::stringify(value)
 }
 
 fn strip_session_text(record: Value) -> Result<Value, String> {
@@ -169,6 +173,17 @@ fn history_for_upload(summary: &Value, strip_components: bool) -> Value {
         && let Some(object) = history.as_object_mut()
     {
         object.remove("dailyTotalsOmitted");
+        if summary
+            .get("dailySessionPeriods")
+            .is_some_and(jssemantics::truthy)
+            && object
+                .get("summary")
+                .and_then(|summary| summary.get("activeDaysComplete"))
+                == Some(&Value::Bool(true))
+        {
+            let revision = history_key(object.get("dailyTotals").unwrap_or(&Value::Null));
+            object.insert(String::from("dailyTotalsRevision"), Value::String(revision));
+        }
     }
     history
 }
@@ -504,7 +519,7 @@ fn serialize_sync_payload(
     mut options: BuildOptions,
 ) -> Result<(Value, String), String> {
     let mut payload = build_sync_payload(summary, options)?;
-    let mut body = serde_json::to_string(&payload).unwrap_or_default();
+    let mut body = json_stringify(&payload);
     if body.len() > max_bytes
         && payload
             .get("history")
@@ -514,12 +529,12 @@ fn serialize_sync_payload(
     {
         options.omit_daily_totals = true;
         payload = build_sync_payload(summary, options)?;
-        body = serde_json::to_string(&payload).unwrap_or_default();
+        body = json_stringify(&payload);
     }
     if body.len() > max_bytes && any_model_throughput(&payload) {
         options.omit_model_throughput = true;
         payload = build_sync_payload(summary, options)?;
-        body = serde_json::to_string(&payload).unwrap_or_default();
+        body = json_stringify(&payload);
     }
     if body.len() > max_bytes
         && payload.get("history").is_some_and(Value::is_object)
@@ -527,7 +542,7 @@ fn serialize_sync_payload(
     {
         options.omit_history_token_components = true;
         payload = build_sync_payload(summary, options)?;
-        body = serde_json::to_string(&payload).unwrap_or_default();
+        body = json_stringify(&payload);
     }
     if !options.omit_all_time_projects
         && body.len() > max_bytes
@@ -535,12 +550,12 @@ fn serialize_sync_payload(
     {
         options.omit_all_time_projects = true;
         payload = build_sync_payload(summary, options)?;
-        body = serde_json::to_string(&payload).unwrap_or_default();
+        body = json_stringify(&payload);
     }
     if body.len() > max_bytes {
         for period_name in ["month", "today"] {
             fit_period_sessions(&mut payload, summary, period_name, max_bytes);
-            body = serde_json::to_string(&payload).unwrap_or_default();
+            body = json_stringify(&payload);
             if body.len() <= max_bytes {
                 break;
             }
@@ -624,7 +639,7 @@ fn uuid_v4() -> String {
 }
 
 fn history_key(history: &Value) -> String {
-    let body = serde_json::to_string(history).unwrap_or_default();
+    let body = json_stringify(history);
     format!("{:x}", Sha256::digest(body.as_bytes()))
 }
 
@@ -699,15 +714,12 @@ fn fixed_range_delta_pages(previous: &[Value], next: &[Value]) -> Result<Vec<Val
         };
         let mut old_rows = Vec::new();
         for row in base_rows {
-            old_rows.push((
-                row_key(row)?,
-                serde_json::to_string(row).map_err(|e| e.to_string())?,
-            ));
+            old_rows.push((row_key(row)?, json_stringify(row)));
         }
         let mut upsert = Vec::new();
         for row in &rows {
             let key = row_key(row)?;
-            let serialized = serde_json::to_string(row).map_err(|e| e.to_string())?;
+            let serialized = json_stringify(row);
             if let Some(position) = old_rows.iter().position(|(old_key, _)| *old_key == key) {
                 if old_rows[position].1 != serialized {
                     upsert.push(row.clone());
@@ -770,7 +782,7 @@ fn fixed_range_batches(pages: &[Value]) -> Vec<String> {
     let mut batch: Vec<String> = Vec::new();
     let mut bytes = "{\"pages\":[]}".len();
     for page in pages {
-        let body = serde_json::to_string(page).unwrap_or_default();
+        let body = json_stringify(page);
         let size = body.len();
         if !batch.is_empty() && bytes + 1 + size > MAX_JSON_BODY_BYTES {
             out.push(if batch.len() == 1 {
@@ -821,7 +833,7 @@ fn daily_range_batches(pages: &[Value]) -> Vec<String> {
         if let Some(base) = &base_revision {
             object.insert(String::from("baseRevision"), Value::String(base.clone()));
         }
-        let mut text = serde_json::to_string(&Value::Object(object)).unwrap_or_default();
+        let mut text = json_stringify(&Value::Object(object));
         text.pop();
         text.push_str(",\"pages\":[");
         text
@@ -859,7 +871,7 @@ fn daily_range_batches(pages: &[Value]) -> Vec<String> {
         } else {
             Value::Object(entry)
         };
-        let body = serde_json::to_string(&body_value).unwrap_or_default();
+        let body = json_stringify(&body_value);
         let size = body.len();
         if !bodies.is_empty() && bytes + 1 + size > MAX_JSON_BODY_BYTES {
             out.push(format!("{}{}]}}", prefix(first), bodies.join(",")));
@@ -1005,11 +1017,7 @@ async fn upload_fixed_range_version(
     } else if batch_supported && has_delta {
         fixed_range_batches(&pages)
     } else {
-        pages
-            .iter()
-            .map(serde_json::to_string)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())?
+        pages.iter().map(json_stringify).collect::<Vec<_>>()
     };
     let mut status = send_fixed_range_bodies(client, url, secret, bodies).await?;
     if [400, 409, 413].contains(&status) && has_delta {
@@ -1018,14 +1026,28 @@ async fn upload_fixed_range_version(
         for page in &mut full {
             page["revision"] = Value::String(revision.clone());
         }
-        let bodies = full
-            .iter()
-            .map(serde_json::to_string)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())?;
+        let bodies = full.iter().map(json_stringify).collect::<Vec<_>>();
         status = send_fixed_range_bodies(client, url, secret, bodies).await?;
     }
     Ok((status == 200).then_some(full))
+}
+
+fn json_one(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_f64) == Some(1.0)
+}
+
+fn daily_session_ranges_requested(ack: &Value, summary: &Value) -> bool {
+    json_one(ack.get("dailySessionRanges"))
+        && summary
+            .get("dailySessionPeriods")
+            .is_some_and(jssemantics::truthy)
+}
+
+fn fixed_ranges_acknowledged(ack: &Value, summary: &Value) -> bool {
+    ack.get("ok") == Some(&Value::Bool(true))
+        && json_one(ack.get("fixedRanges"))
+        && ack.get("deviceId") == summary.get("deviceId")
+        && summary.get("nativeRanges").is_some_and(Value::is_object)
 }
 
 fn urlencoding_simple(value: &str) -> String {
@@ -1040,13 +1062,108 @@ fn urlencoding_simple(value: &str) -> String {
         .collect()
 }
 
+async fn post_compact_ingest(
+    ingest_url: &str,
+    secret: &str,
+    summary: &Value,
+    payload: &Value,
+    baseline: &DeltaBaseline,
+) -> Result<Option<(reqwest::StatusCode, String)>, String> {
+    let original = history_for_sync(
+        summary.get("history").unwrap_or(&Value::Null),
+        summary.get("periodWindows").unwrap_or(&Value::Null),
+    );
+    let Some(original_object) = original.as_object() else {
+        return Ok(None);
+    };
+    if original_object
+        .get("summary")
+        .and_then(|summary| summary.get("activeDaysComplete"))
+        != Some(&Value::Bool(true))
+        || !original_object
+            .get("dailyTotals")
+            .is_some_and(Value::is_array)
+    {
+        return Ok(None);
+    }
+
+    let mut compact = payload.as_object().cloned().unwrap_or_default();
+    for period_name in ["today", "month"] {
+        let mut period = compact
+            .get(period_name)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        period.remove("sessions");
+        compact.insert(String::from(period_name), Value::Object(period));
+    }
+    let mut history = payload
+        .get("history")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    history.remove("dailyTotalsOmitted");
+    history.insert(
+        String::from("dailyTotals"),
+        original_object
+            .get("dailyTotals")
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    let mut history_summary = history
+        .get("summary")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    history_summary.insert(String::from("activeDaysComplete"), Value::Bool(true));
+    history.insert(String::from("summary"), Value::Object(history_summary));
+    compact.insert(String::from("history"), Value::Object(history));
+
+    let patch = hubdelta_rs::port::stats_patch(baseline.payload.clone(), Value::Object(compact))?;
+    let mut envelope = Map::new();
+    if let Some(device_id) = summary.get("deviceId") {
+        envelope.insert(String::from("deviceId"), device_id.clone());
+    }
+    envelope.insert(
+        String::from("baseRevision"),
+        Value::String(baseline.revision.clone()),
+    );
+    envelope.insert(String::from("patch"), patch);
+    let body = json_stringify(&Value::Object(envelope));
+    if body.len() > MAX_JSON_BODY_BYTES {
+        return Ok(None);
+    }
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| error.to_string())?;
+    let mut request = client
+        .post(format!("{ingest_url}/compact"))
+        .header("content-type", "application/json")
+        .header("x-token-monitor-response", "minimal")
+        .header(FIXED_RANGE_HEADER, FIXED_RANGE_VERSION)
+        .body(body);
+    if !secret.is_empty() {
+        request = request.header("authorization", format!("Bearer {secret}"));
+    }
+    let response = request.send().await.map_err(|error| error.to_string())?;
+    let status = response.status();
+    let text = response.text().await.map_err(|error| error.to_string())?;
+    Ok(status.is_success().then_some((status, text)))
+}
+
 impl SyncUploader {
     fn reset(&mut self) {
-        self.acknowledged_history = None;
-        self.delta_baseline = None;
+        self.clear_ingest_confirmation();
         self.fixed_range_key = None;
         self.fixed_range_revision = None;
         self.fixed_range_baseline = None;
+    }
+
+    fn clear_ingest_confirmation(&mut self) {
+        self.acknowledged_history = None;
+        self.delta_baseline = None;
     }
 
     fn bind(&mut self, url: &str, secret: &str, summary: &Value) {
@@ -1082,7 +1199,7 @@ impl SyncUploader {
         self.bind(&url, secret, summary);
         let result = self.post_usage_inner(&url, secret, summary).await;
         if result.is_err() {
-            self.reset();
+            self.clear_ingest_confirmation();
         }
         result
     }
@@ -1099,7 +1216,9 @@ impl SyncUploader {
             && let Some((key, at)) = &self.acknowledged_history
             && started_at >= *at
             && started_at - *at < HISTORY_RECONCILE_MS
-            && summary.get("history").is_some_and(Value::is_object)
+            && summary
+                .as_object()
+                .is_some_and(|object| object.contains_key("history"))
             && history_key(&history_for_upload(summary, false)) == *key
         {
             options.omit_history = true;
@@ -1113,17 +1232,52 @@ impl SyncUploader {
             None
         };
         self.remember(&posted, ack.as_ref(), summary, started_at);
+        let mut fixed_range_ready = false;
         if posted.status.is_success()
             && ack
                 .as_ref()
-                .is_some_and(|ack| ack.get("fixedRanges").and_then(Value::as_u64) == Some(1))
-            && summary.get("nativeRanges").is_some_and(Value::is_object)
-            && let Err(error) = self
+                .is_some_and(|ack| fixed_ranges_acknowledged(ack, summary))
+        {
+            match self
                 .upload_fixed_ranges(url, secret, summary, ack.as_ref())
                 .await
-        {
-            eprintln!("fixed range upload deferred: {error}");
+            {
+                Ok(ready) => fixed_range_ready = ready,
+                Err(error) => eprintln!("fixed range upload deferred: {error}"),
+            }
         }
+
+        let mut response_status = posted.status;
+        let mut response_text = posted.text.clone();
+        let daily = ack
+            .as_ref()
+            .is_some_and(|ack| daily_session_ranges_requested(ack, summary));
+        let history_retained = ack
+            .as_ref()
+            .and_then(|ack| ack.get("historyCalendarRetained"))
+            == Some(&Value::Bool(true));
+        let daily_totals_omitted = posted
+            .payload
+            .get("history")
+            .and_then(|history| history.get("dailyTotalsOmitted"))
+            .map(jssemantics::to_number)
+            .is_some_and(|count| count > 0.0);
+        if daily
+            && fixed_range_ready
+            && !history_retained
+            && daily_totals_omitted
+            && let Some(baseline) = self.delta_baseline.clone()
+        {
+            match post_compact_ingest(url, secret, summary, &posted.payload, &baseline).await {
+                Ok(Some((status, text))) => {
+                    response_status = status;
+                    response_text = text;
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("compact ingest deferred: {error}"),
+            }
+        }
+
         if !posted.status.is_success() {
             return Err(format!(
                 "Hub responded {}: {}",
@@ -1131,7 +1285,11 @@ impl SyncUploader {
                 posted.text.chars().take(300).collect::<String>()
             ));
         }
-        Ok(ack.unwrap_or(Value::Null))
+        if response_status.is_success() {
+            Ok(serde_json::from_str(&response_text).unwrap_or(Value::Null))
+        } else {
+            Ok(ack.unwrap_or(Value::Null))
+        }
     }
 
     async fn post_serialized(
@@ -1194,12 +1352,11 @@ impl SyncUploader {
                 .or_else(|| baseline.payload.get("id"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let delta_body = serde_json::to_string(&serde_json::json!({
+            let delta_body = json_stringify(&serde_json::json!({
                 "deviceId": device_id,
                 "baseRevision": baseline.revision,
                 "patch": patch,
-            }))
-            .map_err(|error| error.to_string())?;
+            }));
             if delta_body.len() < body.len() {
                 let (status, text) = post_body(
                     client,
@@ -1224,15 +1381,9 @@ impl SyncUploader {
         secret: &str,
         summary: &Value,
         ack: Option<&Value>,
-    ) -> Result<(), String> {
-        let daily = ack
-            .and_then(|ack| ack.get("dailySessionRanges"))
-            .and_then(Value::as_u64)
-            == Some(1)
-            && summary
-                .get("dailySessionPeriods")
-                .is_some_and(Value::is_object);
-        let key = serde_json::to_string(&serde_json::json!([
+    ) -> Result<bool, String> {
+        let daily = ack.is_some_and(|ack| daily_session_ranges_requested(ack, summary));
+        let key = json_stringify(&serde_json::json!([
             summary.get("updatedAt").cloned().unwrap_or(Value::Null),
             // Title negotiation is not part of the current headless slice; JS
             // JSON.stringify turns its absent generation into null here.
@@ -1243,8 +1394,7 @@ impl SyncUploader {
                 .cloned()
                 .unwrap_or(Value::Null),
             daily,
-        ]))
-        .map_err(|error| error.to_string())?;
+        ]));
         let ack_has_revision = ack
             .and_then(Value::as_object)
             .is_some_and(|object| object.contains_key("fixedRangeRevision"));
@@ -1257,29 +1407,19 @@ impl SyncUploader {
                 _ => false,
             };
         if self.fixed_range_key.as_deref() == Some(key.as_str()) && revision_confirmed {
-            return Ok(());
+            return Ok(true);
         }
         let mut record = summary.clone();
         if !daily && let Value::Object(object) = &mut record {
             object.remove("dailySessionPeriods");
         }
-        let previous = if ack
-            .and_then(|ack| ack.get("fixedRangeDelta"))
-            .and_then(Value::as_u64)
-            == Some(1)
-        {
+        let previous = if json_one(ack.and_then(|ack| ack.get("fixedRangeDelta"))) {
             self.fixed_range_baseline.clone().unwrap_or_default()
         } else {
             Vec::new()
         };
-        let batch_supported = ack
-            .and_then(|ack| ack.get("fixedRangeBatch"))
-            .and_then(Value::as_u64)
-            == Some(1);
-        let index_delta_supported = ack
-            .and_then(|ack| ack.get("fixedRangeIndexDelta"))
-            .and_then(Value::as_u64)
-            == Some(1);
+        let batch_supported = json_one(ack.and_then(|ack| ack.get("fixedRangeBatch")));
+        let index_delta_supported = json_one(ack.and_then(|ack| ack.get("fixedRangeIndexDelta")));
         let base = ingest_url
             .strip_suffix("/api/ingest")
             .unwrap_or(ingest_url)
@@ -1322,10 +1462,7 @@ impl SyncUploader {
                     .await?;
         }
         if let Some(full) = committed {
-            self.fixed_range_baseline = if ack
-                .and_then(|ack| ack.get("fixedRangeDelta"))
-                .and_then(Value::as_u64)
-                == Some(1)
+            self.fixed_range_baseline = if json_one(ack.and_then(|ack| ack.get("fixedRangeDelta")))
             {
                 Some(full.clone())
             } else {
@@ -1354,7 +1491,7 @@ impl SyncUploader {
                 self.fixed_range_revision = None;
             }
         }
-        Ok(())
+        Ok(ready)
     }
 
     fn remember(
@@ -1374,12 +1511,12 @@ impl SyncUploader {
                 && ack.get("deviceId").and_then(Value::as_str) == Some(device_id)
         });
         if !valid {
-            self.reset();
+            self.clear_ingest_confirmation();
             return;
         }
         self.delta_baseline = ack
             .and_then(|ack| ack.get("upload"))
-            .filter(|upload| upload.get("version").and_then(Value::as_u64) == Some(1))
+            .filter(|upload| json_one(upload.get("version")))
             .and_then(|upload| valid_upload_revision(upload.get("revision")))
             .map(|revision| DeltaBaseline {
                 revision,
@@ -1599,7 +1736,22 @@ mod tests {
         );
     }
 
-    fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String) {
+    struct TestRequest {
+        path: String,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    impl TestRequest {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        }
+    }
+
+    fn read_http_request_full(stream: &mut std::net::TcpStream) -> TestRequest {
         use std::io::Read;
         let mut bytes = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -1620,21 +1772,45 @@ mod tests {
             .nth(1)
             .unwrap()
             .to_string();
-        let length = head
-            .lines()
-            .find_map(|line| line.strip_prefix("content-length: "))
-            .unwrap()
-            .parse::<usize>()
-            .unwrap();
+        let mut length = None;
+        let mut headers = Vec::new();
+        for line in head.lines().skip(1) {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            if name == "content-length" {
+                length = Some(value.parse::<usize>().unwrap());
+            }
+            headers.push((name, value));
+        }
+        let length = length.unwrap();
         while bytes.len() < header_end + length {
             let read = stream.read(&mut chunk).unwrap();
             assert!(read > 0, "connection closed before body");
             bytes.extend_from_slice(&chunk[..read]);
         }
-        (
+        TestRequest {
             path,
-            String::from_utf8(bytes[header_end..header_end + length].to_vec()).unwrap(),
+            headers,
+            body: String::from_utf8(bytes[header_end..header_end + length].to_vec()).unwrap(),
+        }
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String) {
+        let request = read_http_request_full(stream);
+        (request.path, request.body)
+    }
+
+    fn write_test_response(stream: &mut std::net::TcpStream, status: &str, body: &str) {
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
         )
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1994,6 +2170,391 @@ mod tests {
             first_daily["revision"].as_str().unwrap(),
             legacy["revision"].as_str().unwrap(),
             "the fallback legacy publication must be its own revision"
+        );
+    }
+
+    #[test]
+    fn daily_totals_revision_uses_json_stringify_bytes_and_capability_gate() {
+        let summary = serde_json::json!({
+            "dailySessionPeriods": {},
+            "history": {
+                "dailyTotals": [{"date":"2026-01-01","tokens":1,"cost":1.0,"activeTimeMs":0}],
+                "summary": {"activeDaysComplete": true}
+            }
+        });
+        let history = history_for_upload(&summary, false);
+        assert_eq!(
+            history["dailyTotalsRevision"],
+            "754b23d306f663f2f1d7ccfd3138975bb1e64c4a1d0e992eb7465f0176e75307"
+        );
+
+        let mut incomplete = summary.clone();
+        incomplete["history"]["summary"]["activeDaysComplete"] = Value::Bool(false);
+        assert!(
+            history_for_upload(&incomplete, false)
+                .get("dailyTotalsRevision")
+                .is_none()
+        );
+        let mut without_daily_sync = summary.clone();
+        without_daily_sync
+            .as_object_mut()
+            .unwrap()
+            .remove("dailySessionPeriods");
+        assert!(
+            history_for_upload(&without_daily_sync, false)
+                .get("dailyTotalsRevision")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn acknowledged_history_is_omitted_for_objects_and_explicit_null() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (_, body) = read_http_request(&mut stream);
+                bodies.push(body);
+                write_test_response(&mut stream, "200 OK", "{\"ok\":true,\"deviceId\":\"d\"}");
+            }
+            bodies
+        });
+        let hub = format!("http://{address}");
+        let object_summary = serde_json::json!({
+            "deviceId":"d",
+            "today":{"sessions":{}},
+            "month":{"sessions":{}},
+            "allTime":{"sessions":{}},
+            "history":{"daily":[{"date":"2026-01-01","tokens":1}],"summary":{}}
+        });
+        let mut object_uploader = SyncUploader::default();
+        object_uploader
+            .post_usage(&hub, "", &object_summary)
+            .await
+            .unwrap();
+        object_uploader
+            .post_usage(&hub, "", &object_summary)
+            .await
+            .unwrap();
+
+        let null_summary = serde_json::json!({
+            "deviceId":"d",
+            "today":{"sessions":{}},
+            "month":{"sessions":{}},
+            "allTime":{"sessions":{}},
+            "history":null
+        });
+        let mut null_uploader = SyncUploader::default();
+        null_uploader
+            .post_usage(&hub, "", &null_summary)
+            .await
+            .unwrap();
+        null_uploader
+            .post_usage(&hub, "", &null_summary)
+            .await
+            .unwrap();
+
+        let bodies = server.join().unwrap();
+        let first_object: Value = serde_json::from_str(&bodies[0]).unwrap();
+        let second_object: Value = serde_json::from_str(&bodies[1]).unwrap();
+        let first_null: Value = serde_json::from_str(&bodies[2]).unwrap();
+        let second_null: Value = serde_json::from_str(&bodies[3]).unwrap();
+        assert!(first_object.as_object().unwrap().contains_key("history"));
+        assert!(!second_object.as_object().unwrap().contains_key("history"));
+        assert_eq!(first_null["history"], Value::Null);
+        assert!(!second_null.as_object().unwrap().contains_key("history"));
+    }
+
+    #[tokio::test]
+    async fn invalid_ingest_ack_does_not_clear_fixed_range_confirmation() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut paths = Vec::new();
+            let mut fixed_revision = String::new();
+            for index in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (path, body) = read_http_request(&mut stream);
+                if index == 1 {
+                    fixed_revision = serde_json::from_str::<Value>(&body).unwrap()["revision"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                }
+                paths.push(path);
+                let response = match index {
+                    0 => "{\"ok\":true,\"deviceId\":\"d\",\"fixedRanges\":1,\"fixedRangeDelta\":1}"
+                        .to_string(),
+                    1 => "{\"complete\":true}".to_string(),
+                    2 => "{\"ok\":true,\"deviceId\":\"other\"}".to_string(),
+                    _ => format!(
+                        "{{\"ok\":true,\"deviceId\":\"d\",\"fixedRanges\":1,\"fixedRangeDelta\":1,\"fixedRangeRevision\":\"{fixed_revision}\"}}"
+                    ),
+                };
+                write_test_response(&mut stream, "200 OK", &response);
+            }
+            paths
+        });
+        let hub = format!("http://{address}");
+        let summary = serde_json::json!({
+            "deviceId":"d",
+            "updatedAt":"2026-11-28T00:00:00.000Z",
+            "today":{"totalTokens":2,"sessions":{}},
+            "month":{"totalTokens":2,"sessions":{}},
+            "allTime":{"totalTokens":2,"sessions":{}},
+            "nativeRangeWindows":{"week":{"start":"2026-11-23","end":"2026-11-28"}},
+            "nativeRanges":{"week":{"totalTokens":2,"clients":{},"projects":{},"sessions":{"claude:s":{"client":"claude","sessionId":"s","totalTokens":2,"costUsd":0,"model":"m","date":"2026-11-28"}}}}
+        });
+        let mut uploader = SyncUploader::default();
+        for _ in 0..3 {
+            uploader.post_usage(&hub, "", &summary).await.unwrap();
+        }
+        let paths = server.join().unwrap();
+        assert_eq!(
+            paths,
+            vec![
+                "/api/ingest",
+                "/api/fixed-ranges?deviceId=d",
+                "/api/ingest",
+                "/api/ingest"
+            ]
+        );
+    }
+
+    fn compact_fixture_summary() -> Value {
+        let padding = "x".repeat(20_000);
+        let mut month_sessions = Map::new();
+        for index in 0..100 {
+            month_sessions.insert(
+                format!("claude:m{index}"),
+                serde_json::json!({
+                    "client":"claude",
+                    "sessionId":format!("m{index}"),
+                    "totalTokens":100,
+                    "costUsd":0,
+                    "model":"m",
+                    "date":"2026-10-31",
+                    "padding":padding.clone()
+                }),
+            );
+        }
+
+        let mut daily_totals = Vec::new();
+        let end = jiff::civil::date(2026, 10, 31);
+        for index in 0..3000i64 {
+            let date = end
+                .checked_add(jiff::Span::new().days(index - 2999))
+                .unwrap()
+                .to_string();
+            daily_totals.push(serde_json::json!({
+                "date":date,
+                "tokens":1,
+                "cost":0,
+                "activeTimeMs":0
+            }));
+        }
+
+        let mut daily_periods = Map::new();
+        for day in 1..=31 {
+            let date = format!("2026-10-{day:02}");
+            let mut sessions = Map::new();
+            sessions.insert(
+                format!("claude:d{day}"),
+                serde_json::json!({
+                    "client":"claude",
+                    "sessionId":format!("d{day}"),
+                    "totalTokens":1,
+                    "costUsd":0,
+                    "model":"m",
+                    "date":date
+                }),
+            );
+            daily_periods.insert(
+                date,
+                serde_json::json!({
+                    "totalTokens":1,
+                    "clients":{"claude":1},
+                    "projects":{},
+                    "sessions":Value::Object(sessions)
+                }),
+            );
+        }
+
+        serde_json::json!({
+            "deviceId":"d",
+            "updatedAt":"2026-10-31T12:00:00.000Z",
+            "periodWindows":{"today":{"key":"2026-10-31","endsAt":"2026-11-01T00:00:00.000Z"},"month":{"key":"2026-10","endsAt":"2026-11-01T00:00:00.000Z"},"timeZone":"UTC"},
+            "today":{"totalTokens":1,"sessions":{}},
+            "month":{"totalTokens":10_000,"sessions":Value::Object(month_sessions)},
+            "allTime":{"totalTokens":3000,"sessions":{}},
+            "nativeRangeWindows":{"today":{"start":"2026-10-31","end":"2026-10-31"}},
+            "nativeRanges":{"today":{"totalTokens":1,"clients":{},"projects":{},"sessions":{}}},
+            "dailySessionPeriods":Value::Object(daily_periods),
+            "history":{
+                "daily":[{"date":"2026-10-31","tokens":1,"cost":0,"activeTimeMs":0}],
+                "dailyTotals":daily_totals,
+                "summary":{"activeDays":3000,"totalTokens":3000,"activeDaysComplete":true}
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn failed_compact_ingest_is_retried_without_mixing_baselines() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            let mut fixed_revision = String::new();
+            for index in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_http_request_full(&mut stream);
+                if index == 1 {
+                    let fixed: Value = serde_json::from_str(&request.body).unwrap();
+                    fixed_revision = fixed
+                        .get("revision")
+                        .or_else(|| fixed["pages"][0].get("revision"))
+                        .and_then(Value::as_str)
+                        .unwrap()
+                        .to_string();
+                }
+                let (status, response) = match index {
+                    0 => (
+                        "200 OK",
+                        "{\"ok\":true,\"deviceId\":\"d\",\"fixedRanges\":1,\"fixedRangeDelta\":1,\"fixedRangeBatch\":1,\"fixedRangeIndexDelta\":1,\"dailySessionRanges\":1,\"upload\":{\"version\":1,\"revision\":\"ordinary-r1\"}}".to_string(),
+                    ),
+                    1 => ("200 OK", "{\"complete\":true}".to_string()),
+                    2 => (
+                        "409 Conflict",
+                        "{\"error\":\"fixed_range_revision_mismatch\"}".to_string(),
+                    ),
+                    3 => (
+                        "200 OK",
+                        format!("{{\"ok\":true,\"deviceId\":\"d\",\"fixedRanges\":1,\"fixedRangeDelta\":1,\"fixedRangeBatch\":1,\"fixedRangeIndexDelta\":1,\"fixedRangeRevision\":\"{fixed_revision}\",\"dailySessionRanges\":1,\"upload\":{{\"version\":1,\"revision\":\"ordinary-r2\"}}}}"),
+                    ),
+                    _ => (
+                        "200 OK",
+                        "{\"ok\":true,\"deviceId\":\"d\",\"compactAck\":true}".to_string(),
+                    ),
+                };
+                requests.push(request);
+                write_test_response(&mut stream, status, &response);
+            }
+            requests
+        });
+
+        let hub = format!("http://{address}");
+        let summary = compact_fixture_summary();
+        let mut uploader = SyncUploader::default();
+        let first = uploader.post_usage(&hub, "", &summary).await.unwrap();
+        assert!(first.get("compactAck").is_none());
+        let second = uploader.post_usage(&hub, "", &summary).await.unwrap();
+        assert_eq!(second.get("compactAck"), Some(&Value::Bool(true)));
+
+        let requests = server.join().unwrap();
+        let paths: Vec<&str> = requests
+            .iter()
+            .map(|request| request.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/api/ingest",
+                "/api/fixed-ranges?deviceId=d",
+                "/api/ingest/compact",
+                "/api/ingest/delta",
+                "/api/ingest/compact"
+            ]
+        );
+
+        let initial: Value = serde_json::from_str(&requests[0].body).unwrap();
+        assert_eq!(initial["history"]["dailyTotalsOmitted"], 3000);
+        assert!(initial["history"].get("dailyTotals").is_none());
+        assert_eq!(
+            initial["history"]["dailyTotalsRevision"]
+                .as_str()
+                .unwrap()
+                .len(),
+            64
+        );
+        assert_eq!(
+            initial["history"]["summary"]["activeDaysComplete"],
+            Value::Bool(false)
+        );
+
+        let first_compact: Value = serde_json::from_str(&requests[2].body).unwrap();
+        let retry_compact: Value = serde_json::from_str(&requests[4].body).unwrap();
+        assert_eq!(first_compact["baseRevision"], "ordinary-r1");
+        assert_eq!(retry_compact["baseRevision"], "ordinary-r2");
+        for request in [&requests[2], &requests[4]] {
+            assert_eq!(request.header("x-token-monitor-fixed-ranges"), Some("1"));
+            assert_eq!(request.header("x-token-monitor-upload"), None);
+            assert_eq!(request.header("x-token-monitor-response"), Some("minimal"));
+        }
+        let patch = first_compact["patch"].as_array().unwrap();
+        for (operation, path) in [
+            ("add", "/history/dailyTotals"),
+            ("remove", "/history/dailyTotalsOmitted"),
+            ("remove", "/today/sessions"),
+            ("remove", "/month/sessions"),
+            ("replace", "/history/summary/activeDaysComplete"),
+        ] {
+            assert!(
+                patch
+                    .iter()
+                    .any(|entry| { entry["op"] == operation && entry["path"] == path }),
+                "missing {operation} {path} in {patch:?}"
+            );
+        }
+        assert_eq!(first_compact["deviceId"], "d");
+
+        let second_delta: Value = serde_json::from_str(&requests[3].body).unwrap();
+        assert_eq!(second_delta["baseRevision"], "ordinary-r1");
+    }
+
+    #[tokio::test]
+    async fn compact_ingest_waits_for_a_ready_daily_fixed_range_publication() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut paths = Vec::new();
+            for index in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_http_request_full(&mut stream);
+                paths.push(request.path.clone());
+                let (status, response) = match index {
+                    0 => (
+                        "200 OK",
+                        "{\"ok\":true,\"deviceId\":\"d\",\"fixedRanges\":1,\"fixedRangeDelta\":1,\"fixedRangeBatch\":1,\"fixedRangeIndexDelta\":1,\"dailySessionRanges\":1,\"upload\":{\"version\":1,\"revision\":\"ordinary-r1\"}}",
+                    ),
+                    1 => (
+                        "409 Conflict",
+                        "{\"error\":\"fixed_range_revision_mismatch\"}",
+                    ),
+                    _ => (
+                        "200 OK",
+                        "{\"ok\":true,\"deviceId\":\"d\",\"fixedRanges\":1,\"fixedRangeDelta\":1,\"fixedRangeBatch\":1,\"fixedRangeIndexDelta\":1,\"fixedRangeRevision\":null,\"dailySessionRanges\":1,\"upload\":{\"version\":1,\"revision\":\"ordinary-r2\"}}",
+                    ),
+                };
+                write_test_response(&mut stream, status, response);
+            }
+            paths
+        });
+        let hub = format!("http://{address}");
+        let summary = compact_fixture_summary();
+        let mut uploader = SyncUploader::default();
+        uploader.post_usage(&hub, "", &summary).await.unwrap();
+        uploader.post_usage(&hub, "", &summary).await.unwrap();
+        let paths = server.join().unwrap();
+        assert_eq!(
+            paths,
+            vec![
+                "/api/ingest",
+                "/api/fixed-ranges?deviceId=d",
+                "/api/ingest/delta"
+            ],
+            "a rejected daily publication is not readiness for compact ingest"
         );
     }
 

@@ -11,7 +11,10 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{
+    Arc, Mutex, Once,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::{Duration, Instant};
 
 const SECRET: &str = "fixedrange-it-secret";
@@ -22,7 +25,12 @@ const DEVICE: &str = "fixedrange-it";
 // ---------------------------------------------------------------------------
 
 fn fixture_root() -> PathBuf {
-    let root = std::env::temp_dir().join(format!("tm-fixedrange-it-{}", std::process::id()));
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "tm-fixedrange-it-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("creating the fixture root");
     root
@@ -229,6 +237,7 @@ fn spawn_hub(root: &Path) -> SpawnedHub {
 struct Exchange {
     method: String,
     path: String,
+    request_head: Vec<u8>,
     request_body: Vec<u8>,
     response_status: u16,
     response_body: Vec<u8>,
@@ -351,6 +360,7 @@ fn start_proxy(hub_port: u16) -> Proxy {
                     shared.lock().unwrap().push(Exchange {
                         method,
                         path,
+                        request_head: head.clone(),
                         request_body: body.clone(),
                         response_status: status,
                         response_body,
@@ -492,6 +502,18 @@ fn log_tail(root: &Path) -> String {
 
 fn json_body(bytes: &[u8]) -> serde_json::Value {
     serde_json::from_slice(bytes).unwrap_or(serde_json::Value::Null)
+}
+
+fn request_header(head: &[u8], wanted: &str) -> Option<String> {
+    String::from_utf8_lossy(head)
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case(wanted)
+                .then(|| value.trim().to_string())
+        })
 }
 
 /// Every revision string carried by a PUT body, whether the body is one page
@@ -789,6 +811,220 @@ fn agent_publishes_full_then_delta_fixed_ranges_to_the_real_hub() {
     // /api/stats evidence was proven inside the coherence triple above: it only
     // accepts a sample whose fixedRangeRevisions entry equals the published
     // revision the page rows were read back with.
+    terminate(&mut hub.child);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn compact_history_fixture() -> serde_json::Value {
+    let padding = "x".repeat(20_000);
+    let mut month_sessions = serde_json::Map::new();
+    for index in 0..100 {
+        month_sessions.insert(
+            format!("claude:m{index}"),
+            serde_json::json!({
+                "client":"claude",
+                "sessionId":format!("m{index}"),
+                "totalTokens":100,
+                "costUsd":0,
+                "model":"m",
+                "date":"2026-10-31",
+                "padding":padding.clone()
+            }),
+        );
+    }
+
+    let mut daily_totals = Vec::new();
+    let end = jiff::civil::date(2026, 10, 31);
+    for index in 0..3000i64 {
+        let date = end
+            .checked_add(jiff::Span::new().days(index - 2999))
+            .unwrap()
+            .to_string();
+        daily_totals.push(serde_json::json!({
+            "date":date,
+            "tokens":1,
+            "cost":0,
+            "activeTimeMs":0
+        }));
+    }
+
+    let mut daily_periods = serde_json::Map::new();
+    for day in 1..=31 {
+        let date = format!("2026-10-{day:02}");
+        let mut sessions = serde_json::Map::new();
+        sessions.insert(
+            format!("claude:d{day}"),
+            serde_json::json!({
+                "client":"claude",
+                "sessionId":format!("d{day}"),
+                "totalTokens":1,
+                "costUsd":0,
+                "model":"m",
+                "date":date
+            }),
+        );
+        daily_periods.insert(
+            date,
+            serde_json::json!({
+                "totalTokens":1,
+                "clients":{"claude":1},
+                "projects":{},
+                "sessions":serde_json::Value::Object(sessions)
+            }),
+        );
+    }
+
+    serde_json::json!({
+        "deviceId":DEVICE,
+        "updatedAt":"2026-10-31T12:00:00.000Z",
+        "periodWindows":{"today":{"key":"2026-10-31","endsAt":"2026-11-01T00:00:00.000Z"},"month":{"key":"2026-10","endsAt":"2026-11-01T00:00:00.000Z"},"timeZone":"UTC"},
+        "today":{"totalTokens":1,"sessions":{}},
+        "month":{"totalTokens":10_000,"sessions":serde_json::Value::Object(month_sessions)},
+        "allTime":{"totalTokens":3000,"sessions":{}},
+        "nativeRangeWindows":{"today":{"start":"2026-10-31","end":"2026-10-31"}},
+        "nativeRanges":{"today":{"totalTokens":1,"clients":{},"projects":{},"sessions":{}}},
+        "dailySessionPeriods":serde_json::Value::Object(daily_periods),
+        "history":{
+            "daily":[{"date":"2026-10-31","tokens":1,"cost":0,"activeTimeMs":0}],
+            "dailyTotals":daily_totals,
+            "summary":{"activeDays":3000,"totalTokens":3000,"activeDaysComplete":true}
+        }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_uploader_compact_restores_history_on_the_real_hub() {
+    let root = fixture_root();
+    let mut hub = spawn_hub(&root);
+    let proxy = start_proxy(hub.port);
+    let hub_url = format!("http://127.0.0.1:{}", proxy.port);
+    let summary = compact_history_fixture();
+    let mut uploader = token_monitor_agent::upload::SyncUploader::default();
+
+    let first = uploader
+        .post_usage(&hub_url, SECRET, &summary)
+        .await
+        .expect("first upload");
+    let compact_replaced_response = first.get("upload").is_none();
+    let second = uploader
+        .post_usage(&hub_url, SECRET, &summary)
+        .await
+        .expect("second upload");
+    let retained = second.get("historyCalendarRetained") == Some(&serde_json::Value::Bool(true));
+
+    let (stats_status, stats) = hub_get(hub.port, "/api/stats");
+    assert_eq!(stats_status, 200);
+    let stats_complete = stats.pointer("/historyPreview/summary/activeDaysComplete")
+        == Some(&serde_json::Value::Bool(true));
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let exchanges = proxy.exchanges.lock().unwrap();
+    let ingest: Vec<&Exchange> = exchanges
+        .iter()
+        .filter(|exchange| exchange.method == "POST" && exchange.path == "/api/ingest")
+        .collect();
+    let delta: Vec<&Exchange> = exchanges
+        .iter()
+        .filter(|exchange| exchange.method == "POST" && exchange.path == "/api/ingest/delta")
+        .collect();
+    let compact: Vec<&Exchange> = exchanges
+        .iter()
+        .filter(|exchange| exchange.method == "POST" && exchange.path == "/api/ingest/compact")
+        .collect();
+    let fixed: Vec<&Exchange> = exchanges
+        .iter()
+        .filter(|exchange| {
+            exchange.method == "PUT" && exchange.path.starts_with("/api/fixed-ranges")
+        })
+        .collect();
+    assert!(
+        retained,
+        "the next ordinary ingest must acknowledge the retained calendar: {second}"
+    );
+    assert!(
+        stats_complete,
+        "compact ingest must restore the complete calendar in hub stats"
+    );
+    assert!(
+        compact_replaced_response,
+        "a successful compact response replaces the original ingest response: {first}"
+    );
+    assert_eq!(
+        ingest.len(),
+        1,
+        "expected one full ingest: {:?}",
+        exchanges
+            .iter()
+            .map(|exchange| (&exchange.method, &exchange.path))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        delta.len(),
+        1,
+        "the second ordinary upload must use the unchanged ordinary delta baseline"
+    );
+    assert_eq!(
+        fixed.len(),
+        1,
+        "the confirmed fixed-range key must not be published again"
+    );
+    assert_eq!(
+        compact.len(),
+        1,
+        "compact ingest must run once and then be suppressed by historyCalendarRetained"
+    );
+    assert_eq!(
+        compact[0].response_status, 200,
+        "the real hub must accept compact ingest"
+    );
+
+    // Acceptance by the real hub is ordering evidence: /api/ingest/compact is
+    // a 409 unless the ordinary ingest has already created the upload baseline
+    // and the fixed-range publication containing today's daily range exists.
+    let full_body = json_body(&ingest[0].request_body);
+    assert_eq!(full_body["history"]["dailyTotalsOmitted"], 3000);
+    assert!(full_body["history"].get("dailyTotals").is_none());
+    assert!(
+        full_body["history"]["dailyTotalsRevision"]
+            .as_str()
+            .is_some_and(|revision| revision.len() == 64)
+    );
+    let ingest_ack = json_body(&ingest[0].response_body);
+    let ordinary_revision = ingest_ack["upload"]["revision"].as_str().unwrap();
+    let compact_body = json_body(&compact[0].request_body);
+    assert_eq!(compact_body["deviceId"], DEVICE);
+    assert_eq!(compact_body["baseRevision"], ordinary_revision);
+    assert_eq!(
+        request_header(&compact[0].request_head, "x-token-monitor-fixed-ranges"),
+        Some(String::from("1"))
+    );
+    assert_eq!(
+        request_header(&compact[0].request_head, "x-token-monitor-upload"),
+        None
+    );
+    assert_eq!(
+        request_header(&compact[0].request_head, "x-token-monitor-response"),
+        Some(String::from("minimal"))
+    );
+    let patch = compact_body["patch"].as_array().unwrap();
+    for (operation, path) in [
+        ("add", "/history/dailyTotals"),
+        ("remove", "/history/dailyTotalsOmitted"),
+        ("remove", "/today/sessions"),
+        ("remove", "/month/sessions"),
+        ("replace", "/history/summary/activeDaysComplete"),
+    ] {
+        assert!(
+            patch
+                .iter()
+                .any(|entry| entry["op"] == operation && entry["path"] == path),
+            "missing {operation} {path} in compact patch"
+        );
+    }
+    let delta_body = json_body(&delta[0].request_body);
+    assert_eq!(delta_body["baseRevision"], ordinary_revision);
+
+    drop(exchanges);
     terminate(&mut hub.child);
     let _ = std::fs::remove_dir_all(&root);
 }
