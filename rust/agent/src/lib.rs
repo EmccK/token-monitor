@@ -1,3 +1,4 @@
+pub mod archivehelpers;
 pub mod cancellation;
 pub mod clienthealth;
 pub mod collect;
@@ -23,6 +24,7 @@ pub mod runtime;
 pub mod scan;
 pub mod seed;
 pub mod selfsync;
+pub mod sessionarchive;
 pub mod sessionmeta;
 pub mod sessionpropagation;
 pub mod sources;
