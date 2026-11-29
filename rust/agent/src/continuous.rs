@@ -19,6 +19,7 @@ use crate::tickschedule::{
     SelfSyncSelection, TickExecution, TickRequest, TickRunScheduler, TickSubmit,
     merge_self_sync_selection, self_sync_clients, self_sync_selected,
 };
+use crate::titlesync::AgentTitleSync;
 use crate::upload::SyncUploader;
 use crate::watchflow::{source_sync_clients_for_path, usage_clients_for_path};
 use crate::watchhost::WatchHost;
@@ -69,6 +70,7 @@ enum WatchPlan {
 }
 
 struct RuntimeContext<'a> {
+    title_sync: Option<Arc<AgentTitleSync>>,
     config: &'a AgentConfig,
     env: &'a HashMap<String, String>,
     data_dir: &'a Path,
@@ -322,6 +324,7 @@ fn post_log(config: &AgentConfig, summary: &Value) {
 }
 
 async fn post_summary(
+    ctx_title_sync: &Option<Arc<AgentTitleSync>>,
     config: &AgentConfig,
     uploader: &mut SyncUploader,
     summary: Value,
@@ -335,9 +338,35 @@ async fn post_summary(
         );
         return Ok(());
     }
-    uploader
-        .post_usage(&config.hub_url, &config.secret, &summary)
-        .await?;
+    let device_id = summary
+        .get("deviceId")
+        .and_then(Value::as_str)
+        .unwrap_or(&config.device_id)
+        .to_string();
+    let authorization = (!config.secret.is_empty()).then(|| format!("Bearer {}", config.secret));
+    let title_options = if let Some(title_sync) = &ctx_title_sync {
+        title_sync
+            .negotiate(
+                &config.hub_url,
+                &device_id,
+                authorization.as_deref(),
+                config.sync_session_titles,
+            )
+            .await
+    } else {
+        crate::titlenegotiator::TitleSyncOptions::disabled()
+    };
+    let result = uploader
+        .post_usage_with_titles(&config.hub_url, &config.secret, &summary, title_options)
+        .await;
+    if let Err(error) = result {
+        if error.hub_non_2xx
+            && let Some(title_sync) = &ctx_title_sync
+        {
+            title_sync.invalidate();
+        }
+        return Err(error.message);
+    }
     post_log(config, &summary);
     Ok(())
 }
@@ -690,7 +719,7 @@ async fn scan_once_and_post(
         .expect("session archive runtime initialized above")
         .transform_summary(run.summary, now_ms())?;
     crate::collect::capture_transformed_daily_live(ctx.config, ctx.data_dir, state, &summary);
-    post_summary(ctx.config, uploader, summary).await?;
+    post_summary(&ctx.title_sync, ctx.config, uploader, summary).await?;
     if let Some(revision) = revision {
         state.cursor_integration.publish(revision);
     }
@@ -742,6 +771,7 @@ fn arm_source_timer(
 
 #[derive(Clone)]
 struct OwnedRuntimeContext {
+    title_sync: Option<Arc<AgentTitleSync>>,
     config: AgentConfig,
     env: HashMap<String, String>,
     data_dir: PathBuf,
@@ -753,6 +783,7 @@ struct OwnedRuntimeContext {
 impl OwnedRuntimeContext {
     fn borrowed(&self) -> RuntimeContext<'_> {
         RuntimeContext {
+            title_sync: self.title_sync.clone(),
             config: &self.config,
             env: &self.env,
             data_dir: &self.data_dir,
@@ -1094,7 +1125,21 @@ pub async fn run_continuous(
     home: &str,
     platform: &str,
 ) -> Result<(), String> {
+    let title_sync = Arc::new(AgentTitleSync::new(data_dir));
+    if !config.dry_run {
+        let authorization =
+            (!config.secret.is_empty()).then(|| format!("Bearer {}", config.secret));
+        title_sync
+            .negotiate(
+                &config.hub_url,
+                &config.device_id,
+                authorization.as_deref(),
+                config.sync_session_titles,
+            )
+            .await;
+    }
     let ctx = RuntimeContext {
+        title_sync: Some(title_sync.clone()),
         config,
         env,
         data_dir,
@@ -1163,6 +1208,7 @@ pub async fn run_continuous(
     )?;
     let session_archive = state.session_archive.clone();
     let owned = OwnedRuntimeContext {
+        title_sync: Some(title_sync),
         config: worker_config,
         env: env.clone(),
         data_dir: data_dir.to_path_buf(),
@@ -1459,6 +1505,7 @@ mod tests {
         platform: &'a str,
     ) -> RuntimeContext<'a> {
         RuntimeContext {
+            title_sync: None,
             config,
             env,
             data_dir,

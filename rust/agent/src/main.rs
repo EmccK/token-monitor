@@ -1,3 +1,4 @@
+use serde_json::Value;
 use std::collections::HashMap;
 
 fn process_env() -> HashMap<String, String> {
@@ -14,8 +15,10 @@ fn hostname() -> String {
         .unwrap_or_else(|| String::from("device"))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn collect_and_post(
     config: &token_monitor_agent::config::AgentConfig,
+    title_sync: &token_monitor_agent::titlesync::AgentTitleSync,
     env: &HashMap<String, String>,
     data_dir: &std::path::Path,
     hostname: &str,
@@ -39,9 +42,29 @@ async fn collect_and_post(
     let summary =
         archive.transform_summary(summary, token_monitor_agent::scan::collection_clock_ms())?;
     token_monitor_agent::collect::capture_transformed_daily_live(config, data_dir, state, &summary);
-    uploader
-        .post_usage(&config.hub_url, &config.secret, &summary)
-        .await?;
+    let device_id = summary
+        .get("deviceId")
+        .and_then(Value::as_str)
+        .unwrap_or(&config.device_id)
+        .to_string();
+    let authorization = (!config.secret.is_empty()).then(|| format!("Bearer {}", config.secret));
+    let title_options = title_sync
+        .negotiate(
+            &config.hub_url,
+            &device_id,
+            authorization.as_deref(),
+            config.sync_session_titles,
+        )
+        .await;
+    let result = uploader
+        .post_usage_with_titles(&config.hub_url, &config.secret, &summary, title_options)
+        .await;
+    if let Err(error) = result {
+        if error.hub_non_2xx {
+            title_sync.invalidate();
+        }
+        return Err(error.message);
+    }
     println!(
         "posted {}: today={} month={} allTime={}",
         summary
@@ -190,6 +213,17 @@ async fn main() {
                 }
             }
         }
+        let title_sync = token_monitor_agent::titlesync::AgentTitleSync::new(&data_dir);
+        let authorization =
+            (!config.secret.is_empty()).then(|| format!("Bearer {}", config.secret));
+        title_sync
+            .negotiate(
+                &config.hub_url,
+                &config.device_id,
+                authorization.as_deref(),
+                config.sync_session_titles,
+            )
+            .await;
         let mut uploader = token_monitor_agent::upload::SyncUploader::default();
         let mut collection_state = token_monitor_agent::collect::CollectionState::default();
         let archive_runtime =
@@ -199,6 +233,7 @@ async fn main() {
         collection_state.session_archive = Some(archive_runtime.clone());
         let result = collect_and_post(
             &config,
+            &title_sync,
             &env,
             &data_dir,
             &hostname(),
@@ -246,7 +281,9 @@ mod tests {
         let capture = source
             .find("capture_transformed_daily_live(config, data_dir, state, &summary)")
             .unwrap();
-        let post = source.find(".post_usage(&config.hub_url").unwrap();
+        let post = source
+            .find(".post_usage_with_titles(&config.hub_url")
+            .unwrap();
         assert!(
             collect < transform && transform < capture && capture < post,
             "once must collect, transform, capture the transformed live row, then upload"

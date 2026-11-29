@@ -93,6 +93,7 @@ def rows(scan):
             'costUsd': 0.01,
             'messageCount': 3,
             'model': 'claude-test-model',
+            'sessionTitle': 'integration session title %04d' % index,
             'date': today,
             'startedAt': today + 'T01:00:00.000Z',
             'lastUsedAt': today + 'T02:00:00.000Z',
@@ -190,6 +191,7 @@ fn spawn_hub(root: &Path) -> SpawnedHub {
             SECRET,
             "--dataFile",
             data_file.to_str().unwrap(),
+            "--sync-session-titles",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -402,6 +404,7 @@ fn spawn_agent(root: &Path, binary: &Path, proxy_port: u16) -> Child {
         .env("TOKEN_MONITOR_HISTORY_ENABLED", "0")
         .env("TOKEN_MONITOR_LIMITS_ENABLED", "0")
         .env("TOKEN_MONITOR_SESSION_USAGE_ARCHIVE_ENABLED", "0")
+        .env("TOKEN_MONITOR_SYNC_SESSION_TITLES", "1")
         .env("TOKEN_MONITOR_SHARED_DIR", &shared)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_log))
@@ -702,6 +705,74 @@ fn agent_publishes_full_then_delta_fixed_ranges_to_the_real_hub() {
         }),
         "the ingest acknowledgement must negotiate the fixed-range capability"
     );
+    let capability_exchange = exchanges
+        .iter()
+        .find(|exchange| exchange.method == "GET" && exchange.path == "/api/sync/content")
+        .expect("the agent must negotiate the shared-content capability");
+    assert_eq!(capability_exchange.response_status, 200);
+    let title_puts: Vec<&Exchange> = exchanges
+        .iter()
+        .filter(|exchange| {
+            exchange.method == "PUT" && exchange.path.starts_with("/api/sync/titles/")
+        })
+        .collect();
+    assert!(
+        title_puts.iter().any(|exchange| {
+            exchange.response_status == 200 && json_body(&exchange.request_body)["enabled"] == true
+        }),
+        "the real hub must acknowledge enabled title sync; title PUTs: {:?}",
+        title_puts
+            .iter()
+            .map(|exchange| (
+                exchange.path.clone(),
+                exchange.response_status,
+                String::from_utf8_lossy(&exchange.request_body).into_owned()
+            ))
+            .collect::<Vec<_>>()
+    );
+    let generation = title_puts
+        .iter()
+        .find_map(|exchange| {
+            json_body(&exchange.response_body)
+                .get("generation")
+                .and_then(serde_json::Value::as_i64)
+        })
+        .filter(|generation| *generation > 0)
+        .expect("a positive title sync generation acknowledged by the hub");
+    let ingest_with_generation = exchanges.iter().find(|exchange| {
+        exchange.method == "POST"
+            && exchange.path == "/api/ingest"
+            && json_body(&exchange.request_body)
+                .get("sessionTitleSyncGeneration")
+                .and_then(serde_json::Value::as_i64)
+                == Some(generation)
+    });
+    assert!(
+        ingest_with_generation.is_some(),
+        "ordinary ingest must carry the acknowledged generation"
+    );
+    let ingest_body = json_body(&ingest_with_generation.unwrap().request_body);
+    let ingest_wire = String::from_utf8_lossy(&ingest_with_generation.unwrap().request_body);
+    assert!(
+        ingest_body
+            .pointer("/today/sessions")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|sessions| sessions.values().any(|session| {
+                session.get("title").and_then(serde_json::Value::as_str)
+                    == Some("integration session title 0000")
+            })),
+        "ordinary ingest must preserve the negotiated canonical title"
+    );
+    assert!(!ingest_wire.contains("firstUserMessage"));
+    assert!(
+        puts.iter().any(|exchange| {
+            json_body(&exchange.request_body)
+                .get("sessionTitleSyncGeneration")
+                .and_then(serde_json::Value::as_i64)
+                == Some(generation)
+        }),
+        "fixed-range pages must carry the same generation"
+    );
 
     // The first published revision must have arrived as full rows pages.
     let first_puts: Vec<&&Exchange> = puts
@@ -806,6 +877,14 @@ fn agent_publishes_full_then_delta_fixed_ranges_to_the_real_hub() {
     assert!(
         tokens > 1000,
         "the published row must carry the bumped scan value (1000 + scan count), got {tokens}"
+    );
+    assert_eq!(
+        first_session_row
+            .get(3)
+            .and_then(|detail| detail.get("title"))
+            .and_then(serde_json::Value::as_str),
+        Some("integration session title 0000"),
+        "the real hub must retain the acknowledged fixed-range session title"
     );
 
     // /api/stats evidence was proven inside the coherence triple above: it only

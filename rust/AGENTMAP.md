@@ -20,7 +20,7 @@
 | A4 | runtime 状态编排 | orderedSink/deviceState/deviceRuntime、错误路径、flush/stop 语义 | open |
 | A5 | 持久化与归档 | session/daily archive、anchor、cold start、strict failure 语义 | open |
 | A6 | watch 与常驻进程 | watcherHost/fileWatcher/watchPolicy、3-5s 更新契约、interval fallback | open |
-| A7 | syncPayload 与 titleSync | 上传分页/delta/content、title 协商/撤销/清理 journal | open |
+| A7 | syncPayload 与 titleSync | 上传分页/delta/content、title 协商/撤销/清理 journal | done (2026-11-29) |
 | A8 | limits runtime 与 providers | 调度/并发/退避/凭据;37+ provider 按目录分批 | open |
 | A9 | OS/WSL/跨平台 | macOS/Linux/Windows、WSL、进程优先级、SQLite/文件系统边缘 | open |
 

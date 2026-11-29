@@ -1,4 +1,7 @@
 use serde_json::{Map, Value};
+
+use crate::random::uuid_v4;
+use crate::titlenegotiator::{MAX_SAFE_INTEGER, TitleSyncOptions};
 use sha2::{Digest, Sha256};
 
 const MAX_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -41,11 +44,17 @@ fn json_stringify(value: &Value) -> String {
     jssemantics::stringify(value)
 }
 
-fn strip_session_text(record: Value) -> Result<Value, String> {
+fn strip_session_text(record: Value, preserve_titles: bool) -> Result<Value, String> {
     usage_rs::port::strip_session_text_from_device_record(Some(vec![
         record,
-        object(&[("preserveSessionTitles", Value::Bool(false))]),
+        object(&[("preserveSessionTitles", Value::Bool(preserve_titles))]),
     ]))
+}
+
+fn valid_title_generation(options: TitleSyncOptions) -> Option<i64> {
+    options.session_title_sync_generation.filter(|generation| {
+        options.sync_session_titles && *generation > 0 && *generation <= MAX_SAFE_INTEGER
+    })
 }
 
 fn strip_token_components(value: &Value) -> Value {
@@ -237,6 +246,7 @@ fn omit_history_daily_totals(payload: &mut Value) -> bool {
 
 #[derive(Clone, Copy, Default)]
 struct BuildOptions {
+    title_options: TitleSyncOptions,
     omit_history: bool,
     omit_daily_totals: bool,
     omit_all_time_projects: bool,
@@ -433,12 +443,19 @@ fn build_sync_payload(summary: &Value, options: BuildOptions) -> Result<Value, S
     if options.omit_history {
         source.remove("history");
     }
-    let stripped = strip_session_text(Value::Object(source))?;
+    let title_generation = valid_title_generation(options.title_options);
+    let stripped = strip_session_text(Value::Object(source), title_generation.is_some())?;
     let mut payload = stripped
         .as_object()
         .cloned()
         .ok_or_else(|| String::from("stripSessionText did not return an object"))?;
     payload.remove("sessionTitleSyncGeneration");
+    if let Some(generation) = title_generation {
+        payload.insert(
+            String::from("sessionTitleSyncGeneration"),
+            Value::from(generation),
+        );
+    }
     if !options.omit_history && summary.get("history").is_some_and(Value::is_object) {
         payload.insert(
             String::from("history"),
@@ -627,25 +644,6 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// `crypto.randomUUID()`: 122 bits of randomness in the RFC 4122 layout, the
-/// revision shape the hub accepts (`^[a-f0-9-]{16,64}$`). Same implementation
-/// as the hub's own upload baselines.
-fn uuid_v4() -> String {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).expect("OS entropy for randomUUID");
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    )
-}
-
 fn history_key(history: &Value) -> String {
     let body = json_stringify(history);
     format!("{:x}", Sha256::digest(body.as_bytes()))
@@ -673,6 +671,17 @@ fn row_key(row: &Value) -> Result<String, String> {
         .ok_or_else(|| String::from("fixed range row key is not a string"))
 }
 
+fn same_fixed_range_title_generation(left: &Value, right: &Value) -> bool {
+    match (
+        left.get("sessionTitleSyncGeneration"),
+        right.get("sessionTitleSyncGeneration"),
+    ) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn fixed_range_delta_pages(previous: &[Value], next: &[Value]) -> Result<Vec<Value>, String> {
     let Some(base) = previous.first() else {
         return Ok(next.to_vec());
@@ -680,6 +689,9 @@ fn fixed_range_delta_pages(previous: &[Value], next: &[Value]) -> Result<Vec<Val
     let Some(index) = next.first() else {
         return Ok(next.to_vec());
     };
+    if !same_fixed_range_title_generation(base, index) {
+        return Ok(next.to_vec());
+    }
     let mut out = Vec::new();
     for page in next {
         let rows = page
@@ -762,6 +774,9 @@ fn fixed_range_index_delta(pages: &[Value], previous: &[Value]) -> Result<Vec<Va
     let (Some(base), Some(first)) = (previous.first(), pages.first()) else {
         return Ok(pages.to_vec());
     };
+    if !same_fixed_range_title_generation(base, first) {
+        return Ok(pages.to_vec());
+    }
     let Some(ranges) = first.get("ranges").cloned() else {
         return Ok(pages.to_vec());
     };
@@ -898,10 +913,13 @@ fn daily_range_batches(pages: &[Value]) -> Vec<String> {
 
 const FIXED_RANGE_ROW_BUDGET_ERROR: &str = "fixed range detail row exceeds page budget";
 
-fn fixed_range_full_pages(record: &Value) -> Result<Option<Vec<Value>>, String> {
+fn fixed_range_full_pages(
+    record: &Value,
+    title_options: TitleSyncOptions,
+) -> Result<Option<Vec<Value>>, String> {
     let encoded = match fixedrangesync_rs::port::encode_fixed_range_snapshot(Some(vec![
         record.clone(),
-        serde_json::json!({"maxPageBytes":512*1024,"preserveSessionTitles":false}),
+        serde_json::json!({"maxPageBytes":512*1024,"preserveSessionTitles":valid_title_generation(title_options).is_some()}),
     ])) {
         Ok(encoded) => encoded,
         Err(error)
@@ -950,6 +968,9 @@ fn fixed_range_full_pages(record: &Value) -> Result<Option<Vec<Value>>, String> 
             "page": page,
             "rows": rows,
         });
+        if let Some(generation) = valid_title_generation(title_options) {
+            body["sessionTitleSyncGeneration"] = Value::from(generation);
+        }
         if page == 0 {
             body["ranges"] = Value::Object(ranges.clone());
             body["totalPages"] = serde_json::json!(total_pages);
@@ -1012,8 +1033,9 @@ async fn upload_fixed_range_version(
     previous: &[Value],
     batch_supported: bool,
     index_delta_supported: bool,
+    title_options: TitleSyncOptions,
 ) -> Result<Option<Vec<Value>>, String> {
-    let Some(mut full) = fixed_range_full_pages(record)? else {
+    let Some(mut full) = fixed_range_full_pages(record, title_options)? else {
         return Ok(None);
     };
     let row_pages = fixed_range_delta_pages(previous, &full)?;
@@ -1066,7 +1088,31 @@ fn fixed_ranges_acknowledged(ack: &Value, summary: &Value) -> bool {
         && summary.get("nativeRanges").is_some_and(Value::is_object)
 }
 
-fn url_search_params_encode(value: &str) -> String {
+pub(crate) fn url_path_encode(value: &str) -> String {
+    // encodeURIComponent: ASCII alphanumerics and ! ~ * ' ( ) - . _ stay
+    // literal; every other UTF-8 byte is uppercase percent-escaped.
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')'
+            | b'-'
+            | b'.'
+            | b'_' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+pub(crate) fn url_search_params_encode(value: &str) -> String {
     // URLSearchParams serialization: space is '+', only ASCII alphanumerics
     // and '*', '-', '.', '_' stay literal, and every other UTF-8 byte is hex
     // escaped (so '~' is '%7E', unlike RFC 3986's unreserved set).
@@ -1176,6 +1222,42 @@ async fn post_compact_ingest(
     Ok(status.is_success().then_some((status, text)))
 }
 
+#[derive(Debug, Clone)]
+pub struct PostUsageError {
+    pub message: String,
+    pub hub_non_2xx: bool,
+}
+
+impl PostUsageError {
+    fn transport(message: String) -> Self {
+        Self {
+            message,
+            hub_non_2xx: false,
+        }
+    }
+
+    fn hub_status(message: String) -> Self {
+        Self {
+            message,
+            hub_non_2xx: true,
+        }
+    }
+}
+
+impl std::fmt::Display for PostUsageError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PostUsageError {}
+
+impl From<String> for PostUsageError {
+    fn from(message: String) -> Self {
+        Self::transport(message)
+    }
+}
+
 impl SyncUploader {
     fn reset(&mut self) {
         self.clear_ingest_confirmation();
@@ -1218,9 +1300,23 @@ impl SyncUploader {
         secret: &str,
         summary: &Value,
     ) -> Result<Value, String> {
+        self.post_usage_with_titles(hub_url, secret, summary, TitleSyncOptions::disabled())
+            .await
+            .map_err(|error| error.message)
+    }
+
+    pub async fn post_usage_with_titles(
+        &mut self,
+        hub_url: &str,
+        secret: &str,
+        summary: &Value,
+        title_options: TitleSyncOptions,
+    ) -> Result<Value, PostUsageError> {
         let url = format!("{}/api/ingest", hub_url.trim_end_matches('/'));
         self.bind(&url, secret, summary);
-        let result = self.post_usage_inner(&url, secret, summary).await;
+        let result = self
+            .post_usage_inner(&url, secret, summary, title_options)
+            .await;
         let response_text = match result {
             Ok(text) => text,
             Err(error) => {
@@ -1232,7 +1328,8 @@ impl SyncUploader {
         // the shared uploader's state machine. A malformed compact response can
         // therefore fail the visible post without discarding the baselines that
         // the valid ordinary ACK already established.
-        serde_json::from_str(&response_text).map_err(|error| error.to_string())
+        serde_json::from_str(&response_text)
+            .map_err(|error| PostUsageError::transport(error.to_string()))
     }
 
     async fn post_usage_inner(
@@ -1240,9 +1337,13 @@ impl SyncUploader {
         url: &str,
         secret: &str,
         summary: &Value,
-    ) -> Result<String, String> {
+        title_options: TitleSyncOptions,
+    ) -> Result<String, PostUsageError> {
         let started_at = now_ms();
-        let mut options = BuildOptions::default();
+        let mut options = BuildOptions {
+            title_options,
+            ..BuildOptions::default()
+        };
         if self.delta_baseline.is_none()
             && let Some((key, at)) = &self.acknowledged_history
             && started_at >= *at
@@ -1270,7 +1371,7 @@ impl SyncUploader {
                 .is_some_and(|ack| fixed_ranges_acknowledged(ack, summary))
         {
             match self
-                .upload_fixed_ranges(url, secret, summary, ack.as_ref())
+                .upload_fixed_ranges(url, secret, summary, ack.as_ref(), title_options)
                 .await
             {
                 Ok(ready) => fixed_range_ready = ready,
@@ -1308,11 +1409,11 @@ impl SyncUploader {
         }
 
         if !posted.status.is_success() {
-            return Err(format!(
+            return Err(PostUsageError::hub_status(format!(
                 "Hub responded {}: {}",
                 posted.status.as_u16(),
                 posted.text.chars().take(300).collect::<String>()
-            ));
+            )));
         }
         Ok(response_text)
     }
@@ -1406,13 +1507,14 @@ impl SyncUploader {
         secret: &str,
         summary: &Value,
         ack: Option<&Value>,
+        title_options: TitleSyncOptions,
     ) -> Result<bool, String> {
         let daily = ack.is_some_and(|ack| daily_session_ranges_requested(ack, summary));
         let key = json_stringify(&serde_json::json!([
             summary.get("updatedAt").cloned().unwrap_or(Value::Null),
-            // Title negotiation is not part of the current headless slice; JS
-            // JSON.stringify turns its absent generation into null here.
-            Value::Null,
+            valid_title_generation(title_options)
+                .map(Value::from)
+                .unwrap_or(Value::Null),
             summary.get("projectsEnabled").and_then(Value::as_bool) != Some(false),
             summary
                 .get("nativeRangeWindows")
@@ -1469,6 +1571,7 @@ impl SyncUploader {
             &previous,
             batch_supported,
             index_delta_supported,
+            title_options,
         )
         .await?;
         let mut ready = committed.is_some();
@@ -1481,9 +1584,17 @@ impl SyncUploader {
             if let Value::Object(object) = &mut legacy {
                 object.remove("dailySessionPeriods");
             }
-            committed =
-                upload_fixed_range_version(&client, &url, secret, &legacy, &[], false, false)
-                    .await?;
+            committed = upload_fixed_range_version(
+                &client,
+                &url,
+                secret,
+                &legacy,
+                &[],
+                false,
+                false,
+                title_options,
+            )
+            .await?;
         }
         if let Some(full) = committed {
             self.fixed_range_baseline = if json_one(ack.and_then(|ack| ack.get("fixedRangeDelta")))
@@ -2618,7 +2729,8 @@ mod tests {
             "updatedAt":"2026-11-30T00:00:00.000Z",
             "dailySessionPeriods": Value::Object(days)
         });
-        let encoded = fixed_range_full_pages(&too_many_pages).unwrap();
+        let encoded =
+            fixed_range_full_pages(&too_many_pages, TitleSyncOptions::disabled()).unwrap();
         assert!(
             encoded.is_none(),
             "65 non-empty daily ranges must exceed the daily page cap: {encoded:?}"
@@ -2635,7 +2747,11 @@ mod tests {
             "updatedAt":"2026-11-30T00:00:00.000Z",
             "dailySessionPeriods": Value::Object(one_day)
         });
-        assert!(fixed_range_full_pages(&oversized).unwrap().is_none());
+        assert!(
+            fixed_range_full_pages(&oversized, TitleSyncOptions::disabled())
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -3206,5 +3322,226 @@ mod tests {
             Some(&Value::Bool(true))
         );
         assert!(payload["allTime"].get("projects").is_none());
+    }
+
+    fn title_wire_summary() -> Value {
+        serde_json::json!({
+            "deviceId":"d",
+            "updatedAt":"2026-11-28T00:00:00.000Z",
+            "today":{"totalTokens":2,"sessions":{"claude:s":{
+                "client":"claude","sessionId":"s","totalTokens":2,"costUsd":0,"model":"m","date":"2026-11-28",
+                "title":"  agreed   title  ","firstUserMessage":"private prompt","customTitle":"private custom"
+            }}},
+            "month":{"totalTokens":2,"sessions":{"claude:s":{
+                "client":"claude","sessionId":"s","totalTokens":2,"costUsd":0,"model":"m","date":"2026-11-28",
+                "title":"  agreed   title  ","firstUserMessage":"private prompt","customTitle":"private custom"
+            }}},
+            "allTime":{"totalTokens":2,"sessions":{"claude:old":{
+                "client":"claude","sessionId":"old","totalTokens":1,"title":"must never upload"
+            }}}
+        })
+    }
+
+    #[test]
+    fn ordinary_payload_preserves_canonical_title_only_with_valid_generation() {
+        let summary = title_wire_summary();
+        let enabled = build_sync_payload(
+            &summary,
+            BuildOptions {
+                title_options: TitleSyncOptions::enabled(7),
+                ..BuildOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(enabled["sessionTitleSyncGeneration"], 7);
+        assert_eq!(
+            enabled["today"]["sessions"]["claude:s"]["title"],
+            "agreed title"
+        );
+        assert!(
+            enabled["today"]["sessions"]["claude:s"]
+                .get("firstUserMessage")
+                .is_none()
+        );
+        assert!(
+            enabled["today"]["sessions"]["claude:s"]
+                .get("customTitle")
+                .is_none()
+        );
+        assert!(!jssemantics::stringify(&enabled).contains("must never upload"));
+
+        for generation in [None, Some(0), Some(MAX_SAFE_INTEGER + 1)] {
+            let payload = build_sync_payload(
+                &summary,
+                BuildOptions {
+                    title_options: TitleSyncOptions {
+                        sync_session_titles: true,
+                        session_title_sync_generation: generation,
+                    },
+                    ..BuildOptions::default()
+                },
+            )
+            .unwrap();
+            let wire = jssemantics::stringify(&payload);
+            assert!(payload.get("sessionTitleSyncGeneration").is_none());
+            assert!(
+                !wire.contains("agreed title"),
+                "generation {generation:?} leaked a title"
+            );
+            assert!(!wire.contains("private prompt"));
+        }
+
+        let disabled = build_upload_payload(&summary).unwrap();
+        let wire = jssemantics::stringify(&disabled);
+        assert!(!wire.contains("agreed title"));
+        assert!(!wire.contains("private prompt"));
+    }
+
+    #[test]
+    fn fixed_range_pages_carry_generation_and_block_cross_generation_delta() {
+        let mut record = title_wire_summary();
+        record["nativeRangeWindows"] =
+            serde_json::json!({"week":{"start":"2026-11-23","end":"2026-11-28"}});
+        record["nativeRanges"] = serde_json::json!({"week":{"totalTokens":2,"clients":{},"projects":{},"sessions":{"claude:s":{
+            "client":"claude","sessionId":"s","totalTokens":2,"costUsd":0,"model":"m","date":"2026-11-28",
+            "title":"fixed title","firstUserMessage":"private prompt"
+        }}}});
+        let enabled = fixed_range_full_pages(&record, TitleSyncOptions::enabled(7))
+            .unwrap()
+            .unwrap();
+        assert_eq!(enabled[0]["sessionTitleSyncGeneration"], 7);
+        let wire = jssemantics::stringify(&Value::Array(enabled.clone()));
+        assert!(wire.contains("fixed title"));
+        assert!(!wire.contains("private prompt"));
+        let disabled = fixed_range_full_pages(&record, TitleSyncOptions::disabled())
+            .unwrap()
+            .unwrap();
+        assert!(disabled[0].get("sessionTitleSyncGeneration").is_none());
+        let disabled_wire = jssemantics::stringify(&Value::Array(disabled));
+        assert!(!disabled_wire.contains("fixed title"));
+
+        let mut next = enabled.clone();
+        next[0]["sessionTitleSyncGeneration"] = Value::from(8);
+        let encoded = fixed_range_delta_pages(&enabled, &next).unwrap();
+        assert!(
+            encoded.iter().all(|page| page.get("delta").is_none()),
+            "a generation change must fall back to full pages"
+        );
+        let same = fixed_range_delta_pages(&enabled, &enabled).unwrap();
+        assert!(same[0].get("delta").is_some() || same[0].get("rows").is_some());
+    }
+
+    #[tokio::test]
+    async fn fixed_range_generation_change_republishes_full_pages() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for index in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_http_request_full(&mut stream);
+                let response = if request.path.starts_with("/api/fixed-ranges") {
+                    "{\"complete\":true}"
+                } else {
+                    "{\"ok\":true,\"deviceId\":\"d\",\"fixedRanges\":1,\"fixedRangeDelta\":1,\"fixedRangeIndexDelta\":1}"
+                };
+                requests.push(request);
+                write_test_response(&mut stream, "200 OK", response);
+                assert!(index < 4);
+            }
+            requests
+        });
+        let summary = serde_json::json!({
+            "deviceId":"d",
+            "updatedAt":"2026-11-28T00:00:00.000Z",
+            "today":{"totalTokens":2,"sessions":{}},
+            "month":{"totalTokens":2,"sessions":{}},
+            "allTime":{"totalTokens":2,"sessions":{}},
+            "nativeRangeWindows":{"week":{"start":"2026-11-23","end":"2026-11-28"}},
+            "nativeRanges":{"week":{"totalTokens":2,"clients":{},"projects":{},"sessions":{"claude:s":{
+                "client":"claude","sessionId":"s","totalTokens":2,"costUsd":0,"model":"m","date":"2026-11-28","title":"fixed title"
+            }}}}
+        });
+        let hub = format!("http://{address}");
+        let mut uploader = SyncUploader::default();
+        uploader
+            .post_usage_with_titles(&hub, "", &summary, TitleSyncOptions::enabled(7))
+            .await
+            .unwrap();
+        uploader
+            .post_usage_with_titles(&hub, "", &summary, TitleSyncOptions::enabled(8))
+            .await
+            .unwrap();
+        let requests = server.join().unwrap();
+        let fixed: Vec<&TestRequest> = requests
+            .iter()
+            .filter(|request| request.path.starts_with("/api/fixed-ranges"))
+            .collect();
+        assert_eq!(
+            fixed.len(),
+            2,
+            "paths: {:?}",
+            requests
+                .iter()
+                .map(|request| &request.path)
+                .collect::<Vec<_>>()
+        );
+        let first: Value = serde_json::from_str(&fixed[0].body).unwrap();
+        let second: Value = serde_json::from_str(&fixed[1].body).unwrap();
+        assert_eq!(first["sessionTitleSyncGeneration"], 7);
+        assert_eq!(second["sessionTitleSyncGeneration"], 8);
+        assert!(second.get("rows").is_some());
+        assert!(second.get("delta").is_none());
+        assert!(second.get("indexDelta").is_none());
+    }
+
+    #[tokio::test]
+    async fn payload_too_large_retry_retains_generation_and_title() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (_, body) = read_http_request(&mut stream);
+                bodies.push(body);
+                if index == 0 {
+                    write_test_response(&mut stream, "413 Payload Too Large", "{}");
+                } else {
+                    write_test_response(&mut stream, "200 OK", "{\"ok\":true,\"deviceId\":\"d\"}");
+                }
+            }
+            bodies
+        });
+        let mut sessions = Map::new();
+        for index in 0..300 {
+            sessions.insert(format!("claude:s{index}"), serde_json::json!({
+                "client":"claude","sessionId":format!("s{index}"),"totalTokens":1,"costUsd":0,"model":"m","date":"2026-11-28",
+                "title":"retained title","firstUserMessage":"private prompt","padding":"x".repeat(5000)
+            }));
+        }
+        let summary = serde_json::json!({
+            "deviceId":"d",
+            "today":{"totalTokens":300,"sessions":sessions},
+            "month":{"totalTokens":300,"sessions":{}},
+            "allTime":{"totalTokens":300,"sessions":{}}
+        });
+        let mut uploader = SyncUploader::default();
+        uploader
+            .post_usage_with_titles(
+                &format!("http://{address}"),
+                "",
+                &summary,
+                TitleSyncOptions::enabled(7),
+            )
+            .await
+            .unwrap();
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies.len(), 2);
+        for body in bodies {
+            assert!(body.contains("\"sessionTitleSyncGeneration\":7"));
+            assert!(body.contains("retained title"));
+            assert!(!body.contains("private prompt"));
+        }
     }
 }
