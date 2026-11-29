@@ -429,11 +429,25 @@ pub struct CollectionRun {
 
 pub const PRICING_CHANGED_DURING_SCAN: &str = "pricing changed during scan";
 pub const SOURCES_CHANGED_DURING_SCAN: &str = "scan sources changed during scan";
-fn normalize_graph_history(parsed: Value, today_key: &str) -> Result<Value, String> {
-    history_rs::port::normalize_history(
+/// `historyFromArchiveGraph`: normalizeHistory never reads a `complete` option;
+/// the reference marks the summary after normalizing instead.
+fn normalize_graph_history_with_complete(
+    parsed: Value,
+    today_key: &str,
+    complete: bool,
+) -> Result<Value, String> {
+    let history = history_rs::port::normalize_history(
         parsed,
         serde_json::json!({"capDays": 370, "todayKey": today_key}),
-    )
+    )?;
+    if !complete && let Some(summary) = history.get("summary").and_then(Value::as_object).cloned() {
+        let mut summary = summary;
+        summary.insert(String::from("activeDaysComplete"), Value::Bool(false));
+        let mut out = history.as_object().cloned().unwrap_or_default();
+        out.insert(String::from("summary"), Value::Object(summary));
+        return Ok(Value::Object(out));
+    }
+    Ok(history)
 }
 
 fn history_has_days(history: &Value) -> bool {
@@ -448,10 +462,19 @@ fn history_has_days(history: &Value) -> bool {
 }
 
 fn normalize_merged_graphs(graphs: &[Value], today_key: &str) -> Result<Value, String> {
+    normalize_merged_graphs_with_complete(graphs, today_key, true)
+}
+
+fn normalize_merged_graphs_with_complete(
+    graphs: &[Value],
+    today_key: &str,
+    complete: bool,
+) -> Result<Value, String> {
     if graphs.len() == 1 {
-        return normalize_graph_history(
+        return normalize_graph_history_with_complete(
             history_rs::port::parse_graph_result(graphs[0].clone())?,
             today_key,
+            complete,
         );
     }
     let parsed = graphs
@@ -476,7 +499,7 @@ fn normalize_merged_graphs(graphs: &[Value], today_key: &str) -> Result<Value, S
     {
         input["timeMetrics"] = time_metrics.clone();
     }
-    normalize_graph_history(input, today_key)
+    normalize_graph_history_with_complete(input, today_key, complete)
 }
 
 fn anchor_config_fingerprint(
@@ -670,6 +693,14 @@ pub fn trusted_usage_anchor(
     )
 }
 
+#[derive(Clone, Debug)]
+pub struct DailyLiveCaptureContext {
+    pub today_key: String,
+    pub time_zone: String,
+    pub write_enabled: bool,
+    pub pricing_revision: String,
+}
+
 pub struct CollectionState {
     pub last_activity_days: Value,
     pub self_sync_throttle: crate::selfsync::SelfSyncThrottle,
@@ -680,6 +711,8 @@ pub struct CollectionState {
     pub last_history_scan_succeeded: bool,
     pub last_rollover_history_detected: bool,
     pub session_archive: Option<crate::sessionarchiveruntime::SessionUsageArchiveRuntime>,
+    pub daily_history_live_days: Value,
+    pub last_daily_live_capture: Option<DailyLiveCaptureContext>,
 }
 
 impl Default for CollectionState {
@@ -696,6 +729,8 @@ impl Default for CollectionState {
             last_history_scan_succeeded: false,
             last_rollover_history_detected: false,
             session_archive: None,
+            daily_history_live_days: serde_json::json!({}),
+            last_daily_live_capture: None,
         }
     }
 }
@@ -703,6 +738,7 @@ impl Default for CollectionState {
 fn clear_input_invalidated_anchor(state: &mut CollectionState) {
     state.usage_anchor = None;
     state.cursor_integration.clear_trusted_snapshot_key();
+    state.daily_history_live_days = serde_json::json!({});
 }
 
 pub(crate) fn runtime_input_revisions(
@@ -968,25 +1004,84 @@ async fn collect_usage_once_with_command(
                 }
             };
             let native_failed = !graph_clients.is_empty() && native_graph.is_none();
-            if native_failed {
+            let mut graphs = native_graph.into_iter().collect::<Vec<_>>();
+            // The cursor graph joins only a successful native scan: a failed
+            // scan must not dress a Cursor-only partial up as device history.
+            if !native_failed
+                && let Some(snapshot) = active_cursor_snapshot
+                && !snapshot.graph.is_null()
+            {
+                graphs.push(snapshot.graph.clone());
+            }
+            let archive_enabled = config.session_usage_archive_enabled;
+            if archive_enabled {
+                let capture = crate::dailyhistoryarchive::CaptureOptions {
+                    today_key: Some(today_key.clone()),
+                    time_zone: Some(time_zone.clone()),
+                    pricing_revision: Some(tick_pricing_revision.clone()),
+                    reprice: false,
+                    live_days: Some(state.daily_history_live_days.clone()),
+                };
+                let retain_options = crate::dailyhistoryarchive::RetainOptions {
+                    path: crate::dailyhistoryarchive::daily_history_archive_path(
+                        data_dir,
+                        Some(&time_zone),
+                    ),
+                    capture,
+                    write_enabled: crate::dailyhistoryarchive::WriteEnabled::Bool(!config.dry_run),
+                    read_json: None,
+                    write_json_atomic: None,
+                };
+                match crate::dailyhistoryarchive::retain_daily_history(
+                    &Value::Array(graphs.clone()),
+                    &retain_options,
+                ) {
+                    Ok((archive_graph, _archive)) => {
+                        // The graph capture does not update the in-memory live
+                        // overlay; only the post-transform live capture does.
+                        match normalize_graph_history_with_complete(
+                            history_rs::port::parse_graph_result(archive_graph)?,
+                            &today_key,
+                            !native_failed,
+                        ) {
+                            Ok(normalized) => {
+                                state.last_history_scan_succeeded = !native_failed;
+                                if history_has_days(&normalized) {
+                                    Some(normalized)
+                                } else {
+                                    None
+                                }
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("daily history archive failed: {error}");
+                        state.last_history_scan_succeeded = false;
+                        // liveHistory exists only when the native scan itself
+                        // succeeded; a failed scan has no rows to fall back to.
+                        if native_failed || graphs.is_empty() {
+                            None
+                        } else {
+                            let normalized =
+                                normalize_merged_graphs_with_complete(&graphs, &today_key, false)?;
+                            if history_has_days(&normalized) {
+                                Some(normalized)
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                }
+            } else if native_failed || graphs.is_empty() {
                 None
             } else {
-                let mut graphs = native_graph.into_iter().collect::<Vec<_>>();
-                if let Some(snapshot) = active_cursor_snapshot
-                    && !snapshot.graph.is_null()
-                {
-                    graphs.push(snapshot.graph.clone());
-                }
-                if graphs.is_empty() {
-                    None
+                let normalized = normalize_merged_graphs(&graphs, &today_key)?;
+                state.last_history_scan_succeeded = true;
+                if history_has_days(&normalized) {
+                    Some(normalized)
                 } else {
-                    let normalized = normalize_merged_graphs(&graphs, &today_key)?;
-                    state.last_history_scan_succeeded = true;
-                    if history_has_days(&normalized) {
-                        Some(normalized)
-                    } else {
-                        None
-                    }
+                    None
                 }
             }
         }
@@ -1119,6 +1214,16 @@ async fn collect_usage_once_with_command(
             .collect::<Map<_, _>>();
         summary.insert(String::from("nativeRangeDays"), Value::Object(days));
     }
+    if config.history_enabled && config.session_usage_archive_enabled {
+        state.last_daily_live_capture = Some(DailyLiveCaptureContext {
+            today_key: today_key.clone(),
+            time_zone: time_zone.clone(),
+            write_enabled: full_scan || include_history,
+            pricing_revision: tick_pricing_revision.clone(),
+        });
+    } else {
+        state.last_daily_live_capture = None;
+    }
     let finalized = Value::Object(summary);
     if let Some(anchor) = committed_anchor {
         if let Err(error) = persist_usage_anchor(
@@ -1144,6 +1249,57 @@ async fn collect_usage_once_with_command(
         summary: finalized,
         used_full_scan: full_scan,
     })
+}
+
+/// Post-transform live capture. The visible period is intentional here: session
+/// archive replay runs before this boundary, so the live row mirrors exactly
+/// the usage the agent is about to deliver.
+pub fn capture_transformed_daily_live(
+    config: &AgentConfig,
+    data_dir: &Path,
+    state: &mut CollectionState,
+    visible_summary: &Value,
+) {
+    let Some(context) = state.last_daily_live_capture.clone() else {
+        return;
+    };
+    let Some(today) = visible_summary.get("today") else {
+        return;
+    };
+    let capture = crate::dailyhistoryarchive::CaptureOptions {
+        today_key: Some(context.today_key),
+        time_zone: Some(context.time_zone.clone()),
+        pricing_revision: Some(context.pricing_revision),
+        reprice: false,
+        live_days: Some(state.daily_history_live_days.clone()),
+    };
+    let options = crate::dailyhistoryarchive::RetainOptions {
+        path: crate::dailyhistoryarchive::daily_history_archive_path(
+            data_dir,
+            Some(&context.time_zone),
+        ),
+        capture,
+        write_enabled: crate::dailyhistoryarchive::WriteEnabled::Bool(
+            !config.dry_run && context.write_enabled,
+        ),
+        read_json: None,
+        write_json_atomic: None,
+    };
+    match crate::dailyhistoryarchive::retain_live_daily_history(today, &options) {
+        Ok(archive) => {
+            // `(retainedLive.calendars?.[tz] || retainedLive).liveDays || {}`:
+            // a present calendar scope wins even when it carries no liveDays key.
+            let scoped = archive
+                .get("calendars")
+                .and_then(|calendars| calendars.get(&context.time_zone));
+            state.daily_history_live_days = scoped
+                .unwrap_or(&archive)
+                .get("liveDays")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+        }
+        Err(error) => eprintln!("daily history live capture failed: {error}"),
+    }
 }
 
 /// First raw-usage vertical slice. This deliberately does not claim collector

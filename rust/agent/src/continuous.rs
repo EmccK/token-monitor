@@ -687,6 +687,7 @@ async fn scan_once_and_post(
         .as_ref()
         .expect("session archive runtime initialized above")
         .transform_summary(run.summary, now_ms())?;
+    crate::collect::capture_transformed_daily_live(ctx.config, ctx.data_dir, state, &summary);
     post_summary(ctx.config, uploader, summary).await?;
     if let Some(revision) = revision {
         state.cursor_integration.publish(revision);

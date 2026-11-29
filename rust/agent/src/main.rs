@@ -38,6 +38,7 @@ async fn collect_and_post(
         .ok_or_else(|| String::from("session archive runtime is unavailable"))?;
     let summary =
         archive.transform_summary(summary, token_monitor_agent::scan::collection_clock_ms())?;
+    token_monitor_agent::collect::capture_transformed_daily_live(config, data_dir, state, &summary);
     uploader
         .post_usage(&config.hub_url, &config.secret, &summary)
         .await?;
@@ -160,6 +161,14 @@ async fn main() {
             .and_then(|summary| {
                 archive_runtime
                     .transform_summary(summary, token_monitor_agent::scan::collection_clock_ms())
+                    .inspect(|summary| {
+                        token_monitor_agent::collect::capture_transformed_daily_live(
+                            &config,
+                            &data_dir,
+                            &mut collection_state,
+                            summary,
+                        );
+                    })
             });
             let close_result = archive_runtime.close();
             match (result, close_result) {

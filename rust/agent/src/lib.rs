@@ -12,6 +12,7 @@ pub mod cursorsnapshot;
 pub mod cursorsync;
 pub mod cursorusageevents;
 pub mod cursorusagesource;
+pub mod dailyhistoryarchive;
 pub mod dotenv;
 pub mod hostmeta;
 pub mod nativerange;
