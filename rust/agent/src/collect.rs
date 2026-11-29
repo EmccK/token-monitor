@@ -105,6 +105,7 @@ pub struct UsageAnchor {
     pub today_partitions: Value,
     pub cursor_snapshot_key: Option<String>,
     pub native_past_ranges: Option<Value>,
+    pub daily_session_past_days: Option<serde_json::Map<String, Value>>,
     pub pricing_revision: String,
     pub source_revision: String,
     pub captured_at_ms: i64,
@@ -243,6 +244,50 @@ async fn scan_full_periods(
         native_days,
         native_days_complete,
     })
+}
+
+fn finite_number(value: Option<&Value>) -> bool {
+    value
+        .and_then(jssemantics::as_number)
+        .is_some_and(|number| number.is_finite())
+}
+
+fn daily_session_periods_from_past_days(
+    past: &serde_json::Map<String, Value>,
+    today_key: &str,
+    all_time_since: &str,
+    all_time: &Value,
+    today: &Value,
+) -> Result<Option<Value>, String> {
+    let day_keys = crate::scan::native_range_past_days(today_key, true)?;
+    let Some(oldest) = day_keys.last() else {
+        return Ok(None);
+    };
+    if all_time_since > oldest.as_str() {
+        return Ok(None);
+    }
+    let mut days = serde_json::Map::new();
+    for key in &day_keys {
+        let Some(period) = past.get(key).filter(|period| period.is_object()) else {
+            return Ok(None);
+        };
+        let valid_sessions = period
+            .get("sessions")
+            .is_some_and(|sessions| sessions.is_object());
+        if !valid_sessions || !finite_number(period.get("totalTokens")) {
+            return Ok(None);
+        }
+        days.insert(key.clone(), period.clone());
+    }
+    let metadata = crate::sessionpropagation::PropagationMetadata::default();
+    crate::sessionpropagation::revoke_t3_session_links(&mut days, &metadata);
+    let mut metadata = crate::sessionpropagation::PropagationMetadata {
+        projects_from_today: true,
+        ..crate::sessionpropagation::PropagationMetadata::default()
+    };
+    crate::sessionpropagation::propagate_identity(all_time, &mut days, &mut metadata);
+    days.insert(today_key.to_string(), today.clone());
+    Ok(Some(Value::Object(days)))
 }
 
 fn normalized_target_clients(
@@ -552,6 +597,9 @@ fn persist_usage_anchor(
     if let Some(ranges) = &anchor.native_past_ranges {
         record["nativePastRanges"] = ranges.clone();
     }
+    if let Some(days) = &anchor.daily_session_past_days {
+        record["dailySessionPastDays"] = Value::Object(days.clone());
+    }
     std::fs::create_dir_all(data_dir).map_err(|error| error.to_string())?;
     std::fs::write(
         anchor_path(data_dir),
@@ -655,6 +703,10 @@ fn trusted_usage_anchor_with_revision(
         native_past_ranges: saved
             .get("nativePastRanges")
             .filter(|ranges| ranges.is_object())
+            .cloned(),
+        daily_session_past_days: saved
+            .get("dailySessionPastDays")
+            .and_then(Value::as_object)
             .cloned(),
         pricing_revision: pricing_revision.to_string(),
         source_revision: source_revision.to_string(),
@@ -957,7 +1009,7 @@ async fn collect_usage_once_with_command(
     } else {
         compute_period_windows(collected_ms)?
     };
-    let windows = full_tick_windows(&today_key, &config.all_time_since, true, false);
+    let windows = full_tick_windows(&today_key, &config.all_time_since, true, true);
     let time_zone = prop(&period_windows, "timeZone")
         .and_then(Value::as_str)
         .map(str::to_string)
@@ -1058,6 +1110,11 @@ async fn collect_usage_once_with_command(
             today_partitions,
             cursor_snapshot_key,
             native_past_ranges: native_past_ranges.clone(),
+            daily_session_past_days: if native_days_complete && !native_days.is_empty() {
+                Some(native_days.clone())
+            } else {
+                None
+            },
             pricing_revision: tick_pricing_revision.clone(),
             source_revision: tick_source_revision.clone(),
             captured_at_ms: collected_ms,
@@ -1270,9 +1327,9 @@ async fn collect_usage_once_with_command(
     summary.insert("clientStatus".into(), client_status);
     summary.insert("clientHealth".into(), client_health);
     summary.insert("sessionUsageArchiveFullScan".into(), Value::Bool(full_scan));
-    summary.insert("today".into(), today);
+    summary.insert("today".into(), today.clone());
     summary.insert("month".into(), month);
-    summary.insert("allTime".into(), all_time);
+    summary.insert("allTime".into(), all_time.clone());
     if let Some(snapshot) = native_range_snapshot
         .as_ref()
         .and_then(|value| value.as_object().cloned())
@@ -1294,6 +1351,26 @@ async fn collect_usage_once_with_command(
             })
             .collect::<Map<_, _>>();
         summary.insert(String::from("nativeRangeDays"), Value::Object(days));
+    }
+    if native_range_snapshot.is_some() {
+        let past = if full_scan && native_days_complete && !native_days.is_empty() {
+            Some(native_days.clone())
+        } else {
+            watch_anchor
+                .as_ref()
+                .and_then(|anchor| anchor.daily_session_past_days.clone())
+        };
+        if let Some(past) = past
+            && let Some(daily_periods) = daily_session_periods_from_past_days(
+                &past,
+                &today_key,
+                &config.all_time_since,
+                &all_time,
+                &today,
+            )?
+        {
+            summary.insert(String::from("dailySessionPeriods"), daily_periods);
+        }
     }
     if config.history_enabled && config.session_usage_archive_enabled {
         state.last_daily_live_capture = Some(DailyLiveCaptureContext {
@@ -1638,6 +1715,7 @@ print(json.dumps({'entries': entries}))
             today_partitions: usage_partitions(baseline_entries).unwrap(),
             cursor_snapshot_key: None,
             native_past_ranges: None,
+            daily_session_past_days: None,
             pricing_revision: String::from("test-pricing"),
             source_revision: String::from("test-source"),
             captured_at_ms: 0,
@@ -1722,6 +1800,7 @@ print(json.dumps({'entries': entries}))
             today_partitions: usage_partitions(baseline_entries).unwrap(),
             cursor_snapshot_key: None,
             native_past_ranges: None,
+            daily_session_past_days: None,
             pricing_revision: String::from("test-pricing"),
             source_revision: String::from("test-source"),
             captured_at_ms: 0,
@@ -1787,6 +1866,7 @@ print(json.dumps({'entries': entries}))
             today_partitions: Value::Null,
             cursor_snapshot_key: None,
             native_past_ranges: None,
+            daily_session_past_days: None,
             pricing_revision: String::from("test-pricing"),
             source_revision: String::from("test-source"),
             captured_at_ms: 0,
@@ -2200,6 +2280,7 @@ print(json.dumps({'schemaVersion': 1, 'windows': windows}))
             today_partitions: Value::Null,
             cursor_snapshot_key: Some(String::from("cursor-key")),
             native_past_ranges: None,
+            daily_session_past_days: None,
             pricing_revision: String::from("pricing"),
             source_revision: String::from("source"),
             captured_at_ms: 1,
@@ -2294,6 +2375,7 @@ else:
                 today_partitions: usage_partitions(serde_json::json!([])).unwrap(),
                 cursor_snapshot_key: None,
                 native_past_ranges: None,
+                daily_session_past_days: None,
                 pricing_revision: String::from("anchor-pricing"),
                 source_revision: String::from("anchor-source"),
                 captured_at_ms: collected_ms - 86_400_000,
@@ -2326,13 +2408,61 @@ else:
         let native_days = run.summary["nativeRangeDays"]
             .as_object()
             .unwrap_or_else(|| panic!("full scan must retain archive day input: {}", run.summary));
-        assert_eq!(native_days.len(), 29);
+        assert_eq!(native_days.len(), 30);
         for day in native_days.values() {
             assert_eq!(
                 day.as_object().unwrap().keys().collect::<Vec<_>>(),
                 ["sessions"]
             );
         }
+        assert_eq!(
+            native_days.keys().next().map(String::as_str),
+            Some(
+                crate::scan::day_key_add_days(&today_key, -1)
+                    .unwrap()
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            native_days.keys().next_back().map(String::as_str),
+            Some(
+                crate::scan::day_key_add_days(&today_key, -30)
+                    .unwrap()
+                    .as_str()
+            )
+        );
+        let daily = run.summary["dailySessionPeriods"]
+            .as_object()
+            .unwrap_or_else(|| panic!("full scan must publish exact daily pages: {}", run.summary));
+        assert_eq!(daily.len(), 31);
+        assert_eq!(
+            daily.keys().next().map(String::as_str),
+            Some(
+                crate::scan::day_key_add_days(&today_key, -1)
+                    .unwrap()
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            daily.keys().nth(29).map(String::as_str),
+            Some(
+                crate::scan::day_key_add_days(&today_key, -30)
+                    .unwrap()
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            daily.keys().next_back().map(String::as_str),
+            Some(today_key.as_str())
+        );
+        assert_eq!(
+            state
+                .usage_anchor
+                .as_ref()
+                .and_then(|anchor| anchor.daily_session_past_days.as_ref())
+                .map(serde_json::Map::len),
+            Some(30)
+        );
         assert!(state.last_rollover_history_detected);
         assert!(state.last_include_history);
         assert!(state.last_history_scan_succeeded);

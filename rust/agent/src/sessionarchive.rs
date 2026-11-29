@@ -1971,6 +1971,441 @@ pub fn apply_session_usage_archive_in_place(
     apply_archive_into_summary(summary, archive, options)
 }
 
+const RANGE_IDENTITY_FIELDS: [&str; 6] = [
+    "title",
+    "sessionKind",
+    "nativeSessionId",
+    "t3ThreadId",
+    "parentSessionId",
+    "parentClient",
+];
+const RANGE_PROJECT_FIELDS: [&str; 2] = ["projectId", "projectLabel"];
+
+#[derive(Default)]
+pub struct SessionDayArchiveApplyOptions<'a> {
+    pub canonical: bool,
+    pub now_ms: Option<i64>,
+    pub active_clients: Option<&'a str>,
+    pub home_dir: Option<&'a str>,
+}
+
+fn normalized_client_name(value: &str) -> Result<String, String> {
+    let normalized =
+        usage_rs::port::normalize_client_name(Some(vec![Value::String(String::from(value))]))?;
+    Ok(normalized.as_str().unwrap_or_default().to_string())
+}
+
+fn session_for_range(
+    entry: &Value,
+    window: &Value,
+    today: &str,
+    now: i64,
+    key: &str,
+) -> Result<Option<(Value, f64)>, String> {
+    let start = window.get("start").and_then(Value::as_str).unwrap_or("");
+    let end = window.get("end").and_then(Value::as_str).unwrap_or("");
+    let mut rows = Vec::new();
+    let mut captures = Vec::new();
+    let single = if start == end && start < today {
+        entry.get("days").and_then(|days| days.get(start))
+    } else {
+        None
+    };
+    if start == end {
+        if let Some(row) = single {
+            rows.push(row.get("session").cloned().unwrap_or(Value::Null));
+            captures
+                .push(date_parse_ms(row.get("capturedAt")).map_or(0.0, |captured| captured as f64));
+        }
+    } else {
+        for (day, row) in object_entries(entry.get("days").unwrap_or(&Value::Null)) {
+            if day.as_str() >= start && day.as_str() <= end && day.as_str() < today {
+                rows.push(row.get("session").cloned().unwrap_or(Value::Null));
+                captures.push(
+                    date_parse_ms(row.get("capturedAt")).map_or(0.0, |captured| captured as f64),
+                );
+            }
+        }
+    }
+    let retained_today = entry
+        .get("periods")
+        .and_then(|periods| periods.get("today"));
+    if start <= today
+        && today <= end
+        && retained_today.is_some_and(jssemantics::truthy)
+        && should_apply_period("today", entry, now)
+    {
+        rows.push(retained_today.cloned().unwrap_or(Value::Null));
+        let window_captured = entry
+            .get("periodWindows")
+            .and_then(|windows| windows.get("today"))
+            .and_then(|window| window.get("capturedAt"));
+        captures.push(
+            date_parse_ms(truthy_or(window_captured, entry.get("capturedAt")))
+                .map_or(0.0, |captured| captured as f64),
+        );
+    }
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let inputs = rows
+        .into_iter()
+        .map(|row| {
+            let mut sessions = Map::new();
+            sessions.insert(String::from(key), row);
+            let mut period = Map::new();
+            period.insert(String::from("sessions"), Value::Object(sessions));
+            Value::Object(period)
+        })
+        .collect::<Vec<_>>();
+    let merged = usage_rs::port::merge_periods(Some(inputs))?;
+    let Some(session) = merged
+        .get("sessions")
+        .and_then(Value::as_object)
+        .and_then(|sessions| sessions.values().next())
+        .filter(|session| session.is_object())
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    let observed_at = captures
+        .into_iter()
+        .fold(0.0f64, |latest, captured| latest.max(captured));
+    let mut session = if let Value::Object(object) = session {
+        object
+    } else {
+        return Ok(None);
+    };
+    let Some(all_time) = entry
+        .get("periods")
+        .and_then(|periods| periods.get("allTime"))
+        .filter(|period| period.is_object())
+    else {
+        return Ok(Some((Value::Object(session), observed_at)));
+    };
+    for (field, value) in object_entries(all_time) {
+        let copyable = value.is_string() || value.is_boolean();
+        let missing = session
+            .get(&field)
+            .is_none_or(|current| current.as_str() == Some(""));
+        if copyable && missing {
+            session.insert(field, value.clone());
+        }
+    }
+    for field in RANGE_IDENTITY_FIELDS {
+        if let Some(value) = all_time
+            .get(field)
+            .filter(|value| jssemantics::truthy(value))
+        {
+            session.insert(String::from(field), value.clone());
+        }
+    }
+    for field in RANGE_PROJECT_FIELDS {
+        if let Some(value) = all_time
+            .get(field)
+            .filter(|value| jssemantics::truthy(value))
+        {
+            session.insert(String::from(field), value.clone());
+        } else {
+            session.remove(field);
+        }
+    }
+    Ok(Some((Value::Object(session), observed_at)))
+}
+
+struct DayRetainedRow {
+    range_name: String,
+    key: String,
+    session: Value,
+    observed_at: f64,
+    archive_key: String,
+    split_client: bool,
+    superseded_by: String,
+    entry_session_id: String,
+    entry_client: Value,
+}
+
+fn range_period_has_session(period: &Value, key: &str) -> bool {
+    period
+        .get("sessions")
+        .and_then(|sessions| sessions.get(key))
+        .is_some_and(jssemantics::truthy)
+}
+
+fn replay_day_retained_rows(
+    targets: &mut HashMap<String, Value>,
+    rows: Vec<DayRetainedRow>,
+    fork_parents: &HashMap<String, String>,
+) -> Result<(), String> {
+    let mut merged_rows = Vec::new();
+    let mut superseded_rows = Vec::new();
+    for row in rows {
+        if !has_session_usage(Some(&row.session)) {
+            continue;
+        }
+        if row.split_client {
+            merged_rows.push(row);
+        } else if !row.superseded_by.is_empty() {
+            superseded_rows.push(row);
+        } else if let Some(period) = targets.get_mut(&row.range_name) {
+            add_archived_session(period, &row.session, Some(&row.key))?;
+        }
+    }
+    for row in merged_rows {
+        let Some(period) = targets.get(&row.range_name) else {
+            continue;
+        };
+        if range_period_has_session(period, &row.key) {
+            continue;
+        }
+        let session_id = {
+            let direct = truthy_string(row.session.get("sessionId"));
+            if direct.is_empty() {
+                jssemantics::js_trim(&row.entry_session_id).to_string()
+            } else {
+                jssemantics::js_trim(&direct).to_string()
+            }
+        };
+        let live_split = if session_id.is_empty() {
+            false
+        } else {
+            match split_client_id(if truthy(row.session.get("client")) {
+                row.session.get("client").unwrap_or(&Value::Null)
+            } else {
+                &row.entry_client
+            })? {
+                Some(split) => period
+                    .get("sessions")
+                    .and_then(|sessions| sessions.get(format!("{split}:{session_id}").as_str()))
+                    .is_some_and(jssemantics::truthy),
+                None => false,
+            }
+        };
+        if live_split {
+            continue;
+        }
+        let superseded_by = if row.superseded_by.is_empty() {
+            fork_parents
+                .get(&row.entry_session_id)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            row.superseded_by.clone()
+        };
+        if superseded_by.is_empty() {
+            if let Some(period) = targets.get_mut(&row.range_name) {
+                add_archived_session(period, &row.session, Some(&row.key))?;
+            }
+        } else {
+            superseded_rows.push(DayRetainedRow {
+                superseded_by,
+                ..row
+            });
+        }
+    }
+    for row in superseded_rows {
+        let replacement_exists = targets
+            .get(&row.range_name)
+            .is_some_and(|period| range_period_has_session(period, &row.superseded_by));
+        if !replacement_exists && let Some(period) = targets.get_mut(&row.range_name) {
+            add_archived_session(period, &row.session, Some(&row.key))?;
+        }
+    }
+    Ok(())
+}
+
+/// Project retained native-range days onto renderer-facing ranges. Ranges keep
+/// scanned rows authoritative; only sessions missing from a range are rebuilt
+/// from their retained days, with identity and project decoration taken from
+/// the archived All Time row exactly as in `applySessionDayArchive()`.
+pub fn apply_session_day_archive(
+    summary: &Value,
+    archive: &Value,
+    options: &SessionDayArchiveApplyOptions<'_>,
+) -> Result<Value, String> {
+    let Some(ranges) = summary
+        .get("nativeRanges")
+        .filter(|ranges| matches!(ranges, Value::Object(_) | Value::Array(_)))
+    else {
+        return Ok(summary.clone());
+    };
+    let Some(windows) = summary
+        .get("nativeRangeWindows")
+        .filter(|windows| matches!(windows, Value::Object(_) | Value::Array(_)))
+    else {
+        return Ok(summary.clone());
+    };
+    let normalized_archive;
+    let archive = if options.canonical {
+        archive
+    } else {
+        normalized_archive = normalize_session_usage_archive(archive)?;
+        &normalized_archive
+    };
+    let now = options.now_ms.unwrap_or_else(now_ms);
+    let today = local_day(now);
+    let mut tracked = HashSet::new();
+    if let Some(active_clients) = options.active_clients {
+        for client in active_clients.split(',') {
+            let normalized = normalized_client_name(client)?;
+            if !normalized.is_empty() {
+                tracked.insert(normalized);
+            }
+        }
+    }
+
+    let mut candidates = Vec::new();
+    for (archive_key, entry) in object_entries(archive.get("sessions").unwrap_or(&Value::Null)) {
+        if !truthy(entry.get("days"))
+            && !truthy(
+                entry
+                    .get("periods")
+                    .and_then(|periods| periods.get("today")),
+            )
+        {
+            continue;
+        }
+        if !tracked.is_empty() {
+            let client = normalized_client_name(&truthy_string(entry.get("client")))?;
+            if !tracked.contains(&client) {
+                continue;
+            }
+        }
+        if is_fork_era_proma_session(
+            &truthy_string(entry.get("client")),
+            &truthy_string(entry.get("sessionId")),
+        ) {
+            continue;
+        }
+        let key = session_key_values(
+            entry.get("client").unwrap_or(&Value::Null),
+            entry.get("sessionId").unwrap_or(&Value::Null),
+        )?
+        .unwrap_or_else(|| archive_key.clone());
+        candidates.push((key, entry, archive_key));
+    }
+    if candidates.is_empty() {
+        return Ok(summary.clone());
+    }
+
+    let mut day_candidates: HashMap<String, Vec<usize>> = HashMap::new();
+    for (_, window) in object_entries(windows) {
+        let start = window.get("start").and_then(Value::as_str).unwrap_or("");
+        let end = window.get("end").and_then(Value::as_str).unwrap_or("");
+        if !start.is_empty() && start == end {
+            day_candidates.entry(String::from(start)).or_default();
+        }
+    }
+    if !day_candidates.is_empty() {
+        for (index, (_, entry, _)) in candidates.iter().enumerate() {
+            for (day, _) in object_entries(entry.get("days").unwrap_or(&Value::Null)) {
+                if day.as_str() < today.as_str()
+                    && let Some(list) = day_candidates.get_mut(&day)
+                {
+                    list.push(index);
+                }
+            }
+            if truthy(
+                entry
+                    .get("periods")
+                    .and_then(|periods| periods.get("today")),
+            ) && let Some(list) = day_candidates.get_mut(&today)
+            {
+                list.push(index);
+            }
+        }
+    }
+
+    let mut targets: HashMap<String, Value> = HashMap::new();
+    let mut rows: Vec<DayRetainedRow> = Vec::new();
+    let mut selected: HashMap<(String, String), usize> = HashMap::new();
+    for (name, range) in object_entries(ranges) {
+        let window = windows.get(&name).unwrap_or(&Value::Null);
+        let start = window.get("start").and_then(Value::as_str).unwrap_or("");
+        let end = window.get("end").and_then(Value::as_str).unwrap_or("");
+        if !matches!(range, Value::Object(_) | Value::Array(_))
+            || start.is_empty()
+            || end.is_empty()
+        {
+            continue;
+        }
+        let relevant: Vec<usize> = if start == end {
+            day_candidates.get(start).cloned().unwrap_or_default()
+        } else {
+            (0..candidates.len()).collect()
+        };
+        for index in relevant {
+            let (key, entry, archive_key) = &candidates[index];
+            if range
+                .get("sessions")
+                .and_then(|sessions| sessions.get(key))
+                .is_some_and(jssemantics::truthy)
+            {
+                continue;
+            }
+            let Some((session, observed_at)) = session_for_range(entry, window, &today, now, key)?
+            else {
+                continue;
+            };
+            targets
+                .entry(name.clone())
+                .or_insert_with(|| clone_json(range));
+            let split_client = split_client_id(if truthy(session.get("client")) {
+                session.get("client").unwrap_or(&Value::Null)
+            } else {
+                entry.get("client").unwrap_or(&Value::Null)
+            })?
+            .is_some();
+            let row = DayRetainedRow {
+                range_name: name.clone(),
+                key: key.clone(),
+                session,
+                observed_at,
+                archive_key: archive_key.clone(),
+                split_client,
+                superseded_by: truthy_string(entry.get("supersededBy")),
+                entry_session_id: truthy_string(entry.get("sessionId")),
+                entry_client: entry.get("client").cloned().unwrap_or(Value::Null),
+            };
+            let selection_key = (name.clone(), key.clone());
+            if let Some(existing) = selected.get(&selection_key).copied() {
+                let previous = &rows[existing];
+                let keep_previous = previous.observed_at > row.observed_at
+                    || (previous.observed_at == row.observed_at && previous.archive_key == row.key);
+                if !keep_previous {
+                    rows[existing] = row;
+                }
+            } else {
+                selected.insert(selection_key, rows.len());
+                rows.push(row);
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Ok(summary.clone());
+    }
+    let scan_time = session_usage_archive_date(Some(summary), now);
+    let fallback_home = std::env::var("HOME").unwrap_or_default();
+    let home_dir = options.home_dir.unwrap_or(fallback_home.as_str());
+    let fork_parents: HashMap<String, String> =
+        legacy_pi_fork_parents(archive, Some(summary), scan_time, home_dir)?
+            .into_iter()
+            .collect();
+    replay_day_retained_rows(&mut targets, rows, &fork_parents)?;
+
+    let mut next_ranges = ranges.clone();
+    if let Value::Object(next_ranges_object) = &mut next_ranges {
+        for (name, target) in targets {
+            next_ranges_object.insert(name, target);
+        }
+    }
+    let mut next = clone_json(summary);
+    if let Value::Object(object) = &mut next {
+        object.insert(String::from("nativeRanges"), next_ranges);
+    }
+    Ok(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2602,5 +3037,142 @@ mod tests {
                 .is_none()
         );
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn day_archive_rebuilds_missing_native_range_rows_without_replacing_live_rows() {
+        let now = local_ms(2026, 1, 10, 12);
+        let mut all_time = session("claude", "s", 100);
+        all_time["title"] = json!("Resolved title");
+        all_time["projectId"] = json!("project");
+        all_time["projectLabel"] = json!("Repo");
+        all_time["sessionKind"] = json!("interactive");
+        let mut day8 = session("claude", "s", 30);
+        day8["title"] = json!("stale");
+        let mut day9 = session("claude", "s", 40);
+        day9["costUsd"] = json!(0.4);
+        let raw = json!({
+            "sessions": {
+                "claude:s": {
+                    "client": "claude", "sessionId": "s", "capturedAt": iso_string(now),
+                    "day": "2026-01-10", "month": "2026-01", "clientIdentityGeneration": 2,
+                    "periods": {"allTime": all_time},
+                    "periodWindows": {"allTime": {"capturedAt": iso_string(now)}},
+                    "days": {
+                        "2026-01-08": {"capturedAt": iso_string(now - 1000), "session": day8},
+                        "2026-01-09": {"capturedAt": iso_string(now), "session": day9}
+                    }
+                }
+            }
+        });
+        let archive = normalize_session_usage_archive(&raw).unwrap();
+        let mut live = session("claude", "s", 5);
+        live["title"] = json!("live");
+        let summary = json!({
+            "nativeRanges": {
+                "week": {"totalTokens": 0, "costUsd": 0, "sessions": {}},
+                "yesterday": {"totalTokens": 5, "costUsd": 0, "sessions": {"claude:s": live}}
+            },
+            "nativeRangeWindows": {
+                "week": {"start": "2026-01-08", "end": "2026-01-09"},
+                "yesterday": {"start": "2026-01-09", "end": "2026-01-09"},
+                "malformed": {"start": "2026-01-09"}
+            }
+        });
+        let projected = apply_session_day_archive(
+            &summary,
+            &archive,
+            &SessionDayArchiveApplyOptions {
+                canonical: true,
+                now_ms: Some(now),
+                active_clients: Some("claude"),
+                home_dir: Some("/tmp"),
+            },
+        )
+        .unwrap();
+        let row = &projected["nativeRanges"]["week"]["sessions"]["claude:s"];
+        assert_eq!(row["totalTokens"], json!(70));
+        assert_eq!(row["archived"], json!(true));
+        assert_eq!(row["title"], json!("Resolved title"));
+        assert_eq!(row["projectId"], json!("project"));
+        assert_eq!(projected["nativeRanges"]["week"]["totalTokens"], json!(70));
+        assert_eq!(
+            projected["nativeRanges"]["yesterday"]["sessions"]["claude:s"]["title"],
+            json!("live"),
+            "a scanned live row remains authoritative over the retained day"
+        );
+        assert!(
+            projected["nativeRanges"]["malformed"]["sessions"].is_null(),
+            "malformed windows are ignored rather than repaired"
+        );
+
+        let untracked = apply_session_day_archive(
+            &summary,
+            &archive,
+            &SessionDayArchiveApplyOptions {
+                canonical: true,
+                now_ms: Some(now),
+                active_clients: Some("codex"),
+                home_dir: Some("/tmp"),
+            },
+        )
+        .unwrap();
+        assert!(
+            untracked["nativeRanges"]["week"]["sessions"]
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn day_archive_includes_retained_today_only_when_the_range_contains_today() {
+        let now = local_ms(2026, 1, 10, 12);
+        let today_row = session("claude", "s", 60);
+        let mut all_time = session("claude", "s", 60);
+        all_time["title"] = json!("Current");
+        let raw = json!({
+            "sessions": {
+                "claude:s": {
+                    "client": "claude", "sessionId": "s", "capturedAt": iso_string(now),
+                    "day": local_day(now), "month": local_month(now), "clientIdentityGeneration": 2,
+                    "periods": {"today": today_row, "allTime": all_time},
+                    "periodWindows": {"today": {"capturedAt": iso_string(now)}, "allTime": {"capturedAt": iso_string(now)}}
+                }
+            }
+        });
+        let archive = normalize_session_usage_archive(&raw).unwrap();
+        let day = local_day(now);
+        let summary = json!({
+            "nativeRanges": {
+                "todayOnly": {"totalTokens": 0, "costUsd": 0, "sessions": {}},
+                "beforeToday": {"totalTokens": 0, "costUsd": 0, "sessions": {}}
+            },
+            "nativeRangeWindows": {
+                "todayOnly": {"start": day, "end": day},
+                "beforeToday": {"start": "2026-01-01", "end": "2026-01-09"}
+            }
+        });
+        let projected = apply_session_day_archive(
+            &summary,
+            &archive,
+            &SessionDayArchiveApplyOptions {
+                canonical: true,
+                now_ms: Some(now),
+                active_clients: Some("claude"),
+                home_dir: Some("/tmp"),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            projected["nativeRanges"]["todayOnly"]["sessions"]["claude:s"]["totalTokens"],
+            json!(60)
+        );
+        assert!(
+            projected["nativeRanges"]["beforeToday"]["sessions"]
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
     }
 }

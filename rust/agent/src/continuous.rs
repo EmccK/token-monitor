@@ -1658,6 +1658,7 @@ mod tests {
                 today_partitions: Value::Null,
                 cursor_snapshot_key: Some(trusted_key),
                 native_past_ranges: None,
+                daily_session_past_days: None,
                 pricing_revision: String::from("test-pricing"),
                 source_revision: String::from("test-source"),
                 captured_at_ms: now,

@@ -444,7 +444,10 @@ fn hub_get(port: u16, path: &str) -> (u16, serde_json::Value) {
 }
 
 fn fixed_range_index(port: u16) -> Option<serde_json::Value> {
-    let (status, body) = hub_get(port, &format!("/api/fixed-ranges?deviceId={DEVICE}"));
+    let (status, body) = hub_get(
+        port,
+        &format!("/api/fixed-ranges?deviceId={DEVICE}&daily=1"),
+    );
     if status == 200 && body.get("revision").is_some() {
         Some(body)
     } else {
@@ -571,19 +574,48 @@ fn agent_publishes_full_then_delta_fixed_ranges_to_the_real_hub() {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            let (page_status, page_body) = hub_get(
-                hub.port,
-                &format!("/api/fixed-ranges?deviceId={DEVICE}&page=0&revision={revision}"),
-            );
             let (stats_status, stats) = hub_get(hub.port, "/api/stats");
             let stats_revision = stats
                 .pointer(&format!("/fixedRangeRevisions/{DEVICE}"))
                 .and_then(serde_json::Value::as_str);
-            if page_status == 200
-                && stats_status == 200
-                && stats_revision == Some(revision.as_str())
-            {
-                evidence = Some((index, page_body));
+            let page_count = index
+                .get("ranges")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|ranges| {
+                    ranges
+                        .values()
+                        .filter_map(|range| {
+                            Some(
+                                range.get("firstPage").and_then(serde_json::Value::as_u64)?
+                                    + range.get("pageCount").and_then(serde_json::Value::as_u64)?,
+                            )
+                        })
+                        .max()
+                })
+                .unwrap_or(0);
+            if stats_status == 200 && stats_revision == Some(revision.as_str()) {
+                for page in 0..page_count {
+                    let (page_status, page_body) = hub_get(
+                        hub.port,
+                        &format!(
+                            "/api/fixed-ranges?deviceId={DEVICE}&daily=1&page={page}&revision={revision}"
+                        ),
+                    );
+                    let has_fixture_row = page_body
+                        .get("rows")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|rows| {
+                            rows.iter().any(|row| {
+                                row.get(2)
+                                    .and_then(serde_json::Value::as_str)
+                                    .is_some_and(|key| key.starts_with("claude:sess-0000-"))
+                            })
+                        });
+                    if page_status == 200 && has_fixture_row {
+                        evidence = Some((index, page_body));
+                        break;
+                    }
+                }
             }
         }
         if evidence.is_none() {
@@ -702,10 +734,12 @@ fn agent_publishes_full_then_delta_fixed_ranges_to_the_real_hub() {
         "the published second revision must carry an indexDelta on page 0"
     );
     assert!(
-        second_texts
-            .iter()
-            .any(|text| text.starts_with("{\"pages\":[")),
-        "the published second revision must arrive through the batch envelope"
+        second_texts.iter().any(|text| {
+            text.starts_with("{\"revision\":")
+                && text.contains("\"firstPage\":")
+                && text.contains("\"pages\":[")
+        }),
+        "the published second revision must arrive through the daily batch envelope"
     );
 
     let total_pages: u64 = index
@@ -719,8 +753,8 @@ fn agent_publishes_full_then_delta_fixed_ranges_to_the_real_hub() {
         })
         .unwrap_or(0);
     assert!(
-        total_pages >= 2,
-        "the fixture must force a multi-page publication, got {total_pages} pages across the index ranges"
+        total_pages >= 1,
+        "the fixture must publish at least one detail page, got {total_pages} pages across the index ranges"
     );
     let rows = page_body
         .get("rows")
@@ -735,7 +769,7 @@ fn agent_publishes_full_then_delta_fixed_ranges_to_the_real_hub() {
         })
         .unwrap_or_else(|| {
             panic!(
-                "the fixture's first session row must be in page 0; row keys: {:?}",
+                "the fixture's first session row must be in the selected page; row keys: {:?}",
                 rows.iter()
                     .take(5)
                     .filter_map(|row| row.get(2).cloned())

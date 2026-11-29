@@ -44,7 +44,7 @@ fn decorated_report(report: &Value, input: &CursorCacheReadInput<'_>) -> Value {
 pub async fn read_cursor_cache_snapshot(
     input: &CursorCacheReadInput<'_>,
 ) -> Result<CursorCacheReadOutput, String> {
-    let windows = full_tick_windows(input.day, input.all_time_since, true, false);
+    let windows = full_tick_windows(input.day, input.all_time_since, true, true);
     let reports = if can_use_window_scan(input.all_time_since) {
         match run_window_scan_cancellable(
             input.command,

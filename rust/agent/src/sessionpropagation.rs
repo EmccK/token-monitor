@@ -385,6 +385,97 @@ const PAST_DAY_IDENTITY_FIELDS: [&str; 9] = [
     "t3ParentLink",
 ];
 
+/// Undo an invalidated t3 parent/title link inside already copied day periods.
+/// Parent rows are authoritative only when every retained copy is titleless at
+/// the same observation time; a nonempty metadata cache key opts the row into
+/// this one-way revocation.
+pub fn revoke_t3_session_links(days: &mut Map<String, Value>, metadata: &PropagationMetadata) {
+    let mut keys = Vec::new();
+    for period in days.values() {
+        if let Some(sessions) = period.get("sessions").and_then(Value::as_object) {
+            for key in sessions.keys() {
+                if !keys.contains(key) {
+                    keys.push(key.clone());
+                }
+            }
+        }
+    }
+    for key in keys {
+        let invalidated = metadata
+            .metadata_cache
+            .get(&key)
+            .and_then(|entry| entry.get("invalidatedTitle"))
+            == Some(&Value::Bool(true));
+        if !invalidated {
+            continue;
+        }
+        let Some(first_row) = days
+            .values()
+            .find_map(|period| {
+                period
+                    .get("sessions")
+                    .and_then(|sessions| sessions.get(&key))
+            })
+            .cloned()
+        else {
+            continue;
+        };
+        let title = truthy_string(first_row.get("title"));
+        let parent_session_id = truthy_string(first_row.get("parentSessionId"));
+        if title.is_empty()
+            || parent_session_id.is_empty()
+            || !truthy(first_row.get("t3ParentLink"))
+        {
+            continue;
+        }
+        let parent_client = if truthy(first_row.get("parentClient")) {
+            truthy_string(first_row.get("parentClient"))
+        } else {
+            truthy_string(first_row.get("client"))
+        };
+        let parent_key = format!("{parent_client}:{parent_session_id}");
+        let mut parent_rows = Vec::new();
+        for period in days.values() {
+            if let Some(row) = period
+                .get("sessions")
+                .and_then(|sessions| sessions.get(&parent_key))
+            {
+                parent_rows.push(row.clone());
+            }
+        }
+        let all_cleared = !parent_rows.is_empty()
+            && parent_rows.iter().all(|parent| {
+                if truthy(parent.get("title")) {
+                    return false;
+                }
+                let at = timestamp_ms(parent.get("lastUsedAt"));
+                parent_rows
+                    .iter()
+                    .all(|other| timestamp_ms(other.get("lastUsedAt")) <= at + 999.0)
+            });
+        if !all_cleared {
+            continue;
+        }
+        for period in days.values_mut() {
+            let Some(row) = period
+                .get_mut("sessions")
+                .and_then(Value::as_object_mut)
+                .and_then(|sessions| sessions.get_mut(&key))
+                .and_then(Value::as_object_mut)
+            else {
+                continue;
+            };
+            row.remove("title");
+            row.remove("parentSessionId");
+            row.remove("t3ParentLink");
+            row.remove("parentClient");
+            if !truthy(row.get("t3ThreadId")) {
+                row.remove("t3ThreadId");
+            }
+        }
+    }
+}
+
 /// Closed-day ranges receive identity only. Their timestamps, context and turn
 /// state continue to describe that closed day rather than today's live session.
 pub fn propagate_identity(

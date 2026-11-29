@@ -6,8 +6,9 @@ use serde_json::Value;
 use crate::config::AgentConfig;
 use crate::cursorusageevents::{CursorUsageEventIndex, cursor_cache_dir};
 use crate::sessionarchive::{
-    SessionArchiveApplyOptions, SessionArchiveUpdateOptions, apply_session_usage_archive,
-    session_usage_archive_date, update_session_usage_archive,
+    SessionArchiveApplyOptions, SessionArchiveUpdateOptions, SessionDayArchiveApplyOptions,
+    apply_session_day_archive, apply_session_usage_archive, session_usage_archive_date,
+    update_session_usage_archive,
 };
 use crate::sessionarchivestore::{
     SessionUsageArchiveStore, SessionUsageArchiveStoreOptions, read_session_usage_archive_snapshot,
@@ -29,6 +30,7 @@ pub struct SessionUsageArchiveRuntime {
     enabled: bool,
     dry_run: bool,
     projects_enabled: bool,
+    clients: String,
     home_dir: String,
     database_path: PathBuf,
     legacy_path: PathBuf,
@@ -48,6 +50,203 @@ fn without_native_range_days(mut summary: Value) -> Value {
         object.remove("nativeRangeDays");
     }
     summary
+}
+
+fn costs_match(left: f64, right: f64) -> bool {
+    (left - right).abs() <= 0.0000005
+}
+
+fn total_tokens(period: &Value) -> f64 {
+    crate::archivehelpers::number_value(period.get("totalTokens"))
+}
+
+fn total_cost(period: &Value) -> f64 {
+    crate::archivehelpers::number_value(period.get("costUsd"))
+}
+
+fn session_totals(row: &Value) -> (f64, f64) {
+    (
+        crate::archivehelpers::number_value(row.get("totalTokens")),
+        crate::archivehelpers::number_value(row.get("costUsd")),
+    )
+}
+
+/// `dailySessionsCoverSummary()` from the shared JS transform. Daily paging is
+/// published only when its exact per-session token/cost coverage reconstructs
+/// Today, Month and every advertised native range after archive restoration.
+fn daily_sessions_cover_summary(days: &Value, summary: &Value) -> bool {
+    let Some(days_object) = days.as_object() else {
+        return false;
+    };
+    let today = summary
+        .get("periodWindows")
+        .and_then(|windows| windows.get("today"))
+        .and_then(|window| window.get("key"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut windows = Vec::new();
+    if let Some(native_windows) = summary.get("nativeRangeWindows").and_then(Value::as_object) {
+        for (name, window) in native_windows {
+            windows.push((
+                name.clone(),
+                window
+                    .get("start")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                window
+                    .get("end")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            ));
+        }
+    }
+    windows.push((String::from("today"), today.to_string(), today.to_string()));
+    let month_start = if today.len() >= 7 {
+        format!("{}-01", &today[..7])
+    } else {
+        String::new()
+    };
+    windows.push((String::from("month"), month_start, today.to_string()));
+
+    for (name, start, end) in windows {
+        let expected = if name == "today" || name == "month" {
+            summary.get(&name)
+        } else {
+            summary
+                .get("nativeRanges")
+                .and_then(|ranges| ranges.get(&name))
+        };
+        let Some(expected) = expected.filter(|period| period.is_object()) else {
+            return false;
+        };
+        if end.is_empty() {
+            return false;
+        }
+        let mut tokens = 0.0f64;
+        let mut cost = 0.0f64;
+        let mut totals: std::collections::HashMap<String, (f64, f64)> =
+            std::collections::HashMap::new();
+        for (day, period) in days_object {
+            if day.as_str() < start.as_str() || day.as_str() > end.as_str() {
+                continue;
+            }
+            if !period.is_object() {
+                return false;
+            }
+            tokens += total_tokens(period);
+            cost += total_cost(period);
+            if let Some(sessions) = period.get("sessions").and_then(Value::as_object) {
+                for (key, row) in sessions {
+                    let (row_tokens, row_cost) = session_totals(row);
+                    let total = totals.entry(key.clone()).or_insert((0.0, 0.0));
+                    total.0 += row_tokens;
+                    total.1 += row_cost;
+                }
+            }
+        }
+        let expected_sessions = expected
+            .get("sessions")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if tokens != total_tokens(expected)
+            || !costs_match(cost, total_cost(expected))
+            || totals.len() != expected_sessions.len()
+        {
+            return false;
+        }
+        for (key, row) in expected_sessions {
+            let Some((row_tokens, row_cost)) = totals.get(&key).copied() else {
+                return false;
+            };
+            let (expected_tokens, expected_cost) = session_totals(&row);
+            if row_tokens != expected_tokens || !costs_match(row_cost, expected_cost) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn project_rollup_for_period(period: &Value, projects_enabled: bool) -> Result<Value, String> {
+    if !projects_enabled {
+        return Ok(Value::Object(serde_json::Map::new()));
+    }
+    usage_rs::port::project_rollup_from_sessions(Some(vec![
+        period.get("sessions").cloned().unwrap_or(Value::Null),
+    ]))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_daily_session_periods(
+    visible: &mut Value,
+    source_summary: &Value,
+    archive: Option<&Value>,
+    archive_date: i64,
+    active_clients: &str,
+    home_dir: &str,
+    projects_enabled: bool,
+) -> Result<(), String> {
+    let Some(days) = source_summary
+        .get("dailySessionPeriods")
+        .filter(|days| jssemantics::truthy(days))
+        .cloned()
+    else {
+        return Ok(());
+    };
+    let mut windows = serde_json::Map::new();
+    if let Value::Object(days_object) = &days {
+        for day in days_object.keys() {
+            windows.insert(day.clone(), serde_json::json!({"start": day, "end": day}));
+        }
+    }
+    let restore_input = serde_json::json!({
+        "nativeRanges": days,
+        "nativeRangeWindows": Value::Object(windows),
+    });
+    let restored = if let Some(archive) = archive {
+        apply_session_day_archive(
+            &restore_input,
+            archive,
+            &SessionDayArchiveApplyOptions {
+                canonical: true,
+                now_ms: Some(archive_date),
+                active_clients: Some(active_clients),
+                home_dir: Some(home_dir),
+            },
+        )?
+        .get("nativeRanges")
+        .cloned()
+        .unwrap_or(Value::Null)
+    } else {
+        days
+    };
+    if !daily_sessions_cover_summary(&restored, visible) {
+        if let Value::Object(object) = visible {
+            object.remove("dailySessionPeriods");
+        }
+        return Ok(());
+    }
+    let mut projected = serde_json::Map::new();
+    if let Value::Object(restored_days) = &restored {
+        for (day, period) in restored_days {
+            let mut next = period.as_object().cloned().unwrap_or_default();
+            next.insert(
+                String::from("projects"),
+                project_rollup_for_period(period, projects_enabled)?,
+            );
+            projected.insert(day.clone(), Value::Object(next));
+        }
+    }
+    if let Value::Object(object) = visible {
+        object.insert(
+            String::from("dailySessionPeriods"),
+            Value::Object(projected),
+        );
+    }
+    Ok(())
 }
 
 impl SessionUsageArchiveRuntime {
@@ -93,6 +292,7 @@ impl SessionUsageArchiveRuntime {
             enabled: config.session_usage_archive_enabled,
             dry_run: config.dry_run,
             projects_enabled: config.projects_enabled,
+            clients: config.clients.clone(),
             home_dir: home_dir.to_string(),
             database_path: session_usage_archive_database_path(data_dir),
             legacy_path: session_usage_archive_path(data_dir),
@@ -103,11 +303,22 @@ impl SessionUsageArchiveRuntime {
     pub fn transform_summary(&self, summary: Value, fallback_now_ms: i64) -> Result<Value, String> {
         #[cfg(test)]
         crate::testprobe::record("transform-summary");
+        let archive_date = session_usage_archive_date(Some(&summary), fallback_now_ms);
         if !self.enabled {
+            let source_summary = summary.clone();
             let mut visible = without_native_range_days(summary);
             if let Value::Object(object) = &mut visible {
                 object.remove("sessionUsageArchiveFullScan");
             }
+            project_daily_session_periods(
+                &mut visible,
+                &source_summary,
+                None,
+                archive_date,
+                &self.clients,
+                &self.home_dir,
+                self.projects_enabled,
+            )?;
             return if self.projects_enabled {
                 usage_rs::port::apply_project_rollups(Some(vec![visible]))
             } else {
@@ -115,7 +326,6 @@ impl SessionUsageArchiveRuntime {
             };
         }
 
-        let archive_date = session_usage_archive_date(Some(&summary), fallback_now_ms);
         let mut state = lock_state(&self.state)?;
         let archive = if self.dry_run {
             let mut archive = match state.archive.clone() {
@@ -158,6 +368,7 @@ impl SessionUsageArchiveRuntime {
             state.archive = Some(result.archive.clone());
             result.archive
         };
+        let source_summary = summary.clone();
         let projection = without_native_range_days(summary);
         let mut visible = apply_session_usage_archive(
             &projection,
@@ -169,9 +380,28 @@ impl SessionUsageArchiveRuntime {
                 home_dir: Some(self.home_dir.as_str()),
             },
         )?;
+        visible = apply_session_day_archive(
+            &visible,
+            &archive,
+            &SessionDayArchiveApplyOptions {
+                canonical: true,
+                now_ms: Some(archive_date),
+                active_clients: Some(&self.clients),
+                home_dir: Some(&self.home_dir),
+            },
+        )?;
         if let Value::Object(object) = &mut visible {
             object.remove("sessionUsageArchiveFullScan");
         }
+        project_daily_session_periods(
+            &mut visible,
+            &source_summary,
+            Some(&archive),
+            archive_date,
+            &self.clients,
+            &self.home_dir,
+            self.projects_enabled,
+        )?;
         if self.projects_enabled {
             usage_rs::port::apply_project_rollups(Some(vec![visible]))
         } else {
@@ -359,6 +589,101 @@ mod tests {
             json!(100)
         );
         reopened.close().unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn daily_projection_input(empty_past_sessions: bool, past_total: i64) -> Value {
+        let mut input = summary(true, 100, "2026-01-10T12:00:00.000Z");
+        input["today"] = period(60);
+        input["today"]["totalTokens"] = json!(60);
+        input["month"]["totalTokens"] = json!(100);
+        input["allTime"]["totalTokens"] = json!(100);
+        input["periodWindows"] = json!({
+            "today": {"key": "2026-01-10", "endsAt": "2026-01-11T00:00:00.000Z"},
+            "month": {"key": "2026-01", "endsAt": "2026-02-01T00:00:00.000Z"},
+            "timeZone": "UTC"
+        });
+        input["nativeRanges"] = json!({
+            "yesterday": {"totalTokens": 0, "costUsd": 0, "sessions": {}}
+        });
+        input["nativeRangeWindows"] = json!({
+            "yesterday": {"start": "2026-01-09", "end": "2026-01-09"}
+        });
+        input["nativeRangeDays"] = json!({
+            "2026-01-09": {"sessions": {"claude:s": session(40)}}
+        });
+        input["dailySessionPeriods"] = json!({
+            "2026-01-09": {
+                "totalTokens": past_total,
+                "costUsd": 0,
+                "sessions": if empty_past_sessions { json!({}) } else { json!({"claude:s": session(40)}) }
+            },
+            "2026-01-10": {
+                "totalTokens": 60,
+                "costUsd": 0,
+                "sessions": {"claude:s": session(60)}
+            }
+        });
+        input
+    }
+
+    #[test]
+    fn full_scan_projects_archived_native_ranges_and_daily_periods_in_key_order() {
+        let root = temp_root("daily-projection");
+        let env = HashMap::from([(
+            String::from("HOME"),
+            root.join("home").to_string_lossy().into_owned(),
+        )]);
+        let config = config(&["--clients", "claude", "--projects", "1"], &env);
+        let archive = runtime(&config, &root, &env);
+        let visible = archive
+            .transform_summary(daily_projection_input(false, 40), 1)
+            .unwrap();
+
+        assert_eq!(
+            visible["nativeRanges"]["yesterday"]["sessions"]["claude:s"]["totalTokens"],
+            json!(40)
+        );
+        assert_eq!(
+            visible["nativeRanges"]["yesterday"]["sessions"]["claude:s"]["archived"],
+            json!(true)
+        );
+        let daily = visible["dailySessionPeriods"]
+            .as_object()
+            .unwrap_or_else(|| panic!("daily periods must survive exact coverage: {visible}"));
+        assert_eq!(
+            daily.keys().cloned().collect::<Vec<_>>(),
+            vec![String::from("2026-01-09"), String::from("2026-01-10")]
+        );
+        assert_eq!(
+            daily["2026-01-09"]["sessions"]["claude:s"]["totalTokens"],
+            json!(40)
+        );
+        assert_eq!(daily["2026-01-09"]["projects"]["repo"]["tokens"], json!(40));
+        assert_eq!(daily["2026-01-10"]["projects"]["repo"]["tokens"], json!(60));
+        assert!(visible.get("nativeRangeDays").is_none());
+        assert!(visible.get("sessionUsageArchiveFullScan").is_none());
+        archive.close().unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mismatched_daily_periods_are_removed_instead_of_published() {
+        let root = temp_root("daily-mismatch");
+        let env = HashMap::from([(
+            String::from("HOME"),
+            root.join("home").to_string_lossy().into_owned(),
+        )]);
+        let config = config(&["--clients", "claude", "--projects", "1"], &env);
+        let archive = runtime(&config, &root, &env);
+        let visible = archive
+            .transform_summary(daily_projection_input(true, 41), 1)
+            .unwrap();
+        assert!(
+            visible.get("dailySessionPeriods").is_none(),
+            "coverage mismatches must not reach fixed-range upload: {visible}"
+        );
+        archive.close().unwrap();
         let _ = std::fs::remove_dir_all(root);
     }
 

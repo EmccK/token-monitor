@@ -794,6 +794,88 @@ fn fixed_range_batches(pages: &[Value]) -> Vec<String> {
     out
 }
 
+fn daily_range_batches(pages: &[Value]) -> Vec<String> {
+    let Some(first_page) = pages.first() else {
+        return Vec::new();
+    };
+    let revision = first_page.get("revision").cloned().unwrap_or(Value::Null);
+    let observed_at = first_page.get("observedAt").cloned().unwrap_or(Value::Null);
+    let title_generation = first_page.get("sessionTitleSyncGeneration").cloned();
+    let base_revision = pages
+        .iter()
+        .find_map(|page| page.get("delta"))
+        .and_then(|delta| delta.get("baseRevision"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mut out = Vec::new();
+    let mut first = 0u64;
+    let mut bodies: Vec<String> = Vec::new();
+    let prefix = |first: u64| {
+        let mut object = serde_json::Map::new();
+        object.insert(String::from("revision"), revision.clone());
+        object.insert(String::from("observedAt"), observed_at.clone());
+        if let Some(title) = &title_generation {
+            object.insert(String::from("sessionTitleSyncGeneration"), title.clone());
+        }
+        object.insert(String::from("firstPage"), Value::from(first));
+        if let Some(base) = &base_revision {
+            object.insert(String::from("baseRevision"), Value::String(base.clone()));
+        }
+        let mut text = serde_json::to_string(&Value::Object(object)).unwrap_or_default();
+        text.pop();
+        text.push_str(",\"pages\":[");
+        text
+    };
+    let mut bytes = prefix(first).len() + "]}".len();
+    for page in pages {
+        let page_number = page.get("page").and_then(Value::as_u64).unwrap_or(0);
+        let mut entry = page.as_object().cloned().unwrap_or_default();
+        entry.remove("page");
+        entry.remove("revision");
+        entry.remove("observedAt");
+        entry.remove("sessionTitleSyncGeneration");
+        let unchanged = !entry.contains_key("ranges")
+            && !entry.contains_key("indexDelta")
+            && entry
+                .get("delta")
+                .and_then(Value::as_object)
+                .is_some_and(|delta| {
+                    delta.get("baseRevision").and_then(Value::as_str) == base_revision.as_deref()
+                        && delta
+                            .get("upsert")
+                            .and_then(Value::as_array)
+                            .is_some_and(Vec::is_empty)
+                        && delta
+                            .get("remove")
+                            .and_then(Value::as_array)
+                            .is_some_and(Vec::is_empty)
+                });
+        let body_value = if unchanged {
+            entry
+                .get("delta")
+                .and_then(|delta| delta.get("basePage"))
+                .cloned()
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Object(entry)
+        };
+        let body = serde_json::to_string(&body_value).unwrap_or_default();
+        let size = body.len();
+        if !bodies.is_empty() && bytes + 1 + size > MAX_JSON_BODY_BYTES {
+            out.push(format!("{}{}]}}", prefix(first), bodies.join(",")));
+            first = page_number;
+            bodies.clear();
+            bytes = prefix(first).len() + "]}".len();
+        }
+        bytes += size + usize::from(!bodies.is_empty());
+        bodies.push(body);
+    }
+    if !bodies.is_empty() {
+        out.push(format!("{}{}]}}", prefix(first), bodies.join(",")));
+    }
+    out
+}
+
 fn urlencoding_simple(value: &str) -> String {
     value
         .bytes()
@@ -991,6 +1073,13 @@ impl SyncUploader {
         summary: &Value,
         ack: Option<&Value>,
     ) -> Result<(), String> {
+        let mut daily = ack
+            .and_then(|ack| ack.get("dailySessionRanges"))
+            .and_then(Value::as_u64)
+            == Some(1)
+            && summary
+                .get("dailySessionPeriods")
+                .is_some_and(Value::is_object);
         let key = serde_json::to_string(&serde_json::json!([
             summary.get("updatedAt").cloned().unwrap_or(Value::Null),
             summary.get("projectsEnabled").and_then(Value::as_bool) != Some(false),
@@ -998,6 +1087,7 @@ impl SyncUploader {
                 .get("nativeRangeWindows")
                 .cloned()
                 .unwrap_or(Value::Null),
+            daily,
         ]))
         .map_err(|error| error.to_string())?;
         let ack_revision = ack
@@ -1008,21 +1098,45 @@ impl SyncUploader {
         {
             return Ok(());
         }
-        let encoded = fixedrangesync_rs::port::encode_fixed_range_snapshot(Some(vec![
-            summary.clone(),
+        let mut record = summary.clone();
+        if !daily && let Value::Object(object) = &mut record {
+            object.remove("dailySessionPeriods");
+        }
+        let mut encoded = fixedrangesync_rs::port::encode_fixed_range_snapshot(Some(vec![
+            record.clone(),
             serde_json::json!({"maxPageBytes":512*1024,"preserveSessionTitles":false}),
         ]))?;
-        let ranges = encoded
+        let mut ranges = encoded
             .get("ranges")
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        let encoded_pages = encoded
+        let mut encoded_pages = encoded
             .get("pages")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        if ranges.is_empty() || encoded_pages.len() > 32 {
+        if daily && (ranges.is_empty() || encoded_pages.len() > 64) {
+            daily = false;
+            if let Value::Object(object) = &mut record {
+                object.remove("dailySessionPeriods");
+            }
+            encoded = fixedrangesync_rs::port::encode_fixed_range_snapshot(Some(vec![
+                record,
+                serde_json::json!({"maxPageBytes":512*1024,"preserveSessionTitles":false}),
+            ]))?;
+            ranges = encoded
+                .get("ranges")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            encoded_pages = encoded
+                .get("pages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+        }
+        if ranges.is_empty() || encoded_pages.len() > if daily { 64 } else { 32 } {
             return Ok(());
         }
         let rows_pages = if encoded_pages.is_empty() {
@@ -1069,12 +1183,13 @@ impl SyncUploader {
         let has_delta = pages
             .iter()
             .any(|page| page.get("delta").is_some() || page.get("indexDelta").is_some());
-        let batch = ack
+        let batch_supported = ack
             .and_then(|ack| ack.get("fixedRangeBatch"))
             .and_then(Value::as_u64)
-            == Some(1)
-            && has_delta;
-        let bodies = if batch {
+            == Some(1);
+        let bodies = if batch_supported && daily {
+            daily_range_batches(&pages)
+        } else if batch_supported && has_delta {
             fixed_range_batches(&pages)
         } else {
             pages
