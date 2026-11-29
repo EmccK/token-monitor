@@ -1464,6 +1464,11 @@ async fn collect_usage_once_with_command(
         all_time = derived_periods.remove("allTime").unwrap_or(Value::Null);
     }
     let mut t3_parent_state = crate::t3parents::T3ParentState::default();
+    for (key, metadata) in &title_state.metadata_cache {
+        if metadata.get("t3ThreadRevoked") == Some(&Value::Bool(true)) {
+            t3_parent_state.revoked_t3_thread_keys.insert(key.clone());
+        }
+    }
     let session_identity_complete = {
         let mut relation_periods = serde_json::Map::new();
         relation_periods.insert(String::from("today"), today.clone());
@@ -2066,6 +2071,14 @@ async fn collect_usage_once_with_command(
         {
             summary.insert(String::from("dailySessionPeriods"), daily_periods);
         }
+    }
+    if summary.contains_key("nativeSessions") {
+        crate::t3parents::enrich_native_sessions_with_t3_parents(
+            &mut summary,
+            Path::new(&home),
+            env,
+            &mut t3_parent_state,
+        );
     }
     if config.history_enabled && config.session_usage_archive_enabled {
         state.last_daily_live_capture = Some(DailyLiveCaptureContext {

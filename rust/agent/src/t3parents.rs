@@ -281,6 +281,20 @@ pub fn apply_t3_session_parents(
     state: &mut T3ParentState,
     targets: Option<&HashSet<(String, String)>>,
 ) -> bool {
+    apply_t3_session_parents_with_evidence(periods, None, home, env, state, targets)
+}
+
+/// Evidence periods are read-only parent evidence. They are never used to
+/// choose lookup targets: only rows selected from `periods` contribute native
+/// ids to the T3 relation query.
+pub fn apply_t3_session_parents_with_evidence(
+    periods: &mut Map<String, Value>,
+    evidence_periods: Option<&Map<String, Value>>,
+    home: &Path,
+    env: &HashMap<String, String>,
+    state: &mut T3ParentState,
+    targets: Option<&HashSet<(String, String)>>,
+) -> bool {
     let mut rows = rows_in_periods(periods);
     if let Some(targets) = targets {
         rows.retain(|row| targets.contains(&(row.period.clone(), row.key.clone())));
@@ -390,7 +404,7 @@ pub fn apply_t3_session_parents(
         return true;
     }
 
-    let snapshot = periods.clone();
+    let snapshot = evidence_periods.cloned().unwrap_or_else(|| periods.clone());
     let parent_keys = pending
         .iter()
         .filter_map(|item| item.link.as_ref())
@@ -532,6 +546,81 @@ pub fn apply_t3_session_parents(
         }
     }
     true
+}
+
+/// Decorate pre-token native activity rows with verified T3 ownership and
+/// parent links. The accounting summary is only evidence for finding a visible
+/// parent row: it is cloned, never mutated, and never contributes lookup
+/// targets. Private transcript text is not read or copied here.
+pub fn enrich_native_sessions_with_t3_parents(
+    summary: &mut Map<String, Value>,
+    home: &Path,
+    env: &HashMap<String, String>,
+    state: &mut T3ParentState,
+) -> bool {
+    let Some(native_sessions) = summary
+        .get("nativeSessions")
+        .and_then(Value::as_object)
+        .cloned()
+    else {
+        return true;
+    };
+    let mut target_periods = Map::new();
+    let mut targets = HashSet::new();
+    for (period_name, rows) in &native_sessions {
+        let Some(rows) = rows.as_object() else {
+            continue;
+        };
+        if rows.is_empty() {
+            continue;
+        }
+        let mut period = Map::new();
+        period.insert(String::from("sessions"), Value::Object(rows.clone()));
+        for key in rows.keys() {
+            targets.insert((period_name.clone(), key.clone()));
+        }
+        target_periods.insert(period_name.clone(), Value::Object(period));
+    }
+    if target_periods.is_empty() {
+        return true;
+    }
+    let evidence = summary
+        .get("periods")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(|| summary.clone());
+    let complete = apply_t3_session_parents_with_evidence(
+        &mut target_periods,
+        Some(&evidence),
+        home,
+        env,
+        state,
+        Some(&targets),
+    );
+    let mut changed = Map::new();
+    let mut any_changed = false;
+    for (period_name, rows) in native_sessions {
+        let Some(rows) = rows.as_object().cloned() else {
+            continue;
+        };
+        let enriched = target_periods
+            .get(&period_name)
+            .and_then(|period| period.get("sessions"))
+            .and_then(Value::as_object)
+            .cloned();
+        if let Some(enriched) = enriched
+            && Value::Object(enriched.clone()) != Value::Object(rows.clone())
+        {
+            any_changed = true;
+            changed.insert(period_name, Value::Object(enriched));
+        } else {
+            changed.insert(period_name, Value::Object(rows));
+        }
+    }
+    if any_changed {
+        summary.insert(String::from("nativeSessions"), Value::Object(changed));
+    }
+    complete
 }
 
 pub fn copy_session_links(source: &Value, target: &mut Value, preserve_range_parents: bool) {
@@ -845,6 +934,51 @@ mod tests {
             periods["month"]["sessions"]["codex:parent-native"]
                 .get("t3ThreadId")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn pre_token_native_rows_are_enriched_without_mutating_accounting_evidence() {
+        let (root, _) = fixture_periods("pretoken");
+        let mut summary = json!({
+            "today": {"sessions": {
+                "claude:child-native": {"client":"claude","sessionId":"child-native","totalTokens":20}
+            }},
+            "month": {"sessions": {
+                "codex:parent-native": {"client":"codex","sessionId":"parent-native","totalTokens":30}
+            }},
+            "nativeSessions": {"today": {
+                "claude:child-native": {"client":"claude","sessionId":"child-native","totalTokens":0,"tokenDataUnavailable":true,"native":true}
+            }}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let accounting_before = json!({
+            "today": summary["today"].clone(),
+            "month": summary["month"].clone()
+        });
+        let env = HashMap::new();
+        let mut state = T3ParentState::default();
+        assert!(enrich_native_sessions_with_t3_parents(
+            &mut summary,
+            &root,
+            &env,
+            &mut state
+        ));
+        let native = &summary["nativeSessions"]["today"]["claude:child-native"];
+        assert_eq!(native["t3ThreadId"], "child");
+        assert_eq!(native["parentSessionId"], "parent-native");
+        assert_eq!(native["parentClient"], "codex");
+        assert_eq!(native["t3ParentLink"], true);
+        assert_eq!(native["totalTokens"], 0);
+        assert_eq!(
+            json!({
+                "today": summary["today"].clone(),
+                "month": summary["month"].clone()
+            }),
+            accounting_before,
+            "accounting rows with the same key are evidence only and stay untouched"
         );
     }
 

@@ -14,6 +14,10 @@ pub struct T3RelationFact {
     pub parent_thread_id: Option<String>,
     pub parent_client: Option<String>,
     pub parent_native_id: Option<String>,
+    /// Clean T3 title evidence for Antigravity. `None` also represents a
+    /// present-but-unusable/default title when `title_store` is present.
+    pub title: Option<String>,
+    pub title_store: Option<PathBuf>,
 }
 
 #[derive(Debug, Default)]
@@ -24,6 +28,9 @@ pub struct T3RelationResult {
     pub incomplete_native_ids: HashSet<String>,
     pub incomplete_parent_threads: HashSet<String>,
     pub ownership_complete: bool,
+    /// T3 stores whose ownership schema was read completely enough that the
+    /// absence of a prior title store is conclusive evidence.
+    pub completed_stores: HashSet<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -33,10 +40,34 @@ struct StoreRow {
     native_id: String,
     thread_id: String,
     historical: bool,
+    title: Option<String>,
 }
 
 fn clean_text(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clean_t3_title(value: Option<String>) -> Option<String> {
+    let text = clean_text(&value?);
+    if text.is_empty() {
+        return None;
+    }
+    let chars = text.chars().collect::<Vec<_>>();
+    let title = if chars.len() > 96 {
+        let mut out = chars.into_iter().take(95).collect::<String>();
+        out.push('…');
+        out
+    } else {
+        text
+    };
+    if matches!(
+        title.to_lowercase().as_str(),
+        "new thread" | "start a new conversation"
+    ) {
+        None
+    } else {
+        Some(title)
+    }
 }
 
 fn is_uuid(value: &str) -> bool {
@@ -106,6 +137,8 @@ fn add_fact(
     facts: &mut HashMap<String, T3RelationFact>,
     conflicts: &mut HashSet<String>,
     incomplete_native_ids: &mut HashSet<String>,
+    include_antigravity_titles: bool,
+    title_store: &Path,
 ) {
     if bindings_unavailable && row.driver == "acpRegistry" {
         let id = native_accounting_id("", &row.native_id, false);
@@ -143,10 +176,31 @@ fn add_fact(
         facts.remove(&key);
         conflicts.insert(key);
     } else {
-        facts.entry(key).or_insert(T3RelationFact {
-            thread_id,
-            ..T3RelationFact::default()
-        });
+        facts
+            .entry(key)
+            .and_modify(|fact| {
+                if include_antigravity_titles
+                    && client == "antigravity"
+                    && fact.title_store.is_none()
+                {
+                    fact.title = clean_t3_title(row.title.clone());
+                    fact.title_store = Some(title_store.to_path_buf());
+                }
+            })
+            .or_insert(T3RelationFact {
+                thread_id,
+                title: if include_antigravity_titles && client == "antigravity" {
+                    clean_t3_title(row.title.clone())
+                } else {
+                    None
+                },
+                title_store: if include_antigravity_titles && client == "antigravity" {
+                    Some(title_store.to_path_buf())
+                } else {
+                    None
+                },
+                ..T3RelationFact::default()
+            });
     }
 }
 
@@ -184,6 +238,11 @@ fn read_direct_rows(
             native_id: json_extract_text(row.get::<_, Option<String>>(3)?),
             thread_id: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
             historical: false,
+            title: if title_column.is_empty() {
+                None
+            } else {
+                row.get::<_, Option<String>>(5)?
+            },
         })
     })?;
     rows.collect()
@@ -230,6 +289,11 @@ fn read_historical_rows(
             native_id: json_extract_text(row.get::<_, Option<String>>(4)?),
             thread_id: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
             historical: true,
+            title: if title_column.is_empty() {
+                None
+            } else {
+                row.get::<_, Option<String>>(6)?
+            },
         })
     })?;
     rows.collect()
@@ -346,6 +410,16 @@ pub fn read_t3_session_relation_result(
     env: &HashMap<String, String>,
     t3_db_paths: Option<&[PathBuf]>,
 ) -> T3RelationResult {
+    read_t3_session_relation_result_with_options(native_ids, home, env, t3_db_paths, false)
+}
+
+pub fn read_t3_session_relation_result_with_options(
+    native_ids: &[String],
+    home: &Path,
+    env: &HashMap<String, String>,
+    t3_db_paths: Option<&[PathBuf]>,
+    include_antigravity_titles: bool,
+) -> T3RelationResult {
     let mut ids = Vec::new();
     for id in native_ids {
         if !id.is_empty() && !ids.contains(id) {
@@ -414,7 +488,15 @@ pub fn read_t3_session_relation_result(
             let (bindings, bindings_unavailable) = read_t3_identity_bindings(&file);
             let mut incomplete_native = HashSet::new();
             let has_instance_column = p_columns.contains("provider_instance_id");
-            for row in read_direct_rows(&db, &ids_json, &uuid_json, has_instance_column, "")? {
+            let read_title = include_antigravity_titles && t_columns.contains("title");
+            let title_column = if read_title { ", t.title AS title" } else { "" };
+            for row in read_direct_rows(
+                &db,
+                &ids_json,
+                &uuid_json,
+                has_instance_column,
+                title_column,
+            )? {
                 add_fact(
                     row,
                     bindings_unavailable,
@@ -424,6 +506,8 @@ pub fn read_t3_session_relation_result(
                     &mut facts,
                     &mut conflicts,
                     &mut incomplete_native,
+                    include_antigravity_titles && read_title,
+                    &file,
                 );
             }
             result.incomplete_native_ids.extend(incomplete_native);
@@ -453,14 +537,21 @@ pub fn read_t3_session_relation_result(
             .iter()
             .all(|column| a_columns.contains(*column));
             let read_historical = has_nodes && (a_columns.is_empty() || has_attempts);
+            if include_antigravity_titles && read_historical {
+                result.completed_stores.insert(file.clone());
+            }
             if !read_historical {
                 ownership_incomplete = true;
             }
             if has_attempts && has_nodes {
                 let mut incomplete_native = HashSet::new();
-                for row in
-                    read_historical_rows(&db, &ids_json, &uuid_json, has_instance_column, "")?
-                {
+                for row in read_historical_rows(
+                    &db,
+                    &ids_json,
+                    &uuid_json,
+                    has_instance_column,
+                    title_column,
+                )? {
                     add_fact(
                         row,
                         bindings_unavailable,
@@ -470,6 +561,8 @@ pub fn read_t3_session_relation_result(
                         &mut facts,
                         &mut conflicts,
                         &mut incomplete_native,
+                        include_antigravity_titles && read_title,
+                        &file,
                     );
                 }
                 result.incomplete_native_ids.extend(incomplete_native);
@@ -584,7 +677,17 @@ pub fn read_t3_session_relation_result(
                     ambiguous_parents.insert(key.clone());
                 }
                 let mut merged = result.facts.remove(&key).unwrap_or_default();
+                let retained_title = merged
+                    .title_store
+                    .is_some()
+                    .then(|| (merged.title.clone(), merged.title_store.clone()));
                 merged.thread_id = fact.thread_id;
+                merged.title = fact.title.clone();
+                merged.title_store = fact.title_store.clone();
+                if let Some((title, store)) = retained_title {
+                    merged.title = title;
+                    merged.title_store = store;
+                }
                 if fact.parent_thread_id.is_some() {
                     merged.parent_thread_id = fact.parent_thread_id;
                     merged.parent_client = fact.parent_client;
@@ -608,6 +711,7 @@ pub fn read_t3_session_relation_result(
             incomplete_native_ids: result.incomplete_native_ids,
             incomplete_parent_threads: result.incomplete_parent_threads,
             ownership_complete: false,
+            completed_stores: HashSet::new(),
         };
     }
     if unavailable && result.status == "complete" {
@@ -668,6 +772,71 @@ pub(crate) mod tests {
         assert_eq!(fact.parent_client.as_deref(), Some("codex"));
         assert_eq!(fact.parent_native_id.as_deref(), Some("parent-native"));
         assert_eq!(result.status, "complete");
+    }
+
+    #[test]
+    fn antigravity_title_evidence_is_store_scoped_and_first_store_wins() {
+        let root = unique_root("anti-title");
+        let file = fixture(&root);
+        let db = Connection::open(&file).unwrap();
+        db.execute("UPDATE orchestration_v2_projection_threads SET title = 'T3 anti title' WHERE thread_id = 'parent'", []).unwrap();
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('ap','parent','antigravity',?)",
+            [serde_json::json!({"nativeThreadRef":{"nativeId":"anti-native","driver":"antigravity","strength":"strong"}}).to_string()],
+        ).unwrap();
+        drop(db);
+        let copy_dir = root.join(".t3/dev/userdata");
+        std::fs::create_dir_all(&copy_dir).unwrap();
+        let copy = copy_dir.join("statev2.sqlite");
+        std::fs::copy(&file, &copy).unwrap();
+        let db = Connection::open(&copy).unwrap();
+        db.execute("UPDATE orchestration_v2_projection_threads SET title = 'Later store title' WHERE thread_id = 'parent'", []).unwrap();
+        drop(db);
+
+        let env = HashMap::new();
+        let result = read_t3_session_relation_result_with_options(
+            &[String::from("anti-native")],
+            &root,
+            &env,
+            None,
+            true,
+        );
+        let fact = result.facts.get("antigravity:anti-native").unwrap();
+        assert_eq!(fact.title.as_deref(), Some("T3 anti title"));
+        assert_eq!(fact.title_store.as_ref(), Some(&file));
+        assert!(result.completed_stores.contains(&file));
+        assert!(result.completed_stores.contains(&copy));
+
+        let without_titles =
+            read_t3_session_relation_result(&[String::from("anti-native")], &root, &env, None);
+        assert_eq!(
+            without_titles
+                .facts
+                .get("antigravity:anti-native")
+                .unwrap()
+                .title,
+            None
+        );
+        assert!(without_titles.completed_stores.is_empty());
+
+        let db = Connection::open(&file).unwrap();
+        db.execute("UPDATE orchestration_v2_projection_threads SET title = 'New thread' WHERE thread_id = 'parent'", []).unwrap();
+        db.execute("DELETE FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id = 'pp'", []).unwrap();
+        drop(db);
+        std::fs::remove_file(&copy).unwrap();
+        let result = read_t3_session_relation_result_with_options(
+            &[String::from("anti-native")],
+            &root,
+            &env,
+            None,
+            true,
+        );
+        let fact = result.facts.get("antigravity:anti-native").unwrap();
+        assert_eq!(
+            fact.title, None,
+            "the T3 placeholder is present-but-unusable evidence"
+        );
+        assert_eq!(fact.title_store.as_ref(), Some(&file));
     }
 
     fn unique_root(name: &str) -> PathBuf {
