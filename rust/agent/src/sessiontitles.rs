@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value};
 
@@ -31,10 +32,45 @@ struct TitleAnswer {
     title: Option<String>,
     native_fallback: Option<String>,
     catalog_title: Option<String>,
-    catalog_source: Option<&'static str>,
+    catalog_title_null: bool,
+    catalog_source: Option<String>,
     antigravity_catalog_source: Option<AntigravityCatalogTitleSource>,
     invalidated_catalog: Option<String>,
     t3_thread_revoked: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct AntigravitySummaryRow {
+    title: Option<String>,
+    preview: Option<String>,
+    agent_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct AntigravityTitleStoreCache {
+    stamp: String,
+    summaries: HashMap<String, Option<AntigravitySummaryRow>>,
+    validated_ids: HashSet<String>,
+    misses: HashSet<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AntigravityTitleCache {
+    stores: HashMap<PathBuf, AntigravityTitleStoreCache>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct NativeTitleResolution {
+    present: bool,
+    title: Option<String>,
+    source: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RetainedCatalogTitle {
+    Missing,
+    Null,
+    Value(String),
 }
 
 fn clean_text(value: &str) -> String {
@@ -68,10 +104,6 @@ fn clean_catalog_title(value: Option<&Value>) -> String {
 
 fn canonical_title(value: &str) -> String {
     truncate_title(&clean_text(value), CANONICAL_TITLE_MAX_CODE_POINTS, false)
-}
-
-fn truthy_string(value: Option<&Value>) -> String {
-    value.and_then(Value::as_str).unwrap_or("").to_string()
 }
 
 fn session_refs(periods: &Map<String, Value>) -> Vec<(String, String)> {
@@ -687,16 +719,16 @@ fn resolve_claude_titles(
         let transcript = transcript_titles.get(session_id).cloned();
         let mut native = transcript.clone();
         let mut catalog_title = None;
-        let mut catalog_source = None;
+        let mut catalog_source: Option<String> = None;
         if native.is_none() {
             if let Some(title) = desktop_titles.get(session_id) {
                 native = Some(title.clone());
                 catalog_title = Some(title.clone());
-                catalog_source = Some(DESKTOP_TITLE_SOURCE);
+                catalog_source = Some(DESKTOP_TITLE_SOURCE.to_string());
             } else if !desktop_complete && prior_source == DESKTOP_TITLE_SOURCE {
                 native = prior_title.clone();
                 catalog_title = prior_title.clone();
-                catalog_source = Some(DESKTOP_TITLE_SOURCE);
+                catalog_source = Some(DESKTOP_TITLE_SOURCE.to_string());
             } else if desktop_complete
                 && prior_source == DESKTOP_TITLE_SOURCE
                 && prior_title.is_some()
@@ -721,7 +753,7 @@ fn resolve_claude_titles(
                     native_fallback: native
                         .or_else(|| state.scan_title_fallbacks.get(&key).cloned()),
                     catalog_title: Some(title.clone()),
-                    catalog_source: Some(T3_TITLE_SOURCE),
+                    catalog_source: Some(T3_TITLE_SOURCE.to_string()),
                     ..TitleAnswer::default()
                 },
             );
@@ -748,7 +780,7 @@ fn resolve_claude_titles(
                     native_fallback: native
                         .or_else(|| state.scan_title_fallbacks.get(&key).cloned()),
                     catalog_title: Some(title),
-                    catalog_source: Some(T3_TITLE_SOURCE),
+                    catalog_source: Some(T3_TITLE_SOURCE.to_string()),
                     ..TitleAnswer::default()
                 },
             );
@@ -1056,16 +1088,521 @@ fn resolve_codex_titles(
     out
 }
 
+fn clean_antigravity_summary_title(value: Option<&str>) -> String {
+    let Some(value) = value else {
+        return String::new();
+    };
+    let text = clean_text(value);
+    truncate_title(&text, TITLE_MAX_CODE_POINTS, false)
+}
+
+fn summary_row_title(row: &AntigravitySummaryRow) -> String {
+    let title = clean_antigravity_summary_title(row.title.as_deref());
+    if !title.is_empty() {
+        return title;
+    }
+    let preview = clean_antigravity_summary_title(row.preview.as_deref());
+    if !preview.is_empty() {
+        return preview;
+    }
+    clean_antigravity_summary_title(row.agent_name.as_deref())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StoreStamp {
+    Valid(String),
+    Missing,
+    Error,
+}
+
+fn file_stamp(path: &Path) -> StoreStamp {
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            let nanos = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            StoreStamp::Valid(format!("{}:{nanos}", metadata.len()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => StoreStamp::Missing,
+        Err(_) => StoreStamp::Error,
+    }
+}
+
+fn database_stamp(path: &Path) -> StoreStamp {
+    let main_stamp = file_stamp(path);
+    let StoreStamp::Valid(main) = main_stamp else {
+        return main_stamp;
+    };
+    let wal_path = PathBuf::from(format!("{}-wal", path.to_string_lossy()));
+    let wal = match file_stamp(&wal_path) {
+        StoreStamp::Valid(stamp) => stamp,
+        StoreStamp::Missing => String::new(),
+        StoreStamp::Error => String::from("error"),
+    };
+    StoreStamp::Valid(format!("{main}|{wal}"))
+}
+
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn push_candidate(candidates: &mut Vec<PathBuf>, path: PathBuf) {
+    if !candidates.iter().any(|existing| existing == &path) {
+        candidates.push(path);
+    }
+}
+
+fn metadata_t3_home(home: &Path, env: &HashMap<String, String>, use_env_root: bool) -> PathBuf {
+    if use_env_root {
+        t3_home_dir(home, env)
+    } else {
+        home.join(".t3")
+    }
+}
+
+fn discover_metadata_acp_paths(
+    home: &Path,
+    env: &HashMap<String, String>,
+    use_env_root: bool,
+) -> Vec<PathBuf> {
+    let profiles = metadata_t3_home(home, env, use_env_root)
+        .join("userdata")
+        .join("providers")
+        .join("antigravity");
+    let mut names = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&profiles) {
+        for entry in entries.flatten() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names.sort();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for name in names {
+        let dir = profiles
+            .join(name)
+            .join("antigravity-acp")
+            .join("conversations");
+        let text = path_key(&dir);
+        if text.contains(',') || text.contains('\n') || text.contains('\r') || !dir.is_dir() {
+            continue;
+        }
+        let Ok(canonical) = std::fs::canonicalize(&dir) else {
+            continue;
+        };
+        if seen.insert(canonical) {
+            out.push(dir);
+        }
+    }
+    out
+}
+
+fn antigravity_metadata_summary_candidates(
+    home: &Path,
+    env: &HashMap<String, String>,
+    use_env_root: bool,
+    acp_paths: Option<&[PathBuf]>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if use_env_root {
+        for key in ["ANTIGRAVITY_HOME", "ANTIGRAVITY_DATA_DIR"] {
+            let explicit = env.get(key).map(|value| value.trim()).unwrap_or("");
+            if !explicit.is_empty() {
+                push_candidate(
+                    &mut candidates,
+                    PathBuf::from(explicit).join("conversation_summaries.db"),
+                );
+            }
+        }
+    }
+    for name in ["antigravity", "antigravity-ide", "antigravity-backup"] {
+        push_candidate(
+            &mut candidates,
+            home.join(".gemini")
+                .join(name)
+                .join("conversation_summaries.db"),
+        );
+    }
+    let gemini_home = if use_env_root {
+        env.get("GEMINI_CLI_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".gemini"))
+    } else {
+        home.join(".gemini")
+    };
+    push_candidate(
+        &mut candidates,
+        gemini_home
+            .join("antigravity-cli")
+            .join("conversation_summaries.db"),
+    );
+    let owned;
+    let acp_dirs = if let Some(paths) = acp_paths {
+        paths
+    } else {
+        owned = discover_metadata_acp_paths(home, env, use_env_root);
+        &owned
+    };
+    for dir in acp_dirs {
+        if let Some(parent) = dir.parent() {
+            push_candidate(&mut candidates, parent.join("conversation_summaries.db"));
+        }
+    }
+    candidates
+}
+
+fn sqlite_text(row: &rusqlite::Row<'_>, index: usize) -> Option<String> {
+    match row.get_ref(index).ok()? {
+        ValueRef::Text(bytes) => String::from_utf8(bytes.to_vec()).ok(),
+        _ => None,
+    }
+}
+
+struct AntigravitySummaryRead {
+    summaries: HashMap<String, AntigravitySummaryRow>,
+    misses: HashSet<String>,
+}
+
+fn summary_table_columns(db: &Connection) -> Option<HashSet<String>> {
+    let mut statement = db
+        .prepare("PRAGMA table_info(conversation_summaries)")
+        .ok()?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .ok()?;
+    let mut columns = HashSet::new();
+    for row in rows {
+        columns.insert(row.ok()?);
+    }
+    Some(columns)
+}
+
+fn read_antigravity_summaries(db_path: &Path, wanted: &[String]) -> Option<AntigravitySummaryRead> {
+    let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let _ = db.busy_timeout(std::time::Duration::from_millis(250));
+    let has_table = {
+        let mut statement = db
+            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_summaries'")
+            .ok()?;
+        statement.exists([]).ok()?
+    };
+    if !has_table {
+        return None;
+    }
+    let columns = summary_table_columns(&db)?;
+    let has_parent = columns.contains("parent_conversation_id");
+    let has_agent = columns.contains("agent_name");
+    let mut selected = vec!["title", "preview", "workspace_uris"];
+    if has_parent {
+        selected.push("parent_conversation_id");
+    }
+    if has_agent {
+        selected.push("agent_name");
+    }
+    let sql = format!(
+        "SELECT {} FROM conversation_summaries WHERE conversation_id = ?",
+        selected.join(", ")
+    );
+    let mut statement = db.prepare(&sql).ok()?;
+    let agent_index = if has_agent {
+        Some(if has_parent { 4 } else { 3 })
+    } else {
+        None
+    };
+    let mut summaries = HashMap::new();
+    let mut misses = HashSet::new();
+    for id in wanted {
+        match statement.query_row([id.as_str()], |row| {
+            Ok(AntigravitySummaryRow {
+                title: sqlite_text(row, 0),
+                preview: sqlite_text(row, 1),
+                agent_name: agent_index.and_then(|index| sqlite_text(row, index)),
+            })
+        }) {
+            Ok(row) => {
+                summaries.insert(id.clone(), row);
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                misses.insert(id.clone());
+            }
+            Err(_) => {}
+        }
+    }
+    Some(AntigravitySummaryRead { summaries, misses })
+}
+
+fn catalog_source_parts(value: &Value) -> (Option<String>, Option<String>) {
+    if let Some(source) = value.as_str() {
+        return (Some(source.to_string()), None);
+    }
+    let Some(source) = value.as_object() else {
+        return (None, None);
+    };
+    (
+        source
+            .get("native")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        source.get("t3").and_then(Value::as_str).map(str::to_string),
+    )
+}
+
+fn previous_antigravity_sources(
+    state: &SessionTitleState,
+    key: &str,
+) -> (Option<String>, Option<String>) {
+    if let Some(source) = state
+        .metadata_cache
+        .get(key)
+        .and_then(|metadata| metadata.get("catalogTitleSource"))
+    {
+        return catalog_source_parts(source);
+    }
+    if let Some(source) = state.antigravity_catalog_title_sources.get(key) {
+        return (source.native.clone(), source.t3.clone());
+    }
+    if let Some(source) = state.catalog_title_sources.get(key) {
+        return (Some(source.clone()), None);
+    }
+    (None, None)
+}
+
+fn retained_catalog_title(state: &SessionTitleState, key: &str) -> RetainedCatalogTitle {
+    if let Some(metadata) = state.metadata_cache.get(key)
+        && let Some(value) = metadata.get("catalogTitle")
+    {
+        return match value {
+            Value::Null => RetainedCatalogTitle::Null,
+            Value::String(title) => RetainedCatalogTitle::Value(title.clone()),
+            _ => RetainedCatalogTitle::Missing,
+        };
+    }
+    match state.t3_titles.get(key) {
+        Some(Some(title)) => RetainedCatalogTitle::Value(title.clone()),
+        Some(None) => RetainedCatalogTitle::Null,
+        None => RetainedCatalogTitle::Missing,
+    }
+}
+
+fn retained_value(retained: &RetainedCatalogTitle) -> Option<String> {
+    match retained {
+        RetainedCatalogTitle::Value(title) if !title.is_empty() => Some(title.clone()),
+        _ => None,
+    }
+}
+
+fn resolve_native_antigravity_titles(
+    session_ids: &[String],
+    home: &Path,
+    env: &HashMap<String, String>,
+    state: &SessionTitleState,
+    cache: &mut AntigravityTitleCache,
+) -> HashMap<String, NativeTitleResolution> {
+    let candidates = antigravity_metadata_summary_candidates(home, env, true, None);
+    let mut unresolved = HashSet::new();
+    let mut unresolved_native_sources = HashSet::new();
+    let mut priorities = HashMap::<String, i32>::new();
+    let mut outcomes = HashMap::<String, NativeTitleResolution>::new();
+
+    for db_path in &candidates {
+        let db_key = path_key(db_path);
+        let stamp = database_stamp(db_path);
+        let valid = matches!(stamp, StoreStamp::Valid(_));
+        let stamp_text = match &stamp {
+            StoreStamp::Valid(text) => text.clone(),
+            _ => String::new(),
+        };
+        let existing = cache.stores.get(db_path).cloned();
+        if !valid {
+            for session_id in session_ids {
+                let key = format!("antigravity:{session_id}");
+                let previously_selected =
+                    previous_antigravity_sources(state, &key).0.as_ref() == Some(&db_key);
+                if previously_selected {
+                    unresolved_native_sources.insert(session_id.clone());
+                }
+                if existing.is_some() || stamp == StoreStamp::Error || previously_selected {
+                    unresolved.insert(session_id.clone());
+                }
+            }
+            if existing.is_none() {
+                continue;
+            }
+        }
+        let mut cached = existing.unwrap_or_default();
+        if valid && cached.stamp != stamp_text {
+            cached = AntigravityTitleStoreCache {
+                stamp: stamp_text,
+                summaries: cached.summaries,
+                validated_ids: HashSet::new(),
+                misses: HashSet::new(),
+            };
+        }
+
+        let mut wanted = Vec::new();
+        for session_id in session_ids {
+            if !cached.validated_ids.contains(session_id)
+                && !cached.misses.contains(session_id)
+                && !wanted.contains(session_id)
+            {
+                wanted.push(session_id.clone());
+            }
+        }
+        if valid
+            && !wanted.is_empty()
+            && let Some(read) = read_antigravity_summaries(db_path, &wanted)
+        {
+            for (id, row) in read.summaries {
+                cached.summaries.insert(id.clone(), Some(row));
+                cached.validated_ids.insert(id);
+            }
+            for id in read.misses {
+                if cached.summaries.contains_key(&id) {
+                    cached.summaries.insert(id.clone(), None);
+                }
+                cached.misses.insert(id);
+            }
+        }
+        cache.stores.insert(db_path.clone(), cached.clone());
+
+        for session_id in &wanted {
+            if valid
+                && !cached.validated_ids.contains(session_id)
+                && !cached.misses.contains(session_id)
+            {
+                unresolved.insert(session_id.clone());
+                let key = format!("antigravity:{session_id}");
+                if previous_antigravity_sources(state, &key).0.as_ref() == Some(&db_key) {
+                    unresolved_native_sources.insert(session_id.clone());
+                }
+            }
+        }
+
+        for session_id in session_ids {
+            if cached.misses.contains(session_id) {
+                continue;
+            }
+            let Some(row_state) = cached.summaries.get(session_id) else {
+                continue;
+            };
+            let Some(row) = row_state else {
+                continue;
+            };
+            let title = summary_row_title(row);
+            let key = format!("antigravity:{session_id}");
+            let selected_source = previous_antigravity_sources(state, &key).0;
+            let validated = valid && cached.validated_ids.contains(session_id);
+            let priority = i32::from(validated) * 2
+                + i32::from(!title.is_empty()) * 4
+                + i32::from(!validated && selected_source.as_ref() == Some(&db_key));
+            if priorities
+                .get(session_id)
+                .is_some_and(|previous| *previous >= priority)
+            {
+                continue;
+            }
+            priorities.insert(session_id.clone(), priority);
+            outcomes.insert(
+                session_id.clone(),
+                NativeTitleResolution {
+                    present: true,
+                    title: if title.is_empty() { None } else { Some(title) },
+                    source: Some(db_key.clone()),
+                },
+            );
+        }
+    }
+
+    let mut final_outcomes = HashMap::new();
+    for session_id in session_ids {
+        let key = format!("antigravity:{session_id}");
+        let (previous_native_source, previous_t3_store) = previous_antigravity_sources(state, &key);
+        let retained = retained_catalog_title(state, &key);
+        let mut outcome = outcomes.remove(session_id).unwrap_or_default();
+        if outcome.present
+            && outcome.title.is_none()
+            && unresolved.contains(session_id)
+            && previous_t3_store.is_none()
+            && let Some(title) = retained_value(&retained)
+        {
+            outcome.title = Some(title);
+            outcome.source = None;
+        }
+        if !outcome.present {
+            let confirmed_missing = !unresolved.contains(session_id)
+                && candidates.iter().any(|db_path| {
+                    cache
+                        .stores
+                        .get(db_path)
+                        .is_some_and(|cached| cached.misses.contains(session_id))
+                });
+            let known_summary = candidates.iter().any(|db_path| {
+                cache
+                    .stores
+                    .get(db_path)
+                    .is_some_and(|cached| cached.summaries.contains_key(session_id))
+            });
+            if confirmed_missing
+                && (!matches!(retained, RetainedCatalogTitle::Missing) || known_summary)
+            {
+                outcome = NativeTitleResolution {
+                    present: true,
+                    title: None,
+                    source: None,
+                };
+                for db_path in &candidates {
+                    if let Some(cached) = cache.stores.get_mut(db_path)
+                        && cached.misses.contains(session_id)
+                    {
+                        cached.summaries.insert(session_id.clone(), None);
+                    }
+                }
+            } else if previous_t3_store.is_none()
+                && let Some(title) = retained_value(&retained)
+            {
+                outcome = NativeTitleResolution {
+                    present: true,
+                    title: Some(title),
+                    source: None,
+                };
+            } else if matches!(retained, RetainedCatalogTitle::Null) {
+                outcome = NativeTitleResolution {
+                    present: true,
+                    title: None,
+                    source: None,
+                };
+            }
+        }
+        if outcome.present
+            && let Some(previous) = previous_native_source
+            && unresolved_native_sources.contains(session_id)
+            && outcome.source.as_ref() != Some(&previous)
+        {
+            outcome.source = Some(previous);
+        }
+        if outcome.present {
+            final_outcomes.insert(session_id.clone(), outcome);
+        }
+    }
+    final_outcomes
+}
+
 fn resolve_antigravity_titles(
     session_ids: &[String],
     home: &Path,
     env: &HashMap<String, String>,
     state: &SessionTitleState,
+    cache: &mut AntigravityTitleCache,
 ) -> HashMap<String, TitleAnswer> {
     let mut out = HashMap::new();
     if session_ids.is_empty() {
         return out;
     }
+    let native = resolve_native_antigravity_titles(session_ids, home, env, state, cache);
     let result = crate::t3relations::read_t3_session_relation_result_with_options(
         session_ids,
         home,
@@ -1075,26 +1612,29 @@ fn resolve_antigravity_titles(
     );
     for session_id in session_ids {
         let key = format!("antigravity:{session_id}");
-        let prior_title = state.t3_titles.get(&key).cloned().flatten();
-        let prior_store = state
-            .antigravity_catalog_title_sources
-            .get(&key)
-            .and_then(|source| source.t3.clone());
+        let (previous_native_store, previous_t3_store) = previous_antigravity_sources(state, &key);
+        let retained = retained_catalog_title(state, &key);
+        let retained_text = retained_value(&retained);
+        let previous_t3_title = if previous_t3_store.is_some() {
+            retained_text.clone()
+        } else {
+            None
+        };
         let fact = result.facts.get(&key);
         let ambiguous = result.ambiguous.contains(&key);
-        let evidence_differs = fact
+        let fact_store = fact
             .and_then(|fact| fact.title_store.as_ref())
-            .map(|store| store.to_string_lossy().into_owned())
-            != prior_store;
-        let prior_store_incomplete = prior_store
+            .map(|store| store.to_string_lossy().into_owned());
+        let prior_store_incomplete = previous_t3_store
             .as_ref()
             .is_none_or(|store| !result.completed_stores.contains(&PathBuf::from(store)));
-        let retain_prior = prior_title.is_some()
+        let retain_prior = previous_t3_title.is_some()
             && !ambiguous
-            && (result.status == "retryable" || (evidence_differs && prior_store_incomplete));
-        let title = fact.and_then(|fact| fact.title.clone()).or_else(|| {
+            && (result.status == "retryable"
+                || (fact_store != previous_t3_store && prior_store_incomplete));
+        let t3_title = fact.and_then(|fact| fact.title.clone()).or_else(|| {
             if retain_prior {
-                prior_title.clone()
+                previous_t3_title.clone()
             } else {
                 None
             }
@@ -1102,35 +1642,83 @@ fn resolve_antigravity_titles(
         let revoked = ambiguous
             || (result.ownership_complete
                 && fact.is_none()
-                && prior_store
+                && previous_t3_store
                     .as_ref()
                     .is_none_or(|store| result.completed_stores.contains(&PathBuf::from(store))));
-        if let Some(title) = title {
+        let native_outcome = native.get(session_id);
+        let scan_fallback = state.scan_title_fallbacks.get(&key).cloned();
+        if let Some(title) = t3_title {
             let t3_store = if fact.and_then(|fact| fact.title.as_ref()).is_some() {
-                fact.and_then(|fact| fact.title_store.as_ref())
-                    .map(|store| store.to_string_lossy().into_owned())
+                fact_store
             } else {
-                prior_store
+                previous_t3_store
             };
             out.insert(
                 session_id.clone(),
                 TitleAnswer {
                     title: Some(title.clone()),
+                    native_fallback: scan_fallback,
                     catalog_title: Some(title),
                     antigravity_catalog_source: Some(AntigravityCatalogTitleSource {
-                        native: None,
+                        native: native_outcome
+                            .and_then(|outcome| outcome.source.clone())
+                            .or(previous_native_store),
                         t3: t3_store,
                     }),
                     t3_thread_revoked: revoked,
                     ..TitleAnswer::default()
                 },
             );
-        } else if prior_title.is_some() || revoked {
+            continue;
+        }
+
+        let native_title = native_outcome.and_then(|outcome| outcome.title.clone());
+        if previous_t3_title.is_some() && native_title.is_none() {
             out.insert(
                 session_id.clone(),
                 TitleAnswer {
-                    invalidated_catalog: prior_title.clone(),
+                    native_fallback: scan_fallback,
+                    catalog_title_null: true,
+                    catalog_source: native_outcome.and_then(|outcome| outcome.source.clone()),
+                    invalidated_catalog: previous_t3_title,
                     t3_thread_revoked: revoked,
+                    ..TitleAnswer::default()
+                },
+            );
+            continue;
+        }
+
+        if let Some(native_outcome) = native_outcome {
+            if let Some(title) = native_outcome.title.clone() {
+                out.insert(
+                    session_id.clone(),
+                    TitleAnswer {
+                        title: Some(title.clone()),
+                        native_fallback: scan_fallback,
+                        catalog_title: Some(title),
+                        catalog_source: native_outcome.source.clone(),
+                        t3_thread_revoked: revoked,
+                        ..TitleAnswer::default()
+                    },
+                );
+            } else {
+                out.insert(
+                    session_id.clone(),
+                    TitleAnswer {
+                        native_fallback: scan_fallback,
+                        catalog_title_null: true,
+                        catalog_source: native_outcome.source.clone(),
+                        invalidated_catalog: retained_text,
+                        t3_thread_revoked: revoked,
+                        ..TitleAnswer::default()
+                    },
+                );
+            }
+        } else if revoked {
+            out.insert(
+                session_id.clone(),
+                TitleAnswer {
+                    t3_thread_revoked: true,
                     ..TitleAnswer::default()
                 },
             );
@@ -1253,6 +1841,25 @@ pub fn apply_session_title_metadata(
     state: &mut SessionTitleState,
     capture_scan_fallbacks: bool,
 ) {
+    let mut cache = AntigravityTitleCache::default();
+    apply_session_title_metadata_with_cache(
+        periods,
+        home,
+        env,
+        state,
+        capture_scan_fallbacks,
+        &mut cache,
+    );
+}
+
+pub fn apply_session_title_metadata_with_cache(
+    periods: &mut Map<String, Value>,
+    home: &Path,
+    env: &HashMap<String, String>,
+    state: &mut SessionTitleState,
+    capture_scan_fallbacks: bool,
+    antigravity_cache: &mut AntigravityTitleCache,
+) {
     if capture_scan_fallbacks {
         state.capture_fallbacks(periods);
     }
@@ -1279,17 +1886,32 @@ pub fn apply_session_title_metadata(
     for (key, answer) in resolve_codex_titles(&codex_ids, home, env) {
         answers.insert(format!("codex:{key}"), answer);
     }
-    for (key, answer) in resolve_antigravity_titles(&antigravity_ids, home, env, state) {
+    for (key, answer) in
+        resolve_antigravity_titles(&antigravity_ids, home, env, state, antigravity_cache)
+    {
         answers.insert(format!("antigravity:{key}"), answer);
     }
 
     for (key, answer) in &answers {
-        if let Some(old) = &answer.invalidated_catalog {
+        if answer.catalog_title_null || answer.invalidated_catalog.is_some() {
             state.invalidated_title_keys.insert(key.clone());
             state.t3_titles.insert(key.clone(), None);
             let mut meta = Map::new();
-            meta.insert(String::from("invalidatedTitle"), Value::String(old.clone()));
-            meta.insert(String::from("titleOnly"), Value::Bool(true));
+            meta.insert(String::from("catalogOnly"), Value::Bool(true));
+            meta.insert(String::from("catalogTitle"), Value::Null);
+            if let Some(old) = &answer.invalidated_catalog {
+                meta.insert(String::from("invalidatedTitle"), Value::String(old.clone()));
+            }
+            if let Some(source) = &answer.catalog_source {
+                state
+                    .catalog_title_sources
+                    .insert(key.clone(), source.clone());
+                state.antigravity_catalog_title_sources.remove(key);
+                meta.insert(
+                    String::from("catalogTitleSource"),
+                    Value::String(source.clone()),
+                );
+            }
             if answer.t3_thread_revoked {
                 meta.insert(String::from("t3ThreadRevoked"), Value::Bool(true));
             }
@@ -1299,23 +1921,26 @@ pub fn apply_session_title_metadata(
         } else if let Some(catalog) = &answer.catalog_title {
             state.invalidated_title_keys.remove(key);
             state.t3_titles.insert(key.clone(), Some(catalog.clone()));
-            if let Some(source) = answer.catalog_source {
+            if let Some(source) = &answer.catalog_source {
                 state
                     .catalog_title_sources
-                    .insert(key.clone(), source.to_string());
+                    .insert(key.clone(), source.clone());
+                state.antigravity_catalog_title_sources.remove(key);
             }
             if let Some(source) = &answer.antigravity_catalog_source {
                 state
                     .antigravity_catalog_title_sources
                     .insert(key.clone(), source.clone());
+                state.catalog_title_sources.remove(key);
             }
             let mut meta = Map::new();
             meta.insert(String::from("title"), Value::String(catalog.clone()));
             meta.insert(String::from("catalogTitle"), Value::String(catalog.clone()));
-            if let Some(source) = answer.catalog_source {
+            meta.insert(String::from("catalogOnly"), Value::Bool(true));
+            if let Some(source) = &answer.catalog_source {
                 meta.insert(
                     String::from("catalogTitleSource"),
-                    Value::String(source.to_string()),
+                    Value::String(source.clone()),
                 );
                 if source == T3_TITLE_SOURCE {
                     meta.insert(String::from("t3Title"), Value::String(catalog.clone()));
@@ -1367,22 +1992,12 @@ pub fn apply_session_title_metadata(
             if answer.t3_thread_revoked {
                 crate::t3identity::revoke_t3_session_links(row);
             }
-            if let Some(old) = &answer.invalidated_catalog {
-                let current = truthy_string(row.get("title"));
-                let fresh_native_scan = !current.is_empty()
-                    && current != *old
-                    && state
-                        .scan_title_fallbacks
-                        .get(key)
-                        .is_some_and(|title| *title == current);
-                if fresh_native_scan {
-                    continue;
-                }
+            if answer.catalog_title_null || answer.invalidated_catalog.is_some() {
                 if let Some(native) = answer
                     .native_fallback
                     .as_ref()
                     .or_else(|| state.scan_title_fallbacks.get(key))
-                    .filter(|title| !title.is_empty() && *title != old)
+                    .filter(|title| !title.is_empty())
                 {
                     row.insert(
                         String::from("title"),
@@ -1765,7 +2380,7 @@ mod tests {
             String::from("today"),
             antigravity_period("anti-native", Some("T3 ACP title")),
         );
-        apply_session_title_metadata(&mut periods, &root, &env, &mut state, true);
+        apply_session_title_metadata(&mut periods, &root, &env, &mut state, false);
         assert!(
             periods["today"]["sessions"]["antigravity:anti-native"]
                 .get("title")
@@ -1806,7 +2421,7 @@ mod tests {
             String::from("today"),
             serde_json::json!({"sessions": {key: session}}),
         );
-        apply_session_title_metadata(&mut periods, &root, &env, &mut state, true);
+        apply_session_title_metadata(&mut periods, &root, &env, &mut state, false);
         let row = &periods["today"]["sessions"][key];
         assert!(row.get("title").is_none());
         assert!(row.get("t3ThreadId").is_none());
@@ -1840,6 +2455,628 @@ mod tests {
         assert_eq!(
             periods["today"]["sessions"][key]["title"], "Remembered",
             "an unreadable/missing prior store is inconclusive rather than negative evidence"
+        );
+    }
+
+    type SummaryTestRow<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Option<&'a str>);
+
+    fn write_summary_db(
+        path: &Path,
+        rows: &[SummaryTestRow<'_>],
+        include_parent: bool,
+        include_agent: bool,
+    ) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let _ = std::fs::remove_file(path);
+        let db = Connection::open(path).unwrap();
+        let mut columns = vec![
+            "conversation_id TEXT PRIMARY KEY",
+            "title TEXT",
+            "preview TEXT",
+            "workspace_uris TEXT",
+        ];
+        if include_parent {
+            columns.push("parent_conversation_id TEXT");
+        }
+        if include_agent {
+            columns.push("agent_name TEXT");
+        }
+        db.execute_batch(&format!(
+            "CREATE TABLE conversation_summaries ({})",
+            columns.join(",")
+        ))
+        .unwrap();
+        for (id, title, preview, agent) in rows {
+            let mut names = vec!["conversation_id", "title", "preview"];
+            let as_text = |value: Option<&str>| {
+                value.map_or(rusqlite::types::Value::Null, |value| {
+                    rusqlite::types::Value::Text(value.to_string())
+                })
+            };
+            let mut values: Vec<rusqlite::types::Value> = vec![
+                rusqlite::types::Value::Text((*id).to_string()),
+                as_text(*title),
+                as_text(*preview),
+            ];
+            if include_agent {
+                names.push("agent_name");
+                values.push(as_text(*agent));
+            }
+            let marks = names.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            db.execute(
+                &format!(
+                    "INSERT INTO conversation_summaries ({}) VALUES ({marks})",
+                    names.join(",")
+                ),
+                rusqlite::params_from_iter(values),
+            )
+            .unwrap();
+        }
+    }
+
+    fn native_db(root: &Path, store: &str) -> PathBuf {
+        root.join(".gemini")
+            .join(store)
+            .join("conversation_summaries.db")
+    }
+
+    fn antigravity_scan_period(id: &str, title: Option<&str>) -> Value {
+        let mut row = serde_json::json!({
+            "client":"antigravity","sessionId":id,"totalTokens":7,"costUsd":0.25
+        });
+        if let Some(title) = title {
+            row["title"] = Value::from(title);
+        }
+        serde_json::json!({"sessions": {format!("antigravity:{id}"): row}})
+    }
+
+    #[test]
+    fn antigravity_t3_wins_then_placeholder_recovers_native_with_mixed_provenance() {
+        let root = temp_root("antigravity-native-t3-mix");
+        let native_path = native_db(&root, "antigravity");
+        write_summary_db(
+            &native_path,
+            &[(
+                "anti-native",
+                Some("  Native   catalog title  "),
+                None,
+                None,
+            )],
+            true,
+            true,
+        );
+        let t3_file = crate::t3relations::tests::fixture(&root);
+        insert_antigravity_provider(&t3_file, "anti-native", "T3 ACP title");
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        let mut cache = AntigravityTitleCache::default();
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            antigravity_scan_period("anti-native", None),
+        );
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+        );
+        let row = &periods["today"]["sessions"]["antigravity:anti-native"];
+        assert_eq!(row["title"], "T3 ACP title");
+        assert_eq!(row["totalTokens"], 7);
+        assert_eq!(row["costUsd"], 0.25);
+        let source = state
+            .antigravity_catalog_title_sources
+            .get("antigravity:anti-native")
+            .unwrap();
+        assert_eq!(
+            source.native.as_deref(),
+            Some(native_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            source.t3.as_deref(),
+            Some(t3_file.to_string_lossy().as_ref())
+        );
+        let (titles, sources) = state.ledger_values();
+        assert_eq!(titles["antigravity:anti-native"], "T3 ACP title");
+        assert_eq!(
+            sources["antigravity:anti-native"]["native"],
+            native_path.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            sources["antigravity:anti-native"]["t3"],
+            t3_file.to_string_lossy().as_ref()
+        );
+        let round_tripped = SessionTitleState::from_anchor(Some(&titles), Some(&sources));
+        assert_eq!(
+            round_tripped
+                .antigravity_catalog_title_sources
+                .get("antigravity:anti-native"),
+            state
+                .antigravity_catalog_title_sources
+                .get("antigravity:anti-native")
+        );
+
+        let db = Connection::open(&t3_file).unwrap();
+        db.execute(
+            "UPDATE orchestration_v2_projection_threads SET title = 'New thread' WHERE thread_id = 'parent'",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            false,
+            &mut cache,
+        );
+        let row = &periods["today"]["sessions"]["antigravity:anti-native"];
+        assert_eq!(row["title"], "Native catalog title");
+        assert_eq!(row["totalTokens"], 7);
+        assert_eq!(row["costUsd"], 0.25);
+        assert_eq!(
+            state.catalog_title_sources.get("antigravity:anti-native"),
+            Some(&native_path.to_string_lossy().into_owned())
+        );
+        assert!(
+            !state
+                .antigravity_catalog_title_sources
+                .contains_key("antigravity:anti-native"),
+            "a native-only positive result replaces the prior mixed provenance shape"
+        );
+        assert_eq!(
+            state.t3_titles.get("antigravity:anti-native"),
+            Some(&Some(String::from("Native catalog title")))
+        );
+        assert!(
+            !state
+                .invalidated_title_keys
+                .contains("antigravity:anti-native")
+        );
+    }
+
+    #[test]
+    fn antigravity_native_schema_fallbacks_and_title_cleaning_match_js() {
+        let root = temp_root("antigravity-native-schema");
+        let path = native_db(&root, "antigravity");
+        let long_preview = format!("  preview   {}  ", "x".repeat(120));
+        write_summary_db(
+            &path,
+            &[("legacy", Some("   "), Some(&long_preview), None)],
+            false,
+            false,
+        );
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        let mut cache = AntigravityTitleCache::default();
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            antigravity_scan_period("legacy", None),
+        );
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+        );
+        let title = periods["today"]["sessions"]["antigravity:legacy"]["title"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(title.chars().count(), 96);
+        assert!(title.starts_with("preview x"));
+        assert!(
+            !title.ends_with('…'),
+            "native summaries truncate without an ellipsis"
+        );
+
+        write_summary_db(
+            &path,
+            &[("agent", None, Some("   "), Some("  Agent   fallback  "))],
+            true,
+            true,
+        );
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            antigravity_scan_period("agent", None),
+        );
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+        );
+        assert_eq!(
+            periods["today"]["sessions"]["antigravity:agent"]["title"],
+            "Agent fallback"
+        );
+    }
+
+    #[test]
+    fn antigravity_empty_row_is_clearing_evidence_and_restores_scan_title() {
+        let root = temp_root("antigravity-native-empty-row");
+        let path = native_db(&root, "antigravity");
+        write_summary_db(
+            &path,
+            &[("anti-native", Some("Catalog title"), None, None)],
+            true,
+            true,
+        );
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        let mut cache = AntigravityTitleCache::default();
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            antigravity_scan_period("anti-native", Some("Native scan")),
+        );
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+        );
+        assert_eq!(
+            periods["today"]["sessions"]["antigravity:anti-native"]["title"],
+            "Catalog title"
+        );
+
+        write_summary_db(
+            &path,
+            &[("anti-native", Some("  "), Some(""), None)],
+            true,
+            true,
+        );
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            false,
+            &mut cache,
+        );
+        assert_eq!(
+            periods["today"]["sessions"]["antigravity:anti-native"]["title"],
+            "Native scan"
+        );
+        assert_eq!(state.t3_titles.get("antigravity:anti-native"), Some(&None));
+        assert!(
+            state
+                .invalidated_title_keys
+                .contains("antigravity:anti-native")
+        );
+        assert_eq!(
+            state.metadata_cache["antigravity:anti-native"]["invalidatedTitle"],
+            "Catalog title"
+        );
+
+        let root = temp_root("antigravity-native-equal-scan");
+        let path = native_db(&root, "antigravity");
+        write_summary_db(
+            &path,
+            &[("anti-native", Some("Shared title"), None, None)],
+            true,
+            true,
+        );
+        let mut state = SessionTitleState::default();
+        let mut cache = AntigravityTitleCache::default();
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            antigravity_scan_period("anti-native", Some("Shared title")),
+        );
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+        );
+        write_summary_db(&path, &[("anti-native", None, None, None)], true, true);
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            false,
+            &mut cache,
+        );
+        assert_eq!(
+            periods["today"]["sessions"]["antigravity:anti-native"]["title"], "Shared title",
+            "a same-text fresh scan title remains native evidence rather than catalog residue"
+        );
+    }
+
+    #[test]
+    fn antigravity_missing_or_unreadable_store_retains_then_confirmed_miss_clears() {
+        let root = temp_root("antigravity-native-store-retention");
+        let path = native_db(&root, "antigravity");
+        write_summary_db(
+            &path,
+            &[("anti-native", Some("Native title"), None, None)],
+            true,
+            true,
+        );
+        let env = HashMap::new();
+        let key = "antigravity:anti-native";
+        let mut state = SessionTitleState::default();
+        let mut cache = AntigravityTitleCache::default();
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            antigravity_scan_period("anti-native", None),
+        );
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+        );
+        assert_eq!(periods["today"]["sessions"][key]["title"], "Native title");
+
+        let hidden = path.with_file_name("conversation_summaries.db.hidden");
+        std::fs::rename(&path, &hidden).unwrap();
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            false,
+            &mut cache,
+        );
+        assert_eq!(periods["today"]["sessions"][key]["title"], "Native title");
+
+        let (titles, sources) = state.ledger_values();
+        let mut cold_state = SessionTitleState::from_anchor(Some(&titles), Some(&sources));
+        let mut cold_cache = AntigravityTitleCache::default();
+        let mut cold_periods = Map::new();
+        cold_periods.insert(
+            String::from("today"),
+            antigravity_scan_period("anti-native", None),
+        );
+        apply_session_title_metadata_with_cache(
+            &mut cold_periods,
+            &root,
+            &env,
+            &mut cold_state,
+            true,
+            &mut cold_cache,
+        );
+        assert_eq!(
+            cold_periods["today"]["sessions"][key]["title"], "Native title",
+            "cold-cache retention uses the prior native store provenance as inconclusive evidence"
+        );
+
+        std::fs::rename(&hidden, &path).unwrap();
+        std::fs::write(&path, b"not sqlite").unwrap();
+        apply_session_title_metadata_with_cache(
+            &mut cold_periods,
+            &root,
+            &env,
+            &mut cold_state,
+            false,
+            &mut cold_cache,
+        );
+        assert_eq!(
+            cold_periods["today"]["sessions"][key]["title"], "Native title",
+            "an unreadable store is incomplete evidence, not a definitive miss"
+        );
+
+        write_summary_db(&path, &[], true, true);
+        apply_session_title_metadata_with_cache(
+            &mut cold_periods,
+            &root,
+            &env,
+            &mut cold_state,
+            false,
+            &mut cold_cache,
+        );
+        assert!(
+            cold_periods["today"]["sessions"][key]
+                .get("title")
+                .is_none()
+        );
+        assert_eq!(cold_state.t3_titles.get(key), Some(&None));
+    }
+
+    #[test]
+    fn antigravity_cross_store_priority_and_provenance_are_retained() {
+        let root = temp_root("antigravity-native-cross-store");
+        let primary = native_db(&root, "antigravity");
+        let secondary = native_db(&root, "antigravity-ide");
+        write_summary_db(
+            &primary,
+            &[("anti-native", Some("  "), None, None)],
+            true,
+            true,
+        );
+        write_summary_db(
+            &secondary,
+            &[("anti-native", Some("Secondary title"), None, None)],
+            true,
+            true,
+        );
+        let env = HashMap::new();
+        let key = "antigravity:anti-native";
+        let mut state = SessionTitleState::default();
+        let mut cache = AntigravityTitleCache::default();
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            antigravity_scan_period("anti-native", None),
+        );
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+        );
+        assert_eq!(
+            periods["today"]["sessions"][key]["title"],
+            "Secondary title"
+        );
+        assert_eq!(
+            state.catalog_title_sources.get(key),
+            Some(&secondary.to_string_lossy().into_owned())
+        );
+
+        let hidden = secondary.with_file_name("conversation_summaries.db.hidden");
+        std::fs::rename(&secondary, &hidden).unwrap();
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            false,
+            &mut cache,
+        );
+        assert_eq!(
+            periods["today"]["sessions"][key]["title"], "Secondary title",
+            "the empty validated first store does not clear a stale selected later store"
+        );
+
+        let (titles, sources) = state.ledger_values();
+        let mut cold_state = SessionTitleState::from_anchor(Some(&titles), Some(&sources));
+        let mut cold_cache = AntigravityTitleCache::default();
+        let mut cold_periods = Map::new();
+        cold_periods.insert(
+            String::from("today"),
+            antigravity_scan_period("anti-native", None),
+        );
+        apply_session_title_metadata_with_cache(
+            &mut cold_periods,
+            &root,
+            &env,
+            &mut cold_state,
+            true,
+            &mut cold_cache,
+        );
+        assert_eq!(
+            cold_periods["today"]["sessions"][key]["title"],
+            "Secondary title"
+        );
+        assert_eq!(
+            cold_state.catalog_title_sources.get(key),
+            Some(&secondary.to_string_lossy().into_owned())
+        );
+    }
+
+    #[test]
+    fn antigravity_missing_table_is_not_confused_with_definitive_row_miss() {
+        let root = temp_root("antigravity-native-miss-kinds");
+        let path = native_db(&root, "antigravity");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE unrelated (id TEXT)")
+            .unwrap();
+        drop(db);
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        let mut cache = AntigravityTitleCache::default();
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            antigravity_scan_period("anti-native", None),
+        );
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+        );
+        assert!(
+            !cache
+                .stores
+                .get(&path)
+                .is_some_and(|cached| cached.misses.contains("anti-native")),
+            "an absent conversation_summaries table is unavailable schema evidence"
+        );
+
+        write_summary_db(&path, &[], true, true);
+        let mut cache = AntigravityTitleCache::default();
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            false,
+            &mut cache,
+        );
+        assert!(
+            cache
+                .stores
+                .get(&path)
+                .is_some_and(|cached| cached.misses.contains("anti-native")),
+            "a successful query with no row is the definitive miss"
+        );
+    }
+
+    #[test]
+    fn antigravity_candidate_order_env_trim_and_scoped_home_match_js() {
+        let root = temp_root("antigravity-native-candidates");
+        let explicit = root.join("explicit home");
+        let data = root.join("explicit data");
+        let cli = root.join("cli home");
+        let env = HashMap::from([
+            (
+                String::from("ANTIGRAVITY_HOME"),
+                format!("  {}  ", explicit.display()),
+            ),
+            (
+                String::from("ANTIGRAVITY_DATA_DIR"),
+                format!(" {} ", data.display()),
+            ),
+            (
+                String::from("GEMINI_CLI_HOME"),
+                cli.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let candidates = antigravity_metadata_summary_candidates(&root, &env, true, Some(&[]));
+        let expected = [
+            explicit.join("conversation_summaries.db"),
+            data.join("conversation_summaries.db"),
+            native_db(&root, "antigravity"),
+            native_db(&root, "antigravity-ide"),
+            native_db(&root, "antigravity-backup"),
+            cli.join("antigravity-cli")
+                .join("conversation_summaries.db"),
+        ];
+        assert_eq!(candidates, expected);
+
+        let scoped = antigravity_metadata_summary_candidates(&root, &env, false, Some(&[]));
+        assert!(!scoped.contains(&explicit.join("conversation_summaries.db")));
+        assert!(!scoped.contains(&data.join("conversation_summaries.db")));
+        assert_eq!(
+            scoped.last(),
+            Some(
+                &root
+                    .join(".gemini")
+                    .join("antigravity-cli")
+                    .join("conversation_summaries.db")
+            )
         );
     }
 }

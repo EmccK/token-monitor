@@ -1079,6 +1079,7 @@ pub struct CollectionState {
     pub session_archive: Option<crate::sessionarchiveruntime::SessionUsageArchiveRuntime>,
     pub daily_history_live_days: Value,
     pub last_daily_live_capture: Option<DailyLiveCaptureContext>,
+    pub antigravity_title_cache: crate::sessiontitles::AntigravityTitleCache,
 }
 
 impl Default for CollectionState {
@@ -1097,6 +1098,7 @@ impl Default for CollectionState {
             session_archive: None,
             daily_history_live_days: serde_json::json!({}),
             last_daily_live_capture: None,
+            antigravity_title_cache: crate::sessiontitles::AntigravityTitleCache::default(),
         }
     }
 }
@@ -1409,12 +1411,13 @@ async fn collect_usage_once_with_command(
         title_periods.insert(String::from("month"), month.clone());
         title_periods.insert(String::from("allTime"), all_time.clone());
     }
-    crate::sessiontitles::apply_session_title_metadata(
+    crate::sessiontitles::apply_session_title_metadata_with_cache(
         &mut title_periods,
         Path::new(&home),
         env,
         &mut title_state,
         full_scan,
+        &mut state.antigravity_title_cache,
     );
     if let Some(value) = title_periods.remove("today") {
         today = value;
@@ -4436,6 +4439,206 @@ else:
         );
         assert_eq!(
             state.usage_anchor.as_ref().unwrap().t3_titles["claude:native"],
+            Value::Null
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watch_applies_antigravity_native_t3_fallback_without_usage_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-antigravity-title-watch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let collected_ms = collection_clock_ms();
+        let today_key = local_today_key(collected_ms).unwrap();
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+today = '__TODAY__'
+row = {
+    'client': 'antigravity', 'sessionId': 'native', 'totalTokens': 10,
+    'inputTokens': 6, 'outputTokens': 4, 'cacheReadTokens': 0, 'cacheCreationTokens': 0,
+    'costUsd': 0.5, 'messageCount': 1, 'model': 'antigravity-test-model',
+    'sessionTitle': 'Scan label', 'date': today, 'lastUsedAt': today + 'T01:00:00.000Z'
+}
+if '--help' in args or '-h' in args:
+    print('Usage: tokscale [options] [command]\n--client <clients> [possible values: antigravity]')
+elif '--window' in args:
+    windows = {}
+    index = 0
+    while index < len(args):
+        if args[index] == '--window' and index + 1 < len(args):
+            windows[args[index + 1].split(':', 1)[0]] = {'entries': [dict(row)]}
+            index += 2
+        else:
+            index += 1
+    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+else:
+    print(json.dumps({'entries': [row]}))
+"#
+        .replace("__TODAY__", &today_key);
+        let command = fake_tokscale(&script, "antigravity-title-watch-test");
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let argv = vec![
+            String::from("--clients"),
+            String::from("antigravity"),
+            String::from("--projects"),
+            String::from("0"),
+            String::from("--history"),
+            String::from("0"),
+        ];
+        let config = crate::config::config_from(&argv, &env, "antigravity-title-watch-test");
+        let mut state = CollectionState::default();
+        let t3_file = crate::t3relations::tests::fixture(&home);
+        let native_db = home.join(".gemini/antigravity/conversation_summaries.db");
+        std::fs::create_dir_all(native_db.parent().unwrap()).unwrap();
+        let db = rusqlite::Connection::open(&native_db).unwrap();
+        db.execute_batch("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY,title TEXT,preview TEXT,workspace_uris TEXT,parent_conversation_id TEXT,agent_name TEXT)").unwrap();
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES ('native','Native catalog',NULL,NULL,NULL,NULL)",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        macro_rules! collect_once {
+            ($mode:expr, $at:expr) => {
+                collect_usage_once_with_command(
+                    &config,
+                    &env,
+                    &data_dir,
+                    "antigravity-title-host",
+                    $mode,
+                    &mut state,
+                    None,
+                    &command,
+                    $at,
+                    Some("UTC"),
+                )
+                .await
+                .unwrap()
+            };
+        }
+        let initial = collect_once!(
+            CollectionMode::Full {
+                force_history: false,
+            },
+            collected_ms
+        );
+        assert_eq!(
+            initial.summary["today"]["sessions"]["antigravity:native"]["title"],
+            "Native catalog"
+        );
+
+        let db = rusqlite::Connection::open(&t3_file).unwrap();
+        db.execute(
+            "UPDATE orchestration_v2_projection_threads SET title = 'T3 title' WHERE thread_id = 'parent'",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('ap','parent','antigravity',?)",
+            [String::from("{\"nativeThreadRef\":{\"nativeId\":\"native\",\"driver\":\"antigravity\",\"strength\":\"strong\"}}")],
+        )
+        .unwrap();
+        drop(db);
+        let titled = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            collected_ms + 1_000
+        );
+        for period in ["today", "month", "allTime"] {
+            assert_eq!(
+                titled.summary[period]["sessions"]["antigravity:native"]["title"],
+                "T3 title"
+            );
+            assert_eq!(
+                titled.summary[period]["totalTokens"],
+                initial.summary[period]["totalTokens"]
+            );
+        }
+        let anchor = state.usage_anchor.as_ref().unwrap();
+        assert_eq!(
+            anchor.catalog_title_sources["antigravity:native"]["native"],
+            native_db.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            anchor.catalog_title_sources["antigravity:native"]["t3"],
+            t3_file.to_string_lossy().as_ref()
+        );
+        let saved_anchor: Value = serde_json::from_str(
+            &std::fs::read_to_string(data_dir.join("collector-anchor.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            saved_anchor["catalogTitleSources"]["antigravity:native"]["t3"],
+            t3_file.to_string_lossy().as_ref()
+        );
+
+        let db = rusqlite::Connection::open(&t3_file).unwrap();
+        db.execute(
+            "UPDATE orchestration_v2_projection_threads SET title = 'New thread' WHERE thread_id = 'parent'",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let fallback = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            collected_ms + 2_000
+        );
+        for period in ["today", "month", "allTime"] {
+            assert_eq!(
+                fallback.summary[period]["sessions"]["antigravity:native"]["title"],
+                "Native catalog"
+            );
+            assert_eq!(
+                fallback.summary[period]["totalTokens"],
+                initial.summary[period]["totalTokens"]
+            );
+            assert_eq!(
+                fallback.summary[period]["sessions"]["antigravity:native"]["costUsd"],
+                initial.summary[period]["sessions"]["antigravity:native"]["costUsd"]
+            );
+        }
+
+        let db = rusqlite::Connection::open(&native_db).unwrap();
+        db.execute(
+            "UPDATE conversation_summaries SET title = '', preview = NULL, agent_name = NULL WHERE conversation_id = 'native'",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let cleared = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            collected_ms + 3_000
+        );
+        for period in ["today", "month", "allTime"] {
+            assert_eq!(
+                cleared.summary[period]["sessions"]["antigravity:native"]["title"],
+                "Scan label"
+            );
+            assert_eq!(
+                cleared.summary[period]["totalTokens"],
+                initial.summary[period]["totalTokens"]
+            );
+        }
+        assert_eq!(
+            state.usage_anchor.as_ref().unwrap().t3_titles["antigravity:native"],
             Value::Null
         );
         let _ = std::fs::remove_dir_all(root);
