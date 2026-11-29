@@ -111,6 +111,7 @@ pub struct UsageAnchor {
     pub t3_titles: Value,
     pub catalog_title_sources: Value,
     pub catalog_projects: Value,
+    pub session_identity_version: u64,
     pub today_partitions: Value,
     pub cursor_snapshot_key: Option<String>,
     pub native_past_ranges: Option<Value>,
@@ -824,6 +825,7 @@ fn persist_usage_anchor(
         "todayT3Titles": anchor.t3_titles,
         "catalogTitleSources": anchor.catalog_title_sources,
         "catalogProjects": anchor.catalog_projects,
+        "sessionIdentityVersion": anchor.session_identity_version,
         "configFingerprint": anchor_config_fingerprint(clients, all_time_since, projects_enabled, pricing_revision, &anchor.source_revision)?,
         "fullScanAt": crate::runtime::iso_from_ms(anchor.captured_at_ms),
     });
@@ -995,6 +997,11 @@ fn trusted_usage_anchor_with_revision(
             .cloned()
             .unwrap_or(Value::Null),
         catalog_projects: normalized_catalog_projects(saved.get("catalogProjects")),
+        session_identity_version: saved
+            .get("sessionIdentityVersion")
+            .and_then(Value::as_u64)
+            .filter(|version| *version > 0)
+            .unwrap_or(1),
         // Per-client partitions are deliberately rebuilt by the first anchored
         // all-client tick after restart; they may have changed while the agent
         // was down. `null` is therefore the correct restored in-memory shape.
@@ -1418,6 +1425,27 @@ async fn collect_usage_once_with_command(
     if let Some(value) = title_periods.remove("allTime") {
         all_time = value;
     }
+    const SESSION_IDENTITY_VERSION: u64 = 3;
+    let upgrade_identities = !full_scan
+        && watch_anchor
+            .as_ref()
+            .is_some_and(|anchor| anchor.session_identity_version != SESSION_IDENTITY_VERSION);
+    let mut identity_periods = serde_json::Map::new();
+    identity_periods.insert(String::from("today"), today.clone());
+    if full_scan || upgrade_identities {
+        identity_periods.insert(String::from("month"), month.clone());
+        identity_periods.insert(String::from("allTime"), all_time.clone());
+    }
+    crate::t3parents::apply_codex_session_identities(&mut identity_periods, Path::new(&home), env);
+    if let Some(value) = identity_periods.remove("today") {
+        today = value;
+    }
+    if let Some(value) = identity_periods.remove("month") {
+        month = value;
+    }
+    if let Some(value) = identity_periods.remove("allTime") {
+        all_time = value;
+    }
     let mut propagation_metadata = title_state.propagation_metadata();
     propagation_metadata.scan_title_clears = scan_title_clears;
     propagation_metadata.catalog_projects = title_fallback_anchor
@@ -1435,6 +1463,215 @@ async fn collect_usage_once_with_command(
         month = derived_periods.remove("month").unwrap_or(Value::Null);
         all_time = derived_periods.remove("allTime").unwrap_or(Value::Null);
     }
+    let mut t3_parent_state = crate::t3parents::T3ParentState::default();
+    let session_identity_complete = {
+        let mut relation_periods = serde_json::Map::new();
+        relation_periods.insert(String::from("today"), today.clone());
+        relation_periods.insert(String::from("month"), month.clone());
+        relation_periods.insert(String::from("allTime"), all_time.clone());
+        let targets = if full_scan {
+            None
+        } else {
+            let mut targets = std::collections::HashSet::new();
+            if upgrade_identities {
+                for period in ["month", "allTime"] {
+                    if let Some(sessions) = relation_periods
+                        .get(period)
+                        .and_then(|period| period.get("sessions"))
+                        .and_then(Value::as_object)
+                    {
+                        for key in sessions.keys() {
+                            targets.insert((period.to_string(), key.clone()));
+                        }
+                    }
+                }
+            }
+            if let Some(today_sessions) = relation_periods
+                .get("today")
+                .and_then(|period| period.get("sessions"))
+                .and_then(Value::as_object)
+            {
+                for key in today_sessions.keys() {
+                    for period in ["today", "month", "allTime"] {
+                        if relation_periods
+                            .get(period)
+                            .and_then(|period| period.get("sessions"))
+                            .and_then(Value::as_object)
+                            .is_some_and(|sessions| sessions.contains_key(key))
+                        {
+                            targets.insert((period.to_string(), key.clone()));
+                        }
+                    }
+                }
+            }
+            Some(targets)
+        };
+        let complete = crate::t3parents::apply_t3_session_parents(
+            &mut relation_periods,
+            Path::new(&home),
+            env,
+            &mut t3_parent_state,
+            targets.as_ref(),
+        );
+        if let Some(value) = relation_periods.remove("today") {
+            today = value;
+        }
+        if let Some(value) = relation_periods.remove("month") {
+            month = value;
+        }
+        if let Some(value) = relation_periods.remove("allTime") {
+            all_time = value;
+        }
+        complete
+    };
+    let session_identity_version = if session_identity_complete {
+        SESSION_IDENTITY_VERSION
+    } else {
+        watch_anchor
+            .as_ref()
+            .map(|anchor| anchor.session_identity_version)
+            .unwrap_or(1)
+    };
+    // A verified conflict can revoke a retained edge even when another store is
+    // temporarily unreadable. Propagate only that verified revocation; native
+    // parent lineage in the fresh row remains authoritative.
+    if let Some(today_sessions) = today.get("sessions").and_then(Value::as_object).cloned() {
+        for (key, current_today) in today_sessions {
+            let revoked = t3_parent_state.revoked_t3_thread_keys.contains(&key);
+            if revoked {
+                for period_name in ["today", "month", "allTime"] {
+                    let period = match period_name {
+                        "today" => &mut today,
+                        "month" => &mut month,
+                        _ => &mut all_time,
+                    };
+                    if let Some(row) = period
+                        .get_mut("sessions")
+                        .and_then(Value::as_object_mut)
+                        .and_then(|sessions| sessions.get_mut(&key))
+                        .and_then(Value::as_object_mut)
+                        .filter(|row| {
+                            row.contains_key("t3ThreadId") || row.contains_key("t3ParentLink")
+                        })
+                    {
+                        crate::t3identity::revoke_t3_session_links(row);
+                    }
+                }
+                if let Some(partitions) = today_partitions.as_object_mut() {
+                    for partition in partitions.values_mut() {
+                        if let Some(row) = partition
+                            .get_mut("sessions")
+                            .and_then(Value::as_object_mut)
+                            .and_then(|sessions| sessions.get_mut(&key))
+                            .and_then(Value::as_object_mut)
+                            .filter(|row| {
+                                row.contains_key("t3ThreadId") || row.contains_key("t3ParentLink")
+                            })
+                        {
+                            crate::t3identity::revoke_t3_session_links(row);
+                        }
+                    }
+                }
+            }
+            let current_object = current_today.as_object().cloned().unwrap_or_default();
+            let native_parent = current_object
+                .get("parentSessionId")
+                .and_then(Value::as_str)
+                .filter(|_| !current_object.contains_key("t3ParentLink"))
+                .map(str::to_string);
+            if let Some(native_parent) = native_parent {
+                for (saved, current) in [
+                    (
+                        watch_anchor.as_ref().map(|anchor| anchor.month.clone()),
+                        &mut month,
+                    ),
+                    (
+                        watch_anchor.as_ref().map(|anchor| anchor.all_time.clone()),
+                        &mut all_time,
+                    ),
+                ] {
+                    let Some(saved) = saved else { continue };
+                    let saved_had_t3 = saved
+                        .get("sessions")
+                        .and_then(Value::as_object)
+                        .and_then(|sessions| sessions.get(&key))
+                        .is_some_and(|row| row.get("t3ParentLink") == Some(&Value::Bool(true)));
+                    if !saved_had_t3 {
+                        continue;
+                    }
+                    if let Some(row) = current
+                        .get_mut("sessions")
+                        .and_then(Value::as_object_mut)
+                        .and_then(|sessions| sessions.get_mut(&key))
+                        .and_then(Value::as_object_mut)
+                        .filter(|row| !row.contains_key("parentSessionId"))
+                    {
+                        row.insert(
+                            String::from("parentSessionId"),
+                            Value::String(native_parent.clone()),
+                        );
+                        if let Some(parent_client) = current_object.get("parentClient") {
+                            row.insert(String::from("parentClient"), parent_client.clone());
+                        }
+                    }
+                }
+            }
+            if !revoked
+                && let Some(client) = current_object.get("client").and_then(Value::as_str)
+                && let Some(partition_row) = today_partitions
+                    .get_mut(client)
+                    .and_then(|partition| partition.get_mut("sessions"))
+                    .and_then(Value::as_object_mut)
+                    .and_then(|sessions| sessions.get_mut(&key))
+            {
+                crate::t3parents::refresh_t3_session_links(
+                    partition_row,
+                    Some(&current_today),
+                    false,
+                );
+            }
+            let changed = watch_anchor.as_ref().is_some_and(|anchor| {
+                let saved_today = anchor
+                    .today
+                    .get("sessions")
+                    .and_then(Value::as_object)
+                    .and_then(|sessions| sessions.get(&key));
+                let today_changed = saved_today.is_some_and(|saved| {
+                    crate::t3parents::t3_session_links_changed(saved, &current_today)
+                        && (saved.get("t3ThreadId") != current_today.get("t3ThreadId")
+                            || current_today.get("parentSessionId").is_some()
+                            || t3_parent_state.complete_t3_parent_rows.contains(&key))
+                });
+                let broader_changed = [(&anchor.month, &month), (&anchor.all_time, &all_time)]
+                    .iter()
+                    .any(|(saved_period, current_period)| {
+                        let saved = saved_period
+                            .get("sessions")
+                            .and_then(Value::as_object)
+                            .and_then(|sessions| sessions.get(&key));
+                        let current = current_period
+                            .get("sessions")
+                            .and_then(Value::as_object)
+                            .and_then(|sessions| sessions.get(&key));
+                        saved.is_some()
+                            && current.is_some()
+                            && crate::t3parents::t3_session_links_changed(
+                                saved.expect("checked"),
+                                current.expect("checked"),
+                            )
+                    });
+                today_changed || broader_changed
+            });
+            if changed
+                && current_object
+                    .get("client")
+                    .and_then(Value::as_str)
+                    .is_some_and(crate::t3identity::supports_t3_session_client)
+            {
+                t3_parent_state.changed_t3_thread_keys.insert(key.clone());
+            }
+        }
+    }
     if let Some(partitions) = today_partitions.as_object().cloned() {
         let mut partition_periods = serde_json::Map::new();
         for (client, period) in partitions {
@@ -1450,7 +1687,7 @@ async fn collect_usage_once_with_command(
         );
         today_partitions = Value::Object(partition_periods);
     }
-    let native_past_ranges = if full_scan {
+    let mut native_past_ranges = if full_scan {
         if native_days_complete && !native_days.is_empty() {
             Some(
                 crate::nativerange::native_past_ranges_from_days_with_identity(
@@ -1471,6 +1708,83 @@ async fn collect_usage_once_with_command(
             .and_then(|anchor| anchor.native_past_ranges.as_ref())
             .and_then(|ranges| crate::scan::matching_native_past_ranges(ranges, &today_key, 1))
     };
+    let upgrade_range_links = !full_scan
+        && session_identity_complete
+        && watch_anchor
+            .as_ref()
+            .is_some_and(|anchor| anchor.session_identity_version != SESSION_IDENTITY_VERSION);
+    let refresh_range_links = !t3_parent_state.changed_t3_thread_keys.is_empty()
+        || !t3_parent_state.revoked_t3_thread_keys.is_empty();
+    if !full_scan
+        && (upgrade_range_links || refresh_range_links)
+        && let Some(ranges) = native_past_ranges.clone()
+        && let Some(range_periods) = ranges.get("periods").and_then(Value::as_object)
+    {
+        let mut updated_ranges = ranges.clone();
+        let mut updated_periods = serde_json::Map::new();
+        for (range_name, period) in range_periods {
+            let mut period_value = period.clone();
+            if upgrade_range_links {
+                crate::t3parents::copy_session_links(&all_time, &mut period_value, true);
+            }
+            let session_keys = period_value
+                .get("sessions")
+                .and_then(Value::as_object)
+                .map(|sessions| sessions.keys().cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
+            for key in session_keys {
+                if t3_parent_state.revoked_t3_thread_keys.contains(&key) {
+                    let resolved = all_time
+                        .get("sessions")
+                        .and_then(Value::as_object)
+                        .and_then(|sessions| sessions.get(&key))
+                        .cloned();
+                    if let Some(row) = period_value
+                        .get_mut("sessions")
+                        .and_then(Value::as_object_mut)
+                        .and_then(|sessions| sessions.get_mut(&key))
+                    {
+                        crate::t3parents::refresh_t3_session_links(row, resolved.as_ref(), true);
+                    }
+                } else if t3_parent_state.changed_t3_thread_keys.contains(&key) {
+                    let Some(resolved) = all_time
+                        .get("sessions")
+                        .and_then(Value::as_object)
+                        .and_then(|sessions| sessions.get(&key))
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    let Some(existing) = period_value
+                        .get("sessions")
+                        .and_then(Value::as_object)
+                        .and_then(|sessions| sessions.get(&key))
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    let ranged = crate::t3parents::range_t3_parent(
+                        &resolved,
+                        &existing,
+                        &period_value,
+                        &all_time,
+                    );
+                    if let Some(row) = period_value
+                        .get_mut("sessions")
+                        .and_then(Value::as_object_mut)
+                        .and_then(|sessions| sessions.get_mut(&key))
+                    {
+                        crate::t3parents::refresh_t3_session_links(row, Some(&ranged), false);
+                    }
+                }
+            }
+            updated_periods.insert(range_name.clone(), period_value);
+        }
+        if let Some(object) = updated_ranges.as_object_mut() {
+            object.insert(String::from("periods"), Value::Object(updated_periods));
+        }
+        native_past_ranges = Some(updated_ranges);
+    }
     if full_scan {
         let cursor_snapshot_key =
             active_cursor_snapshot.and_then(crate::cursorsnapshot::snapshot_usage_key);
@@ -1484,6 +1798,7 @@ async fn collect_usage_once_with_command(
             t3_titles,
             catalog_title_sources,
             catalog_projects: propagation_metadata.catalog_projects.clone(),
+            session_identity_version,
             today_partitions,
             cursor_snapshot_key,
             native_past_ranges: native_past_ranges.clone(),
@@ -1786,6 +2101,85 @@ async fn collect_usage_once_with_command(
     } else if let Some(today_partitions) = committed_anchor_partitions
         && let Some(anchor) = state.usage_anchor.as_mut()
     {
+        let mut identity_state_changed = false;
+        let identities_upgraded = anchor.session_identity_version != session_identity_version;
+        if identities_upgraded {
+            for (period_name, current) in
+                [("today", &today), ("month", &month), ("allTime", &all_time)]
+            {
+                let anchor_period = match period_name {
+                    "today" => &mut anchor.today,
+                    "month" => &mut anchor.month,
+                    _ => &mut anchor.all_time,
+                };
+                crate::t3parents::copy_session_links(current, anchor_period, false);
+            }
+            if let Some(ranges) = &native_past_ranges {
+                anchor.native_past_ranges = Some(ranges.clone());
+            }
+            anchor.session_identity_version = session_identity_version;
+            identity_state_changed = true;
+        }
+        if !t3_parent_state.revoked_t3_thread_keys.is_empty()
+            || !t3_parent_state.changed_t3_thread_keys.is_empty()
+        {
+            if let Some(days) = anchor.daily_session_past_days.as_mut() {
+                for period in days.values_mut() {
+                    for key in &t3_parent_state.revoked_t3_thread_keys {
+                        if let Some(row) = period
+                            .get_mut("sessions")
+                            .and_then(Value::as_object_mut)
+                            .and_then(|sessions| sessions.get_mut(key))
+                            .and_then(Value::as_object_mut)
+                        {
+                            crate::t3identity::revoke_t3_session_links(row);
+                        }
+                    }
+                }
+            }
+            for period_name in ["today", "month", "allTime"] {
+                let current = match period_name {
+                    "today" => &today,
+                    "month" => &month,
+                    _ => &all_time,
+                };
+                let anchor_period = match period_name {
+                    "today" => &mut anchor.today,
+                    "month" => &mut anchor.month,
+                    _ => &mut anchor.all_time,
+                };
+                for key in &t3_parent_state.revoked_t3_thread_keys {
+                    let resolved = current
+                        .get("sessions")
+                        .and_then(Value::as_object)
+                        .and_then(|sessions| sessions.get(key));
+                    if let Some(row) = anchor_period
+                        .get_mut("sessions")
+                        .and_then(Value::as_object_mut)
+                        .and_then(|sessions| sessions.get_mut(key))
+                    {
+                        crate::t3parents::refresh_t3_session_links(row, resolved, true);
+                    }
+                }
+                for key in &t3_parent_state.changed_t3_thread_keys {
+                    let resolved = current
+                        .get("sessions")
+                        .and_then(Value::as_object)
+                        .and_then(|sessions| sessions.get(key));
+                    if let Some(row) = anchor_period
+                        .get_mut("sessions")
+                        .and_then(Value::as_object_mut)
+                        .and_then(|sessions| sessions.get_mut(key))
+                    {
+                        crate::t3parents::refresh_t3_session_links(row, resolved, false);
+                    }
+                }
+            }
+            if let Some(ranges) = &native_past_ranges {
+                anchor.native_past_ranges = Some(ranges.clone());
+            }
+            identity_state_changed = true;
+        }
         let (t3_titles, catalog_title_sources) = title_state.ledger_values();
         let catalog_projects = propagation_metadata.catalog_projects.clone();
         let titles_changed = ledger_or_empty(&anchor.t3_titles) != ledger_or_empty(&t3_titles);
@@ -1808,7 +2202,7 @@ async fn collect_usage_once_with_command(
         anchor.catalog_title_sources = catalog_title_sources;
         anchor.catalog_projects = catalog_projects;
         anchor.today_partitions = today_partitions;
-        if (titles_changed || sources_changed || projects_changed)
+        if (titles_changed || sources_changed || projects_changed || identity_state_changed)
             && let Err(error) = persist_usage_anchor(
                 data_dir,
                 anchor,
@@ -2137,6 +2531,7 @@ print(json.dumps({'entries': entries, 'sessions': sessions}))
             t3_titles: Value::Null,
             catalog_title_sources: Value::Null,
             catalog_projects: empty_catalog_projects(),
+            session_identity_version: 1,
             today_partitions: crate::watchdelta::complete_today_partitions(
                 prop(&bundle, "byClient").unwrap_or(&Value::Null),
                 "pi,claude",
@@ -2238,6 +2633,7 @@ else:
                 t3_titles: Value::Null,
                 catalog_title_sources: Value::Null,
                 catalog_projects: empty_catalog_projects(),
+                session_identity_version: 1,
                 today_partitions: crate::watchdelta::complete_today_partitions(
                     prop(&bundle, "byClient").unwrap_or(&Value::Null),
                     "pi",
@@ -2362,6 +2758,7 @@ else:
                     "allTime":{key:"project-old"},
                     "labels":{"project-old":"Old project"}
                 }),
+                session_identity_version: 1,
                 today_partitions: crate::watchdelta::complete_today_partitions(
                     prop(&bundle, "byClient").unwrap_or(&Value::Null),
                     "claude",
@@ -2503,6 +2900,7 @@ print(json.dumps({'entries': entries}))
             t3_titles: Value::Null,
             catalog_title_sources: Value::Null,
             catalog_projects: empty_catalog_projects(),
+            session_identity_version: 1,
             today_partitions: usage_partitions(baseline_entries).unwrap(),
             cursor_snapshot_key: None,
             native_past_ranges: None,
@@ -2591,6 +2989,7 @@ print(json.dumps({'entries': entries}))
             t3_titles: Value::Null,
             catalog_title_sources: Value::Null,
             catalog_projects: empty_catalog_projects(),
+            session_identity_version: 1,
             today_partitions: usage_partitions(baseline_entries).unwrap(),
             cursor_snapshot_key: None,
             native_past_ranges: None,
@@ -2660,6 +3059,7 @@ print(json.dumps({'entries': entries}))
             t3_titles: Value::Null,
             catalog_title_sources: Value::Null,
             catalog_projects: empty_catalog_projects(),
+            session_identity_version: 1,
             today_partitions: Value::Null,
             cursor_snapshot_key: None,
             native_past_ranges: None,
@@ -3167,6 +3567,7 @@ print(json.dumps({'schemaVersion': 1, 'windows': windows}))
             t3_titles: Value::Null,
             catalog_title_sources: Value::Null,
             catalog_projects: catalog_projects.clone(),
+            session_identity_version: 1,
             today_partitions: Value::Null,
             cursor_snapshot_key: None,
             native_past_ranges: None,
@@ -3254,6 +3655,7 @@ print(json.dumps({'schemaVersion': 1, 'windows': windows}))
                 "allTime":{},
                 "labels":{}
             }),
+            session_identity_version: 1,
             today_partitions: Value::Null,
             cursor_snapshot_key: None,
             native_past_ranges: None,
@@ -3312,6 +3714,7 @@ print(json.dumps({'schemaVersion': 1, 'windows': windows}))
             t3_titles: Value::Null,
             catalog_title_sources: Value::Null,
             catalog_projects: empty_catalog_projects(),
+            session_identity_version: 1,
             today_partitions: Value::Null,
             cursor_snapshot_key: Some(String::from("cursor-key")),
             native_past_ranges: None,
@@ -3415,6 +3818,7 @@ else:
                 t3_titles: Value::Null,
                 catalog_title_sources: Value::Null,
                 catalog_projects: empty_catalog_projects(),
+                session_identity_version: 1,
                 today_partitions: usage_partitions(serde_json::json!([])).unwrap(),
                 cursor_snapshot_key: None,
                 native_past_ranges: None,
@@ -3577,6 +3981,231 @@ else:
             watch_daily[&today_key]["sessions"]["claude:rollover-session"]["lastUsedAt"],
             Value::String(format!("{today_key}T01:00:00.000Z")),
             "Today must still come from the live watch scan: {watch_daily:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watch_refreshes_t3_parent_links_and_persists_identity_version() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-t3-parent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        crate::t3relations::tests::fixture(&home);
+        let collected_ms = collection_clock_ms();
+        let today_key = local_today_key(collected_ms).unwrap();
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+today = '__TODAY__'
+rows = [
+    {'client': 'codex', 'sessionId': 'parent-native', 'totalTokens': 30, 'costUsd': 0, 'model': 'm', 'date': today},
+    {'client': 'claude', 'sessionId': 'child-native', 'totalTokens': 20, 'costUsd': 0, 'model': 'm', 'date': today},
+]
+if '--help' in args or '-h' in args:
+    print('Usage: tokscale [options]\n--client <clients> [possible values: codex, claude]')
+elif '--window' in args:
+    windows = {}
+    index = 0
+    while index < len(args):
+        if args[index] == '--window' and index + 1 < len(args):
+            name = args[index + 1].split(':', 1)[0]
+            windows[name] = {'entries': rows}
+            index += 2
+        else:
+            index += 1
+    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+else:
+    print(json.dumps({'entries': rows}))
+"#
+        .replace("__TODAY__", &today_key);
+        let command = fake_tokscale(&script, "t3-parent-link-test");
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let argv = vec![
+            String::from("--clients"),
+            String::from("codex,claude"),
+            String::from("--projects"),
+            String::from("0"),
+            String::from("--history"),
+            String::from("0"),
+        ];
+        let config = crate::config::config_from(&argv, &env, "t3-parent-test");
+        let mut state = CollectionState::default();
+        let initial = collect_usage_once_with_command(
+            &config,
+            &env,
+            &data_dir,
+            "t3-parent-host",
+            CollectionMode::Full {
+                force_history: false,
+            },
+            &mut state,
+            None,
+            &command,
+            collected_ms,
+            None,
+        )
+        .await
+        .unwrap();
+        for period in ["today", "month", "allTime"] {
+            let child = &initial.summary[period]["sessions"]["claude:child-native"];
+            assert_eq!(child["t3ThreadId"], "child");
+            assert_eq!(child["parentSessionId"], "parent-native");
+            assert_eq!(child["parentClient"], "codex");
+            assert_eq!(child["t3ParentLink"], true);
+        }
+        assert_eq!(
+            state
+                .usage_anchor
+                .as_ref()
+                .unwrap()
+                .session_identity_version,
+            3
+        );
+        let saved_anchor: Value = serde_json::from_str(
+            &std::fs::read_to_string(data_dir.join("collector-anchor.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved_anchor["sessionIdentityVersion"], 3);
+
+        // Simulate a pre-identity anchor. The next watch tick must upgrade the
+        // retained month/allTime rows in place without rescanning their usage.
+        {
+            let anchor = state.usage_anchor.as_mut().unwrap();
+            anchor.session_identity_version = 1;
+            for period in [&mut anchor.today, &mut anchor.month, &mut anchor.all_time] {
+                if let Some(row) = period
+                    .get_mut("sessions")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|sessions| sessions.get_mut("claude:child-native"))
+                    .and_then(Value::as_object_mut)
+                {
+                    row.remove("t3ThreadId");
+                    row.remove("parentSessionId");
+                    row.remove("parentClient");
+                    row.remove("t3ParentLink");
+                }
+            }
+        }
+        let upgraded = collect_usage_once_with_command(
+            &config,
+            &env,
+            &data_dir,
+            "t3-parent-host",
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            &mut state,
+            None,
+            &command,
+            collected_ms + 500,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            upgraded.summary["month"]["sessions"]["claude:child-native"]["parentSessionId"],
+            "parent-native"
+        );
+        assert_eq!(
+            state
+                .usage_anchor
+                .as_ref()
+                .unwrap()
+                .session_identity_version,
+            3
+        );
+        assert_eq!(
+            state.usage_anchor.as_ref().unwrap().month["sessions"]["claude:child-native"]["parentSessionId"],
+            "parent-native"
+        );
+
+        let db = rusqlite::Connection::open(home.join(".t3/userdata/statev2.sqlite")).unwrap();
+        db.execute(
+            "UPDATE orchestration_v2_projection_threads SET deleted_at = '2026-11-25' WHERE thread_id = 'parent'",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let watch = collect_usage_once_with_command(
+            &config,
+            &env,
+            &data_dir,
+            "t3-parent-host",
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            &mut state,
+            None,
+            &command,
+            collected_ms + 1_000,
+            None,
+        )
+        .await
+        .unwrap();
+        for period in ["today", "month", "allTime"] {
+            let child = &watch.summary[period]["sessions"]["claude:child-native"];
+            assert_eq!(child["t3ThreadId"], "child", "{period}");
+            assert!(child.get("parentSessionId").is_none(), "{period}");
+            assert!(child.get("parentClient").is_none(), "{period}");
+            assert!(child.get("t3ParentLink").is_none(), "{period}");
+            assert_eq!(child["totalTokens"], 20, "{period}");
+        }
+        let anchor = state.usage_anchor.as_ref().unwrap();
+        let retained = &anchor.month["sessions"]["claude:child-native"];
+        assert!(retained.get("parentSessionId").is_none());
+        assert_eq!(anchor.session_identity_version, 3);
+        let partition = &anchor.today_partitions["claude"]["sessions"]["claude:child-native"];
+        assert!(partition.get("parentSessionId").is_none());
+        let saved_anchor: Value = serde_json::from_str(
+            &std::fs::read_to_string(data_dir.join("collector-anchor.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved_anchor["sessionIdentityVersion"], 3);
+        assert!(
+            saved_anchor["month"]["sessions"]["claude:child-native"]
+                .get("parentSessionId")
+                .is_none()
+        );
+        let ranged = &saved_anchor["nativePastRanges"]["periods"]["yesterday"]["sessions"]["claude:child-native"];
+        assert_eq!(ranged["t3ThreadId"], "child");
+        assert!(ranged.get("parentSessionId").is_none());
+        assert_eq!(ranged["totalTokens"], 20);
+        let pricing = pricing_revision(&env).unwrap();
+        let source = crate::sources::scan_source_fingerprint(
+            "codex,claude",
+            &env,
+            &home.to_string_lossy(),
+            crate::pricing::host_platform(),
+        )
+        .unwrap();
+        let restored = trusted_usage_anchor_with_revision(
+            &data_dir,
+            "codex,claude",
+            &config.all_time_since,
+            config.projects_enabled,
+            &pricing,
+            &source,
+            collected_ms,
+        )
+        .unwrap();
+        assert_eq!(restored.session_identity_version, 3);
+        assert!(
+            restored.month["sessions"]["claude:child-native"]
+                .get("parentSessionId")
+                .is_none()
         );
         let _ = std::fs::remove_dir_all(root);
     }

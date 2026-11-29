@@ -38,6 +38,7 @@ pub mod testprobe {
 pub mod archivehelpers;
 pub mod cancellation;
 pub mod clienthealth;
+pub mod codexidentity;
 pub mod collect;
 pub mod config;
 pub mod continuous;
@@ -72,6 +73,9 @@ pub mod sessionpropagation;
 pub mod sessiontitles;
 pub mod sources;
 pub mod syncprocess;
+pub mod t3identity;
+pub mod t3parents;
+pub mod t3relations;
 pub mod tickschedule;
 pub mod titlenegotiator;
 pub mod titlesync;

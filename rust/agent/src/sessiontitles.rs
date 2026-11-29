@@ -121,7 +121,7 @@ fn t3_home_dir(home: &Path, env: &HashMap<String, String>) -> PathBuf {
     }
 }
 
-fn discover_t3_db_paths(home: &Path, env: &HashMap<String, String>) -> Vec<PathBuf> {
+pub(crate) fn discover_t3_db_paths(home: &Path, env: &HashMap<String, String>) -> Vec<PathBuf> {
     let root = t3_home_dir(home, env);
     let mut out = Vec::new();
     for dir in [
@@ -159,7 +159,7 @@ fn table_names(db: &Connection) -> HashSet<String> {
     out
 }
 
-fn table_columns(db: &Connection, table: &str) -> HashSet<String> {
+pub(crate) fn table_columns(db: &Connection, table: &str) -> HashSet<String> {
     let mut out = HashSet::new();
     let sql = format!("PRAGMA table_info({table})");
     if let Ok(mut statement) = db.prepare(&sql)
@@ -330,7 +330,7 @@ fn read_t3_title_store(path: &Path, driver: &str, wanted: &[String], out: &mut T
     }
 }
 
-fn thread_id_candidates(session_id: &str) -> Vec<String> {
+pub(crate) fn thread_id_candidates(session_id: &str) -> Vec<String> {
     let mut out = vec![session_id.to_string()];
     let bytes = session_id.as_bytes();
     for start in 0..bytes.len() {
