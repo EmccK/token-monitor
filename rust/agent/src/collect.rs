@@ -1077,7 +1077,7 @@ pub struct CollectionState {
     pub session_archive: Option<crate::sessionarchiveruntime::SessionUsageArchiveRuntime>,
     pub daily_history_live_days: Value,
     pub last_daily_live_capture: Option<DailyLiveCaptureContext>,
-    pub antigravity_title_cache: crate::sessiontitles::AntigravityTitleCache,
+    pub session_title_cache: crate::sessiontitles::SessionTitleCache,
 }
 
 impl Default for CollectionState {
@@ -1096,7 +1096,7 @@ impl Default for CollectionState {
             session_archive: None,
             daily_history_live_days: serde_json::json!({}),
             last_daily_live_capture: None,
-            antigravity_title_cache: crate::sessiontitles::AntigravityTitleCache::default(),
+            session_title_cache: crate::sessiontitles::SessionTitleCache::default(),
         }
     }
 }
@@ -1453,7 +1453,7 @@ async fn collect_usage_once_with_command(
         env,
         &mut title_state,
         full_scan,
-        &mut state.antigravity_title_cache,
+        &mut state.session_title_cache,
         crate::sessiontitles::CatalogProjectContext {
             resolve_projects: config.projects_enabled,
             data_dir,
@@ -4679,6 +4679,166 @@ else:
             state.usage_anchor.as_ref().unwrap().t3_titles["antigravity:native"],
             Value::Null
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watch_applies_cursor_plain_title_without_usage_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-cursor-title-watch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let collected_ms = collection_clock_ms();
+        let today_key = local_today_key(collected_ms).unwrap();
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+today = '__TODAY__'
+row = {
+    'client': 'cursor', 'sessionId': 's1', 'totalTokens': 10,
+    'inputTokens': 6, 'outputTokens': 4, 'cacheReadTokens': 0, 'cacheCreationTokens': 0,
+    'costUsd': 0.5, 'messageCount': 1, 'model': 'cursor-test-model',
+    'sessionTitle': 'Scan label', 'date': today, 'lastUsedAt': today + 'T01:00:00.000Z'
+}
+if '--help' in args or '-h' in args:
+    print('Usage: tokscale [options] [command]\n--client <clients> [possible values: cursor]')
+elif '--window' in args:
+    windows = {}
+    index = 0
+    while index < len(args):
+        if args[index] == '--window' and index + 1 < len(args):
+            windows[args[index + 1].split(':', 1)[0]] = {'entries': [dict(row)]}
+            index += 2
+        else:
+            index += 1
+    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+else:
+    print(json.dumps({'entries': [row]}))
+"#
+        .replace("__TODAY__", &today_key);
+        let command = fake_tokscale(&script, "cursor-title-watch-test");
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let argv = vec![
+            String::from("--clients"),
+            String::from("cursor"),
+            String::from("--projects"),
+            String::from("0"),
+            String::from("--history"),
+            String::from("0"),
+        ];
+        let config = crate::config::config_from(&argv, &env, "cursor-title-watch-test");
+        let mut state = CollectionState::default();
+        let storage = if crate::pricing::host_platform() == "darwin" {
+            home.join("Library/Application Support/Cursor/User/globalStorage")
+        } else {
+            home.join(".config/Cursor/User/globalStorage")
+        };
+        std::fs::create_dir_all(&storage).unwrap();
+        let db_path = storage.join("state.vscdb");
+        let write_store = |name: &str| {
+            let _ = std::fs::remove_file(&db_path);
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE composerHeaders (composerId TEXT PRIMARY KEY, value TEXT);\
+                 CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO composerHeaders VALUES ('s1', ?)",
+                [format!("{{\"name\":\"{name}\"}}")],
+            )
+            .unwrap();
+            db.close().unwrap();
+        };
+        write_store("Composer title");
+
+        macro_rules! collect_once {
+            ($mode:expr, $at:expr) => {
+                collect_usage_once_with_command(
+                    &config,
+                    &env,
+                    &data_dir,
+                    "cursor-title-host",
+                    $mode,
+                    &mut state,
+                    None,
+                    &command,
+                    $at,
+                    Some("UTC"),
+                )
+                .await
+                .unwrap()
+            };
+        }
+        let initial = collect_once!(
+            CollectionMode::Full {
+                force_history: false,
+            },
+            collected_ms
+        );
+        for period in ["today", "month", "allTime"] {
+            let row = &initial.summary[period]["sessions"]["cursor:s1"];
+            assert_eq!(
+                row["title"], "Composer title",
+                "{period}: the modern table title overrides the scan label"
+            );
+            assert_eq!(row["totalTokens"], 10);
+            assert_eq!(row["costUsd"], 0.5);
+        }
+        let saved_anchor: Value = serde_json::from_str(
+            &std::fs::read_to_string(data_dir.join("collector-anchor.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            saved_anchor["t3Titles"].get("cursor:s1").is_none(),
+            "a plain cursor title never enters the catalog-title ledger"
+        );
+
+        write_store("Renamed title");
+        let renamed = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            collected_ms + 1_000
+        );
+        for period in ["today", "month", "allTime"] {
+            let row = &renamed.summary[period]["sessions"]["cursor:s1"];
+            assert_eq!(
+                row["title"], "Renamed title",
+                "{period}: a positive re-resolution reaches every period on a watch tick"
+            );
+            assert_eq!(row["totalTokens"], initial.summary[period]["totalTokens"]);
+            assert_eq!(
+                row["costUsd"],
+                initial.summary[period]["sessions"]["cursor:s1"]["costUsd"]
+            );
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let retained = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            collected_ms + 2_000
+        );
+        for period in ["today", "month", "allTime"] {
+            // Plain titles are positive-only, per-tick evidence: with the store
+            // gone the resolver states nothing, the fresh scan row's own title
+            // surfaces again in today, and propagation carries it wider. Nothing
+            // is pinned, cached or cleared by the resolver itself.
+            assert_eq!(
+                retained.summary[period]["sessions"]["cursor:s1"]["title"], "Scan label",
+                "{period}: a missing store is no evidence; the scan-native title reappears"
+            );
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 

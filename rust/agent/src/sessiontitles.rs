@@ -84,6 +84,25 @@ pub struct AntigravityTitleCache {
     stores: HashMap<PathBuf, AntigravityTitleStoreCache>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct CursorTitleStoreCache {
+    stamp: String,
+    titles: HashMap<String, String>,
+    misses: HashSet<String>,
+    legacy_titles: Option<HashMap<String, String>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CursorTitleCache {
+    stores: HashMap<PathBuf, CursorTitleStoreCache>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SessionTitleCache {
+    antigravity: AntigravityTitleCache,
+    cursor: CursorTitleCache,
+}
+
 #[derive(Clone, Copy)]
 pub struct CatalogProjectContext<'a> {
     pub resolve_projects: bool,
@@ -1387,6 +1406,316 @@ fn path_key(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+fn cursor_file_stamp(path: &Path) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let nanos = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    Some(format!("{}:{nanos}", metadata.len()))
+}
+
+fn cursor_database_stamp(path: &Path) -> Option<String> {
+    let main = cursor_file_stamp(path)?;
+    let wal_path = PathBuf::from(format!("{}-wal", path.to_string_lossy()));
+    let wal = cursor_file_stamp(&wal_path).unwrap_or_default();
+    Some(format!("{main}|{wal}"))
+}
+
+fn cursor_desktop_state_candidates(
+    home: &Path,
+    env: &HashMap<String, String>,
+    platform: &str,
+) -> Vec<PathBuf> {
+    let suffix = ["Cursor", "User", "globalStorage", "state.vscdb"];
+    let join_parts = |base: &Path| {
+        let mut path = base.to_path_buf();
+        for part in suffix {
+            path.push(part);
+        }
+        path
+    };
+    if platform == "darwin" {
+        return vec![join_parts(
+            &home.join("Library").join("Application Support"),
+        )];
+    }
+    if platform == "win32" {
+        let mut out = Vec::new();
+        if let Some(appdata) = env
+            .get("APPDATA")
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+        {
+            out.push(join_parts(Path::new(appdata)));
+        }
+        out.push(join_parts(&home.join("AppData").join("Roaming")));
+        let mut seen = HashSet::new();
+        return out
+            .into_iter()
+            .filter(|path| seen.insert(path.clone()))
+            .collect();
+    }
+    vec![join_parts(&home.join(".config"))]
+}
+
+fn collapse_js_whitespace(value: &str) -> String {
+    let mut out = String::new();
+    let mut in_run = false;
+    for character in value.chars() {
+        if jssemantics::is_js_whitespace(character) {
+            if !in_run {
+                out.push(' ');
+                in_run = true;
+            }
+        } else {
+            out.push(character);
+            in_run = false;
+        }
+    }
+    out
+}
+
+fn cursor_clean_title(value: Option<&str>) -> String {
+    let Some(value) = value else {
+        return String::new();
+    };
+    let collapsed = collapse_js_whitespace(value);
+    jssemantics::js_trim(&collapsed)
+        .chars()
+        .take(TITLE_MAX_CODE_POINTS)
+        .collect()
+}
+
+fn sqlite_json_input(row: &rusqlite::Row<'_>, index: usize) -> Option<(String, bool)> {
+    match row.get_ref(index).ok()? {
+        ValueRef::Text(bytes) => {
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            let truthy = !bytes.is_empty();
+            Some((text, truthy))
+        }
+        ValueRef::Blob(bytes) => {
+            // node:sqlite hands JS a Uint8Array; JSON.parse coerces it through
+            // ToString, which is the comma-joined decimal bytes, not UTF-8.
+            let text = bytes
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            Some((text, true))
+        }
+        ValueRef::Integer(value) => Some((value.to_string(), value != 0)),
+        ValueRef::Real(value) => Some((value.to_string(), value != 0.0 && !value.is_nan())),
+        ValueRef::Null => None,
+    }
+}
+
+fn parse_cursor_header_title(input: Option<(String, bool)>) -> String {
+    let Some((text, _)) = input else {
+        return String::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return String::new();
+    };
+    cursor_clean_title(value.get("name").and_then(Value::as_str))
+}
+
+fn scalar_string_or_empty(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::Bool(false)) => String::new(),
+        Some(Value::String(text)) if text.is_empty() => String::new(),
+        Some(Value::Number(number)) if number.as_f64().unwrap_or(0.0) == 0.0 => String::new(),
+        Some(value) => jssemantics::string_convert(value),
+    }
+}
+
+fn read_cursor_legacy_titles(db: &Connection) -> Option<HashMap<String, String>> {
+    let mut statement = db
+        .prepare("SELECT value FROM ItemTable WHERE key = ?")
+        .ok()?;
+    let input = match statement.query_row(["composer.composerHeaders"], |row| {
+        Ok(sqlite_json_input(row, 0))
+    }) {
+        Ok(Some((text, truthy))) if truthy => text,
+        Ok(_) => String::from("null"),
+        Err(rusqlite::Error::QueryReturnedNoRows) => String::from("null"),
+        Err(_) => return None,
+    };
+    let parsed: Value = serde_json::from_str(&input).ok()?;
+    let mut titles = HashMap::new();
+    if let Some(headers) = parsed.get("allComposers").and_then(Value::as_array) {
+        for header in headers {
+            let id =
+                jssemantics::js_trim(&scalar_string_or_empty(header.get("composerId"))).to_string();
+            let title = cursor_clean_title(header.get("name").and_then(Value::as_str));
+            if !id.is_empty() && !title.is_empty() {
+                titles.insert(id, title);
+            }
+        }
+    }
+    Some(titles)
+}
+
+#[derive(Default)]
+struct CursorTitleRead {
+    titles: HashMap<String, String>,
+    retries: HashMap<String, String>,
+    misses: HashSet<String>,
+}
+
+fn read_cursor_titles(
+    db_path: &Path,
+    wanted: &[String],
+    cached_legacy: Option<&HashMap<String, String>>,
+) -> Option<(CursorTitleRead, Option<HashMap<String, String>>)> {
+    let db = open_readonly(db_path)?;
+    let has_header_table = {
+        let mut statement = db
+            .prepare(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'composerHeaders'",
+            )
+            .ok()?;
+        statement.exists([]).ok()?
+    };
+    let mut read = CursorTitleRead::default();
+    let mut eligible = HashSet::new();
+    let mut failed = HashSet::new();
+    if !has_header_table {
+        eligible.extend(wanted.iter().cloned());
+    } else {
+        match db.prepare("SELECT value FROM composerHeaders WHERE composerId = ?") {
+            Ok(mut statement) => {
+                for id in wanted {
+                    match statement.query_row([id.as_str()], |row| Ok(sqlite_json_input(row, 0))) {
+                        Ok(input) => {
+                            let title = parse_cursor_header_title(input);
+                            if title.is_empty() {
+                                eligible.insert(id.clone());
+                            } else {
+                                read.titles.insert(id.clone(), title);
+                            }
+                        }
+                        Err(rusqlite::Error::QueryReturnedNoRows) => {
+                            eligible.insert(id.clone());
+                        }
+                        Err(_) => {
+                            failed.insert(id.clone());
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                failed.extend(wanted.iter().cloned());
+            }
+        }
+    }
+
+    let mut legacy_titles = cached_legacy.cloned();
+    if !eligible.is_empty() || !failed.is_empty() {
+        if legacy_titles.is_none() {
+            legacy_titles = read_cursor_legacy_titles(&db);
+        }
+        if let Some(legacy) = &legacy_titles {
+            for id in eligible {
+                if let Some(title) = legacy.get(&id) {
+                    read.titles.insert(id, title.clone());
+                } else {
+                    read.misses.insert(id);
+                }
+            }
+            for id in failed {
+                if let Some(title) = legacy.get(&id) {
+                    read.retries.insert(id, title.clone());
+                }
+            }
+        }
+    }
+    Some((read, legacy_titles))
+}
+
+fn resolve_cursor_titles_for_candidates(
+    session_ids: &[String],
+    candidates: &[PathBuf],
+    cache: &mut CursorTitleCache,
+) -> HashMap<String, TitleAnswer> {
+    let mut answers = HashMap::new();
+    if session_ids.is_empty() {
+        return answers;
+    }
+    let mut retry_titles = HashMap::new();
+    for db_path in candidates {
+        let Some(stamp) = cursor_database_stamp(db_path) else {
+            continue;
+        };
+        let existing = cache.stores.get(db_path).cloned().unwrap_or_default();
+        let mut cached = if existing.stamp == stamp {
+            existing
+        } else {
+            CursorTitleStoreCache {
+                stamp,
+                titles: HashMap::new(),
+                misses: HashSet::new(),
+                legacy_titles: None,
+            }
+        };
+        let wanted = session_ids
+            .iter()
+            .filter(|id| !cached.titles.contains_key(*id) && !cached.misses.contains(*id))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !wanted.is_empty()
+            && let Some((read, legacy_titles)) =
+                read_cursor_titles(db_path, &wanted, cached.legacy_titles.as_ref())
+        {
+            for (id, title) in read.titles {
+                cached.titles.insert(id, title);
+            }
+            for id in read.misses {
+                cached.misses.insert(id);
+            }
+            if let Some(legacy_titles) = legacy_titles {
+                cached.legacy_titles = Some(legacy_titles);
+            }
+            for (id, title) in read.retries {
+                retry_titles.insert(id, title);
+            }
+        }
+        cache.stores.insert(db_path.clone(), cached.clone());
+        for session_id in session_ids {
+            if answers.contains_key(session_id) {
+                continue;
+            }
+            let title = cached
+                .titles
+                .get(session_id)
+                .or_else(|| retry_titles.get(session_id));
+            if let Some(title) = title {
+                answers.insert(
+                    session_id.clone(),
+                    TitleAnswer {
+                        title: Some(title.clone()),
+                        ..TitleAnswer::default()
+                    },
+                );
+            }
+        }
+    }
+    answers
+}
+
+fn resolve_cursor_titles(
+    session_ids: &[String],
+    home: &Path,
+    env: &HashMap<String, String>,
+    cache: &mut CursorTitleCache,
+) -> HashMap<String, TitleAnswer> {
+    let candidates = cursor_desktop_state_candidates(home, env, crate::pricing::host_platform());
+    resolve_cursor_titles_for_candidates(session_ids, &candidates, cache)
+}
+
 fn push_candidate(candidates: &mut Vec<PathBuf>, path: PathBuf) {
     if !candidates.iter().any(|existing| existing == &path) {
         candidates.push(path);
@@ -2302,7 +2631,7 @@ pub fn apply_session_title_metadata(
     state: &mut SessionTitleState,
     capture_scan_fallbacks: bool,
 ) {
-    let mut cache = AntigravityTitleCache::default();
+    let mut cache = SessionTitleCache::default();
     apply_session_title_metadata_with_cache_and_projects(
         periods,
         home,
@@ -2324,7 +2653,7 @@ pub fn apply_session_title_metadata_with_cache(
     env: &HashMap<String, String>,
     state: &mut SessionTitleState,
     capture_scan_fallbacks: bool,
-    antigravity_cache: &mut AntigravityTitleCache,
+    title_cache: &mut SessionTitleCache,
 ) {
     apply_session_title_metadata_with_cache_and_projects(
         periods,
@@ -2332,7 +2661,7 @@ pub fn apply_session_title_metadata_with_cache(
         env,
         state,
         capture_scan_fallbacks,
-        antigravity_cache,
+        title_cache,
         CatalogProjectContext {
             resolve_projects: true,
             data_dir: home,
@@ -2347,7 +2676,7 @@ pub fn apply_session_title_metadata_with_cache_and_projects(
     env: &HashMap<String, String>,
     state: &mut SessionTitleState,
     capture_scan_fallbacks: bool,
-    antigravity_cache: &mut AntigravityTitleCache,
+    title_cache: &mut SessionTitleCache,
     project_context: CatalogProjectContext<'_>,
 ) {
     if capture_scan_fallbacks {
@@ -2381,10 +2710,18 @@ pub fn apply_session_title_metadata_with_cache_and_projects(
         home,
         env,
         state,
-        antigravity_cache,
+        &mut title_cache.antigravity,
         project_context,
     ) {
         answers.insert(format!("antigravity:{key}"), answer);
+    }
+    let cursor_ids = refs
+        .iter()
+        .filter(|(client, _)| client == "cursor")
+        .map(|(_, id)| id.clone())
+        .collect::<Vec<_>>();
+    for (key, answer) in resolve_cursor_titles(&cursor_ids, home, env, &mut title_cache.cursor) {
+        answers.insert(format!("cursor:{key}"), answer);
     }
 
     for (key, answer) in &answers {
@@ -3136,7 +3473,7 @@ mod tests {
         );
         let env = HashMap::new();
         let mut state = SessionTitleState::default();
-        let mut cache = AntigravityTitleCache::default();
+        let mut cache = SessionTitleCache::default();
         let mut periods = Map::new();
         periods.insert(
             String::from("today"),
@@ -3220,7 +3557,7 @@ mod tests {
             "allTime": {},
             "labels": {project_id: "anchored-project"}
         }));
-        let mut cache = AntigravityTitleCache::default();
+        let mut cache = SessionTitleCache::default();
         let mut periods = Map::new();
         periods.insert(String::from("today"), antigravity_scan_period("anti", None));
         apply_session_title_metadata_with_cache_and_projects(
@@ -3290,7 +3627,7 @@ mod tests {
         let env = HashMap::new();
         let key = "antigravity:anti";
         let mut state = SessionTitleState::default();
-        let mut cache = AntigravityTitleCache::default();
+        let mut cache = SessionTitleCache::default();
         let mut periods = Map::new();
         periods.insert(String::from("today"), antigravity_scan_period("anti", None));
         apply_session_title_metadata_with_cache_and_projects(
@@ -3390,7 +3727,7 @@ mod tests {
         insert_antigravity_provider(&t3_file, "anti-native", "T3 ACP title");
         let env = HashMap::new();
         let mut state = SessionTitleState::default();
-        let mut cache = AntigravityTitleCache::default();
+        let mut cache = SessionTitleCache::default();
         let mut periods = Map::new();
         periods.insert(
             String::from("today"),
@@ -3493,7 +3830,7 @@ mod tests {
         );
         let env = HashMap::new();
         let mut state = SessionTitleState::default();
-        let mut cache = AntigravityTitleCache::default();
+        let mut cache = SessionTitleCache::default();
         let mut periods = Map::new();
         periods.insert(
             String::from("today"),
@@ -3555,7 +3892,7 @@ mod tests {
         );
         let env = HashMap::new();
         let mut state = SessionTitleState::default();
-        let mut cache = AntigravityTitleCache::default();
+        let mut cache = SessionTitleCache::default();
         let mut periods = Map::new();
         periods.insert(
             String::from("today"),
@@ -3612,7 +3949,7 @@ mod tests {
             true,
         );
         let mut state = SessionTitleState::default();
-        let mut cache = AntigravityTitleCache::default();
+        let mut cache = SessionTitleCache::default();
         let mut periods = Map::new();
         periods.insert(
             String::from("today"),
@@ -3654,7 +3991,7 @@ mod tests {
         let env = HashMap::new();
         let key = "antigravity:anti-native";
         let mut state = SessionTitleState::default();
-        let mut cache = AntigravityTitleCache::default();
+        let mut cache = SessionTitleCache::default();
         let mut periods = Map::new();
         periods.insert(
             String::from("today"),
@@ -3684,7 +4021,7 @@ mod tests {
 
         let (titles, sources) = state.ledger_values();
         let mut cold_state = SessionTitleState::from_anchor(Some(&titles), Some(&sources));
-        let mut cold_cache = AntigravityTitleCache::default();
+        let mut cold_cache = SessionTitleCache::default();
         let mut cold_periods = Map::new();
         cold_periods.insert(
             String::from("today"),
@@ -3950,7 +4287,7 @@ mod tests {
         let env = HashMap::new();
         let key = "antigravity:anti-cross";
         let mut state = SessionTitleState::default();
-        let mut cache = AntigravityTitleCache::default();
+        let mut cache = SessionTitleCache::default();
         let fresh_periods = || {
             let mut periods = Map::new();
             periods.insert(
@@ -4012,7 +4349,7 @@ mod tests {
         let env = HashMap::new();
         let key = "antigravity:anti-busy";
         let mut state = SessionTitleState::default();
-        let mut cache = AntigravityTitleCache::default();
+        let mut cache = SessionTitleCache::default();
         let fresh_periods = || {
             let mut periods = Map::new();
             periods.insert(
@@ -4053,6 +4390,7 @@ mod tests {
         );
         assert!(
             !cache
+                .antigravity
                 .stores
                 .get(&path)
                 .is_some_and(|cached| cached.validated_ids.contains("anti-busy")),
@@ -4100,7 +4438,7 @@ mod tests {
         let env = HashMap::new();
         let key = "antigravity:anti-miss";
         let mut state = SessionTitleState::default();
-        let mut cache = AntigravityTitleCache::default();
+        let mut cache = SessionTitleCache::default();
         let fresh_periods = || {
             let mut periods = Map::new();
             periods.insert(
@@ -4231,7 +4569,7 @@ mod tests {
         let env = HashMap::new();
         let key = "antigravity:anti-native";
         let mut state = SessionTitleState::default();
-        let mut cache = AntigravityTitleCache::default();
+        let mut cache = SessionTitleCache::default();
         let mut periods = Map::new();
         periods.insert(
             String::from("today"),
@@ -4271,7 +4609,7 @@ mod tests {
 
         let (titles, sources) = state.ledger_values();
         let mut cold_state = SessionTitleState::from_anchor(Some(&titles), Some(&sources));
-        let mut cold_cache = AntigravityTitleCache::default();
+        let mut cold_cache = SessionTitleCache::default();
         let mut cold_periods = Map::new();
         cold_periods.insert(
             String::from("today"),
@@ -4308,7 +4646,7 @@ mod tests {
         drop(db);
         let env = HashMap::new();
         let mut state = SessionTitleState::default();
-        let mut cache = AntigravityTitleCache::default();
+        let mut cache = SessionTitleCache::default();
         let mut periods = Map::new();
         periods.insert(
             String::from("today"),
@@ -4324,6 +4662,7 @@ mod tests {
         );
         assert!(
             !cache
+                .antigravity
                 .stores
                 .get(&path)
                 .is_some_and(|cached| cached.misses.contains("anti-native")),
@@ -4331,7 +4670,7 @@ mod tests {
         );
 
         write_summary_db(&path, &[], true, true);
-        let mut cache = AntigravityTitleCache::default();
+        let mut cache = SessionTitleCache::default();
         apply_session_title_metadata_with_cache(
             &mut periods,
             &root,
@@ -4342,6 +4681,7 @@ mod tests {
         );
         assert!(
             cache
+                .antigravity
                 .stores
                 .get(&path)
                 .is_some_and(|cached| cached.misses.contains("anti-native")),
@@ -4393,5 +4733,541 @@ mod tests {
                     .join("conversation_summaries.db")
             )
         );
+    }
+
+    // ---- Cursor state.vscdb plain-title evidence ----
+
+    fn cursor_host_db(root: &Path) -> PathBuf {
+        cursor_desktop_state_candidates(root, &HashMap::new(), crate::pricing::host_platform())
+            .into_iter()
+            .next()
+            .unwrap()
+    }
+
+    fn write_cursor_db(
+        path: &Path,
+        modern_rows: Option<&[(&str, &str)]>,
+        legacy_json: Option<&str>,
+    ) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+        let db = Connection::open(path).unwrap();
+        db.execute_batch("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);")
+            .unwrap();
+        if let Some(rows) = modern_rows {
+            db.execute_batch(
+                "CREATE TABLE composerHeaders (composerId TEXT PRIMARY KEY, value TEXT);",
+            )
+            .unwrap();
+            for (id, value) in rows {
+                db.execute(
+                    "INSERT INTO composerHeaders VALUES (?, ?)",
+                    rusqlite::params![id, value],
+                )
+                .unwrap();
+            }
+        }
+        if let Some(json) = legacy_json {
+            db.execute(
+                "INSERT INTO ItemTable VALUES ('composer.composerHeaders', ?)",
+                rusqlite::params![json],
+            )
+            .unwrap();
+        }
+        db.close().unwrap();
+    }
+
+    fn cursor_scan_period(id: &str, title: Option<&str>) -> Value {
+        let mut row = serde_json::json!({
+            "client":"cursor","sessionId":id,"totalTokens":7,"costUsd":0.25
+        });
+        if let Some(title) = title {
+            row["title"] = Value::from(title);
+        }
+        serde_json::json!({"sessions": {format!("cursor:{id}"): row}})
+    }
+
+    #[test]
+    fn cursor_modern_title_overrides_scan_title_and_preserves_usage_rows() {
+        let root = temp_root("cursor-modern");
+        let path = cursor_host_db(&root);
+        write_cursor_db(
+            &path,
+            Some(&[(
+                "s1",
+                r#"{"name":"  Modern   title ","lastUpdatedAt":1,"text":"private conversation text","checkpoints":"encrypted-checkpoint"}"#,
+            )]),
+            Some(r#"{"allComposers":[{"composerId":"s1","name":"Legacy name"}]}"#),
+        );
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions": {
+                "cursor:s1": {
+                    "client":"cursor","sessionId":"s1","totalTokens":7,"costUsd":0.25,
+                    "title":"Scan title"
+                },
+                "cursor:s2": {
+                    "client":"cursor","sessionId":"s2","totalTokens":3,"costUsd":0.1,
+                    "title":"Scan-only title"
+                }
+            }}),
+        );
+        apply_session_title_metadata(&mut periods, &root, &env, &mut state, true);
+        let sessions = &periods["today"]["sessions"];
+        assert_eq!(
+            sessions["cursor:s1"]["title"], "Modern title",
+            "the modern table wins over the scan title, the legacy index and whitespace noise"
+        );
+        assert_eq!(sessions["cursor:s1"]["totalTokens"], 7);
+        assert_eq!(sessions["cursor:s1"]["costUsd"], 0.25);
+        assert_eq!(
+            sessions["cursor:s2"]["title"], "Scan-only title",
+            "a session without catalog evidence keeps the scan title"
+        );
+        let serialized = serde_json::to_string(&sessions["cursor:s1"]).unwrap();
+        for private in [
+            "private conversation text",
+            "encrypted-checkpoint",
+            "lastUpdatedAt",
+        ] {
+            assert!(
+                !serialized.contains(private),
+                "{private} must never reach the row"
+            );
+        }
+        let metadata = serde_json::to_string(&state.metadata_cache).unwrap();
+        assert!(!metadata.contains("private conversation text"));
+        assert!(!metadata.contains("encrypted-checkpoint"));
+    }
+
+    #[test]
+    fn cursor_legacy_index_answers_when_the_modern_table_is_absent() {
+        let root = temp_root("cursor-legacy-only");
+        let path = root.join("state.vscdb");
+        write_cursor_db(
+            &path,
+            None,
+            Some(r#"{"allComposers":[{"composerId":"l1","name":"Legacy title"}]}"#),
+        );
+        let mut cache = CursorTitleCache::default();
+        let answers = resolve_cursor_titles_for_candidates(
+            &[String::from("l1")],
+            std::slice::from_ref(&path),
+            &mut cache,
+        );
+        assert_eq!(answers["l1"].title.as_deref(), Some("Legacy title"));
+        assert!(
+            cache.stores[&path]
+                .titles
+                .get("l1")
+                .is_some_and(|title| title == "Legacy title"),
+            "a legacy answer for a table-less database is a definitive answer and caches"
+        );
+    }
+
+    #[test]
+    fn cursor_unanswered_modern_rows_fall_through_to_the_legacy_index() {
+        let root = temp_root("cursor-unanswered");
+        let path = root.join("state.vscdb");
+        write_cursor_db(
+            &path,
+            Some(&[
+                ("m1", "{malformed"),
+                ("m2", r#"{"name":"   "}"#),
+                ("m4", r#"{"name":"Modern four"}"#),
+                ("m5", r#"{"name":42}"#),
+            ]),
+            Some(concat!(
+                r#"{"allComposers":["#,
+                r#"{"composerId":"m1","name":"Legacy one"},"#,
+                r#"{"composerId":"m2","name":"Legacy two"},"#,
+                r#"{"composerId":"m3","name":"Legacy three"},"#,
+                r#"{"composerId":"m4","name":"Legacy four"},"#,
+                r#"{"composerId":"m5","name":"Legacy five"}"#,
+                r#"]}"#
+            )),
+        );
+        let mut cache = CursorTitleCache::default();
+        let ids = ["m1", "m2", "m3", "m4", "m5"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        let answers =
+            resolve_cursor_titles_for_candidates(&ids, std::slice::from_ref(&path), &mut cache);
+        assert_eq!(
+            answers["m1"].title.as_deref(),
+            Some("Legacy one"),
+            "malformed row"
+        );
+        assert_eq!(
+            answers["m2"].title.as_deref(),
+            Some("Legacy two"),
+            "empty-name row"
+        );
+        assert_eq!(
+            answers["m3"].title.as_deref(),
+            Some("Legacy three"),
+            "missing row"
+        );
+        assert_eq!(
+            answers["m4"].title.as_deref(),
+            Some("Modern four"),
+            "modern wins"
+        );
+        assert_eq!(
+            answers["m5"].title.as_deref(),
+            Some("Legacy five"),
+            "non-string name"
+        );
+        let cached = &cache.stores[&path];
+        for id in ["m1", "m2", "m3", "m4", "m5"] {
+            assert!(
+                cached.titles.contains_key(id),
+                "{id}: an unanswered modern row is a definitive non-answer, so the legacy title caches"
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_definitive_miss_is_cached_until_the_fingerprint_changes() {
+        let root = temp_root("cursor-miss");
+        let path = root.join("state.vscdb");
+        write_cursor_db(&path, Some(&[]), Some(r#"{"allComposers":[]}"#));
+        let mut cache = CursorTitleCache::default();
+        let ids = vec![String::from("x1")];
+        let answers =
+            resolve_cursor_titles_for_candidates(&ids, std::slice::from_ref(&path), &mut cache);
+        assert!(answers.is_empty());
+        assert!(
+            cache.stores[&path].misses.contains("x1"),
+            "both stores answered nothing: the miss is definitive for this fingerprint"
+        );
+        let answers =
+            resolve_cursor_titles_for_candidates(&ids, std::slice::from_ref(&path), &mut cache);
+        assert!(answers.is_empty(), "the cached miss is stable across ticks");
+
+        let db = Connection::open(&path).unwrap();
+        db.execute(
+            "INSERT INTO composerHeaders VALUES ('x1', ?)",
+            rusqlite::params![format!(
+                "{{\"name\":\"Landed\",\"pad\":\"{}\"}}",
+                "p".repeat(4096)
+            )],
+        )
+        .unwrap();
+        db.close().unwrap();
+        let answers =
+            resolve_cursor_titles_for_candidates(&ids, std::slice::from_ref(&path), &mut cache);
+        assert_eq!(
+            answers["x1"].title.as_deref(),
+            Some("Landed"),
+            "a changed fingerprint discards the cached miss and re-reads the store"
+        );
+        assert!(!cache.stores[&path].misses.contains("x1"));
+    }
+
+    #[test]
+    fn cursor_modern_read_failure_is_retry_only_and_never_cached() {
+        let root = temp_root("cursor-retry");
+        let path = root.join("state.vscdb");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(concat!(
+            "CREATE TABLE composerHeaders (composerId TEXT PRIMARY KEY);",
+            "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);"
+        ))
+        .unwrap();
+        db.execute(
+            "INSERT INTO ItemTable VALUES ('composer.composerHeaders', ?)",
+            rusqlite::params![r#"{"allComposers":[{"composerId":"r1","name":"Legacy retry"}]}"#],
+        )
+        .unwrap();
+        db.close().unwrap();
+
+        let mut cache = CursorTitleCache::default();
+        let ids = vec![String::from("r1")];
+        let answers =
+            resolve_cursor_titles_for_candidates(&ids, std::slice::from_ref(&path), &mut cache);
+        assert_eq!(
+            answers["r1"].title.as_deref(),
+            Some("Legacy retry"),
+            "the table exists but the query cannot prepare: legacy answers for display"
+        );
+        assert!(
+            cache.stores[&path].titles.is_empty() && cache.stores[&path].misses.is_empty(),
+            "a read failure is retry-only: nothing is pinned into the fingerprint cache"
+        );
+        let answers =
+            resolve_cursor_titles_for_candidates(&ids, std::slice::from_ref(&path), &mut cache);
+        assert_eq!(
+            answers["r1"].title.as_deref(),
+            Some("Legacy retry"),
+            "the retry-only title is re-read every tick rather than pinned"
+        );
+
+        write_cursor_db(
+            &path,
+            Some(&[("r1", r#"{"name":"Modern fixed"}"#)]),
+            Some(r#"{"allComposers":[{"composerId":"r1","name":"Legacy retry"}]}"#),
+        );
+        let answers =
+            resolve_cursor_titles_for_candidates(&ids, std::slice::from_ref(&path), &mut cache);
+        assert_eq!(
+            answers["r1"].title.as_deref(),
+            Some("Modern fixed"),
+            "once the modern read succeeds its answer replaces the retry-only one"
+        );
+        assert_eq!(
+            cache.stores[&path].titles.get("r1").map(String::as_str),
+            Some("Modern fixed")
+        );
+    }
+
+    #[test]
+    fn cursor_legacy_read_failure_is_transient_not_definitive() {
+        let root = temp_root("cursor-legacy-transient");
+        let path = root.join("state.vscdb");
+        write_cursor_db(&path, Some(&[]), Some("{malformed legacy"));
+        let mut cache = CursorTitleCache::default();
+        let ids = vec![String::from("t1")];
+        let answers =
+            resolve_cursor_titles_for_candidates(&ids, std::slice::from_ref(&path), &mut cache);
+        assert!(answers.is_empty());
+        assert!(
+            !cache.stores[&path].misses.contains("t1"),
+            "a malformed legacy index is a failed read: no definitive miss is cached"
+        );
+        write_cursor_db(
+            &path,
+            Some(&[]),
+            Some(r#"{"allComposers":[{"composerId":"t1","name":"Recovered"}]}"#),
+        );
+        let answers =
+            resolve_cursor_titles_for_candidates(&ids, std::slice::from_ref(&path), &mut cache);
+        assert_eq!(answers["t1"].title.as_deref(), Some("Recovered"));
+    }
+
+    #[test]
+    fn cursor_stores_answer_independently_in_candidate_order() {
+        let root = temp_root("cursor-stores");
+        let store_a = root.join("a/state.vscdb");
+        let store_b = root.join("b/state.vscdb");
+        write_cursor_db(&store_a, Some(&[]), Some(r#"{"allComposers":[]}"#));
+        write_cursor_db(&store_b, Some(&[("s1", r#"{"name":"Store B"}"#)]), None);
+        let mut cache = CursorTitleCache::default();
+        let ids = vec![String::from("s1")];
+        let answers = resolve_cursor_titles_for_candidates(
+            &ids,
+            &[store_a.clone(), store_b.clone()],
+            &mut cache,
+        );
+        assert_eq!(
+            answers["s1"].title.as_deref(),
+            Some("Store B"),
+            "a definitive miss in one store cannot hide another store's answer"
+        );
+        assert!(cache.stores[&store_a].misses.contains("s1"));
+
+        write_cursor_db(&store_a, Some(&[("s1", r#"{"name":"Store A"}"#)]), None);
+        let answers = resolve_cursor_titles_for_candidates(
+            &ids,
+            &[store_a.clone(), store_b.clone()],
+            &mut cache,
+        );
+        assert_eq!(
+            answers["s1"].title.as_deref(),
+            Some("Store A"),
+            "candidate order picks the first positive answer"
+        );
+
+        let missing = root.join("missing/state.vscdb");
+        let answers =
+            resolve_cursor_titles_for_candidates(&ids, &[missing, store_b.clone()], &mut cache);
+        assert_eq!(
+            answers["s1"].title.as_deref(),
+            Some("Store B"),
+            "an absent store is skipped entirely without masking the next candidate"
+        );
+    }
+
+    #[test]
+    fn cursor_empty_database_without_either_table_is_transient() {
+        let root = temp_root("cursor-empty-db");
+        let path = root.join("state.vscdb");
+        std::fs::create_dir_all(&root).unwrap();
+        // A valid SQLite database that has neither composerHeaders nor even
+        // ItemTable: the legacy prepare fails, so nothing is definitive.
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE unrelated (key TEXT);")
+            .unwrap();
+        db.close().unwrap();
+        let mut cache = CursorTitleCache::default();
+        let ids = vec![String::from("e1")];
+        let answers =
+            resolve_cursor_titles_for_candidates(&ids, std::slice::from_ref(&path), &mut cache);
+        assert!(answers.is_empty());
+        assert!(
+            !cache.stores[&path].misses.contains("e1"),
+            "without ItemTable the legacy index cannot even be read: the miss is not definitive"
+        );
+    }
+
+    #[test]
+    fn cursor_missing_or_unreadable_store_caches_nothing() {
+        let root = temp_root("cursor-unreadable");
+        let missing = root.join("missing/state.vscdb");
+        let mut cache = CursorTitleCache::default();
+        let ids = vec![String::from("u1")];
+        let answers =
+            resolve_cursor_titles_for_candidates(&ids, std::slice::from_ref(&missing), &mut cache);
+        assert!(answers.is_empty());
+        assert!(
+            !cache.stores.contains_key(&missing),
+            "a store without a database stamp is skipped before any cache write"
+        );
+
+        let corrupt = root.join("corrupt/state.vscdb");
+        std::fs::create_dir_all(corrupt.parent().unwrap()).unwrap();
+        std::fs::write(&corrupt, b"not a sqlite database").unwrap();
+        let answers =
+            resolve_cursor_titles_for_candidates(&ids, std::slice::from_ref(&corrupt), &mut cache);
+        assert!(answers.is_empty());
+        let cached = &cache.stores[&corrupt];
+        assert!(
+            cached.titles.is_empty() && cached.misses.is_empty(),
+            "an unreadable database is transient evidence: neither titles nor misses are pinned"
+        );
+    }
+
+    #[test]
+    fn cursor_clean_title_matches_js_whitespace_and_code_point_boundaries() {
+        assert_eq!(cursor_clean_title(Some("  a \t\n\r b  ")), "a b");
+        assert_eq!(cursor_clean_title(Some("\u{feff}x\u{feff}")), "x");
+        assert_eq!(
+            cursor_clean_title(Some("\u{a0}\u{2028}y\u{2029}\u{a0}")),
+            "y"
+        );
+        assert_eq!(
+            cursor_clean_title(Some("a\u{200b}b")),
+            "a\u{200b}b",
+            "zero-width space is not JS whitespace"
+        );
+        assert_eq!(cursor_clean_title(None), "");
+        assert_eq!(cursor_clean_title(Some("   ")), "");
+        let long = "a".repeat(100);
+        let cleaned = cursor_clean_title(Some(&long));
+        assert_eq!(cleaned.chars().count(), 96);
+        assert!(
+            !cleaned.ends_with('…'),
+            "cursor titles truncate without an ellipsis"
+        );
+        let astral = format!("{}😀😀", "x".repeat(95));
+        let cleaned = cursor_clean_title(Some(&astral));
+        assert_eq!(
+            cleaned.chars().count(),
+            96,
+            "astral characters count as one code point"
+        );
+        assert_eq!(cleaned.chars().filter(|c| *c == '😀').count(), 1);
+    }
+
+    #[test]
+    fn cursor_desktop_candidates_match_js_platform_layout() {
+        let home = Path::new("/home/user");
+        assert_eq!(
+            cursor_desktop_state_candidates(home, &HashMap::new(), "darwin"),
+            vec![home.join("Library/Application Support/Cursor/User/globalStorage/state.vscdb")]
+        );
+        assert_eq!(
+            cursor_desktop_state_candidates(home, &HashMap::new(), "linux"),
+            vec![home.join(".config/Cursor/User/globalStorage/state.vscdb")]
+        );
+        let env = HashMap::from([(String::from("APPDATA"), String::from("  X:\\Roaming  "))]);
+        let candidates = cursor_desktop_state_candidates(home, &env, "win32");
+        assert_eq!(
+            candidates,
+            vec![
+                Path::new("X:\\Roaming").join("Cursor/User/globalStorage/state.vscdb"),
+                home.join("AppData/Roaming/Cursor/User/globalStorage/state.vscdb"),
+            ],
+            "a nonblank APPDATA is trimmed and ordered first"
+        );
+        let roaming = home.join("AppData/Roaming").to_string_lossy().into_owned();
+        let env = HashMap::from([(String::from("APPDATA"), roaming)]);
+        assert_eq!(
+            cursor_desktop_state_candidates(home, &env, "win32").len(),
+            1,
+            "duplicate candidates collapse"
+        );
+        let env = HashMap::from([(String::from("APPDATA"), String::from("   "))]);
+        assert_eq!(
+            cursor_desktop_state_candidates(home, &env, "win32").len(),
+            1,
+            "a blank APPDATA is ignored"
+        );
+    }
+
+    #[test]
+    fn cursor_title_propagates_to_wider_periods_and_stays_out_of_the_catalog_ledger() {
+        let root = temp_root("cursor-propagate");
+        let path = cursor_host_db(&root);
+        write_cursor_db(&path, Some(&[("s1", r#"{"name":"Watch title"}"#)]), None);
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let mut periods = Map::new();
+        periods.insert(String::from("today"), cursor_scan_period("s1", None));
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+        );
+        let today = periods.remove("today").unwrap();
+        assert_eq!(today["sessions"]["cursor:s1"]["title"], "Watch title");
+        let (titles, sources) = state.ledger_values();
+        assert!(
+            titles.as_object().is_none_or(|entries| entries.is_empty()),
+            "a plain cursor title is re-resolved evidence, not catalog-ledger provenance"
+        );
+        assert!(sources.as_object().is_none_or(|entries| entries.is_empty()));
+
+        let mut derived = Map::new();
+        derived.insert(
+            String::from("month"),
+            serde_json::json!({"sessions": {"cursor:s1": {
+                "client":"cursor","sessionId":"s1","totalTokens":7,"costUsd":0.25,
+                "title":"Stale anchor title"
+            }}}),
+        );
+        derived.insert(
+            String::from("allTime"),
+            serde_json::json!({"sessions": {"cursor:s1": {
+                "client":"cursor","sessionId":"s1","totalTokens":7,"costUsd":0.25
+            }}}),
+        );
+        let mut propagation = state.propagation_metadata();
+        crate::sessionpropagation::propagate_today_projects(&today, &mut derived, &mut propagation);
+        assert_eq!(
+            derived["month"]["sessions"]["cursor:s1"]["title"], "Watch title",
+            "the freshly resolved title replaces the anchored stale one"
+        );
+        assert_eq!(
+            derived["allTime"]["sessions"]["cursor:s1"]["title"], "Watch title",
+            "the title propagates into rows that never carried one"
+        );
+        assert_eq!(derived["month"]["sessions"]["cursor:s1"]["totalTokens"], 7);
+        assert_eq!(derived["allTime"]["sessions"]["cursor:s1"]["costUsd"], 0.25);
     }
 }
