@@ -1447,7 +1447,7 @@ async fn collect_usage_once_with_command(
         title_periods.insert(String::from("month"), month.clone());
         title_periods.insert(String::from("allTime"), all_time.clone());
     }
-    crate::sessiontitles::apply_session_title_metadata_with_cache_and_projects(
+    crate::sessiontitles::apply_session_title_metadata_with_cache_projects_and_now(
         &mut title_periods,
         Path::new(&home),
         env,
@@ -1459,6 +1459,7 @@ async fn collect_usage_once_with_command(
             data_dir,
             windows_file_urls: crate::pricing::host_platform() == "win32",
         },
+        collected_ms,
     );
     if let Some(value) = title_periods.remove("today") {
         today = value;
@@ -4741,12 +4742,15 @@ else:
         };
         std::fs::create_dir_all(&storage).unwrap();
         let db_path = storage.join("state.vscdb");
-        let write_store = |name: &str| {
+        let write_store = |name: &str, turn_state: Option<String>| {
             let _ = std::fs::remove_file(&db_path);
+            let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
             let db = rusqlite::Connection::open(&db_path).unwrap();
             db.execute_batch(
                 "CREATE TABLE composerHeaders (composerId TEXT PRIMARY KEY, value TEXT);\
-                 CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);",
+                 CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);\
+                 CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);",
             )
             .unwrap();
             db.execute(
@@ -4754,9 +4758,21 @@ else:
                 [format!("{{\"name\":\"{name}\"}}")],
             )
             .unwrap();
+            if let Some(state) = turn_state {
+                db.execute(
+                    "INSERT INTO cursorDiskKV VALUES ('composerData:s1', ?)",
+                    [state.into_bytes()],
+                )
+                .unwrap();
+            }
             db.close().unwrap();
         };
-        write_store("Composer title");
+        write_store(
+            "Composer title",
+            Some(format!(
+                "{{\"composerId\":\"s1\",\"status\":\"generating\",\"lastUpdatedAt\":{collected_ms}}}"
+            )),
+        );
 
         macro_rules! collect_once {
             ($mode:expr, $at:expr) => {
@@ -4790,6 +4806,10 @@ else:
             );
             assert_eq!(row["totalTokens"], 10);
             assert_eq!(row["costUsd"], 0.5);
+            assert_eq!(
+                row["turnEnded"], false,
+                "{period}: an open Cursor turn is copied"
+            );
         }
         let saved_anchor: Value = serde_json::from_str(
             &std::fs::read_to_string(data_dir.join("collector-anchor.json")).unwrap(),
@@ -4800,7 +4820,13 @@ else:
             "a plain cursor title never enters the catalog-title ledger"
         );
 
-        write_store("Renamed title");
+        write_store(
+            "Renamed title",
+            Some(format!(
+                "{{\"composerId\":\"s1\",\"status\":\"generating\",\"lastUpdatedAt\":{}}}",
+                collected_ms + 1_000
+            )),
+        );
         let renamed = collect_once!(
             CollectionMode::Watch {
                 target_clients: &[],
@@ -4821,13 +4847,59 @@ else:
             );
         }
 
+        write_store(
+            "Renamed title",
+            Some(String::from(
+                "{\"composerId\":\"s1\",\"status\":\"completed\"}",
+            )),
+        );
+        let completed = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            collected_ms + 2_000
+        );
+        for period in ["today", "month", "allTime"] {
+            let row = &completed.summary[period]["sessions"]["cursor:s1"];
+            assert_eq!(
+                row["turnEnded"], true,
+                "{period}: a terminal Cursor turn crosses collection boundaries"
+            );
+            assert_eq!(row["totalTokens"], 10);
+            assert_eq!(row["costUsd"], 0.5);
+        }
+
+        write_store(
+            "Renamed title",
+            Some(String::from(
+                "{\"composerId\":\"s1\",\"status\":\"unknown\"}",
+            )),
+        );
+        let cleared = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            collected_ms + 3_000
+        );
+        for period in ["today", "month", "allTime"] {
+            let row = &cleared.summary[period]["sessions"]["cursor:s1"];
+            assert!(
+                row.get("turnEnded").is_none(),
+                "{period}: a definitive unknown state clears the retained boundary"
+            );
+            assert_eq!(row["totalTokens"], 10);
+            assert_eq!(row["costUsd"], 0.5);
+        }
+
         let _ = std::fs::remove_file(&db_path);
         let retained = collect_once!(
             CollectionMode::Watch {
                 target_clients: &[],
                 force_history: false,
             },
-            collected_ms + 2_000
+            collected_ms + 4_000
         );
         for period in ["today", "month", "allTime"] {
             // Plain titles are positive-only, per-tick evidence: with the store

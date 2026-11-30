@@ -60,6 +60,9 @@ struct TitleAnswer {
     project: Option<(String, String)>,
     catalog_project_resolved: bool,
     parent_session_id: Option<String>,
+    turn_ended: Option<bool>,
+    turn_last_used_at: Option<String>,
+    turn_state_authoritative: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -84,12 +87,20 @@ pub struct AntigravityTitleCache {
     stores: HashMap<PathBuf, AntigravityTitleStoreCache>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct CursorTurnEvidence {
+    ended: bool,
+    last_used_at: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct CursorTitleStoreCache {
     stamp: String,
     titles: HashMap<String, String>,
     misses: HashSet<String>,
     legacy_titles: Option<HashMap<String, String>>,
+    turn_ends: HashMap<String, Option<CursorTurnEvidence>>,
+    turn_retries: HashSet<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1512,14 +1523,134 @@ fn sqlite_json_input(row: &rusqlite::Row<'_>, index: usize) -> Option<(String, b
     }
 }
 
-fn parse_cursor_header_title(input: Option<(String, bool)>) -> String {
+#[derive(Default)]
+struct CursorHeader {
+    title: String,
+    last_updated_at: Option<f64>,
+}
+
+fn parse_cursor_header(input: Option<(String, bool)>) -> CursorHeader {
     let Some((text, _)) = input else {
-        return String::new();
+        return CursorHeader::default();
     };
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
-        return String::new();
+        return CursorHeader::default();
     };
-    cursor_clean_title(value.get("name").and_then(Value::as_str))
+    CursorHeader {
+        title: cursor_clean_title(value.get("name").and_then(Value::as_str)),
+        last_updated_at: value
+            .get("lastUpdatedAt")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && *value > 0.0),
+    }
+}
+
+const RUNNING_WINDOW_MS: f64 = 10.0 * 60.0 * 1000.0;
+const JS_DATE_RANGE_MS: f64 = 8_640_000_000_000_000.0;
+
+fn valid_js_date_ms(value: f64) -> bool {
+    value.is_finite() && value.abs() <= JS_DATE_RANGE_MS
+}
+
+fn iso_from_js_ms(ms: i64) -> String {
+    crate::runtime::iso_from_ms(ms)
+}
+
+fn cursor_timestamp_ms(value: Option<&Value>) -> Option<f64> {
+    let text = jssemantics::string_convert(value?);
+    jssemantics::parse_lenient_date_ms(&text).map(|ms| ms as f64)
+}
+
+fn cursor_has_recent_usage(periods: &Map<String, Value>, id: &str, now_ms: f64) -> bool {
+    ["today", "month", "allTime"].iter().any(|name| {
+        let Some(timestamp) = periods
+            .get(*name)
+            .and_then(|period| period.get("sessions"))
+            .and_then(Value::as_object)
+            .and_then(|sessions| sessions.get(&format!("cursor:{id}")))
+            .and_then(|session| session.get("lastUsedAt"))
+            .and_then(|value| cursor_timestamp_ms(Some(value)))
+        else {
+            return false;
+        };
+        timestamp >= now_ms - RUNNING_WINDOW_MS && timestamp <= now_ms
+    })
+}
+
+fn sqlite_number(row: &rusqlite::Row<'_>, index: usize) -> Option<f64> {
+    match row.get_ref(index).ok()? {
+        ValueRef::Integer(value) => Some(value as f64),
+        ValueRef::Real(value) => Some(value),
+        _ => None,
+    }
+}
+
+fn read_cursor_turn_ends(
+    db: &Connection,
+    wanted_ids: &HashSet<String>,
+    now_ms: f64,
+) -> Result<HashMap<String, Option<CursorTurnEvidence>>, rusqlite::Error> {
+    let mut result = HashMap::new();
+    // composerData also carries conversation text and encrypted checkpoints.
+    // SQLite extracts only the scalar evidence fields; the value itself never
+    // enters Rust memory or the metadata cache.
+    let mut statement = db.prepare(
+        "SELECT json_extract(value, '$.composerId') AS composerId, json_extract(value, '$.status') AS status, json_extract(value, '$.unfinishedRunAt') AS unfinishedRunAt, json_extract(value, '$.lastUpdatedAt') AS lastUpdatedAt FROM cursorDiskKV WHERE key = ? AND json_valid(value)",
+    )?;
+    for id in wanted_ids {
+        let row = statement.query_row([format!("composerData:{id}")], |row| {
+            Ok((
+                sqlite_text(row, 0),
+                sqlite_text(row, 1),
+                sqlite_number(row, 2),
+                sqlite_number(row, 3),
+            ))
+        });
+        let (composer_id, status, unfinished_run_at, last_updated_at) = match row {
+            Ok(values) => values,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                result.insert(id.clone(), None);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        result.insert(id.clone(), None);
+        if composer_id.as_deref() != Some(id.as_str()) {
+            continue;
+        }
+        let unfinished =
+            unfinished_run_at.is_some_and(|value| value > 0.0 && valid_js_date_ms(value));
+        if status.as_deref() == Some("completed")
+            || (status.as_deref() == Some("aborted") && !unfinished)
+        {
+            result.insert(
+                id.clone(),
+                Some(CursorTurnEvidence {
+                    ended: true,
+                    last_used_at: None,
+                }),
+            );
+        } else if status.as_deref() == Some("generating")
+            || (status.as_deref() == Some("aborted") && unfinished)
+        {
+            let active_at = if unfinished {
+                unfinished_run_at
+            } else {
+                last_updated_at
+            };
+            let last_used_at = active_at
+                .filter(|value| *value > 0.0 && *value <= now_ms && valid_js_date_ms(*value))
+                .map(|value| iso_from_js_ms(value as i64));
+            result.insert(
+                id.clone(),
+                Some(CursorTurnEvidence {
+                    ended: false,
+                    last_used_at,
+                }),
+            );
+        }
+    }
+    Ok(result)
 }
 
 fn scalar_string_or_empty(value: Option<&Value>) -> String {
@@ -1564,12 +1695,16 @@ struct CursorTitleRead {
     titles: HashMap<String, String>,
     retries: HashMap<String, String>,
     misses: HashSet<String>,
+    turn_ends: HashMap<String, Option<CursorTurnEvidence>>,
+    turn_read_failed: bool,
 }
 
 fn read_cursor_titles(
     db_path: &Path,
     wanted: &[String],
     cached_legacy: Option<&HashMap<String, String>>,
+    periods: &Map<String, Value>,
+    now_ms: f64,
 ) -> Option<(CursorTitleRead, Option<HashMap<String, String>>)> {
     let db = open_readonly(db_path)?;
     let has_header_table = {
@@ -1583,6 +1718,7 @@ fn read_cursor_titles(
     let mut read = CursorTitleRead::default();
     let mut eligible = HashSet::new();
     let mut failed = HashSet::new();
+    let mut turn_ids: HashSet<String> = wanted.iter().cloned().collect();
     if !has_header_table {
         eligible.extend(wanted.iter().cloned());
     } else {
@@ -1591,11 +1727,18 @@ fn read_cursor_titles(
                 for id in wanted {
                     match statement.query_row([id.as_str()], |row| Ok(sqlite_json_input(row, 0))) {
                         Ok(input) => {
-                            let title = parse_cursor_header_title(input);
-                            if title.is_empty() {
+                            let header = parse_cursor_header(input);
+                            if !cursor_has_recent_usage(periods, id, now_ms)
+                                && header.last_updated_at.is_some_and(|updated| {
+                                    updated < now_ms - RUNNING_WINDOW_MS || updated > now_ms
+                                })
+                            {
+                                turn_ids.remove(id);
+                            }
+                            if header.title.is_empty() {
                                 eligible.insert(id.clone());
                             } else {
-                                read.titles.insert(id.clone(), title);
+                                read.titles.insert(id.clone(), header.title);
                             }
                         }
                         Err(rusqlite::Error::QueryReturnedNoRows) => {
@@ -1633,19 +1776,42 @@ fn read_cursor_titles(
             }
         }
     }
+
+    let disk_table = (|| -> Result<bool, rusqlite::Error> {
+        let mut statement = db.prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cursorDiskKV'",
+        )?;
+        statement.exists([])
+    })();
+    match disk_table {
+        Ok(true) => match read_cursor_turn_ends(&db, &turn_ids, now_ms) {
+            Ok(turn_ends) => read.turn_ends = turn_ends,
+            Err(_) => read.turn_read_failed = true,
+        },
+        Ok(false) => {
+            for id in turn_ids {
+                read.turn_ends.insert(id, None);
+            }
+        }
+        Err(_) => read.turn_read_failed = true,
+    }
     Some((read, legacy_titles))
 }
 
-fn resolve_cursor_titles_for_candidates(
+fn resolve_cursor_titles_for_candidates_with_turns(
     session_ids: &[String],
     candidates: &[PathBuf],
     cache: &mut CursorTitleCache,
+    periods: &Map<String, Value>,
+    now_ms: f64,
+    metadata_cache: &HashMap<String, Value>,
 ) -> HashMap<String, TitleAnswer> {
     let mut answers = HashMap::new();
     if session_ids.is_empty() {
         return answers;
     }
     let mut retry_titles = HashMap::new();
+    let mut unknown_turns = HashSet::new();
     for db_path in candidates {
         let Some(stamp) = cursor_database_stamp(db_path) else {
             continue;
@@ -1654,21 +1820,34 @@ fn resolve_cursor_titles_for_candidates(
         let mut cached = if existing.stamp == stamp {
             existing
         } else {
+            let turn_retries = existing.turn_ends.keys().cloned().collect();
             CursorTitleStoreCache {
                 stamp,
                 titles: HashMap::new(),
                 misses: HashSet::new(),
                 legacy_titles: None,
+                turn_ends: existing.turn_ends,
+                turn_retries,
             }
         };
         let wanted = session_ids
             .iter()
-            .filter(|id| !cached.titles.contains_key(*id) && !cached.misses.contains(*id))
+            .filter(|id| {
+                cached.turn_retries.contains(*id)
+                    || (!cached.turn_ends.contains_key(*id)
+                        && cursor_has_recent_usage(periods, id, now_ms))
+                    || (!cached.titles.contains_key(*id) && !cached.misses.contains(*id))
+            })
             .cloned()
             .collect::<Vec<_>>();
         if !wanted.is_empty()
-            && let Some((read, legacy_titles)) =
-                read_cursor_titles(db_path, &wanted, cached.legacy_titles.as_ref())
+            && let Some((read, legacy_titles)) = read_cursor_titles(
+                db_path,
+                &wanted,
+                cached.legacy_titles.as_ref(),
+                periods,
+                now_ms,
+            )
         {
             for (id, title) in read.titles {
                 cached.titles.insert(id, title);
@@ -1682,28 +1861,137 @@ fn resolve_cursor_titles_for_candidates(
             for (id, title) in read.retries {
                 retry_titles.insert(id, title);
             }
+            if !read.turn_read_failed {
+                for id in &wanted {
+                    cached.turn_ends.remove(id);
+                }
+            }
+            for (id, state) in read.turn_ends {
+                cached.turn_ends.insert(id, state);
+            }
+            for id in &wanted {
+                if read.turn_read_failed {
+                    cached.turn_retries.insert(id.clone());
+                } else {
+                    cached.turn_retries.remove(id);
+                }
+            }
+        }
+
+        let complete_periods = ["today", "month", "allTime"]
+            .iter()
+            .all(|name| periods.contains_key(*name));
+        if complete_periods {
+            let present = |id: &str| {
+                ["today", "month", "allTime"].iter().any(|name| {
+                    periods
+                        .get(*name)
+                        .and_then(|period| period.get("sessions"))
+                        .and_then(Value::as_object)
+                        .is_some_and(|sessions| sessions.contains_key(&format!("cursor:{id}")))
+                })
+            };
+            let gone = cached
+                .turn_ends
+                .keys()
+                .filter(|id| !present(id))
+                .cloned()
+                .collect::<Vec<_>>();
+            for id in gone {
+                cached.turn_ends.remove(&id);
+            }
+            let gone_retries = cached
+                .turn_retries
+                .iter()
+                .filter(|id| !present(id))
+                .cloned()
+                .collect::<Vec<_>>();
+            for id in gone_retries {
+                cached.turn_retries.remove(&id);
+            }
         }
         cache.stores.insert(db_path.clone(), cached.clone());
+
         for session_id in session_ids {
-            if answers.contains_key(session_id) {
-                continue;
-            }
             let title = cached
                 .titles
                 .get(session_id)
                 .or_else(|| retry_titles.get(session_id));
-            if let Some(title) = title {
-                answers.insert(
-                    session_id.clone(),
-                    TitleAnswer {
-                        title: Some(title.clone()),
+            if let Some(title) = title
+                && answers
+                    .get(session_id)
+                    .and_then(|answer: &TitleAnswer| answer.title.as_ref())
+                    .is_none()
+            {
+                let answer = answers
+                    .entry(session_id.clone())
+                    .or_insert_with(|| TitleAnswer {
+                        turn_state_authoritative: true,
                         ..TitleAnswer::default()
-                    },
-                );
+                    });
+                answer.title = Some(title.clone());
+            }
+            match cached.turn_ends.get(session_id) {
+                Some(Some(state)) => {
+                    if answers
+                        .get(session_id)
+                        .and_then(|answer: &TitleAnswer| answer.turn_ended)
+                        .is_none()
+                    {
+                        let answer =
+                            answers
+                                .entry(session_id.clone())
+                                .or_insert_with(|| TitleAnswer {
+                                    turn_state_authoritative: true,
+                                    ..TitleAnswer::default()
+                                });
+                        answer.turn_ended = Some(state.ended);
+                        answer.turn_last_used_at = state.last_used_at.clone();
+                    }
+                }
+                Some(None) => {
+                    unknown_turns.insert(session_id.clone());
+                }
+                None => {}
             }
         }
     }
+    for session_id in unknown_turns {
+        if answers.contains_key(&session_id) {
+            continue;
+        }
+        let had_boolean_boundary = metadata_cache
+            .get(&format!("cursor:{session_id}"))
+            .and_then(|metadata| metadata.get("turnEnded"))
+            .and_then(Value::as_bool)
+            .is_some();
+        if had_boolean_boundary {
+            answers.insert(
+                session_id,
+                TitleAnswer {
+                    turn_state_authoritative: true,
+                    ..TitleAnswer::default()
+                },
+            );
+        }
+    }
     answers
+}
+
+#[cfg(test)]
+fn resolve_cursor_titles_for_candidates(
+    session_ids: &[String],
+    candidates: &[PathBuf],
+    cache: &mut CursorTitleCache,
+) -> HashMap<String, TitleAnswer> {
+    resolve_cursor_titles_for_candidates_with_turns(
+        session_ids,
+        candidates,
+        cache,
+        &Map::new(),
+        crate::runtime::now_ms() as f64,
+        &HashMap::new(),
+    )
 }
 
 fn resolve_cursor_titles(
@@ -1711,9 +1999,19 @@ fn resolve_cursor_titles(
     home: &Path,
     env: &HashMap<String, String>,
     cache: &mut CursorTitleCache,
+    periods: &Map<String, Value>,
+    now_ms: f64,
+    metadata_cache: &HashMap<String, Value>,
 ) -> HashMap<String, TitleAnswer> {
     let candidates = cursor_desktop_state_candidates(home, env, crate::pricing::host_platform());
-    resolve_cursor_titles_for_candidates(session_ids, &candidates, cache)
+    resolve_cursor_titles_for_candidates_with_turns(
+        session_ids,
+        &candidates,
+        cache,
+        periods,
+        now_ms,
+        metadata_cache,
+    )
 }
 
 fn push_candidate(candidates: &mut Vec<PathBuf>, path: PathBuf) {
@@ -2679,6 +2977,29 @@ pub fn apply_session_title_metadata_with_cache_and_projects(
     title_cache: &mut SessionTitleCache,
     project_context: CatalogProjectContext<'_>,
 ) {
+    apply_session_title_metadata_with_cache_projects_and_now(
+        periods,
+        home,
+        env,
+        state,
+        capture_scan_fallbacks,
+        title_cache,
+        project_context,
+        crate::runtime::now_ms(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_session_title_metadata_with_cache_projects_and_now(
+    periods: &mut Map<String, Value>,
+    home: &Path,
+    env: &HashMap<String, String>,
+    state: &mut SessionTitleState,
+    capture_scan_fallbacks: bool,
+    title_cache: &mut SessionTitleCache,
+    project_context: CatalogProjectContext<'_>,
+    metadata_now_ms: i64,
+) {
     if capture_scan_fallbacks {
         state.capture_fallbacks(periods);
     }
@@ -2720,11 +3041,37 @@ pub fn apply_session_title_metadata_with_cache_and_projects(
         .filter(|(client, _)| client == "cursor")
         .map(|(_, id)| id.clone())
         .collect::<Vec<_>>();
-    for (key, answer) in resolve_cursor_titles(&cursor_ids, home, env, &mut title_cache.cursor) {
+    for (key, answer) in resolve_cursor_titles(
+        &cursor_ids,
+        home,
+        env,
+        &mut title_cache.cursor,
+        periods,
+        metadata_now_ms as f64,
+        &state.metadata_cache,
+    ) {
         answers.insert(format!("cursor:{key}"), answer);
     }
 
     for (key, answer) in &answers {
+        if answer.turn_state_authoritative {
+            let mut meta = Map::new();
+            if let Some(title) = &answer.title {
+                meta.insert(String::from("title"), Value::String(title.clone()));
+            }
+            if let Some(ended) = answer.turn_ended {
+                meta.insert(String::from("turnEnded"), Value::Bool(ended));
+            }
+            if let Some(last_used_at) = &answer.turn_last_used_at {
+                meta.insert(
+                    String::from("lastUsedAt"),
+                    Value::String(last_used_at.clone()),
+                );
+            }
+            state
+                .metadata_cache
+                .insert(key.clone(), Value::Object(meta));
+        }
         if answer.catalog_title_null || answer.invalidated_catalog.is_some() {
             state.invalidated_title_keys.insert(key.clone());
             state.t3_titles.insert(key.clone(), None);
@@ -2865,6 +3212,26 @@ pub fn apply_session_title_metadata_with_cache_and_projects(
             }
             if let Some(title) = &answer.title {
                 row.insert(String::from("title"), Value::String(canonical_title(title)));
+            }
+            if answer.turn_state_authoritative {
+                if let Some(last_used_at) = &answer.turn_last_used_at {
+                    let meta_ms = cursor_timestamp_ms(Some(&Value::String(last_used_at.clone())));
+                    let current = row.get("lastUsedAt");
+                    let current_ms = current.and_then(|value| cursor_timestamp_ms(Some(value)));
+                    let renews = !crate::t3identity::truthy_json(current)
+                        || (meta_ms.is_some() && current_ms.is_some_and(|old| meta_ms > Some(old)));
+                    if renews {
+                        row.insert(
+                            String::from("lastUsedAt"),
+                            Value::String(last_used_at.clone()),
+                        );
+                    }
+                }
+                if let Some(ended) = answer.turn_ended {
+                    row.insert(String::from("turnEnded"), Value::Bool(ended));
+                } else {
+                    row.remove("turnEnded");
+                }
             }
         }
     }
@@ -5269,5 +5636,578 @@ mod tests {
         );
         assert_eq!(derived["month"]["sessions"]["cursor:s1"]["totalTokens"], 7);
         assert_eq!(derived["allTime"]["sessions"]["cursor:s1"]["costUsd"], 0.25);
+    }
+
+    fn write_cursor_turn_db(path: &Path, headers: &[(&str, &str)], turns: &[(&str, &[u8])]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+        let db = Connection::open(path).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL;\
+             CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);\
+             CREATE TABLE composerHeaders (composerId TEXT PRIMARY KEY, value TEXT);\
+             CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);",
+        )
+        .unwrap();
+        for (id, value) in headers {
+            db.execute(
+                "INSERT INTO composerHeaders VALUES (?, ?)",
+                rusqlite::params![id, value],
+            )
+            .unwrap();
+        }
+        for (id, value) in turns {
+            db.execute(
+                "INSERT INTO cursorDiskKV VALUES (?, ?)",
+                rusqlite::params![format!("composerData:{id}"), value],
+            )
+            .unwrap();
+        }
+        db.close().unwrap();
+    }
+
+    fn put_cursor_turn(path: &Path, id: &str, value: &[u8]) {
+        let db = Connection::open(path).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO cursorDiskKV VALUES (?, ?)",
+            rusqlite::params![format!("composerData:{id}"), value],
+        )
+        .unwrap();
+        db.close().unwrap();
+    }
+
+    fn replace_cursor_disk_table(path: &Path, with_value: bool) {
+        let db = Connection::open(path).unwrap();
+        db.execute_batch("DROP TABLE cursorDiskKV;").unwrap();
+        if with_value {
+            db.execute_batch("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);")
+                .unwrap();
+        } else {
+            db.execute_batch("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY);")
+                .unwrap();
+        }
+        db.close().unwrap();
+    }
+
+    fn cursor_now_period(id: &str, now_ms: i64) -> Map<String, Value> {
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions": {format!("cursor:{id}"): {
+                "client":"cursor","sessionId":id,"totalTokens":7,"costUsd":0.25,
+                "lastUsedAt": crate::runtime::iso_from_ms(now_ms)
+            }}}),
+        );
+        periods
+    }
+
+    fn apply_cursor_metadata_at(
+        periods: &mut Map<String, Value>,
+        home: &Path,
+        state: &mut SessionTitleState,
+        cache: &mut SessionTitleCache,
+        now_ms: i64,
+    ) {
+        let env = HashMap::new();
+        apply_session_title_metadata_with_cache_projects_and_now(
+            periods,
+            home,
+            &env,
+            state,
+            true,
+            cache,
+            CatalogProjectContext {
+                resolve_projects: true,
+                data_dir: home,
+                windows_file_urls: crate::pricing::host_platform() == "win32",
+            },
+            now_ms,
+        );
+    }
+
+    fn cursor_activity(row: &Value, now_ms: i64) -> String {
+        usage_rs::sessionlive_port::session_activity_state(row.clone(), Some(Value::from(now_ms)))
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn cursor_turn_statuses_drive_running_state_and_never_copy_private_payload_text() {
+        let root = temp_root("cursor-turn-status");
+        let path = cursor_host_db(&root);
+        let now_ms = crate::runtime::now_ms();
+        write_cursor_turn_db(&path, &[("s1", r#"{"name":"Turn"}"#)], &[]);
+        let mut cache = SessionTitleCache::default();
+        let mut state = SessionTitleState::default();
+        let old = crate::runtime::iso_from_ms(now_ms - 3_600_000);
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions": {"cursor:s1": {
+                "client":"cursor","sessionId":"s1","totalTokens":123,"costUsd":0.45,
+                "lastUsedAt": old,
+                "models":{"model":{"totalTokens":123}}
+            }}}),
+        );
+        let mut update = |payload: String, state: &mut SessionTitleState| {
+            put_cursor_turn(&path, "s1", payload.as_bytes());
+            apply_cursor_metadata_at(&mut periods, &root, state, &mut cache, now_ms);
+            let row = periods["today"]["sessions"]["cursor:s1"].clone();
+            assert_eq!(row["totalTokens"], 123);
+            assert_eq!(row["costUsd"], 0.45);
+            assert_eq!(row["models"]["model"]["totalTokens"], 123);
+            row
+        };
+        let private = "private prompt text and encrypted checkpoint bytes";
+        let row = update(
+            format!(
+                r#"{{"composerId":"s1","status":"aborted","unfinishedRunAt":{},"text":"{private}","checkpoints":"encrypted"}}"#,
+                now_ms - 1000
+            ),
+            &mut state,
+        );
+        assert_eq!(row["turnEnded"], false);
+        assert_eq!(cursor_activity(&row, now_ms), "running");
+        let row = update(
+            String::from(r#"{"composerId":"s1","status":"completed"}"#),
+            &mut state,
+        );
+        assert_eq!(row["turnEnded"], true);
+        assert_eq!(cursor_activity(&row, now_ms), "ended");
+        let row = update(
+            format!(r#"{{"composerId":"s1","status":"generating","lastUpdatedAt":{now_ms}}}"#),
+            &mut state,
+        );
+        assert_eq!(
+            row["turnEnded"], false,
+            "an open turn clears the earlier completion"
+        );
+        assert_eq!(cursor_activity(&row, now_ms), "running");
+        let row = update(
+            String::from(r#"{"composerId":"s1","status":"aborted"}"#),
+            &mut state,
+        );
+        assert_eq!(
+            row["turnEnded"], true,
+            "aborted without an unfinished marker is terminal"
+        );
+        assert_eq!(cursor_activity(&row, now_ms), "ended");
+        let row = update(
+            format!(r#"{{"composerId":"s1","status":"aborted","unfinishedRunAt":{now_ms}}}"#),
+            &mut state,
+        );
+        assert_eq!(row["turnEnded"], false);
+        assert_eq!(cursor_activity(&row, now_ms), "running");
+        assert_eq!(cursor_activity(&row, now_ms + 11 * 60_000), "idle");
+        let row_text = serde_json::to_string(&row).unwrap();
+        let metadata_text = serde_json::to_string(&state.metadata_cache).unwrap();
+        for needle in [private, "encrypted", "checkpoints"] {
+            assert!(!row_text.contains(needle));
+            assert!(!metadata_text.contains(needle));
+        }
+    }
+
+    #[test]
+    fn cursor_mismatched_missing_invalid_and_unknown_turn_identities_are_cacheable_nulls() {
+        let root = temp_root("cursor-turn-identity");
+        let path = root.join("state.vscdb");
+        write_cursor_turn_db(
+            &path,
+            &[],
+            &[
+                (
+                    "mismatch",
+                    br#"{"composerId":"other","status":"completed"}"#,
+                ),
+                ("missing", br#"{"status":"generating"}"#),
+                (
+                    "unknown",
+                    br#"{"composerId":"unknown","status":"future-state"}"#,
+                ),
+                ("none", br#"{"composerId":"none","status":"none"}"#),
+                (
+                    "valid",
+                    br#"{"composerId":"valid","status":"completed","text":"private text"}"#,
+                ),
+                ("malformed", b"{broken"),
+            ],
+        );
+        let ids = [
+            "mismatch",
+            "missing",
+            "unknown",
+            "none",
+            "valid",
+            "malformed",
+            "absent",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>();
+        let mut cache = CursorTitleCache::default();
+        let answers = resolve_cursor_titles_for_candidates_with_turns(
+            &ids,
+            std::slice::from_ref(&path),
+            &mut cache,
+            &Map::new(),
+            crate::runtime::now_ms() as f64,
+            &HashMap::new(),
+        );
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers["valid"].turn_ended, Some(true));
+        let cached = &cache.stores[&path];
+        for id in [
+            "mismatch",
+            "missing",
+            "unknown",
+            "none",
+            "malformed",
+            "absent",
+        ] {
+            assert!(
+                matches!(cached.turn_ends.get(id), Some(None)),
+                "{id} is a definitive null answer"
+            );
+        }
+        let serialized = format!("{:?}", cached.turn_ends);
+        assert!(!serialized.contains("private text"));
+    }
+
+    #[test]
+    fn cursor_unknown_reads_clear_boundaries_and_turn_read_failures_keep_retrying() {
+        for named in [false, true] {
+            let root = temp_root(if named {
+                "cursor-clear-named"
+            } else {
+                "cursor-clear-plain"
+            });
+            let path = cursor_host_db(&root);
+            let headers = if named {
+                vec![("s1", r#"{"name":"Boundary"}"#)]
+            } else {
+                Vec::new()
+            };
+            write_cursor_turn_db(
+                &path,
+                &headers,
+                &[("s1", br#"{"composerId":"s1","status":"completed"}"#)],
+            );
+            let now_ms = crate::runtime::now_ms();
+            let mut cache = SessionTitleCache::default();
+            let mut state = SessionTitleState::default();
+            let mut periods = cursor_now_period("s1", now_ms);
+            apply_cursor_metadata_at(&mut periods, &root, &mut state, &mut cache, now_ms);
+            assert_eq!(periods["today"]["sessions"]["cursor:s1"]["turnEnded"], true);
+
+            // A schema-incompatible table makes the shared turn query fail:
+            // that is transient evidence, so the old boundary survives and retries.
+            replace_cursor_disk_table(&path, false);
+            apply_cursor_metadata_at(&mut periods, &root, &mut state, &mut cache, now_ms);
+            assert_eq!(periods["today"]["sessions"]["cursor:s1"]["turnEnded"], true);
+            assert!(cache.cursor.stores[&path].turn_retries.contains("s1"));
+            apply_cursor_metadata_at(&mut periods, &root, &mut state, &mut cache, now_ms);
+            assert_eq!(periods["today"]["sessions"]["cursor:s1"]["turnEnded"], true);
+            assert!(cache.cursor.stores[&path].turn_retries.contains("s1"));
+
+            replace_cursor_disk_table(&path, true);
+            put_cursor_turn(
+                &path,
+                "s1",
+                br#"{"composerId":"s1","status":"future-state"}"#.as_slice(),
+            );
+            apply_cursor_metadata_at(&mut periods, &root, &mut state, &mut cache, now_ms);
+            assert!(
+                periods["today"]["sessions"]["cursor:s1"]
+                    .get("turnEnded")
+                    .is_none()
+            );
+            assert!(state.metadata_cache["cursor:s1"].get("turnEnded").is_none());
+            assert!(matches!(
+                cache.cursor.stores[&path].turn_ends.get("s1"),
+                Some(None)
+            ));
+            assert!(!cache.cursor.stores[&path].turn_retries.contains("s1"));
+            if named {
+                assert_eq!(
+                    periods["today"]["sessions"]["cursor:s1"]["title"],
+                    "Boundary"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_turn_cache_revalidates_across_fingerprints_retries_and_prunes_only_complete_periods()
+    {
+        let root = temp_root("cursor-turn-cache");
+        let path = root.join("state.vscdb");
+        write_cursor_turn_db(
+            &path,
+            &[
+                ("s1", r#"{"name":"Known"}"#),
+                ("other", r#"{"name":"Other"}"#),
+            ],
+            &[("s1", br#"{"composerId":"s1","status":"completed"}"#)],
+        );
+        let ids = vec![String::from("s1")];
+        let mut cache = CursorTitleCache::default();
+        let read = |cache: &mut CursorTitleCache, ids: &[String], periods: &Map<String, Value>| {
+            resolve_cursor_titles_for_candidates_with_turns(
+                ids,
+                std::slice::from_ref(&path),
+                cache,
+                periods,
+                crate::runtime::now_ms() as f64,
+                &HashMap::new(),
+            )
+        };
+        assert_eq!(
+            read(&mut cache, &ids, &Map::new())["s1"].turn_ended,
+            Some(true)
+        );
+
+        // A fingerprint change retains the scalar map but marks every id for
+        // revalidation; the new unknown row therefore replaces the old answer.
+        put_cursor_turn(
+            &path,
+            "s1",
+            br#"{"composerId":"s1","status":"unknown"}"#.as_slice(),
+        );
+        let answers = read(&mut cache, &ids, &Map::new());
+        assert!(
+            answers
+                .get("s1")
+                .is_none_or(|answer| answer.turn_ended.is_none())
+        );
+        assert!(matches!(
+            cache.stores[&path].turn_ends.get("s1"),
+            Some(None)
+        ));
+
+        // A retry id is part of the wanted union even when its title is cached
+        // and the fingerprint did not move again.
+        put_cursor_turn(
+            &path,
+            "s1",
+            br#"{"composerId":"s1","status":"completed"}"#.as_slice(),
+        );
+        read(&mut cache, &ids, &Map::new());
+        let stamp = cache.stores[&path].stamp.clone();
+        let cached = cache.stores.get_mut(&path).unwrap();
+        cached.turn_ends.clear();
+        cached.turn_retries.insert(String::from("s1"));
+        assert_eq!(cached.stamp, stamp);
+        assert_eq!(
+            read(&mut cache, &ids, &Map::new())["s1"].turn_ended,
+            Some(true)
+        );
+
+        // Only a complete period set proves that a disappeared session is gone.
+        let mut periods = cursor_now_period("other", crate::runtime::now_ms());
+        periods.insert(String::from("month"), serde_json::json!({"sessions":{}}));
+        periods.insert(String::from("allTime"), serde_json::json!({"sessions":{}}));
+        {
+            let cached = cache.stores.get_mut(&path).unwrap();
+            cached.turn_ends.insert(
+                String::from("gone"),
+                Some(CursorTurnEvidence {
+                    ended: true,
+                    last_used_at: None,
+                }),
+            );
+            cached.turn_retries.insert(String::from("gone"));
+        }
+        let other_ids = vec![String::from("other")];
+        read(&mut cache, &other_ids, &periods);
+        assert!(!cache.stores[&path].turn_ends.contains_key("gone"));
+        assert!(!cache.stores[&path].turn_retries.contains("gone"));
+    }
+
+    #[test]
+    fn cursor_old_headers_gate_payloads_until_recent_usage_or_a_header_refresh_admits_them() {
+        let root = temp_root("cursor-turn-gating");
+        let path = root.join("state.vscdb");
+        let now_ms = crate::runtime::now_ms();
+        write_cursor_turn_db(
+            &path,
+            &[
+                (
+                    "old",
+                    &format!(
+                        r#"{{"name":"old","lastUpdatedAt":{}}}"#,
+                        now_ms - 86_400_000
+                    ),
+                ),
+                (
+                    "recent",
+                    &format!(r#"{{"name":"recent","lastUpdatedAt":{now_ms}}}"#),
+                ),
+            ],
+            &[
+                (
+                    "old",
+                    format!(
+                        r#"{{"composerId":"old","status":"aborted","unfinishedRunAt":{now_ms}}}"#
+                    )
+                    .as_bytes(),
+                ),
+                (
+                    "recent",
+                    format!(
+                        r#"{{"composerId":"recent","status":"aborted","unfinishedRunAt":{now_ms}}}"#
+                    )
+                    .as_bytes(),
+                ),
+            ],
+        );
+        let ids = vec![String::from("old"), String::from("recent")];
+        let mut cache = CursorTitleCache::default();
+        let answers = resolve_cursor_titles_for_candidates_with_turns(
+            &ids,
+            std::slice::from_ref(&path),
+            &mut cache,
+            &Map::new(),
+            now_ms as f64,
+            &HashMap::new(),
+        );
+        assert!(
+            answers["old"].turn_ended.is_none(),
+            "an old quiet header skips composerData"
+        );
+        assert!(!cache.stores[&path].turn_ends.contains_key("old"));
+        assert_eq!(answers["recent"].turn_ended, Some(false));
+
+        let periods = cursor_now_period("old", now_ms);
+        let answers = resolve_cursor_titles_for_candidates_with_turns(
+            &[String::from("old")],
+            std::slice::from_ref(&path),
+            &mut cache,
+            &periods,
+            now_ms as f64,
+            &HashMap::new(),
+        );
+        assert_eq!(
+            answers["old"].turn_ended,
+            Some(false),
+            "recent usage admits the payload without a WAL change"
+        );
+
+        put_cursor_turn(
+            &path,
+            "old",
+            br#"{"composerId":"old","status":"completed"}"#.as_slice(),
+        );
+        let answers = resolve_cursor_titles_for_candidates_with_turns(
+            &[String::from("old")],
+            std::slice::from_ref(&path),
+            &mut cache,
+            &periods,
+            now_ms as f64,
+            &HashMap::new(),
+        );
+        assert_eq!(answers["old"].turn_ended, Some(true));
+    }
+
+    #[test]
+    fn cursor_future_editor_clocks_do_not_renew_activity() {
+        for payload in [
+            String::from(r#"{"composerId":"s1","status":"aborted","unfinishedRunAt":FUTURE}"#),
+            String::from(r#"{"composerId":"s1","status":"generating","lastUpdatedAt":FUTURE}"#),
+        ] {
+            let root = temp_root("cursor-turn-future");
+            let path = cursor_host_db(&root);
+            let now_ms = crate::runtime::now_ms();
+            let future = now_ms + 3_600_000;
+            write_cursor_turn_db(
+                &path,
+                &[],
+                &[(
+                    "s1",
+                    payload.replace("FUTURE", &future.to_string()).as_bytes(),
+                )],
+            );
+            let mut cache = SessionTitleCache::default();
+            let mut state = SessionTitleState::default();
+            let mut periods = cursor_now_period("s1", now_ms);
+            let original = periods["today"]["sessions"]["cursor:s1"]["lastUsedAt"].clone();
+            apply_cursor_metadata_at(&mut periods, &root, &mut state, &mut cache, now_ms);
+            let row = &periods["today"]["sessions"]["cursor:s1"];
+            assert_eq!(row["lastUsedAt"], original);
+            assert_eq!(row["turnEnded"], false);
+            assert_eq!(cursor_activity(row, now_ms), "running");
+
+            put_cursor_turn(
+                &path,
+                "other",
+                br#"{"composerId":"other","status":"generating"}"#.as_slice(),
+            );
+            let later = now_ms + 11 * 60_000;
+            apply_cursor_metadata_at(&mut periods, &root, &mut state, &mut cache, later);
+            let row = &periods["today"]["sessions"]["cursor:s1"];
+            assert_eq!(
+                row["lastUsedAt"], original,
+                "an unrelated WAL retry must not renew the future marker"
+            );
+            assert_eq!(cursor_activity(row, later), "idle");
+        }
+    }
+
+    #[test]
+    fn cursor_stores_answer_title_and_turn_state_independently() {
+        let root = temp_root("cursor-turn-stores");
+        let store_a = root.join("a/state.vscdb");
+        let store_b = root.join("b/state.vscdb");
+        write_cursor_turn_db(&store_a, &[("s1", r#"{"name":"Store A title"}"#)], &[]);
+        write_cursor_turn_db(
+            &store_b,
+            &[],
+            &[("s1", br#"{"composerId":"s1","status":"completed"}"#)],
+        );
+        let ids = vec![String::from("s1")];
+        let mut cache = CursorTitleCache::default();
+        let answers = resolve_cursor_titles_for_candidates_with_turns(
+            &ids,
+            &[store_a.clone(), store_b.clone()],
+            &mut cache,
+            &Map::new(),
+            crate::runtime::now_ms() as f64,
+            &HashMap::new(),
+        );
+        assert_eq!(answers["s1"].title.as_deref(), Some("Store A title"));
+        assert_eq!(answers["s1"].turn_ended, Some(true));
+        assert!(matches!(
+            cache.stores[&store_a].turn_ends.get("s1"),
+            Some(None)
+        ));
+
+        write_cursor_turn_db(
+            &store_a,
+            &[("s1", r#"{"name":"Store A title"}"#)],
+            &[("s1", br#"{"composerId":"s1","status":"generating"}"#)],
+        );
+        write_cursor_turn_db(
+            &store_b,
+            &[],
+            &[("s1", br#"{"composerId":"s1","status":"completed"}"#)],
+        );
+        let answers = resolve_cursor_titles_for_candidates_with_turns(
+            &ids,
+            &[store_a, store_b],
+            &mut cache,
+            &Map::new(),
+            crate::runtime::now_ms() as f64,
+            &HashMap::new(),
+        );
+        assert_eq!(
+            answers["s1"].turn_ended,
+            Some(false),
+            "candidate order keeps the first valid boundary"
+        );
     }
 }
