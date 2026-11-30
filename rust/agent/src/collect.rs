@@ -4683,6 +4683,206 @@ else:
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn watch_propagates_antigravity_catalog_parent_and_anchor_round_trips_it() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-antigravity-parent-watch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let collected_ms = collection_clock_ms();
+        let today_key = local_today_key(collected_ms).unwrap();
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+today = '__TODAY__'
+row = {
+    'client': 'antigravity', 'sessionId': 'native-child', 'totalTokens': 10,
+    'inputTokens': 6, 'outputTokens': 4, 'cacheReadTokens': 0, 'cacheCreationTokens': 0,
+    'costUsd': 0.5, 'messageCount': 1, 'model': 'antigravity-test-model',
+    'sessionTitle': 'Scan label', 'date': today, 'lastUsedAt': today + 'T01:00:00.000Z'
+}
+if '--help' in args or '-h' in args:
+    print('Usage: tokscale [options] [command]\n--client <clients> [possible values: antigravity]')
+elif '--window' in args:
+    windows = {}
+    index = 0
+    while index < len(args):
+        if args[index] == '--window' and index + 1 < len(args):
+            name = args[index + 1].split(':', 1)[0]
+            window_row = dict(row)
+            if name.startswith('d') and len(name) == 11:
+                day = name[1:]
+                window_row['date'] = day
+                window_row['lastUsedAt'] = day + 'T01:00:00.000Z'
+            windows[name] = {'entries': [window_row]}
+            index += 2
+        else:
+            index += 1
+    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+else:
+    print(json.dumps({'entries': [row]}))
+"#
+        .replace("__TODAY__", &today_key);
+        let command = fake_tokscale(&script, "antigravity-parent-watch-test");
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let argv = vec![
+            String::from("--clients"),
+            String::from("antigravity"),
+            String::from("--projects"),
+            String::from("0"),
+            String::from("--history"),
+            String::from("0"),
+        ];
+        let config = crate::config::config_from(&argv, &env, "antigravity-parent-watch-test");
+        let native_db = home.join(".gemini/antigravity/conversation_summaries.db");
+        std::fs::create_dir_all(native_db.parent().unwrap()).unwrap();
+        let db = rusqlite::Connection::open(&native_db).unwrap();
+        db.execute_batch("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY,title TEXT,preview TEXT,workspace_uris TEXT,parent_conversation_id TEXT,agent_name TEXT)").unwrap();
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES ('native-child','Native catalog',NULL,NULL,NULL,NULL)",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let key = "antigravity:native-child";
+        let mut state = CollectionState::default();
+
+        macro_rules! collect_once {
+            ($mode:expr, $at:expr) => {
+                collect_usage_once_with_command(
+                    &config,
+                    &env,
+                    &data_dir,
+                    "antigravity-parent-host",
+                    $mode,
+                    &mut state,
+                    None,
+                    &command,
+                    $at,
+                    None,
+                )
+                .await
+                .unwrap()
+            };
+        }
+        let initial = collect_once!(
+            CollectionMode::Full {
+                force_history: false,
+            },
+            collected_ms
+        );
+        for period in ["today", "month", "allTime"] {
+            assert!(
+                initial.summary[period]["sessions"][key]
+                    .get("parentSessionId")
+                    .is_none()
+            );
+        }
+
+        let db = rusqlite::Connection::open(&native_db).unwrap();
+        db.execute(
+            "UPDATE conversation_summaries SET parent_conversation_id = 'catalog-parent' WHERE conversation_id = 'native-child'",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let watched = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            collected_ms + 1_000
+        );
+        for period in ["today", "month", "allTime"] {
+            let row = &watched.summary[period]["sessions"][key];
+            assert_eq!(row["parentSessionId"], "catalog-parent", "{period}");
+            assert!(row.get("parentClient").is_none(), "{period}");
+            assert!(row.get("t3ParentLink").is_none(), "{period}");
+            assert_eq!(row["title"], "Native catalog", "{period}");
+            assert_eq!(row["totalTokens"], 10, "{period}");
+            assert_eq!(row["costUsd"], 0.5, "{period}");
+            assert_eq!(
+                watched.summary[period]["totalTokens"], initial.summary[period]["totalTokens"],
+                "{period}"
+            );
+        }
+        assert_eq!(
+            state.usage_anchor.as_ref().unwrap().today_partitions["antigravity"]["sessions"][key]["parentSessionId"],
+            "catalog-parent"
+        );
+
+        let full = collect_once!(
+            CollectionMode::Full {
+                force_history: false,
+            },
+            collected_ms + 2_000
+        );
+        for period in ["today", "month", "allTime"] {
+            assert_eq!(
+                full.summary[period]["sessions"][key]["parentSessionId"], "catalog-parent",
+                "{period}"
+            );
+        }
+        let pricing = pricing_revision(&env).unwrap();
+        let source = crate::sources::scan_source_fingerprint(
+            "antigravity",
+            &env,
+            &home.to_string_lossy(),
+            crate::pricing::host_platform(),
+        )
+        .unwrap();
+        let restored = trusted_usage_anchor_with_revision(
+            &data_dir,
+            "antigravity",
+            &config.all_time_since,
+            config.projects_enabled,
+            &pricing,
+            &source,
+            collected_ms + 2_000,
+        )
+        .unwrap();
+        for period in [&restored.today, &restored.month, &restored.all_time] {
+            assert_eq!(period["sessions"][key]["parentSessionId"], "catalog-parent");
+        }
+        assert_eq!(
+            state.usage_anchor.as_ref().unwrap().today_partitions["antigravity"]["sessions"][key]["parentSessionId"],
+            "catalog-parent"
+        );
+        let past_ranges = state
+            .usage_anchor
+            .as_ref()
+            .and_then(|anchor| anchor.native_past_ranges.as_ref())
+            .expect("the day-window scan must retain native past ranges");
+        for range in ["yesterday", "last7", "last30"] {
+            assert_eq!(
+                past_ranges["periods"][range]["sessions"][key]["parentSessionId"], "catalog-parent",
+                "{range}"
+            );
+        }
+        assert!(restored.today_partitions.is_null());
+        let saved_anchor: Value = serde_json::from_str(
+            &std::fs::read_to_string(data_dir.join("collector-anchor.json")).unwrap(),
+        )
+        .unwrap();
+        let serialized = saved_anchor.to_string();
+        for private in [
+            "workspaceUris",
+            "workspace_uris",
+            "firstUserMessage",
+            "prompt",
+            "customTitle",
+        ] {
+            assert!(!serialized.contains(private), "{private}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
     fn utc_noon_ms(year: i16, month: i8, day: i8) -> i64 {
         jiff::civil::date(year, month, day)
             .at(12, 0, 0, 0)

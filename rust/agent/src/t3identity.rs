@@ -80,7 +80,7 @@ pub fn native_accounting_id(client: &str, value: &str, historical: bool) -> Stri
     }
 }
 
-fn truthy_json(value: Option<&Value>) -> bool {
+pub(crate) fn truthy_json(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => false,
         Some(Value::Bool(value)) => *value,

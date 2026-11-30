@@ -59,6 +59,7 @@ struct TitleAnswer {
     catalog_only: bool,
     project: Option<(String, String)>,
     catalog_project_resolved: bool,
+    parent_session_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -66,6 +67,7 @@ struct AntigravitySummaryRow {
     title: Option<String>,
     preview: Option<String>,
     workspace_uris: Option<String>,
+    parent_conversation_id: Option<String>,
     agent_name: Option<String>,
 }
 
@@ -97,6 +99,7 @@ struct NativeTitleResolution {
     source: Option<String>,
     project: Option<(String, String)>,
     project_resolved: bool,
+    parent_session_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1141,6 +1144,14 @@ fn summary_row_title(row: &AntigravitySummaryRow) -> String {
     clean_antigravity_summary_title(row.agent_name.as_deref())
 }
 
+fn summary_row_parent(row: &AntigravitySummaryRow, session_id: &str) -> Option<String> {
+    row.parent_conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|parent| !parent.is_empty() && *parent != session_id)
+        .map(str::to_string)
+}
+
 fn hex_value(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -1535,6 +1546,7 @@ fn read_antigravity_summaries(db_path: &Path, wanted: &[String]) -> Option<Antig
         selected.join(", ")
     );
     let mut statement = db.prepare(&sql).ok()?;
+    let parent_index = has_parent.then_some(3);
     let agent_index = if has_agent {
         Some(if has_parent { 4 } else { 3 })
     } else {
@@ -1548,6 +1560,7 @@ fn read_antigravity_summaries(db_path: &Path, wanted: &[String]) -> Option<Antig
                 title: sqlite_text(row, 0),
                 preview: sqlite_text(row, 1),
                 workspace_uris: sqlite_text(row, 2),
+                parent_conversation_id: parent_index.and_then(|index| sqlite_text(row, index)),
                 agent_name: agent_index.and_then(|index| sqlite_text(row, index)),
             })
         }) {
@@ -1749,6 +1762,7 @@ fn resolve_native_antigravity_titles(
                         project_context.windows_file_urls,
                     ),
                     project_resolved: true,
+                    parent_session_id: summary_row_parent(row, session_id),
                 },
             );
         }
@@ -1804,6 +1818,7 @@ fn resolve_native_antigravity_titles(
                     source: None,
                     project: None,
                     project_resolved: true,
+                    parent_session_id: None,
                 };
                 for db_path in &candidates {
                     if let Some(cached) = cache.stores.get_mut(db_path)
@@ -1822,6 +1837,7 @@ fn resolve_native_antigravity_titles(
                     source: None,
                     project: None,
                     project_resolved: false,
+                    parent_session_id: None,
                 };
             } else if matches!(retained, RetainedCatalogTitle::Null) {
                 outcome = NativeTitleResolution {
@@ -1831,6 +1847,7 @@ fn resolve_native_antigravity_titles(
                     source: None,
                     project: None,
                     project_resolved: false,
+                    parent_session_id: None,
                 };
             } else if has_anchored_project {
                 outcome = NativeTitleResolution {
@@ -1840,6 +1857,7 @@ fn resolve_native_antigravity_titles(
                     source: None,
                     project: None,
                     project_resolved: false,
+                    parent_session_id: None,
                 };
             }
         }
@@ -1919,6 +1937,7 @@ fn resolve_antigravity_titles(
         let native_project = native_outcome.and_then(|outcome| outcome.project.clone());
         let native_project_resolved =
             native_outcome.is_some_and(|outcome| outcome.project_resolved);
+        let native_parent = native_outcome.and_then(|outcome| outcome.parent_session_id.clone());
         let scan_fallback = state.scan_title_fallbacks.get(&key).cloned();
         if let Some(title) = t3_title {
             let t3_store = if fact.and_then(|fact| fact.title.as_ref()).is_some() {
@@ -1942,6 +1961,7 @@ fn resolve_antigravity_titles(
                     catalog_only: true,
                     project: native_project,
                     catalog_project_resolved: native_project_resolved,
+                    parent_session_id: native_parent.clone(),
                     ..TitleAnswer::default()
                 },
             );
@@ -1963,6 +1983,7 @@ fn resolve_antigravity_titles(
                     catalog_only: true,
                     project: native_project.clone(),
                     catalog_project_resolved: native_project_resolved,
+                    parent_session_id: native_parent.clone(),
                     ..TitleAnswer::default()
                 },
             );
@@ -1982,6 +2003,7 @@ fn resolve_antigravity_titles(
                         catalog_only: true,
                         project: native_project.clone(),
                         catalog_project_resolved: native_project_resolved,
+                        parent_session_id: native_parent.clone(),
                         ..TitleAnswer::default()
                     },
                 );
@@ -1997,6 +2019,7 @@ fn resolve_antigravity_titles(
                         catalog_only: true,
                         project: native_project.clone(),
                         catalog_project_resolved: native_project_resolved,
+                        parent_session_id: native_parent.clone(),
                         ..TitleAnswer::default()
                     },
                 );
@@ -2009,6 +2032,7 @@ fn resolve_antigravity_titles(
                     catalog_only: true,
                     project: native_project.clone(),
                     catalog_project_resolved: native_project_resolved,
+                    parent_session_id: native_parent.clone(),
                     ..TitleAnswer::default()
                 },
             );
@@ -2019,6 +2043,7 @@ fn resolve_antigravity_titles(
                     catalog_only: true,
                     project: native_project,
                     catalog_project_resolved: native_project_resolved,
+                    parent_session_id: native_parent.clone(),
                     ..TitleAnswer::default()
                 },
             );
@@ -2162,7 +2187,13 @@ impl SessionTitleState {
     }
 }
 
-fn insert_project_metadata(meta: &mut Map<String, Value>, answer: &TitleAnswer) {
+fn insert_catalog_metadata(meta: &mut Map<String, Value>, answer: &TitleAnswer) {
+    if let Some(parent) = &answer.parent_session_id {
+        meta.insert(
+            String::from("parentSessionId"),
+            Value::String(parent.clone()),
+        );
+    }
     if let Some((project_id, project_label)) = &answer.project {
         meta.insert(String::from("projectId"), Value::String(project_id.clone()));
         if !project_label.is_empty() {
@@ -2379,7 +2410,7 @@ pub fn apply_session_title_metadata_with_cache_and_projects(
             if answer.t3_thread_revoked {
                 meta.insert(String::from("t3ThreadRevoked"), Value::Bool(true));
             }
-            insert_project_metadata(&mut meta, answer);
+            insert_catalog_metadata(&mut meta, answer);
             state
                 .metadata_cache
                 .insert(key.clone(), Value::Object(meta));
@@ -2431,7 +2462,7 @@ pub fn apply_session_title_metadata_with_cache_and_projects(
             if answer.t3_thread_revoked {
                 meta.insert(String::from("t3ThreadRevoked"), Value::Bool(true));
             }
-            insert_project_metadata(&mut meta, answer);
+            insert_catalog_metadata(&mut meta, answer);
             state
                 .metadata_cache
                 .insert(key.clone(), Value::Object(meta));
@@ -2441,14 +2472,14 @@ pub fn apply_session_title_metadata_with_cache_and_projects(
                 meta.insert(String::from("catalogOnly"), Value::Bool(true));
             }
             meta.insert(String::from("t3ThreadRevoked"), Value::Bool(true));
-            insert_project_metadata(&mut meta, answer);
+            insert_catalog_metadata(&mut meta, answer);
             state
                 .metadata_cache
                 .insert(key.clone(), Value::Object(meta));
         } else if answer.catalog_only {
             let mut meta = Map::new();
             meta.insert(String::from("catalogOnly"), Value::Bool(true));
-            insert_project_metadata(&mut meta, answer);
+            insert_catalog_metadata(&mut meta, answer);
             state
                 .metadata_cache
                 .insert(key.clone(), Value::Object(meta));
@@ -2466,6 +2497,15 @@ pub fn apply_session_title_metadata_with_cache_and_projects(
             let Some(answer) = answers.get(key) else {
                 continue;
             };
+            if let Some(parent) = &answer.parent_session_id
+                && Some(parent.as_str()) != row.get("sessionId").and_then(Value::as_str)
+                && !crate::t3identity::truthy_json(row.get("parentSessionId"))
+            {
+                row.insert(
+                    String::from("parentSessionId"),
+                    Value::String(parent.clone()),
+                );
+            }
             apply_catalog_project_to_row(period_name, key, row, answer, state);
             if answer.t3_thread_revoked {
                 crate::t3identity::revoke_t3_session_links(row);
@@ -3016,6 +3056,15 @@ mod tests {
         db.execute(
             "UPDATE conversation_summaries SET workspace_uris = ? WHERE conversation_id = ?",
             rusqlite::params![workspace_uris, id],
+        )
+        .unwrap();
+    }
+
+    fn set_summary_parent(path: &Path, id: &str, parent: rusqlite::types::Value) {
+        let db = Connection::open(path).unwrap();
+        db.execute(
+            "UPDATE conversation_summaries SET parent_conversation_id = ? WHERE conversation_id = ?",
+            rusqlite::params![parent, id],
         )
         .unwrap();
     }
@@ -3684,6 +3733,482 @@ mod tests {
                 .is_none()
         );
         assert_eq!(cold_state.t3_titles.get(key), Some(&None));
+    }
+
+    #[test]
+    fn antigravity_parent_link_filters_self_blank_and_malformed_values() {
+        let root = temp_root("antigravity-parent-values");
+        let path = native_db(&root, "antigravity");
+        write_summary_db(
+            &path,
+            &[
+                ("parent-1", Some("Parent"), None, None),
+                ("child-1", None, None, Some("  child agent  ")),
+                ("self-parent", Some("Self"), None, None),
+                ("blank-parent", Some("Blank"), None, None),
+                ("malformed-parent", Some("Malformed"), None, None),
+            ],
+            true,
+            true,
+        );
+        for (id, parent) in [
+            (
+                "child-1",
+                rusqlite::types::Value::Text(String::from(" parent-1 ")),
+            ),
+            (
+                "self-parent",
+                rusqlite::types::Value::Text(String::from("self-parent")),
+            ),
+            (
+                "blank-parent",
+                rusqlite::types::Value::Text(String::from("  ")),
+            ),
+            ("malformed-parent", rusqlite::types::Value::Blob(vec![7])),
+        ] {
+            set_summary_parent(&path, id, parent);
+        }
+        let row = |id: &str| serde_json::json!({"client":"antigravity","sessionId":id,"totalTokens":7,"costUsd":0.25});
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions": {
+                "antigravity:parent-1": row("parent-1"),
+                "antigravity:child-1": row("child-1"),
+                "antigravity:self-parent": row("self-parent"),
+                "antigravity:blank-parent": row("blank-parent"),
+                "antigravity:malformed-parent": row("malformed-parent")
+            }}),
+        );
+        apply_session_title_metadata(&mut periods, &root, &env, &mut state, true);
+
+        let sessions = &periods["today"]["sessions"];
+        assert_eq!(
+            sessions["antigravity:child-1"]["parentSessionId"],
+            "parent-1"
+        );
+        assert_eq!(sessions["antigravity:child-1"]["title"], "child agent");
+        assert_eq!(sessions["antigravity:child-1"]["totalTokens"], 7);
+        assert_eq!(sessions["antigravity:child-1"]["costUsd"], 0.25);
+        assert!(
+            sessions["antigravity:child-1"]
+                .get("t3ParentLink")
+                .is_none()
+        );
+        assert!(sessions["antigravity:child-1"].get("t3ThreadId").is_none());
+        for key in [
+            "antigravity:parent-1",
+            "antigravity:self-parent",
+            "antigravity:blank-parent",
+            "antigravity:malformed-parent",
+        ] {
+            assert!(sessions[key].get("parentSessionId").is_none(), "{key}");
+        }
+        let metadata = &state.metadata_cache["antigravity:child-1"];
+        assert_eq!(metadata["parentSessionId"], "parent-1");
+        for private in [
+            "workspaceUris",
+            "workspace_uris",
+            "firstUserMessage",
+            "prompt",
+            "customTitle",
+        ] {
+            assert!(metadata.get(private).is_none(), "{private}");
+        }
+    }
+
+    #[test]
+    fn antigravity_legacy_schema_without_parent_column_leaves_parent_absent() {
+        let root = temp_root("antigravity-parent-legacy-schema");
+        let path = native_db(&root, "antigravity");
+        write_summary_db(
+            &path,
+            &[("legacy-child", Some("Legacy child"), None, None)],
+            false,
+            false,
+        );
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            antigravity_scan_period("legacy-child", None),
+        );
+        apply_session_title_metadata(&mut periods, &root, &env, &mut state, true);
+        let row = &periods["today"]["sessions"]["antigravity:legacy-child"];
+        assert_eq!(row["title"], "Legacy child");
+        assert!(row.get("parentSessionId").is_none());
+        assert!(
+            state.metadata_cache["antigravity:legacy-child"]
+                .get("parentSessionId")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn antigravity_scan_parent_stays_authoritative_and_catalog_parent_has_no_t3_marker() {
+        let root = temp_root("antigravity-parent-scan-priority");
+        let path = native_db(&root, "antigravity");
+        write_summary_db(
+            &path,
+            &[
+                ("scan-child", Some("Scan child"), None, None),
+                ("empty-child", Some("Empty child"), None, None),
+                ("open-child", Some("Open child"), None, None),
+                ("t3-child", Some("T3 child"), None, None),
+            ],
+            true,
+            true,
+        );
+        for id in ["scan-child", "empty-child", "open-child", "t3-child"] {
+            set_summary_parent(
+                &path,
+                id,
+                rusqlite::types::Value::Text(String::from("catalog-parent")),
+            );
+        }
+        let row = |id: &str, extra: Value| {
+            let mut row =
+                serde_json::json!({"client":"antigravity","sessionId":id,"totalTokens":7});
+            row.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            row
+        };
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions": {
+                "antigravity:scan-child": row("scan-child", serde_json::json!({"parentSessionId":"scan-parent"})),
+                "antigravity:empty-child": row("empty-child", serde_json::json!({"parentSessionId":""})),
+                "antigravity:open-child": row("open-child", serde_json::json!({})),
+                "antigravity:t3-child": row("t3-child", serde_json::json!({"parentSessionId":"t3-parent","t3ParentLink":true}))
+            }}),
+        );
+        apply_session_title_metadata(&mut periods, &root, &env, &mut state, true);
+        let sessions = &periods["today"]["sessions"];
+        assert_eq!(
+            sessions["antigravity:scan-child"]["parentSessionId"],
+            "scan-parent"
+        );
+        assert_eq!(
+            sessions["antigravity:empty-child"]["parentSessionId"],
+            "catalog-parent"
+        );
+        assert_eq!(
+            sessions["antigravity:open-child"]["parentSessionId"],
+            "catalog-parent"
+        );
+        assert!(
+            sessions["antigravity:open-child"]
+                .get("t3ParentLink")
+                .is_none()
+        );
+        assert!(
+            sessions["antigravity:open-child"]
+                .get("parentClient")
+                .is_none()
+        );
+        assert_eq!(
+            sessions["antigravity:t3-child"]["parentSessionId"],
+            "t3-parent"
+        );
+        assert_eq!(sessions["antigravity:t3-child"]["t3ParentLink"], true);
+    }
+
+    #[test]
+    fn antigravity_parent_follows_cross_store_selection_and_warm_missing_retention() {
+        let root = temp_root("antigravity-parent-cross-store");
+        let primary = native_db(&root, "antigravity");
+        let secondary = native_db(&root, "antigravity-ide");
+        write_summary_db(
+            &primary,
+            &[("anti-cross", Some("  "), None, None)],
+            true,
+            true,
+        );
+        set_summary_parent(
+            &primary,
+            "anti-cross",
+            rusqlite::types::Value::Text(String::from("primary-parent")),
+        );
+        write_summary_db(
+            &secondary,
+            &[("anti-cross", Some("Secondary title"), None, None)],
+            true,
+            true,
+        );
+        set_summary_parent(
+            &secondary,
+            "anti-cross",
+            rusqlite::types::Value::Text(String::from("secondary-parent")),
+        );
+        let env = HashMap::new();
+        let key = "antigravity:anti-cross";
+        let mut state = SessionTitleState::default();
+        let mut cache = AntigravityTitleCache::default();
+        let fresh_periods = || {
+            let mut periods = Map::new();
+            periods.insert(
+                String::from("today"),
+                antigravity_scan_period("anti-cross", None),
+            );
+            periods
+        };
+        let mut periods = fresh_periods();
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+        );
+        assert_eq!(
+            periods["today"]["sessions"][key]["parentSessionId"],
+            "secondary-parent"
+        );
+        assert_eq!(
+            state.catalog_title_sources.get(key),
+            Some(&secondary.to_string_lossy().into_owned())
+        );
+
+        let hidden = secondary.with_file_name("conversation_summaries.db.hidden");
+        std::fs::rename(&secondary, &hidden).unwrap();
+        let mut periods = fresh_periods();
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            false,
+            &mut cache,
+        );
+        assert_eq!(
+            periods["today"]["sessions"][key]["parentSessionId"], "secondary-parent",
+            "an unreadable selected store remains inconclusive and its warm row still supplies the parent"
+        );
+    }
+
+    #[test]
+    fn antigravity_incomplete_parent_read_is_retried_without_losing_the_warm_row() {
+        let root = temp_root("antigravity-parent-incomplete-read");
+        let path = native_db(&root, "antigravity");
+        write_summary_db(
+            &path,
+            &[("anti-busy", Some("Busy child"), None, None)],
+            true,
+            true,
+        );
+        set_summary_parent(
+            &path,
+            "anti-busy",
+            rusqlite::types::Value::Text(String::from("cached-parent")),
+        );
+        let env = HashMap::new();
+        let key = "antigravity:anti-busy";
+        let mut state = SessionTitleState::default();
+        let mut cache = AntigravityTitleCache::default();
+        let fresh_periods = || {
+            let mut periods = Map::new();
+            periods.insert(
+                String::from("today"),
+                antigravity_scan_period("anti-busy", None),
+            );
+            periods
+        };
+        let mut periods = fresh_periods();
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+        );
+        assert_eq!(
+            periods["today"]["sessions"][key]["parentSessionId"],
+            "cached-parent"
+        );
+
+        let backup = path.with_file_name("conversation_summaries.db.backup");
+        std::fs::copy(&path, &backup).unwrap();
+        std::fs::write(&path, b"not a sqlite database").unwrap();
+        let mut periods = fresh_periods();
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            false,
+            &mut cache,
+        );
+        assert_eq!(
+            periods["today"]["sessions"][key]["parentSessionId"], "cached-parent",
+            "an unreadable store is incomplete evidence and must not poison the cached row"
+        );
+        assert!(
+            !cache
+                .stores
+                .get(&path)
+                .is_some_and(|cached| cached.validated_ids.contains("anti-busy")),
+            "the incomplete read is neither a hit nor a cached miss"
+        );
+        std::fs::copy(&backup, &path).unwrap();
+
+        let db = Connection::open(&path).unwrap();
+        db.execute(
+            "UPDATE conversation_summaries SET parent_conversation_id = 'new-parent' WHERE conversation_id = 'anti-busy'",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let mut periods = fresh_periods();
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            false,
+            &mut cache,
+        );
+        assert_eq!(
+            periods["today"]["sessions"][key]["parentSessionId"], "new-parent",
+            "the next complete read retries instead of keeping a parentless failure"
+        );
+    }
+
+    #[test]
+    fn antigravity_definitive_miss_stops_supplying_a_cached_parent() {
+        let root = temp_root("antigravity-parent-definitive-miss");
+        let path = native_db(&root, "antigravity");
+        write_summary_db(
+            &path,
+            &[("anti-miss", Some("Catalog title"), None, None)],
+            true,
+            true,
+        );
+        set_summary_parent(
+            &path,
+            "anti-miss",
+            rusqlite::types::Value::Text(String::from("cached-parent")),
+        );
+        let env = HashMap::new();
+        let key = "antigravity:anti-miss";
+        let mut state = SessionTitleState::default();
+        let mut cache = AntigravityTitleCache::default();
+        let fresh_periods = || {
+            let mut periods = Map::new();
+            periods.insert(
+                String::from("today"),
+                antigravity_scan_period("anti-miss", None),
+            );
+            periods
+        };
+        let mut periods = fresh_periods();
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+        );
+        assert_eq!(
+            periods["today"]["sessions"][key]["parentSessionId"],
+            "cached-parent"
+        );
+
+        write_summary_db(&path, &[], true, true);
+        let mut periods = fresh_periods();
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            false,
+            &mut cache,
+        );
+        assert!(
+            periods["today"]["sessions"][key]
+                .get("parentSessionId")
+                .is_none()
+        );
+        assert!(state.metadata_cache[key].get("parentSessionId").is_none());
+    }
+
+    #[test]
+    fn antigravity_catalog_parent_blocks_t3_parent_but_not_t3_ownership() {
+        let root = temp_root("antigravity-parent-t3-boundary");
+        let native_path = native_db(&root, "antigravity");
+        write_summary_db(
+            &native_path,
+            &[
+                ("anti-catalog", Some("Catalog child"), None, None),
+                ("anti-plain", Some("Plain child"), None, None),
+            ],
+            true,
+            true,
+        );
+        set_summary_parent(
+            &native_path,
+            "anti-catalog",
+            rusqlite::types::Value::Text(String::from("catalog-parent")),
+        );
+        let t3_file = crate::t3relations::tests::fixture(&root);
+        let db = Connection::open(&t3_file).unwrap();
+        for (provider_id, native_id) in [("ap-catalog", "anti-catalog"), ("ap-plain", "anti-plain")]
+        {
+            db.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,'child','antigravity',?)",
+                rusqlite::params![
+                    provider_id,
+                    serde_json::json!({"nativeThreadRef":{"nativeId":native_id,"driver":"antigravity","strength":"strong"}}).to_string()
+                ],
+            )
+            .unwrap();
+        }
+        drop(db);
+        let env = HashMap::new();
+        let usage_row = |client: &str, id: &str| serde_json::json!({"client":client,"sessionId":id,"totalTokens":1});
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions": {
+                "codex:parent-native": usage_row("codex", "parent-native"),
+                "antigravity:anti-catalog": usage_row("antigravity", "anti-catalog"),
+                "antigravity:anti-plain": usage_row("antigravity", "anti-plain")
+            }}),
+        );
+        let mut title_state = SessionTitleState::default();
+        apply_session_title_metadata(&mut periods, &root, &env, &mut title_state, true);
+        assert_eq!(
+            periods["today"]["sessions"]["antigravity:anti-catalog"]["parentSessionId"],
+            "catalog-parent"
+        );
+
+        let mut parent_state = crate::t3parents::T3ParentState::default();
+        assert!(crate::t3parents::apply_t3_session_parents(
+            &mut periods,
+            &root,
+            &env,
+            &mut parent_state,
+            None,
+        ));
+        let catalog = &periods["today"]["sessions"]["antigravity:anti-catalog"];
+        assert_eq!(catalog["t3ThreadId"], "child");
+        assert_eq!(catalog["parentSessionId"], "catalog-parent");
+        assert!(catalog.get("parentClient").is_none());
+        assert!(catalog.get("t3ParentLink").is_none());
+        let plain = &periods["today"]["sessions"]["antigravity:anti-plain"];
+        assert_eq!(plain["t3ThreadId"], "child");
+        assert_eq!(plain["parentSessionId"], "parent-native");
+        assert_eq!(plain["parentClient"], "codex");
+        assert_eq!(plain["t3ParentLink"], true);
     }
 
     #[test]
