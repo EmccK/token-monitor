@@ -17,14 +17,33 @@ pub struct AntigravityCatalogTitleSource {
     pub t3: Option<String>,
 }
 
-#[derive(Default, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct SessionTitleState {
     pub metadata_cache: HashMap<String, Value>,
     pub invalidated_title_keys: HashSet<String>,
     pub t3_titles: HashMap<String, Option<String>>,
     pub catalog_title_sources: HashMap<String, String>,
     pub antigravity_catalog_title_sources: HashMap<String, AntigravityCatalogTitleSource>,
+    pub catalog_projects: Value,
+    catalog_project_fallback_labels: HashMap<(String, String), String>,
+    catalog_project_owned_keys: HashSet<(String, String)>,
     scan_title_fallbacks: HashMap<String, String>,
+}
+
+impl Default for SessionTitleState {
+    fn default() -> Self {
+        Self {
+            metadata_cache: HashMap::new(),
+            invalidated_title_keys: HashSet::new(),
+            t3_titles: HashMap::new(),
+            catalog_title_sources: HashMap::new(),
+            antigravity_catalog_title_sources: HashMap::new(),
+            catalog_projects: crate::sessionpropagation::empty_catalog_projects(),
+            catalog_project_fallback_labels: HashMap::new(),
+            catalog_project_owned_keys: HashSet::new(),
+            scan_title_fallbacks: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Default, Debug, Clone)]
@@ -37,12 +56,16 @@ struct TitleAnswer {
     antigravity_catalog_source: Option<AntigravityCatalogTitleSource>,
     invalidated_catalog: Option<String>,
     t3_thread_revoked: bool,
+    catalog_only: bool,
+    project: Option<(String, String)>,
+    catalog_project_resolved: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 struct AntigravitySummaryRow {
     title: Option<String>,
     preview: Option<String>,
+    workspace_uris: Option<String>,
     agent_name: Option<String>,
 }
 
@@ -59,11 +82,21 @@ pub struct AntigravityTitleCache {
     stores: HashMap<PathBuf, AntigravityTitleStoreCache>,
 }
 
+#[derive(Clone, Copy)]
+pub struct CatalogProjectContext<'a> {
+    pub resolve_projects: bool,
+    pub data_dir: &'a Path,
+    pub windows_file_urls: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 struct NativeTitleResolution {
     present: bool,
     title: Option<String>,
+    title_evidence: bool,
     source: Option<String>,
+    project: Option<(String, String)>,
+    project_resolved: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1108,6 +1141,200 @@ fn summary_row_title(row: &AntigravitySummaryRow) -> String {
     clean_antigravity_summary_title(row.agent_name.as_deref())
 }
 
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            out.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        if index + 2 >= bytes.len() {
+            return None;
+        }
+        let high = hex_value(bytes[index + 1])?;
+        let low = hex_value(bytes[index + 2])?;
+        out.push((high << 4) | low);
+        index += 3;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn has_encoded_byte(input: &str, wanted: u8) -> bool {
+    let bytes = input.as_bytes();
+    let mut index = 0;
+    while index + 2 < bytes.len() {
+        if bytes[index] == b'%'
+            && let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+            && ((high << 4) | low) == wanted
+        {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn clean_url_input(value: &str) -> String {
+    value
+        .trim_matches(|character| (character as u32) <= 0x20)
+        .chars()
+        .filter(|character| !matches!(character, '\t' | '\n' | '\r'))
+        .collect()
+}
+
+fn remove_last_url_path_segment(output: &mut String) {
+    if output == "/" {
+        return;
+    }
+    let Some(index) = output.rfind('/') else {
+        output.clear();
+        return;
+    };
+    output.truncate(index);
+}
+
+fn remove_dot_segments(path: &str) -> String {
+    let mut input = path.to_string();
+    let mut output = String::new();
+    while !input.is_empty() {
+        if input.starts_with("/../") {
+            input.replace_range(..4, "/");
+            remove_last_url_path_segment(&mut output);
+        } else if input == "/.." {
+            input = String::from("/");
+            remove_last_url_path_segment(&mut output);
+        } else if input.starts_with("/./") {
+            input.replace_range(..3, "/");
+        } else if input == "/." {
+            input = String::from("/");
+        } else if input == "." || input == ".." {
+            input.clear();
+        } else {
+            let segment_len = if let Some(stripped) = input.strip_prefix('/') {
+                stripped
+                    .find('/')
+                    .map(|index| index + 1)
+                    .unwrap_or(input.len())
+            } else {
+                input.find('/').unwrap_or(input.len())
+            };
+            output.push_str(&input[..segment_len]);
+            input.drain(..segment_len);
+        }
+    }
+    output
+}
+
+fn file_url_path(value: &str, windows: bool) -> Option<String> {
+    let input = clean_url_input(value);
+    let scheme_end = input.find(':')?;
+    let scheme = &input[..scheme_end];
+    let mut scheme_bytes = scheme.bytes();
+    if !scheme_bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphabetic())
+        || !scheme_bytes
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+        || !scheme.eq_ignore_ascii_case("file")
+    {
+        return None;
+    }
+    let rest = input[scheme_end + 1..].replace('\\', "/");
+    let (host_raw, mut path) = if let Some(after_slashes) = rest.strip_prefix("//") {
+        let authority_end = after_slashes
+            .find(['/', '?', '#'])
+            .unwrap_or(after_slashes.len());
+        (
+            String::from(&after_slashes[..authority_end]),
+            String::from(&after_slashes[authority_end..]),
+        )
+    } else {
+        (String::new(), rest)
+    };
+    if let Some(end) = path.find(['?', '#']) {
+        path.truncate(end);
+    }
+    if path.is_empty() {
+        path = String::from("/");
+    } else if !path.starts_with('/') {
+        path = format!("/{path}");
+    }
+    let mut normalized = remove_dot_segments(&path).into_bytes();
+    if normalized.len() >= 3
+        && normalized[0] == b'/'
+        && normalized[1].is_ascii_alphabetic()
+        && normalized[2] == b'|'
+    {
+        normalized[2] = b':';
+    }
+    let normalized = String::from_utf8(normalized).ok()?;
+    if has_encoded_byte(&normalized, b'/') || (windows && has_encoded_byte(&normalized, b'\\')) {
+        return None;
+    }
+    let path = percent_decode_utf8(&normalized)?;
+    let mut host = percent_decode_utf8(&host_raw)?.to_lowercase();
+    if host == "localhost" {
+        host.clear();
+    }
+    if !host.is_empty() {
+        return windows.then(|| format!("\\\\{}{}", host, path.replace('/', "\\")));
+    }
+    if !windows {
+        return Some(path);
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        Some(path[1..].replace('/', "\\"))
+    } else {
+        None
+    }
+}
+
+fn project_from_workspace_uris(
+    workspace_uris: Option<&str>,
+    resolve_projects: bool,
+    data_dir: &Path,
+    windows: bool,
+) -> Option<(String, String)> {
+    if !resolve_projects {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(workspace_uris?).ok()?;
+    let uris = parsed.as_array()?;
+    if uris.is_empty() {
+        return None;
+    }
+    for uri in uris {
+        let Some(uri) = uri.as_str().filter(|uri| !uri.trim().is_empty()) else {
+            continue;
+        };
+        let Some(local_path) = file_url_path(uri, windows) else {
+            continue;
+        };
+        let identity = crate::sessionmeta::project_identity(&local_path, data_dir);
+        let project_id = identity.get("projectId").and_then(Value::as_str)?;
+        let project_label = identity
+            .get("projectLabel")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        return Some((project_id.to_string(), project_label.to_string()));
+    }
+    None
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum StoreStamp {
     Valid(String),
@@ -1320,6 +1547,7 @@ fn read_antigravity_summaries(db_path: &Path, wanted: &[String]) -> Option<Antig
             Ok(AntigravitySummaryRow {
                 title: sqlite_text(row, 0),
                 preview: sqlite_text(row, 1),
+                workspace_uris: sqlite_text(row, 2),
                 agent_name: agent_index.and_then(|index| sqlite_text(row, index)),
             })
         }) {
@@ -1401,6 +1629,7 @@ fn resolve_native_antigravity_titles(
     env: &HashMap<String, String>,
     state: &SessionTitleState,
     cache: &mut AntigravityTitleCache,
+    project_context: CatalogProjectContext<'_>,
 ) -> HashMap<String, NativeTitleResolution> {
     let candidates = antigravity_metadata_summary_candidates(home, env, true, None);
     let mut unresolved = HashSet::new();
@@ -1511,7 +1740,15 @@ fn resolve_native_antigravity_titles(
                 NativeTitleResolution {
                     present: true,
                     title: if title.is_empty() { None } else { Some(title) },
+                    title_evidence: true,
                     source: Some(db_key.clone()),
+                    project: project_from_workspace_uris(
+                        row.workspace_uris.as_deref(),
+                        project_context.resolve_projects,
+                        project_context.data_dir,
+                        project_context.windows_file_urls,
+                    ),
+                    project_resolved: true,
                 },
             );
         }
@@ -1531,6 +1768,8 @@ fn resolve_native_antigravity_titles(
         {
             outcome.title = Some(title);
             outcome.source = None;
+            outcome.project = None;
+            outcome.project_resolved = false;
         }
         if !outcome.present {
             let confirmed_missing = !unresolved.contains(session_id)
@@ -1546,13 +1785,25 @@ fn resolve_native_antigravity_titles(
                     .get(db_path)
                     .is_some_and(|cached| cached.summaries.contains_key(session_id))
             });
+            let has_anchored_project = state
+                .catalog_projects
+                .get("today")
+                .and_then(Value::as_object)
+                .and_then(|entries| entries.get(&key))
+                .and_then(Value::as_str)
+                .is_some_and(|project| !project.is_empty());
             if confirmed_missing
-                && (!matches!(retained, RetainedCatalogTitle::Missing) || known_summary)
+                && (!matches!(retained, RetainedCatalogTitle::Missing)
+                    || has_anchored_project
+                    || known_summary)
             {
                 outcome = NativeTitleResolution {
                     present: true,
                     title: None,
+                    title_evidence: true,
                     source: None,
+                    project: None,
+                    project_resolved: true,
                 };
                 for db_path in &candidates {
                     if let Some(cached) = cache.stores.get_mut(db_path)
@@ -1567,21 +1818,38 @@ fn resolve_native_antigravity_titles(
                 outcome = NativeTitleResolution {
                     present: true,
                     title: Some(title),
+                    title_evidence: true,
                     source: None,
+                    project: None,
+                    project_resolved: false,
                 };
             } else if matches!(retained, RetainedCatalogTitle::Null) {
                 outcome = NativeTitleResolution {
                     present: true,
                     title: None,
+                    title_evidence: true,
                     source: None,
+                    project: None,
+                    project_resolved: false,
+                };
+            } else if has_anchored_project {
+                outcome = NativeTitleResolution {
+                    present: true,
+                    title: None,
+                    title_evidence: false,
+                    source: None,
+                    project: None,
+                    project_resolved: false,
                 };
             }
         }
         if outcome.present
             && let Some(previous) = previous_native_source
             && unresolved_native_sources.contains(session_id)
+            && outcome.project.is_none()
             && outcome.source.as_ref() != Some(&previous)
         {
+            outcome.project_resolved = false;
             outcome.source = Some(previous);
         }
         if outcome.present {
@@ -1597,12 +1865,14 @@ fn resolve_antigravity_titles(
     env: &HashMap<String, String>,
     state: &SessionTitleState,
     cache: &mut AntigravityTitleCache,
+    project_context: CatalogProjectContext<'_>,
 ) -> HashMap<String, TitleAnswer> {
     let mut out = HashMap::new();
     if session_ids.is_empty() {
         return out;
     }
-    let native = resolve_native_antigravity_titles(session_ids, home, env, state, cache);
+    let native =
+        resolve_native_antigravity_titles(session_ids, home, env, state, cache, project_context);
     let result = crate::t3relations::read_t3_session_relation_result_with_options(
         session_ids,
         home,
@@ -1646,6 +1916,9 @@ fn resolve_antigravity_titles(
                     .as_ref()
                     .is_none_or(|store| result.completed_stores.contains(&PathBuf::from(store))));
         let native_outcome = native.get(session_id);
+        let native_project = native_outcome.and_then(|outcome| outcome.project.clone());
+        let native_project_resolved =
+            native_outcome.is_some_and(|outcome| outcome.project_resolved);
         let scan_fallback = state.scan_title_fallbacks.get(&key).cloned();
         if let Some(title) = t3_title {
             let t3_store = if fact.and_then(|fact| fact.title.as_ref()).is_some() {
@@ -1666,13 +1939,18 @@ fn resolve_antigravity_titles(
                         t3: t3_store,
                     }),
                     t3_thread_revoked: revoked,
+                    catalog_only: true,
+                    project: native_project,
+                    catalog_project_resolved: native_project_resolved,
                     ..TitleAnswer::default()
                 },
             );
             continue;
         }
 
-        let native_title = native_outcome.and_then(|outcome| outcome.title.clone());
+        let native_title = native_outcome
+            .filter(|outcome| outcome.title_evidence)
+            .and_then(|outcome| outcome.title.clone());
         if previous_t3_title.is_some() && native_title.is_none() {
             out.insert(
                 session_id.clone(),
@@ -1682,13 +1960,16 @@ fn resolve_antigravity_titles(
                     catalog_source: native_outcome.and_then(|outcome| outcome.source.clone()),
                     invalidated_catalog: previous_t3_title,
                     t3_thread_revoked: revoked,
+                    catalog_only: true,
+                    project: native_project.clone(),
+                    catalog_project_resolved: native_project_resolved,
                     ..TitleAnswer::default()
                 },
             );
             continue;
         }
 
-        if let Some(native_outcome) = native_outcome {
+        if let Some(native_outcome) = native_outcome.filter(|outcome| outcome.title_evidence) {
             if let Some(title) = native_outcome.title.clone() {
                 out.insert(
                     session_id.clone(),
@@ -1698,6 +1979,9 @@ fn resolve_antigravity_titles(
                         catalog_title: Some(title),
                         catalog_source: native_outcome.source.clone(),
                         t3_thread_revoked: revoked,
+                        catalog_only: true,
+                        project: native_project.clone(),
+                        catalog_project_resolved: native_project_resolved,
                         ..TitleAnswer::default()
                     },
                 );
@@ -1710,6 +1994,9 @@ fn resolve_antigravity_titles(
                         catalog_source: native_outcome.source.clone(),
                         invalidated_catalog: retained_text,
                         t3_thread_revoked: revoked,
+                        catalog_only: true,
+                        project: native_project.clone(),
+                        catalog_project_resolved: native_project_resolved,
                         ..TitleAnswer::default()
                     },
                 );
@@ -1719,6 +2006,19 @@ fn resolve_antigravity_titles(
                 session_id.clone(),
                 TitleAnswer {
                     t3_thread_revoked: true,
+                    catalog_only: true,
+                    project: native_project.clone(),
+                    catalog_project_resolved: native_project_resolved,
+                    ..TitleAnswer::default()
+                },
+            );
+        } else if native_outcome.is_some_and(|outcome| outcome.present) {
+            out.insert(
+                session_id.clone(),
+                TitleAnswer {
+                    catalog_only: true,
+                    project: native_project,
+                    catalog_project_resolved: native_project_resolved,
                     ..TitleAnswer::default()
                 },
             );
@@ -1728,6 +2028,38 @@ fn resolve_antigravity_titles(
 }
 
 impl SessionTitleState {
+    pub fn seed_catalog_projects(&mut self, value: &Value) {
+        self.catalog_projects = crate::sessionpropagation::normalized_catalog_projects(Some(value));
+    }
+
+    pub fn seed_catalog_project_fallbacks(&mut self, periods: &[(&str, &Value)]) {
+        for (period_name, period) in periods {
+            let Some(sessions) = period.get("sessions").and_then(Value::as_object) else {
+                continue;
+            };
+            for (key, session) in sessions {
+                let Some(label) = session
+                    .get("projectLabel")
+                    .and_then(Value::as_str)
+                    .filter(|label| !label.is_empty())
+                else {
+                    continue;
+                };
+                self.catalog_project_fallback_labels.insert(
+                    (String::from(*period_name), key.clone()),
+                    String::from(label),
+                );
+            }
+        }
+    }
+
+    pub fn seed_catalog_project_owned_keys(
+        &mut self,
+        keys: impl IntoIterator<Item = (String, String)>,
+    ) {
+        self.catalog_project_owned_keys.extend(keys);
+    }
+
     pub fn from_anchor(t3_titles: Option<&Value>, catalog_title_sources: Option<&Value>) -> Self {
         let mut state = Self::default();
         if let Some(object) = t3_titles.and_then(Value::as_object) {
@@ -1788,12 +2120,8 @@ impl SessionTitleState {
     }
 
     pub fn propagation_metadata(&self) -> crate::sessionpropagation::PropagationMetadata {
-        let mut catalog_projects = Map::new();
-        for name in ["today", "month", "allTime", "labels"] {
-            catalog_projects.insert(name.to_string(), Value::Object(Map::new()));
-        }
         crate::sessionpropagation::PropagationMetadata {
-            catalog_projects: Value::Object(catalog_projects),
+            catalog_projects: self.catalog_projects.clone(),
             metadata_cache: self.metadata_cache.clone(),
             projects_from_today: false,
             scan_title_clears: HashSet::new(),
@@ -1834,6 +2162,108 @@ impl SessionTitleState {
     }
 }
 
+fn insert_project_metadata(meta: &mut Map<String, Value>, answer: &TitleAnswer) {
+    if let Some((project_id, project_label)) = &answer.project {
+        meta.insert(String::from("projectId"), Value::String(project_id.clone()));
+        if !project_label.is_empty() {
+            meta.insert(
+                String::from("projectLabel"),
+                Value::String(project_label.clone()),
+            );
+        }
+    }
+    if answer.catalog_project_resolved {
+        meta.insert(String::from("catalogProjectResolved"), Value::Bool(true));
+    }
+}
+
+fn catalog_project_entries_mut<'a>(
+    catalog_projects: &'a mut Value,
+    period_name: &str,
+) -> &'a mut Map<String, Value> {
+    catalog_projects
+        .get_mut(period_name)
+        .and_then(Value::as_object_mut)
+        .expect("catalog project period entries are normalized")
+}
+
+fn apply_catalog_project_to_row(
+    period_name: &str,
+    key: &str,
+    row: &mut Map<String, Value>,
+    answer: &TitleAnswer,
+    state: &mut SessionTitleState,
+) {
+    let has_project = row
+        .get("projectId")
+        .and_then(Value::as_str)
+        .is_some_and(|project| !project.is_empty());
+    let owned = state
+        .catalog_project_owned_keys
+        .contains(&(period_name.to_string(), key.to_string()));
+    if let Some((project_id, project_label)) = &answer.project
+        && (!has_project || owned)
+    {
+        row.insert(String::from("projectId"), Value::String(project_id.clone()));
+        if !project_label.is_empty() {
+            row.insert(
+                String::from("projectLabel"),
+                Value::String(project_label.clone()),
+            );
+        } else {
+            row.remove("projectLabel");
+        }
+        state
+            .catalog_project_owned_keys
+            .insert((period_name.to_string(), key.to_string()));
+        catalog_project_entries_mut(&mut state.catalog_projects, period_name)
+            .insert(key.to_string(), Value::String(project_id.clone()));
+        return;
+    }
+    if owned && answer.catalog_project_resolved {
+        row.remove("projectId");
+        row.remove("projectLabel");
+        catalog_project_entries_mut(&mut state.catalog_projects, period_name).remove(key);
+        return;
+    }
+    let anchored_project = state
+        .catalog_projects
+        .get(period_name)
+        .and_then(Value::as_object)
+        .and_then(|entries| entries.get(key))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if !has_project
+        && !answer.catalog_project_resolved
+        && let Some(project_id) = anchored_project
+    {
+        row.insert(String::from("projectId"), Value::String(project_id.clone()));
+        let label = state
+            .catalog_projects
+            .get("labels")
+            .and_then(Value::as_object)
+            .and_then(|labels| labels.get(&project_id))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                state
+                    .catalog_project_fallback_labels
+                    .get(&(period_name.to_string(), key.to_string()))
+                    .cloned()
+            });
+        if let Some(label) = label {
+            row.insert(String::from("projectLabel"), Value::String(label));
+        } else {
+            row.remove("projectLabel");
+        }
+        state
+            .catalog_project_owned_keys
+            .insert((period_name.to_string(), key.to_string()));
+    } else if !owned {
+        catalog_project_entries_mut(&mut state.catalog_projects, period_name).remove(key);
+    }
+}
+
 pub fn apply_session_title_metadata(
     periods: &mut Map<String, Value>,
     home: &Path,
@@ -1842,13 +2272,18 @@ pub fn apply_session_title_metadata(
     capture_scan_fallbacks: bool,
 ) {
     let mut cache = AntigravityTitleCache::default();
-    apply_session_title_metadata_with_cache(
+    apply_session_title_metadata_with_cache_and_projects(
         periods,
         home,
         env,
         state,
         capture_scan_fallbacks,
         &mut cache,
+        CatalogProjectContext {
+            resolve_projects: true,
+            data_dir: home,
+            windows_file_urls: crate::pricing::host_platform() == "win32",
+        },
     );
 }
 
@@ -1859,6 +2294,30 @@ pub fn apply_session_title_metadata_with_cache(
     state: &mut SessionTitleState,
     capture_scan_fallbacks: bool,
     antigravity_cache: &mut AntigravityTitleCache,
+) {
+    apply_session_title_metadata_with_cache_and_projects(
+        periods,
+        home,
+        env,
+        state,
+        capture_scan_fallbacks,
+        antigravity_cache,
+        CatalogProjectContext {
+            resolve_projects: true,
+            data_dir: home,
+            windows_file_urls: crate::pricing::host_platform() == "win32",
+        },
+    );
+}
+
+pub fn apply_session_title_metadata_with_cache_and_projects(
+    periods: &mut Map<String, Value>,
+    home: &Path,
+    env: &HashMap<String, String>,
+    state: &mut SessionTitleState,
+    capture_scan_fallbacks: bool,
+    antigravity_cache: &mut AntigravityTitleCache,
+    project_context: CatalogProjectContext<'_>,
 ) {
     if capture_scan_fallbacks {
         state.capture_fallbacks(periods);
@@ -1886,9 +2345,14 @@ pub fn apply_session_title_metadata_with_cache(
     for (key, answer) in resolve_codex_titles(&codex_ids, home, env) {
         answers.insert(format!("codex:{key}"), answer);
     }
-    for (key, answer) in
-        resolve_antigravity_titles(&antigravity_ids, home, env, state, antigravity_cache)
-    {
+    for (key, answer) in resolve_antigravity_titles(
+        &antigravity_ids,
+        home,
+        env,
+        state,
+        antigravity_cache,
+        project_context,
+    ) {
         answers.insert(format!("antigravity:{key}"), answer);
     }
 
@@ -1915,6 +2379,7 @@ pub fn apply_session_title_metadata_with_cache(
             if answer.t3_thread_revoked {
                 meta.insert(String::from("t3ThreadRevoked"), Value::Bool(true));
             }
+            insert_project_metadata(&mut meta, answer);
             state
                 .metadata_cache
                 .insert(key.clone(), Value::Object(meta));
@@ -1966,19 +2431,31 @@ pub fn apply_session_title_metadata_with_cache(
             if answer.t3_thread_revoked {
                 meta.insert(String::from("t3ThreadRevoked"), Value::Bool(true));
             }
+            insert_project_metadata(&mut meta, answer);
             state
                 .metadata_cache
                 .insert(key.clone(), Value::Object(meta));
         } else if answer.t3_thread_revoked {
             let mut meta = Map::new();
+            if answer.catalog_only {
+                meta.insert(String::from("catalogOnly"), Value::Bool(true));
+            }
             meta.insert(String::from("t3ThreadRevoked"), Value::Bool(true));
+            insert_project_metadata(&mut meta, answer);
+            state
+                .metadata_cache
+                .insert(key.clone(), Value::Object(meta));
+        } else if answer.catalog_only {
+            let mut meta = Map::new();
+            meta.insert(String::from("catalogOnly"), Value::Bool(true));
+            insert_project_metadata(&mut meta, answer);
             state
                 .metadata_cache
                 .insert(key.clone(), Value::Object(meta));
         }
     }
 
-    for period in periods.values_mut() {
+    for (period_name, period) in periods.iter_mut() {
         let Some(sessions) = period.get_mut("sessions").and_then(Value::as_object_mut) else {
             continue;
         };
@@ -1989,6 +2466,7 @@ pub fn apply_session_title_metadata_with_cache(
             let Some(answer) = answers.get(key) else {
                 continue;
             };
+            apply_catalog_project_to_row(period_name, key, row, answer, state);
             if answer.t3_thread_revoked {
                 crate::t3identity::revoke_t3_session_links(row);
             }
@@ -2489,7 +2967,7 @@ mod tests {
         ))
         .unwrap();
         for (id, title, preview, agent) in rows {
-            let mut names = vec!["conversation_id", "title", "preview"];
+            let mut names = vec!["conversation_id", "title", "preview", "workspace_uris"];
             let as_text = |value: Option<&str>| {
                 value.map_or(rusqlite::types::Value::Null, |value| {
                     rusqlite::types::Value::Text(value.to_string())
@@ -2499,6 +2977,7 @@ mod tests {
                 rusqlite::types::Value::Text((*id).to_string()),
                 as_text(*title),
                 as_text(*preview),
+                rusqlite::types::Value::Null,
             ];
             if include_agent {
                 names.push("agent_name");
@@ -2530,6 +3009,317 @@ mod tests {
             row["title"] = Value::from(title);
         }
         serde_json::json!({"sessions": {format!("antigravity:{id}"): row}})
+    }
+
+    fn set_summary_workspace(path: &Path, id: &str, workspace_uris: Option<&str>) {
+        let db = Connection::open(path).unwrap();
+        db.execute(
+            "UPDATE conversation_summaries SET workspace_uris = ? WHERE conversation_id = ?",
+            rusqlite::params![workspace_uris, id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn antigravity_file_url_and_workspace_projection_match_the_url_boundary() {
+        assert_eq!(
+            file_url_path("file:///tmp/project%20name", false),
+            Some(String::from("/tmp/project name"))
+        );
+        assert_eq!(
+            file_url_path("FILE:/../tmp/./project", false),
+            Some(String::from("/tmp/project"))
+        );
+        assert_eq!(file_url_path("/tmp/plain", false), None);
+        assert_eq!(file_url_path("file://server/share/x", false), None);
+        assert_eq!(file_url_path("file:///tmp/%zz", false), None);
+        assert_eq!(file_url_path("file:///tmp/a%2fb", false), None);
+        assert_eq!(
+            file_url_path("file:///c:/project", true),
+            Some(String::from("c:\\project"))
+        );
+        assert_eq!(
+            file_url_path("file://server/share/x", true),
+            Some(String::from("\\\\server\\share\\x"))
+        );
+        assert_eq!(file_url_path("file:///tmp/project", true), None);
+
+        let root = temp_root("workspace-parse");
+        let first = project_from_workspace_uris(
+            Some(r#"["not json","file:///workspace/project%20name"]"#),
+            true,
+            &root,
+            false,
+        );
+        let expected = crate::sessionmeta::project_identity("/workspace/project name", &root);
+        assert_eq!(
+            first,
+            Some((
+                expected["projectId"].as_str().unwrap().to_string(),
+                expected["projectLabel"].as_str().unwrap().to_string()
+            ))
+        );
+        assert!(project_from_workspace_uris(Some("[]"), true, &root, false).is_none());
+        assert!(project_from_workspace_uris(Some("not json"), true, &root, false).is_none());
+        assert!(
+            project_from_workspace_uris(
+                Some(r#"["file:///workspace/project%20name"]"#),
+                false,
+                &root,
+                false,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn antigravity_workspace_project_is_independent_from_title_and_does_not_copy_private_fields() {
+        let root = temp_root("antigravity-project-positive");
+        let workspace = root.join("workspace-alpha");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let db_path = native_db(&root, "antigravity");
+        write_summary_db(&db_path, &[("anti", None, None, None)], true, true);
+        let uri = format!("file://{}", workspace.to_string_lossy());
+        set_summary_workspace(
+            &db_path,
+            "anti",
+            Some(&serde_json::json!([uri]).to_string()),
+        );
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        let mut cache = AntigravityTitleCache::default();
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            antigravity_scan_period("anti", Some("scan label")),
+        );
+        apply_session_title_metadata_with_cache_and_projects(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+            CatalogProjectContext {
+                resolve_projects: true,
+                data_dir: &root,
+                windows_file_urls: false,
+            },
+        );
+        let key = "antigravity:anti";
+        let row = &periods["today"]["sessions"][key];
+        let expected = crate::sessionmeta::project_identity(&workspace.to_string_lossy(), &root);
+        assert_eq!(row["projectId"], expected["projectId"]);
+        assert_eq!(row["projectLabel"], expected["projectLabel"]);
+        assert_eq!(
+            row["title"], "scan label",
+            "empty catalog title evidence restores the scan fallback"
+        );
+        assert_eq!(row["totalTokens"], 7);
+        assert_eq!(row["costUsd"], 0.25);
+        let metadata = &state.metadata_cache[key];
+        assert_eq!(metadata["projectId"], expected["projectId"]);
+        assert_eq!(metadata["catalogProjectResolved"], true);
+        assert_eq!(metadata["catalogTitle"], Value::Null);
+        assert!(metadata.get("workspaceUris").is_none());
+        assert!(metadata.get("workspace_uris").is_none());
+        assert!(metadata.get("firstUserMessage").is_none());
+        assert_eq!(
+            state.catalog_projects["today"][key], expected["projectId"],
+            "the per-period ledger records only the derived project id"
+        );
+    }
+
+    #[test]
+    fn antigravity_title_positive_and_project_absent_are_independent() {
+        let root = temp_root("antigravity-title-without-project");
+        let db_path = native_db(&root, "antigravity");
+        write_summary_db(
+            &db_path,
+            &[("anti", Some("Native title"), None, None)],
+            true,
+            true,
+        );
+        set_summary_workspace(&db_path, "anti", Some("malformed"));
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        let mut periods = Map::new();
+        periods.insert(String::from("today"), antigravity_scan_period("anti", None));
+        apply_session_title_metadata(&mut periods, &root, &env, &mut state, true);
+        let key = "antigravity:anti";
+        let row = &periods["today"]["sessions"][key];
+        assert_eq!(row["title"], "Native title");
+        assert!(row.get("projectId").is_none());
+        assert_eq!(
+            state.metadata_cache[key]["catalogProjectResolved"],
+            Value::Bool(true)
+        );
+        assert!(state.metadata_cache[key].get("projectId").is_none());
+    }
+
+    #[test]
+    fn antigravity_missing_store_restores_anchor_project_and_definitive_miss_clears_it() {
+        let root = temp_root("antigravity-project-retention");
+        let key = "antigravity:anti";
+        let project = crate::sessionmeta::project_identity("/tmp/anchored-project", &root);
+        let project_id = project["projectId"].as_str().unwrap();
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        state.seed_catalog_projects(&serde_json::json!({
+            "today": {key: project_id},
+            "month": {},
+            "allTime": {},
+            "labels": {project_id: "anchored-project"}
+        }));
+        let mut cache = AntigravityTitleCache::default();
+        let mut periods = Map::new();
+        periods.insert(String::from("today"), antigravity_scan_period("anti", None));
+        apply_session_title_metadata_with_cache_and_projects(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            false,
+            &mut cache,
+            CatalogProjectContext {
+                resolve_projects: true,
+                data_dir: &root,
+                windows_file_urls: false,
+            },
+        );
+        let row = &periods["today"]["sessions"][key];
+        assert_eq!(row["projectId"], project_id);
+        assert_eq!(row["projectLabel"], "anchored-project");
+        assert!(
+            state.metadata_cache[key]
+                .get("catalogProjectResolved")
+                .is_none()
+        );
+
+        let db_path = native_db(&root, "antigravity");
+        write_summary_db(&db_path, &[], true, true);
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions": {key: row.clone()}}),
+        );
+        apply_session_title_metadata_with_cache_and_projects(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            false,
+            &mut cache,
+            CatalogProjectContext {
+                resolve_projects: true,
+                data_dir: &root,
+                windows_file_urls: false,
+            },
+        );
+        let row = &periods["today"]["sessions"][key];
+        assert!(row.get("projectId").is_none());
+        assert_eq!(
+            state.metadata_cache[key]["catalogProjectResolved"],
+            Value::Bool(true)
+        );
+        assert!(state.catalog_projects["today"].get(key).is_none());
+    }
+
+    #[test]
+    fn antigravity_cached_workspace_reprojects_when_projects_are_enabled_later() {
+        let root = temp_root("antigravity-project-reproject");
+        let workspace = root.join("reprojected");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let db_path = native_db(&root, "antigravity");
+        write_summary_db(&db_path, &[("anti", None, None, None)], true, true);
+        let uri = format!("file://{}", workspace.to_string_lossy());
+        set_summary_workspace(
+            &db_path,
+            "anti",
+            Some(&serde_json::json!([uri]).to_string()),
+        );
+        let env = HashMap::new();
+        let key = "antigravity:anti";
+        let mut state = SessionTitleState::default();
+        let mut cache = AntigravityTitleCache::default();
+        let mut periods = Map::new();
+        periods.insert(String::from("today"), antigravity_scan_period("anti", None));
+        apply_session_title_metadata_with_cache_and_projects(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+            CatalogProjectContext {
+                resolve_projects: false,
+                data_dir: &root,
+                windows_file_urls: false,
+            },
+        );
+        assert!(periods["today"]["sessions"][key].get("projectId").is_none());
+        std::fs::remove_file(&db_path).unwrap();
+        let mut periods = Map::new();
+        periods.insert(String::from("today"), antigravity_scan_period("anti", None));
+        apply_session_title_metadata_with_cache_and_projects(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            false,
+            &mut cache,
+            CatalogProjectContext {
+                resolve_projects: true,
+                data_dir: &root,
+                windows_file_urls: false,
+            },
+        );
+        let expected = crate::sessionmeta::project_identity(&workspace.to_string_lossy(), &root);
+        assert_eq!(
+            periods["today"]["sessions"][key]["projectId"],
+            expected["projectId"]
+        );
+    }
+
+    #[test]
+    fn antigravity_scan_project_identity_stays_authoritative_over_catalog_projection() {
+        let root = temp_root("antigravity-scan-project-authoritative");
+        let workspace = root.join("catalog-project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let db_path = native_db(&root, "antigravity");
+        write_summary_db(&db_path, &[("anti", None, None, None)], true, true);
+        let uri = format!("file://{}", workspace.to_string_lossy());
+        set_summary_workspace(
+            &db_path,
+            "anti",
+            Some(&serde_json::json!([uri]).to_string()),
+        );
+        let key = "antigravity:anti";
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        state.seed_catalog_projects(&serde_json::json!({
+            "today": {key: "stale-catalog-project"},
+            "month": {},
+            "allTime": {},
+            "labels": {}
+        }));
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions": {key: {
+                "client":"antigravity","sessionId":"anti","totalTokens":7,
+                "projectId":"scan-project","projectLabel":"scan"
+            }}}),
+        );
+        apply_session_title_metadata(&mut periods, &root, &env, &mut state, true);
+        assert_eq!(
+            periods["today"]["sessions"][key]["projectId"],
+            "scan-project"
+        );
+        assert!(
+            state.catalog_projects["today"].get(key).is_none(),
+            "fresh scan identity is not catalog-owned and removes the stale source"
+        );
     }
 
     #[test]

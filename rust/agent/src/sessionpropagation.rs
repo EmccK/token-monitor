@@ -2,6 +2,23 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
+pub fn empty_catalog_projects() -> Value {
+    serde_json::json!({"today":{},"month":{},"allTime":{},"labels":{}})
+}
+
+pub fn normalized_catalog_projects(value: Option<&Value>) -> Value {
+    let mut normalized = serde_json::Map::new();
+    for period in ["today", "month", "allTime", "labels"] {
+        let entries = value
+            .and_then(|catalog| catalog.get(period))
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        normalized.insert(String::from(period), Value::Object(entries));
+    }
+    Value::Object(normalized)
+}
+
 #[derive(Default, Clone)]
 pub struct PropagationMetadata {
     pub catalog_projects: Value,

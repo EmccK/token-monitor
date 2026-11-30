@@ -131,6 +131,7 @@ struct NativePeriods {
     native_days: serde_json::Map<String, Value>,
     native_days_complete: bool,
     scan_title_clears: HashSet<String>,
+    used_targeted_clients: Vec<String>,
 }
 
 struct ScanJob<'a> {
@@ -145,20 +146,11 @@ struct ScanJob<'a> {
 }
 
 fn empty_catalog_projects() -> Value {
-    serde_json::json!({"today":{},"month":{},"allTime":{},"labels":{}})
+    crate::sessionpropagation::empty_catalog_projects()
 }
 
 fn normalized_catalog_projects(value: Option<&Value>) -> Value {
-    let mut normalized = serde_json::Map::new();
-    for period in ["today", "month", "allTime", "labels"] {
-        let entries = value
-            .and_then(|catalog| catalog.get(period))
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        normalized.insert(String::from(period), Value::Object(entries));
-    }
-    Value::Object(normalized)
+    crate::sessionpropagation::normalized_catalog_projects(value)
 }
 
 fn collect_pi_scan_title_clears(report: &Value, clears: &mut HashSet<String>) {
@@ -467,6 +459,7 @@ async fn scan_full_periods(
         native_days,
         native_days_complete,
         scan_title_clears,
+        used_targeted_clients: Vec::new(),
     })
 }
 
@@ -687,6 +680,11 @@ async fn scan_watch_periods(
         native_days: serde_json::Map::new(),
         native_days_complete: false,
         scan_title_clears,
+        used_targeted_clients: if use_targeted_partitions {
+            target_clients.to_vec()
+        } else {
+            Vec::new()
+        },
     })
 }
 
@@ -1398,12 +1396,50 @@ async fn collect_usage_once_with_command(
         native_days,
         native_days_complete,
         scan_title_clears,
+        used_targeted_clients,
     } = periods;
     let title_fallback_anchor = watch_anchor.as_ref().or(state.usage_anchor.as_ref());
     let mut title_state = crate::sessiontitles::SessionTitleState::from_anchor(
         title_fallback_anchor.map(|anchor| &anchor.t3_titles),
         title_fallback_anchor.map(|anchor| &anchor.catalog_title_sources),
     );
+    let initial_catalog_projects = title_fallback_anchor
+        .map(|anchor| normalized_catalog_projects(Some(&anchor.catalog_projects)))
+        .unwrap_or_else(empty_catalog_projects);
+    title_state.seed_catalog_projects(&initial_catalog_projects);
+    if let Some(anchor) = title_fallback_anchor {
+        title_state.seed_catalog_project_fallbacks(&[
+            ("today", &anchor.today),
+            ("month", &anchor.month),
+            ("allTime", &anchor.all_time),
+        ]);
+    }
+    if !used_targeted_clients.is_empty() {
+        let target_set = used_targeted_clients
+            .iter()
+            .cloned()
+            .collect::<HashSet<_>>();
+        let mut owned_keys = Vec::new();
+        if let Some(sessions) = today.get("sessions").and_then(Value::as_object) {
+            for (key, session) in sessions {
+                let client = session.get("client").and_then(Value::as_str).unwrap_or("");
+                let project = session.get("projectId").and_then(Value::as_str);
+                let anchored = initial_catalog_projects
+                    .get("today")
+                    .and_then(Value::as_object)
+                    .and_then(|entries| entries.get(key))
+                    .and_then(Value::as_str);
+                if !client.is_empty()
+                    && !target_set.contains(client)
+                    && project
+                        .is_some_and(|project| !project.is_empty() && Some(project) == anchored)
+                {
+                    owned_keys.push((String::from("today"), key.clone()));
+                }
+            }
+        }
+        title_state.seed_catalog_project_owned_keys(owned_keys);
+    }
     title_state.seed_scan_title_fallbacks(scan_title_fallbacks);
     let mut title_periods = serde_json::Map::new();
     title_periods.insert(String::from("today"), today.clone());
@@ -1411,13 +1447,18 @@ async fn collect_usage_once_with_command(
         title_periods.insert(String::from("month"), month.clone());
         title_periods.insert(String::from("allTime"), all_time.clone());
     }
-    crate::sessiontitles::apply_session_title_metadata_with_cache(
+    crate::sessiontitles::apply_session_title_metadata_with_cache_and_projects(
         &mut title_periods,
         Path::new(&home),
         env,
         &mut title_state,
         full_scan,
         &mut state.antigravity_title_cache,
+        crate::sessiontitles::CatalogProjectContext {
+            resolve_projects: config.projects_enabled,
+            data_dir,
+            windows_file_urls: crate::pricing::host_platform() == "win32",
+        },
     );
     if let Some(value) = title_periods.remove("today") {
         today = value;
@@ -1451,9 +1492,6 @@ async fn collect_usage_once_with_command(
     }
     let mut propagation_metadata = title_state.propagation_metadata();
     propagation_metadata.scan_title_clears = scan_title_clears;
-    propagation_metadata.catalog_projects = title_fallback_anchor
-        .map(|anchor| normalized_catalog_projects(Some(&anchor.catalog_projects)))
-        .unwrap_or_else(empty_catalog_projects);
     if !full_scan {
         let mut derived_periods = serde_json::Map::new();
         derived_periods.insert(String::from("month"), month);
