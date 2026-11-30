@@ -1440,6 +1440,17 @@ async fn collect_usage_once_with_command(
         }
         title_state.seed_catalog_project_owned_keys(owned_keys);
     }
+    if !full_scan && let Some(anchor) = watch_anchor.as_ref() {
+        let mut turn_seed_periods = anchor
+            .today_partitions
+            .as_object()
+            .map(|partitions| partitions.values().collect::<Vec<_>>())
+            .unwrap_or_default();
+        turn_seed_periods.extend([&anchor.today, &anchor.month, &anchor.all_time]);
+        state
+            .session_title_cache
+            .seed_claude_turn_fallbacks(&turn_seed_periods);
+    }
     title_state.seed_scan_title_fallbacks(scan_title_fallbacks);
     let mut title_periods = serde_json::Map::new();
     title_periods.insert(String::from("today"), today.clone());
@@ -4911,6 +4922,230 @@ else:
                 "{period}: a missing store is no evidence; the scan-native title reappears"
             );
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watch_applies_claude_transcript_turn_state_without_usage_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-claude-turn-watch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let collected_ms = collection_clock_ms();
+        let today_key = local_today_key(collected_ms).unwrap();
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+today = '__TODAY__'
+row = {
+    'client': 'claude', 'sessionId': 's1', 'totalTokens': 10,
+    'inputTokens': 6, 'outputTokens': 4, 'cacheReadTokens': 0, 'cacheCreationTokens': 0,
+    'costUsd': 0.5, 'messageCount': 1, 'model': 'claude-test-model',
+    'sessionTitle': 'Scan label', 'date': today, 'lastUsedAt': today + 'T01:00:00.000Z'
+}
+if '--help' in args or '-h' in args:
+    print('Usage: tokscale [options] [command]\n--client <clients> [possible values: claude]')
+elif '--window' in args:
+    windows = {}
+    index = 0
+    while index < len(args):
+        if args[index] == '--window' and index + 1 < len(args):
+            windows[args[index + 1].split(':', 1)[0]] = {'entries': [dict(row)]}
+            index += 2
+        else:
+            index += 1
+    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+else:
+    print(json.dumps({'entries': [row]}))
+"#
+        .replace("__TODAY__", &today_key);
+        let command = fake_tokscale(&script, "claude-turn-watch-test");
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let argv = vec![
+            String::from("--clients"),
+            String::from("claude"),
+            String::from("--projects"),
+            String::from("0"),
+            String::from("--history"),
+            String::from("0"),
+        ];
+        let config = crate::config::config_from(&argv, &env, "claude-turn-watch-test");
+        let mut state = CollectionState::default();
+        let transcript = home.join(".claude/projects/project/s1.jsonl");
+        let write_transcript = |bytes: &str| {
+            std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+            std::fs::write(&transcript, bytes).unwrap();
+        };
+        write_transcript("{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"tool_use\"}}\n");
+
+        macro_rules! collect_once {
+            ($mode:expr, $at:expr) => {
+                collect_usage_once_with_command(
+                    &config,
+                    &env,
+                    &data_dir,
+                    "claude-turn-host",
+                    $mode,
+                    &mut state,
+                    None,
+                    &command,
+                    $at,
+                    Some("UTC"),
+                )
+                .await
+                .unwrap()
+            };
+        }
+        macro_rules! assert_usage_unchanged {
+            ($summary:expr) => {
+                for period in ["today", "month", "allTime"] {
+                    let row = &$summary[period]["sessions"]["claude:s1"];
+                    assert_eq!(row["totalTokens"], 10, "{period}: token usage is unchanged");
+                    assert_eq!(row["costUsd"], 0.5, "{period}: cost usage is unchanged");
+                }
+            };
+        }
+
+        let initial = collect_once!(
+            CollectionMode::Full {
+                force_history: false,
+            },
+            collected_ms
+        );
+        for period in ["today", "month", "allTime"] {
+            assert_eq!(
+                initial.summary[period]["sessions"]["claude:s1"]["turnEnded"], false,
+                "{period}: tool_use is an open turn across collection boundaries"
+            );
+        }
+        assert_usage_unchanged!(initial.summary);
+
+        let _ = std::fs::remove_file(&transcript);
+        let missing = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            collected_ms + 1_000
+        );
+        for period in ["today", "month", "allTime"] {
+            assert_eq!(
+                missing.summary[period]["sessions"]["claude:s1"]["turnEnded"], false,
+                "{period}: a missing transcript supplies no evidence and retains the boundary"
+            );
+        }
+        assert_usage_unchanged!(missing.summary);
+
+        let mut restarted_state = CollectionState {
+            usage_anchor: state.usage_anchor.clone(),
+            ..CollectionState::default()
+        };
+        let cold_missing = collect_usage_once_with_command(
+            &config,
+            &env,
+            &data_dir,
+            "claude-turn-host",
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            &mut restarted_state,
+            None,
+            &command,
+            collected_ms + 1_500,
+            Some("UTC"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            cold_missing.summary["today"]["sessions"]["claude:s1"]["turnEnded"], false,
+            "an anchor row seeds the missing-transcript fallback when the process cache is cold"
+        );
+
+        write_transcript("{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"end_turn\"}}\n");
+        let ended = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            collected_ms + 2_000
+        );
+        for period in ["today", "month", "allTime"] {
+            assert_eq!(
+                ended.summary[period]["sessions"]["claude:s1"]["turnEnded"], true,
+                "{period}: end_turn reaches wider periods on a watch tick"
+            );
+        }
+        assert_usage_unchanged!(ended.summary);
+
+        let _ = std::fs::remove_file(&transcript);
+        let mut restarted_after_end = CollectionState {
+            usage_anchor: state.usage_anchor.clone(),
+            ..CollectionState::default()
+        };
+        let cold_ended = collect_usage_once_with_command(
+            &config,
+            &env,
+            &data_dir,
+            "claude-turn-host",
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            &mut restarted_after_end,
+            None,
+            &command,
+            collected_ms + 2_500,
+            Some("UTC"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            cold_ended.summary["today"]["sessions"]["claude:s1"]["turnEnded"], true,
+            "watch-updated partitions seed the cold missing-transcript fallback ahead of the frozen full-scan anchor"
+        );
+
+        write_transcript("{\"type\":\"ai-title\",\"aiTitle\":\"Safe transcript title\"}\n");
+        let unknown = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            collected_ms + 3_000
+        );
+        for period in ["today", "month", "allTime"] {
+            let row = &unknown.summary[period]["sessions"]["claude:s1"];
+            assert!(
+                row.get("turnEnded").is_none(),
+                "{period}: a readable transcript without stop_reason is authoritative empty evidence"
+            );
+            assert_eq!(row["title"], "Safe transcript title");
+        }
+        assert_usage_unchanged!(unknown.summary);
+
+        let _ = std::fs::remove_file(&transcript);
+        let cleared_missing = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            collected_ms + 4_000
+        );
+        for period in ["today", "month", "allTime"] {
+            assert!(
+                cleared_missing.summary[period]["sessions"]["claude:s1"]
+                    .get("turnEnded")
+                    .is_none(),
+                "{period}: authoritative empty evidence is not resurrected from the anchor"
+            );
+        }
+        assert_usage_unchanged!(cleared_missing.summary);
         let _ = std::fs::remove_dir_all(root);
     }
 

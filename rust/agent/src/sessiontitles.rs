@@ -109,9 +109,67 @@ pub struct CursorTitleCache {
 }
 
 #[derive(Clone, Debug, Default)]
+struct ClaudeTranscriptIndex {
+    custom_title: String,
+    ai_title: String,
+    stop_reason: String,
+    user_since_stop: bool,
+    trailing: Vec<u8>,
+    dropping_long_line: bool,
+    long_line_head: Vec<u8>,
+    long_line_tail: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+struct ClaudeTranscriptCacheEntry {
+    identity: String,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    index: ClaudeTranscriptIndex,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ClaudeTitleCache {
+    transcripts: HashMap<PathBuf, ClaudeTranscriptCacheEntry>,
+    turn_by_session: HashMap<String, Option<bool>>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ClaudeTranscriptEvidence {
+    title: String,
+    turn_ended: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct SessionTitleCache {
+    claude: ClaudeTitleCache,
     antigravity: AntigravityTitleCache,
     cursor: CursorTitleCache,
+}
+
+impl SessionTitleCache {
+    pub fn seed_claude_turn_fallbacks(&mut self, periods: &[&Value]) {
+        for period in periods {
+            let Some(sessions) = period.get("sessions").and_then(Value::as_object) else {
+                continue;
+            };
+            for session in sessions.values() {
+                if session.get("client").and_then(Value::as_str) != Some("claude") {
+                    continue;
+                }
+                let Some(session_id) = session.get("sessionId").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(ended) = session.get("turnEnded").and_then(Value::as_bool) else {
+                    continue;
+                };
+                self.claude
+                    .turn_by_session
+                    .entry(session_id.to_string())
+                    .or_insert(Some(ended));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -552,101 +610,447 @@ fn find_session_files(
     }
 }
 
-fn apply_claude_title_line(line: &[u8], custom_title: &mut String, ai_title: &mut String) {
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-    if line.len() > 64 * 1024 || line.iter().all(|byte| byte.is_ascii_whitespace()) {
+const CLAUDE_TITLE_READ_CHUNK_BYTES: usize = 256 * 1024;
+const CLAUDE_MAX_METADATA_LINE_BYTES: usize = 64 * 1024;
+const CLAUDE_LONG_LINE_HEAD_BYTES: usize = 64 * 1024;
+const CLAUDE_LONG_LINE_TAIL_BYTES: usize = 8 * 1024;
+
+fn json_key_value_start(text: &[u8], key: &str, from: usize) -> Option<(usize, usize)> {
+    let needle = format!("\"{key}\"").into_bytes();
+    let mut search_from = from;
+    while search_from < text.len() {
+        let key_start = text
+            .get(search_from..)?
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .map(|offset| search_from + offset)?;
+        let mut index = key_start + needle.len();
+        while index < text.len() && text[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if text.get(index) != Some(&b':') {
+            search_from = key_start + 1;
+            continue;
+        }
+        index += 1;
+        while index < text.len() && text[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        return Some((key_start, index));
+    }
+    None
+}
+
+fn json_string_value_at(text: &[u8], start: usize) -> Option<&[u8]> {
+    if text.get(start) != Some(&b'"') {
+        return None;
+    }
+    let end = text
+        .get(start + 1..)?
+        .iter()
+        .position(|byte| *byte == b'"')
+        .map(|offset| start + 1 + offset)?;
+    Some(&text[start + 1..end])
+}
+
+fn json_key_value_at_start(text: &[u8], key: &str) -> Option<usize> {
+    let needle = format!("\"{key}\"").into_bytes();
+    if !text.starts_with(&needle) {
+        return None;
+    }
+    let mut index = needle.len();
+    while index < text.len() && text[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    if text.get(index) != Some(&b':') {
+        return None;
+    }
+    index += 1;
+    while index < text.len() && text[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    Some(index)
+}
+
+fn json_string_prefix_at(text: &[u8], start: usize) -> Option<&[u8]> {
+    if text.get(start) != Some(&b'"') {
+        return None;
+    }
+    let rest = text.get(start + 1..)?;
+    let end = rest
+        .iter()
+        .position(|byte| *byte == b'"')
+        .unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+fn json_string_values<'a>(text: &'a [u8], key: &str) -> Vec<&'a [u8]> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some((_, value_start)) = json_key_value_start(text, key, from) {
+        if let Some(value) = json_string_value_at(text, value_start) {
+            out.push(value);
+            from = value_start + 1;
+        } else {
+            from = value_start.max(1);
+        }
+    }
+    out
+}
+
+fn json_key_has_string(text: &[u8], key: &str, expected: &str) -> bool {
+    json_string_values(text, key).contains(&expected.as_bytes())
+}
+
+fn json_key_has_true(text: &[u8], key: &str) -> bool {
+    let mut from = 0;
+    while let Some((_, value_start)) = json_key_value_start(text, key, from) {
+        if text.get(value_start..value_start + 4) == Some(b"true") {
+            return true;
+        }
+        from = value_start.max(1);
+    }
+    false
+}
+
+fn claude_oversized_record_kind(head: &[u8], tail: &[u8]) -> &'static str {
+    if let Some(role) = json_string_values(head, "role").first() {
+        if *role == b"user" {
+            return "user";
+        }
+        if *role == b"assistant" {
+            return "assistant";
+        }
+    }
+    if json_key_has_string(head, "type", "assistant")
+        || json_key_has_string(tail, "type", "assistant")
+    {
+        return "assistant";
+    }
+    if json_key_has_string(head, "type", "user") || json_key_has_string(tail, "type", "user") {
+        return "user";
+    }
+    ""
+}
+
+fn claude_is_user_prompt(value: &Value) -> bool {
+    if value.get("isMeta") == Some(&Value::Bool(true))
+        || value.get("isCompactSummary") == Some(&Value::Bool(true))
+    {
+        return false;
+    }
+    let Some(content) = value
+        .get("message")
+        .and_then(|message| message.get("content"))
+    else {
+        return false;
+    };
+    if let Some(text) = content.as_str() {
+        return !text.trim().is_empty();
+    }
+    let Some(blocks) = content.as_array() else {
+        return false;
+    };
+    let mut asked = false;
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("tool_result") => return false,
+            Some("text") | Some("image") => asked = true,
+            _ => {}
+        }
+    }
+    asked
+}
+
+fn apply_claude_metadata_line(index: &mut ClaudeTranscriptIndex, line: &[u8]) {
+    if line.is_empty() {
         return;
     }
-    let Ok(value) = serde_json::from_slice::<Value>(line) else {
+    let text = String::from_utf8_lossy(line);
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
         return;
     };
     match value.get("type").and_then(Value::as_str) {
         Some("custom-title") => {
             let title = clean_catalog_title(value.get("customTitle"));
             if !title.is_empty() {
-                *custom_title = title;
+                index.custom_title = title;
             }
         }
         Some("ai-title") => {
             let title = clean_catalog_title(value.get("aiTitle"));
             if !title.is_empty() {
-                *ai_title = title;
+                index.ai_title = title;
+            }
+        }
+        _ => {}
+    }
+    if value.get("type").and_then(Value::as_str) == Some("assistant") {
+        if let Some(reason) = value
+            .get("message")
+            .and_then(|message| message.get("stop_reason"))
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.is_empty())
+        {
+            index.stop_reason = reason.to_string();
+            index.user_since_stop = false;
+        }
+    } else if value.get("subtype").and_then(Value::as_str) != Some("compact_boundary")
+        && value.get("isCompactSummary") != Some(&Value::Bool(true))
+        && claude_is_user_prompt(&value)
+    {
+        index.user_since_stop = true;
+    }
+}
+
+fn keep_claude_long_line_tail(index: &mut ClaudeTranscriptIndex, remainder: &[u8]) {
+    if remainder.is_empty() {
+        return;
+    }
+    let mut combined = std::mem::take(&mut index.long_line_tail);
+    combined.extend_from_slice(remainder);
+    index.long_line_tail = if combined.len() > CLAUDE_LONG_LINE_TAIL_BYTES {
+        combined[combined.len() - CLAUDE_LONG_LINE_TAIL_BYTES..].to_vec()
+    } else {
+        combined
+    };
+}
+
+fn apply_claude_long_line_fragments(index: &mut ClaudeTranscriptIndex) {
+    let head = std::mem::take(&mut index.long_line_head);
+    let tail = std::mem::take(&mut index.long_line_tail);
+    match claude_oversized_record_kind(&head, &tail) {
+        "assistant" => {
+            if let Some(reason) = json_string_values(&tail, "stop_reason").last()
+                && !reason.is_empty()
+            {
+                index.stop_reason = String::from_utf8_lossy(reason).into_owned();
+                index.user_since_stop = false;
+            }
+        }
+        "user" => {
+            let mut flags = Vec::with_capacity(head.len() + tail.len() + 1);
+            flags.extend_from_slice(&head);
+            flags.push(b'\n');
+            flags.extend_from_slice(&tail);
+            let flags_meta = json_key_has_true(&flags, "isMeta");
+            let flags_compact = json_key_has_true(&flags, "isCompactSummary");
+            if flags_meta || flags_compact {
+                return;
+            }
+            let needle = b"\"content\"";
+            let Some(content_at) = head
+                .windows(needle.len())
+                .position(|window| window == needle)
+            else {
+                return;
+            };
+            let after = &head[content_at..];
+            if let Some(value_start) = json_key_value_at_start(after, "content")
+                && let Some(value) = json_string_prefix_at(after, value_start)
+            {
+                if !String::from_utf8_lossy(value).trim().is_empty() {
+                    index.user_since_stop = true;
+                }
+                return;
+            }
+            let window = &after[..after.len().min(400)];
+            if json_key_has_string(window, "type", "tool_result") {
+                return;
+            }
+            if json_key_has_string(window, "type", "text")
+                || json_key_has_string(window, "type", "image")
+            {
+                index.user_since_stop = true;
             }
         }
         _ => {}
     }
 }
 
-fn scan_claude_transcript_title(path: &Path) -> String {
-    use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return String::new();
+fn consume_claude_metadata_bytes(index: &mut ClaudeTranscriptIndex, chunk: &[u8]) {
+    let bytes = if index.trailing.is_empty() {
+        chunk.to_vec()
+    } else {
+        let mut combined = std::mem::take(&mut index.trailing);
+        combined.extend_from_slice(chunk);
+        combined
     };
-    let mut custom_title = String::new();
-    let mut ai_title = String::new();
-    let mut trailing = Vec::new();
-    let mut dropping_long_line = false;
-    let mut chunk = [0u8; 256 * 1024];
-    loop {
-        let read = match file.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(read) => read,
-            Err(_) => break,
-        };
-        let bytes = &chunk[..read];
-        let mut line_start = 0;
-        for (index, byte) in bytes.iter().enumerate() {
-            if *byte != b'\n' {
-                continue;
-            }
-            if dropping_long_line {
-                dropping_long_line = false;
-            } else {
-                let mut line = std::mem::take(&mut trailing);
-                line.extend_from_slice(&bytes[line_start..index]);
-                let too_long = line.len() > 64 * 1024;
-                if !too_long {
-                    apply_claude_title_line(&line, &mut custom_title, &mut ai_title);
-                }
-            }
-            trailing.clear();
-            line_start = index + 1;
+    let mut line_start = 0;
+    for position in 0..bytes.len() {
+        if bytes[position] != b'\n' {
+            continue;
         }
-        if !dropping_long_line {
-            trailing.extend_from_slice(&bytes[line_start..]);
-            if trailing.len() > 64 * 1024 {
-                trailing.clear();
-                dropping_long_line = true;
+        if index.dropping_long_line {
+            keep_claude_long_line_tail(index, &bytes[line_start..position]);
+            apply_claude_long_line_fragments(index);
+            index.dropping_long_line = false;
+        } else {
+            let mut line_end = position;
+            if line_end > line_start && bytes[line_end - 1] == b'\r' {
+                line_end -= 1;
             }
+            apply_claude_metadata_line(index, &bytes[line_start..line_end]);
         }
+        line_start = position + 1;
     }
-    if !dropping_long_line {
-        apply_claude_title_line(&trailing, &mut custom_title, &mut ai_title);
-    }
-    if custom_title.is_empty() {
-        ai_title
+
+    let remainder = &bytes[line_start..];
+    if index.dropping_long_line {
+        keep_claude_long_line_tail(index, remainder);
+    } else if remainder.len() > CLAUDE_MAX_METADATA_LINE_BYTES {
+        index.long_line_head = remainder[..CLAUDE_LONG_LINE_HEAD_BYTES].to_vec();
+        index.long_line_tail = remainder[remainder.len() - CLAUDE_LONG_LINE_TAIL_BYTES..].to_vec();
+        index.trailing.clear();
+        index.dropping_long_line = true;
     } else {
-        custom_title
+        index.trailing = remainder.to_vec();
     }
 }
 
-fn claude_config_dir(home: &Path, env: &HashMap<String, String>) -> PathBuf {
-    let configured = env
-        .get("CLAUDE_CONFIG_DIR")
-        .map(|value| value.trim())
-        .unwrap_or("");
-    if configured.is_empty() {
-        home.join(".claude")
-    } else {
-        PathBuf::from(configured)
+fn scan_claude_range(
+    file: &mut std::fs::File,
+    start: u64,
+    length: u64,
+    index: &mut ClaudeTranscriptIndex,
+) -> Result<(), std::io::Error> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    file.seek(SeekFrom::Start(start))?;
+    let mut remaining = length;
+    let mut buffer = vec![0u8; CLAUDE_TITLE_READ_CHUNK_BYTES];
+    while remaining > 0 {
+        let wanted = remaining.min(CLAUDE_TITLE_READ_CHUNK_BYTES as u64) as usize;
+        let read = file.read(&mut buffer[..wanted])?;
+        if read == 0 {
+            break;
+        }
+        consume_claude_metadata_bytes(index, &buffer[..read]);
+        remaining -= read as u64;
     }
+    if index.dropping_long_line {
+        let head = index.long_line_head.clone();
+        let tail = index.long_line_tail.clone();
+        apply_claude_long_line_fragments(index);
+        index.long_line_head = head;
+        index.long_line_tail = tail;
+    } else if !index.trailing.is_empty() {
+        let trailing = index.trailing.clone();
+        apply_claude_metadata_line(index, &trailing);
+    }
+    Ok(())
 }
 
-fn claude_transcript_titles(
+#[cfg(unix)]
+fn claude_stat_identity(metadata: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!("{}:{}", metadata.dev(), metadata.ino())
+}
+
+#[cfg(not(unix))]
+fn claude_stat_identity(_metadata: &std::fs::Metadata) -> String {
+    String::new()
+}
+
+fn claude_evidence(index: &ClaudeTranscriptIndex) -> ClaudeTranscriptEvidence {
+    let title = if index.custom_title.is_empty() {
+        index.ai_title.clone()
+    } else {
+        index.custom_title.clone()
+    };
+    let turn_ended = if index.stop_reason.is_empty() {
+        None
+    } else {
+        Some(index.stop_reason != "tool_use" && !index.user_since_stop)
+    };
+    ClaudeTranscriptEvidence { title, turn_ended }
+}
+
+fn scan_claude_transcript_evidence(
+    path: &Path,
+    cache: &mut ClaudeTitleCache,
+) -> ClaudeTranscriptEvidence {
+    let cached_evidence = || {
+        cache
+            .transcripts
+            .get(path)
+            .map(|cached| claude_evidence(&cached.index))
+    };
+    let Ok(stat) = std::fs::metadata(path) else {
+        return cached_evidence().unwrap_or_default();
+    };
+    let identity = claude_stat_identity(&stat);
+    let modified = stat.modified().ok();
+    if let Some(cached) = cache.transcripts.get(path)
+        && cached.identity == identity
+        && cached.size == stat.len()
+        && cached.modified == modified
+    {
+        return claude_evidence(&cached.index);
+    }
+
+    let append_only = cache
+        .transcripts
+        .get(path)
+        .is_some_and(|cached| cached.identity == identity && stat.len() > cached.size);
+    let mut index = if append_only {
+        cache
+            .transcripts
+            .get(path)
+            .map(|cached| cached.index.clone())
+            .unwrap_or_default()
+    } else {
+        ClaudeTranscriptIndex::default()
+    };
+    let start = if append_only {
+        cache
+            .transcripts
+            .get(path)
+            .map(|cached| cached.size)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return cached_evidence().unwrap_or_default(),
+    };
+    #[cfg(test)]
+    crate::testprobe::record("claude-transcript-opened");
+    if scan_claude_range(
+        &mut file,
+        start,
+        stat.len().saturating_sub(start),
+        &mut index,
+    )
+    .is_err()
+    {
+        return cached_evidence().unwrap_or_default();
+    }
+    let evidence = claude_evidence(&index);
+    cache.transcripts.insert(
+        path.to_path_buf(),
+        ClaudeTranscriptCacheEntry {
+            identity,
+            size: stat.len(),
+            modified,
+            index,
+        },
+    );
+    evidence
+}
+
+#[cfg(test)]
+fn scan_claude_transcript_title(path: &Path) -> String {
+    scan_claude_transcript_evidence(path, &mut ClaudeTitleCache::default()).title
+}
+
+fn claude_transcript_evidence_by_session(
     home: &Path,
     env: &HashMap<String, String>,
     session_ids: &[String],
-) -> HashMap<String, String> {
+    cache: &mut ClaudeTitleCache,
+) -> HashMap<String, ClaudeTranscriptEvidence> {
     let wanted = session_ids
         .iter()
         .filter(|id| safe_session_id(id))
@@ -663,13 +1067,27 @@ fn claude_transcript_titles(
     if !missing.is_empty() {
         find_session_files(&config.join("transcripts"), &missing, &mut files);
     }
-    files
-        .into_iter()
-        .filter_map(|(id, path)| {
-            let title = scan_claude_transcript_title(&path);
-            (!title.is_empty()).then_some((id, title))
-        })
-        .collect()
+    let mut out = HashMap::new();
+    for (id, path) in files {
+        let evidence = scan_claude_transcript_evidence(&path, cache);
+        cache
+            .turn_by_session
+            .insert(id.clone(), evidence.turn_ended);
+        out.insert(id, evidence);
+    }
+    out
+}
+
+fn claude_config_dir(home: &Path, env: &HashMap<String, String>) -> PathBuf {
+    let configured = env
+        .get("CLAUDE_CONFIG_DIR")
+        .map(|value| value.trim())
+        .unwrap_or("");
+    if configured.is_empty() {
+        home.join(".claude")
+    } else {
+        PathBuf::from(configured)
+    }
 }
 
 fn claude_desktop_titles(
@@ -764,26 +1182,41 @@ fn claude_desktop_titles(
     (titles, saw_store && complete)
 }
 
+fn finish_claude_answer(
+    mut answer: TitleAnswer,
+    transcript: Option<&ClaudeTranscriptEvidence>,
+) -> TitleAnswer {
+    if let Some(transcript) = transcript {
+        answer.turn_ended = transcript.turn_ended;
+        answer.turn_state_authoritative = true;
+    }
+    answer
+}
+
 fn resolve_claude_titles(
     session_ids: &[String],
     home: &Path,
     env: &HashMap<String, String>,
     state: &SessionTitleState,
+    claude_cache: &mut ClaudeTitleCache,
 ) -> HashMap<String, TitleAnswer> {
-    let transcript_titles = claude_transcript_titles(home, env, session_ids);
+    let transcripts = claude_transcript_evidence_by_session(home, env, session_ids, claude_cache);
     let (desktop_titles, desktop_complete) = claude_desktop_titles(home, env, session_ids);
     let (t3_titles, t3_invalidated) = read_t3_session_meta(session_ids, "claudeAgent", home, env);
     let mut out = HashMap::new();
     for session_id in session_ids {
         let key = format!("claude:{session_id}");
+        let transcript_scan = transcripts.get(session_id);
         let prior_title = state.t3_titles.get(&key).cloned().flatten();
         let prior_source = state
             .catalog_title_sources
             .get(&key)
             .cloned()
             .unwrap_or_else(|| T3_TITLE_SOURCE.into());
-        let transcript = transcript_titles.get(session_id).cloned();
-        let mut native = transcript.clone();
+        let transcript_title = transcript_scan
+            .map(|scan| scan.title.clone())
+            .filter(|title| !title.is_empty());
+        let mut native = transcript_title.clone();
         let mut catalog_title = None;
         let mut catalog_source: Option<String> = None;
         if native.is_none() {
@@ -801,12 +1234,16 @@ fn resolve_claude_titles(
             {
                 out.insert(
                     session_id.clone(),
-                    TitleAnswer {
-                        native_fallback: transcript
-                            .or_else(|| state.scan_title_fallbacks.get(&key).cloned()),
-                        invalidated_catalog: prior_title.clone(),
-                        ..TitleAnswer::default()
-                    },
+                    finish_claude_answer(
+                        TitleAnswer {
+                            native_fallback: transcript_title
+                                .clone()
+                                .or_else(|| state.scan_title_fallbacks.get(&key).cloned()),
+                            invalidated_catalog: prior_title.clone(),
+                            ..TitleAnswer::default()
+                        },
+                        transcript_scan,
+                    ),
                 );
                 continue;
             }
@@ -814,14 +1251,17 @@ fn resolve_claude_titles(
         if let Some(title) = t3_titles.get(session_id) {
             out.insert(
                 session_id.clone(),
-                TitleAnswer {
-                    title: Some(title.clone()),
-                    native_fallback: native
-                        .or_else(|| state.scan_title_fallbacks.get(&key).cloned()),
-                    catalog_title: Some(title.clone()),
-                    catalog_source: Some(T3_TITLE_SOURCE.to_string()),
-                    ..TitleAnswer::default()
-                },
+                finish_claude_answer(
+                    TitleAnswer {
+                        title: Some(title.clone()),
+                        native_fallback: native
+                            .or_else(|| state.scan_title_fallbacks.get(&key).cloned()),
+                        catalog_title: Some(title.clone()),
+                        catalog_source: Some(T3_TITLE_SOURCE.to_string()),
+                        ..TitleAnswer::default()
+                    },
+                    transcript_scan,
+                ),
             );
         } else if (t3_invalidated.contains(session_id) && prior_source != DESKTOP_TITLE_SOURCE)
             || (prior_title.is_some()
@@ -830,38 +1270,66 @@ fn resolve_claude_titles(
         {
             out.insert(
                 session_id.clone(),
-                TitleAnswer {
-                    native_fallback: native
-                        .or_else(|| state.scan_title_fallbacks.get(&key).cloned()),
-                    invalidated_catalog: prior_title.clone(),
-                    ..TitleAnswer::default()
-                },
+                finish_claude_answer(
+                    TitleAnswer {
+                        native_fallback: native
+                            .or_else(|| state.scan_title_fallbacks.get(&key).cloned()),
+                        invalidated_catalog: prior_title.clone(),
+                        ..TitleAnswer::default()
+                    },
+                    transcript_scan,
+                ),
             );
         } else if prior_source == T3_TITLE_SOURCE && prior_title.is_some() {
             let title = prior_title.clone().unwrap();
             out.insert(
                 session_id.clone(),
-                TitleAnswer {
-                    title: Some(title.clone()),
-                    native_fallback: native
-                        .or_else(|| state.scan_title_fallbacks.get(&key).cloned()),
-                    catalog_title: Some(title),
-                    catalog_source: Some(T3_TITLE_SOURCE.to_string()),
-                    ..TitleAnswer::default()
-                },
+                finish_claude_answer(
+                    TitleAnswer {
+                        title: Some(title.clone()),
+                        native_fallback: native
+                            .or_else(|| state.scan_title_fallbacks.get(&key).cloned()),
+                        catalog_title: Some(title),
+                        catalog_source: Some(T3_TITLE_SOURCE.to_string()),
+                        ..TitleAnswer::default()
+                    },
+                    transcript_scan,
+                ),
             );
         } else if let Some(title) = native {
             out.insert(
                 session_id.clone(),
-                TitleAnswer {
-                    title: Some(title.clone()),
-                    native_fallback: Some(title.clone()),
-                    catalog_title,
-                    catalog_source,
-                    ..TitleAnswer::default()
-                },
+                finish_claude_answer(
+                    TitleAnswer {
+                        title: Some(title.clone()),
+                        native_fallback: Some(title.clone()),
+                        catalog_title,
+                        catalog_source,
+                        ..TitleAnswer::default()
+                    },
+                    transcript_scan,
+                ),
+            );
+        } else if transcript_scan.is_some() {
+            out.insert(
+                session_id.clone(),
+                finish_claude_answer(TitleAnswer::default(), transcript_scan),
             );
         }
+    }
+    for session_id in session_ids {
+        if transcripts.contains_key(session_id) {
+            continue;
+        }
+        let Some(Some(ended)) = claude_cache.turn_by_session.get(session_id).copied() else {
+            continue;
+        };
+        // A missing transcript states nothing. The last transcript reading is
+        // therefore only a fill for an absent row boundary, never an override of
+        // scan-native evidence; a T3 title answer contributes no turn evidence
+        // of its own.
+        let answer = out.entry(session_id.clone()).or_default();
+        answer.turn_ended = Some(ended);
     }
     out
 }
@@ -2814,6 +3282,24 @@ impl SessionTitleState {
     }
 }
 
+fn insert_turn_metadata(meta: &mut Map<String, Value>, answer: &TitleAnswer) {
+    if !answer.turn_state_authoritative {
+        return;
+    }
+    if let Some(title) = &answer.title {
+        meta.insert(String::from("title"), Value::String(title.clone()));
+    }
+    if let Some(ended) = answer.turn_ended {
+        meta.insert(String::from("turnEnded"), Value::Bool(ended));
+    }
+    if let Some(last_used_at) = &answer.turn_last_used_at {
+        meta.insert(
+            String::from("lastUsedAt"),
+            Value::String(last_used_at.clone()),
+        );
+    }
+}
+
 fn insert_catalog_metadata(meta: &mut Map<String, Value>, answer: &TitleAnswer) {
     if let Some(parent) = &answer.parent_session_id {
         meta.insert(
@@ -3020,7 +3506,9 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
         .map(|(_, id)| id.clone())
         .collect::<Vec<_>>();
     let mut answers = HashMap::<String, TitleAnswer>::new();
-    for (key, answer) in resolve_claude_titles(&claude_ids, home, env, state) {
+    for (key, answer) in
+        resolve_claude_titles(&claude_ids, home, env, state, &mut title_cache.claude)
+    {
         answers.insert(format!("claude:{key}"), answer);
     }
     for (key, answer) in resolve_codex_titles(&codex_ids, home, env) {
@@ -3054,24 +3542,6 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
     }
 
     for (key, answer) in &answers {
-        if answer.turn_state_authoritative {
-            let mut meta = Map::new();
-            if let Some(title) = &answer.title {
-                meta.insert(String::from("title"), Value::String(title.clone()));
-            }
-            if let Some(ended) = answer.turn_ended {
-                meta.insert(String::from("turnEnded"), Value::Bool(ended));
-            }
-            if let Some(last_used_at) = &answer.turn_last_used_at {
-                meta.insert(
-                    String::from("lastUsedAt"),
-                    Value::String(last_used_at.clone()),
-                );
-            }
-            state
-                .metadata_cache
-                .insert(key.clone(), Value::Object(meta));
-        }
         if answer.catalog_title_null || answer.invalidated_catalog.is_some() {
             state.invalidated_title_keys.insert(key.clone());
             state.t3_titles.insert(key.clone(), None);
@@ -3095,6 +3565,7 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
                 meta.insert(String::from("t3ThreadRevoked"), Value::Bool(true));
             }
             insert_catalog_metadata(&mut meta, answer);
+            insert_turn_metadata(&mut meta, answer);
             state
                 .metadata_cache
                 .insert(key.clone(), Value::Object(meta));
@@ -3147,6 +3618,7 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
                 meta.insert(String::from("t3ThreadRevoked"), Value::Bool(true));
             }
             insert_catalog_metadata(&mut meta, answer);
+            insert_turn_metadata(&mut meta, answer);
             state
                 .metadata_cache
                 .insert(key.clone(), Value::Object(meta));
@@ -3157,6 +3629,7 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
             }
             meta.insert(String::from("t3ThreadRevoked"), Value::Bool(true));
             insert_catalog_metadata(&mut meta, answer);
+            insert_turn_metadata(&mut meta, answer);
             state
                 .metadata_cache
                 .insert(key.clone(), Value::Object(meta));
@@ -3164,6 +3637,13 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
             let mut meta = Map::new();
             meta.insert(String::from("catalogOnly"), Value::Bool(true));
             insert_catalog_metadata(&mut meta, answer);
+            insert_turn_metadata(&mut meta, answer);
+            state
+                .metadata_cache
+                .insert(key.clone(), Value::Object(meta));
+        } else if answer.turn_state_authoritative {
+            let mut meta = Map::new();
+            insert_turn_metadata(&mut meta, answer);
             state
                 .metadata_cache
                 .insert(key.clone(), Value::Object(meta));
@@ -3194,25 +3674,6 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
             if answer.t3_thread_revoked {
                 crate::t3identity::revoke_t3_session_links(row);
             }
-            if answer.catalog_title_null || answer.invalidated_catalog.is_some() {
-                if let Some(native) = answer
-                    .native_fallback
-                    .as_ref()
-                    .or_else(|| state.scan_title_fallbacks.get(key))
-                    .filter(|title| !title.is_empty())
-                {
-                    row.insert(
-                        String::from("title"),
-                        Value::String(canonical_title(native)),
-                    );
-                } else {
-                    row.remove("title");
-                }
-                continue;
-            }
-            if let Some(title) = &answer.title {
-                row.insert(String::from("title"), Value::String(canonical_title(title)));
-            }
             if answer.turn_state_authoritative {
                 if let Some(last_used_at) = &answer.turn_last_used_at {
                     let meta_ms = cursor_timestamp_ms(Some(&Value::String(last_used_at.clone())));
@@ -3232,6 +3693,28 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
                 } else {
                     row.remove("turnEnded");
                 }
+            } else if let Some(ended) = answer.turn_ended {
+                row.entry(String::from("turnEnded"))
+                    .or_insert(Value::Bool(ended));
+            }
+            if answer.catalog_title_null || answer.invalidated_catalog.is_some() {
+                if let Some(native) = answer
+                    .native_fallback
+                    .as_ref()
+                    .or_else(|| state.scan_title_fallbacks.get(key))
+                    .filter(|title| !title.is_empty())
+                {
+                    row.insert(
+                        String::from("title"),
+                        Value::String(canonical_title(native)),
+                    );
+                } else {
+                    row.remove("title");
+                }
+                continue;
+            }
+            if let Some(title) = &answer.title {
+                row.insert(String::from("title"), Value::String(canonical_title(title)));
             }
         }
     }
@@ -3272,6 +3755,404 @@ mod tests {
         )
         .unwrap();
         assert_eq!(scan_claude_transcript_title(&file), "custom title");
+    }
+
+    fn write_claude_transcript(root: &Path, session_id: &str, bytes: &[u8]) -> PathBuf {
+        let project = root.join(".claude/projects/project");
+        std::fs::create_dir_all(&project).unwrap();
+        let file = project.join(format!("{session_id}.jsonl"));
+        std::fs::write(&file, bytes).unwrap();
+        file
+    }
+
+    fn append_file(file: &Path, bytes: &[u8]) {
+        use std::io::Write;
+        let mut output = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+        output.write_all(bytes).unwrap();
+    }
+
+    fn apply_claude_row(
+        root: &Path,
+        state: &mut SessionTitleState,
+        session_id: &str,
+        mut row: Value,
+    ) -> Value {
+        let env = HashMap::new();
+        let mut periods = Map::new();
+        row["client"] = Value::String(String::from("claude"));
+        row["sessionId"] = Value::String(String::from(session_id));
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions": {format!("claude:{session_id}"): row}}),
+        );
+        apply_session_title_metadata(&mut periods, root, &env, state, true);
+        periods["today"]["sessions"][format!("claude:{session_id}")].clone()
+    }
+
+    #[test]
+    fn claude_transcript_turn_end_states_and_prompt_reopen() {
+        let root = temp_root("claude-turn-branches");
+        let file = write_claude_transcript(
+            &root,
+            "s",
+            br#"{"type":"assistant","message":{"stop_reason":"end_turn"}}
+"#,
+        );
+        let mut cache = ClaudeTitleCache::default();
+        assert_eq!(
+            scan_claude_transcript_evidence(&file, &mut cache).turn_ended,
+            Some(true)
+        );
+
+        append_file(
+            &file,
+            br#"{"type":"assistant","message":{"content":[{"type":"text","text":"streaming"}]}}
+{"type":"assistant","message":{"stop_reason":null}}
+{"type":"user","message":{"content":[{"type":"tool_result","content":"private tool output"}]}}
+{"type":"user","isMeta":true,"message":{"content":"private meta prompt"}}
+{"type":"system","subtype":"compact_boundary","message":{"content":"private compact prompt"}}
+"#,
+        );
+        assert_eq!(
+            scan_claude_transcript_evidence(&file, &mut cache).turn_ended,
+            Some(true),
+            "missing/null stop reasons, tool results, meta records and compaction do not reopen the turn"
+        );
+
+        append_file(
+            &file,
+            br#"{"type":"user","message":{"content":" genuine next prompt "}}
+"#,
+        );
+        assert_eq!(
+            scan_claude_transcript_evidence(&file, &mut cache).turn_ended,
+            Some(false),
+            "a genuine user prompt reopens the previously ended turn"
+        );
+        append_file(
+            &file,
+            br#"{"type":"assistant","message":{"stop_reason":"tool_use"}}
+{"type":"assistant","message":{"stop_reason":"stop_sequence"}}
+"#,
+        );
+        assert_eq!(
+            scan_claude_transcript_evidence(&file, &mut cache).turn_ended,
+            Some(true),
+            "tool_use is mid-turn while a later non-tool stop reason ends it"
+        );
+    }
+
+    #[test]
+    fn claude_turn_state_false_clears_true_and_authoritative_absence_clears_rows() {
+        let root = temp_root("claude-turn-application");
+        let file = write_claude_transcript(
+            &root,
+            "s",
+            br#"{"type":"assistant","message":{"stop_reason":"end_turn"}}
+"#,
+        );
+        let mut state = SessionTitleState::default();
+        let row = apply_claude_row(
+            &root,
+            &mut state,
+            "s",
+            serde_json::json!({"totalTokens":1,"turnEnded":false}),
+        );
+        assert_eq!(row["turnEnded"], true);
+
+        append_file(
+            &file,
+            br#"{"type":"assistant","message":{"stop_reason":"tool_use"}}
+"#,
+        );
+        let row = apply_claude_row(
+            &root,
+            &mut state,
+            "s",
+            serde_json::json!({"totalTokens":1,"turnEnded":true}),
+        );
+        assert_eq!(
+            row["turnEnded"], false,
+            "transcript evidence outranks and clears a scan-native true"
+        );
+
+        std::fs::write(
+            &file,
+            br#"{"type":"ai-title","aiTitle":"Safe title"}
+"#,
+        )
+        .unwrap();
+        let row = apply_claude_row(
+            &root,
+            &mut state,
+            "s",
+            serde_json::json!({"totalTokens":1,"turnEnded":false}),
+        );
+        assert!(
+            row.get("turnEnded").is_none(),
+            "a readable transcript without boundary evidence is authoritative empty evidence"
+        );
+        assert_eq!(row["title"], "Safe title");
+
+        let _ = std::fs::remove_file(&file);
+        let row = apply_claude_row(
+            &root,
+            &mut state,
+            "s",
+            serde_json::json!({"totalTokens":1,"turnEnded":true}),
+        );
+        assert_eq!(
+            row["turnEnded"], true,
+            "a missing transcript is no evidence and leaves the row untouched"
+        );
+    }
+
+    #[test]
+    fn claude_t3_title_without_transcript_does_not_touch_turn_evidence() {
+        let root = temp_root("claude-t3-turn");
+        let db = write_t3_v2_store(&root);
+        insert_t3_v2(&db, "app", "s", "T3 title", "claudeAgent");
+        drop(db);
+        let mut state = SessionTitleState::default();
+        let row = apply_claude_row(
+            &root,
+            &mut state,
+            "s",
+            serde_json::json!({"totalTokens":1,"turnEnded":true}),
+        );
+        assert_eq!(row["title"], "T3 title");
+        assert_eq!(
+            row["turnEnded"], true,
+            "a T3 title-only answer is not turn-state evidence"
+        );
+
+        write_claude_transcript(
+            &root,
+            "s",
+            br#"{"type":"assistant","message":{"stop_reason":"tool_use"}}
+"#,
+        );
+        let row = apply_claude_row(
+            &root,
+            &mut state,
+            "s",
+            serde_json::json!({"totalTokens":1,"turnEnded":true}),
+        );
+        assert_eq!(row["title"], "T3 title");
+        assert_eq!(
+            row["turnEnded"], false,
+            "when the transcript reappears its normal turn evidence applies beside the T3 title"
+        );
+    }
+
+    #[test]
+    fn claude_oversized_record_fragments_complete_across_incremental_append() {
+        let root = temp_root("claude-oversized-incremental");
+        let padding = "x".repeat(70 * 1024);
+        let prefix = format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":\"private assistant text\",\"padding\":\"{padding}"
+        );
+        let file = write_claude_transcript(&root, "s", prefix.as_bytes());
+        let mut cache = ClaudeTitleCache::default();
+        assert_eq!(
+            scan_claude_transcript_evidence(&file, &mut cache).turn_ended,
+            None,
+            "an unterminated oversized assistant fragment has no boundary evidence yet"
+        );
+        append_file(&file, b"\",\"stop_reason\":\"end_turn\"}}\n");
+        assert_eq!(
+            scan_claude_transcript_evidence(&file, &mut cache).turn_ended,
+            Some(true),
+            "the retained bounded tail is completed by the appended bytes"
+        );
+    }
+
+    #[test]
+    fn claude_oversized_user_prompt_reopens_but_tool_result_does_not() {
+        let root = temp_root("claude-oversized-user");
+        let padding = "x".repeat(66 * 1024);
+        let genuine = format!(
+            "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"private oversized prompt\"}}],\"padding\":\"{padding}\"}}}}"
+        );
+        let tool_result = format!(
+            "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"content\":\"private oversized tool result\"}}],\"padding\":\"{padding}\"}}}}"
+        );
+        let file = write_claude_transcript(
+            &root,
+            "s",
+            format!(
+                "{{\"type\":\"assistant\",\"message\":{{\"stop_reason\":\"end_turn\"}}}}\n{genuine}\n{{\"type\":\"assistant\",\"message\":{{\"stop_reason\":\"end_turn\"}}}}\n{tool_result}\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            scan_claude_transcript_evidence(&file, &mut ClaudeTitleCache::default()).turn_ended,
+            Some(true),
+            "oversized text/image content reopens a turn while oversized tool_result content does not"
+        );
+
+        let mut string_prompt = String::from(
+            "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"end_turn\"}}\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"",
+        );
+        string_prompt.push_str(&"z".repeat(70 * 1024));
+        string_prompt.push_str("\"}}\n");
+        let string_file = write_claude_transcript(&root, "string", string_prompt.as_bytes());
+        assert_eq!(
+            scan_claude_transcript_evidence(&string_file, &mut ClaudeTitleCache::default())
+                .turn_ended,
+            Some(false),
+            "an oversized string prompt is recognized from its bounded head even before the closing quote"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_incremental_index_does_not_reopen_an_unchanged_transcript() {
+        let root = temp_root("claude-incremental-cache");
+        let file = write_claude_transcript(
+            &root,
+            "s",
+            br#"{"type":"assistant","message":{"stop_reason":"end_turn"}}
+"#,
+        );
+        let mut cache = ClaudeTitleCache::default();
+        assert_eq!(
+            scan_claude_transcript_evidence(&file, &mut cache).turn_ended,
+            Some(true)
+        );
+
+        crate::testprobe::clear();
+        assert_eq!(
+            scan_claude_transcript_evidence(&file, &mut cache).turn_ended,
+            Some(true)
+        );
+        assert!(
+            crate::testprobe::snapshot().is_empty(),
+            "same identity, size and modification time reuse the shared index without reopening"
+        );
+
+        append_file(
+            &file,
+            br#"{"type":"user","message":{"content":"next"}}
+"#,
+        );
+        assert_eq!(
+            scan_claude_transcript_evidence(&file, &mut cache).turn_ended,
+            Some(false)
+        );
+        assert_eq!(
+            crate::testprobe::snapshot(),
+            vec!["claude-transcript-opened"],
+            "an append resumes the retained index instead of discarding it"
+        );
+    }
+
+    #[test]
+    fn claude_retained_turn_cache_survives_missing_transcript_until_empty_evidence() {
+        let root = temp_root("claude-turn-cache-missing");
+        let db = write_t3_v2_store(&root);
+        insert_t3_v2(&db, "app", "s", "T3 title", "claudeAgent");
+        drop(db);
+        let file = write_claude_transcript(
+            &root,
+            "s",
+            br#"{"type":"assistant","message":{"stop_reason":"tool_use"}}
+"#,
+        );
+        let env = HashMap::new();
+        let mut cache = SessionTitleCache::default();
+        let mut apply_with_cache = |state: &mut SessionTitleState, row: Value| {
+            let mut periods = Map::new();
+            periods.insert(
+                String::from("today"),
+                serde_json::json!({"sessions": {"claude:s": row}}),
+            );
+            apply_session_title_metadata_with_cache(
+                &mut periods,
+                &root,
+                &env,
+                state,
+                true,
+                &mut cache,
+            );
+            periods["today"]["sessions"]["claude:s"].clone()
+        };
+        let row = serde_json::json!({"client":"claude","sessionId":"s","totalTokens":1});
+        let mut first_state = SessionTitleState::default();
+        let first = apply_with_cache(&mut first_state, row.clone());
+        assert_eq!(first["turnEnded"], false);
+        assert_eq!(first["title"], "T3 title");
+
+        let _ = std::fs::remove_file(&file);
+        let mut missing_state = SessionTitleState::default();
+        let missing = apply_with_cache(&mut missing_state, row.clone());
+        assert_eq!(missing["title"], "T3 title");
+        assert_eq!(
+            missing["turnEnded"], false,
+            "the missing transcript states nothing, so the last transcript reading is replayed across collections"
+        );
+        let scan_native = apply_with_cache(
+            &mut SessionTitleState::default(),
+            serde_json::json!({"client":"claude","sessionId":"s","totalTokens":1,"turnEnded":true}),
+        );
+        assert_eq!(
+            scan_native["turnEnded"], true,
+            "retained transcript evidence fills an absent boundary but never overrides scan-native evidence"
+        );
+
+        std::fs::write(
+            &file,
+            br#"{"type":"ai-title","aiTitle":"Native safe title"}
+"#,
+        )
+        .unwrap();
+        let mut empty_state = SessionTitleState::default();
+        let empty = apply_with_cache(&mut empty_state, row.clone());
+        assert!(
+            empty.get("turnEnded").is_none(),
+            "a readable transcript without a stop reason retires the retained reading"
+        );
+
+        let _ = std::fs::remove_file(&file);
+        let mut cleared_state = SessionTitleState::default();
+        let cleared = apply_with_cache(&mut cleared_state, row);
+        assert!(
+            cleared.get("turnEnded").is_none(),
+            "authoritative empty evidence must not come back after the transcript disappears"
+        );
+    }
+
+    #[test]
+    fn claude_turn_evidence_never_leaks_prompt_or_tool_text() {
+        let root = temp_root("claude-turn-privacy");
+        write_claude_transcript(
+            &root,
+            "s",
+            br#"{"type":"user","message":{"content":"private user prompt text"}}
+{"type":"user","message":{"content":[{"type":"tool_result","content":"private tool result text"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"private assistant text"}],"stop_reason":"end_turn"}}
+{"type":"ai-title","aiTitle":"Safe title"}
+"#,
+        );
+        let mut state = SessionTitleState::default();
+        let row = apply_claude_row(&root, &mut state, "s", serde_json::json!({"totalTokens":1}));
+        assert_eq!(row["title"], "Safe title");
+        assert_eq!(row["turnEnded"], true);
+        let serialized = format!(
+            "{}{}",
+            serde_json::to_string(&row).unwrap(),
+            serde_json::to_string(&state.metadata_cache).unwrap()
+        );
+        for private in [
+            "private user prompt text",
+            "private tool result text",
+            "private assistant text",
+        ] {
+            assert!(
+                !serialized.contains(private),
+                "{private} leaked into metadata"
+            );
+        }
     }
 
     #[test]
