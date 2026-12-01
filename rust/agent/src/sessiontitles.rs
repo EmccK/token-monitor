@@ -63,6 +63,8 @@ struct TitleAnswer {
     turn_ended: Option<bool>,
     turn_last_used_at: Option<String>,
     turn_state_authoritative: bool,
+    started_at: Option<String>,
+    last_used_at: Option<String>,
     latest_model: Option<Value>,
     reasoning_effort: Option<Value>,
     prompt_cache: Option<Value>,
@@ -205,11 +207,36 @@ pub struct CodexTitleCache {
 }
 
 #[derive(Clone, Debug, Default)]
+struct BuddyTranscriptEvidence {
+    title: String,
+    turn_ended: Option<bool>,
+    project: Option<(String, String)>,
+    last_used_at: String,
+    observed: bool,
+}
+
+#[derive(Clone, Debug)]
+struct BuddyTranscriptCacheEntry {
+    identity: String,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    project_path: String,
+    evidence: BuddyTranscriptEvidence,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BuddyTitleCache {
+    transcripts: HashMap<PathBuf, BuddyTranscriptCacheEntry>,
+    evidence_by_session: HashMap<String, BuddyTranscriptEvidence>,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct SessionTitleCache {
     claude: ClaudeTitleCache,
     codex: CodexTitleCache,
     antigravity: AntigravityTitleCache,
     cursor: CursorTitleCache,
+    buddy: BuddyTitleCache,
 }
 
 impl SessionTitleCache {
@@ -2385,6 +2412,747 @@ fn finish_claude_answer(
         }
     }
     answer
+}
+
+const BUDDY_READ_CHUNK_BYTES: usize = 256 * 1024;
+const BUDDY_MAX_LINE_BYTES: usize = 64 * 1024;
+const BUDDY_HEAD_PROJECT_BYTES: usize = 256 * 1024;
+const BUDDY_TAIL_TIMESTAMP_BYTES: usize = 64 * 1024;
+
+// Buddy title, turn, project-head and tail timestamp evidence all come from
+// this one pass. Raw prompt/content bytes stay in this transient state only.
+#[derive(Clone, Debug, Default)]
+struct BuddyScanState {
+    custom_title: String,
+    ai_title: String,
+    status: String,
+    user_since_stop: bool,
+    trailing: Vec<u8>,
+    dropping_long_line: bool,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+}
+
+fn js_string_or_empty(value: Option<&Value>) -> String {
+    match value {
+        Some(value) if jssemantics::truthy(value) => jssemantics::string_convert(value),
+        _ => String::new(),
+    }
+}
+
+fn clean_buddy_whitespace(value: &str) -> String {
+    value
+        .split(jssemantics::is_js_whitespace)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn clean_buddy_title(value: Option<&Value>) -> String {
+    let text = clean_buddy_whitespace(&js_string_or_empty(value));
+    if text.chars().count() <= TITLE_MAX_CODE_POINTS {
+        text
+    } else {
+        truncate_title(&text, TITLE_MAX_CODE_POINTS, true)
+    }
+}
+
+fn buddy_content_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => {
+            let mut text = String::new();
+            for part in parts {
+                if let Some(part_text) = part.as_str() {
+                    text.push_str(part_text);
+                } else if part.get("type").and_then(Value::as_str) == Some("input_text")
+                    && let Some(part_text) = part.get("text").and_then(Value::as_str)
+                {
+                    text.push_str(part_text);
+                }
+            }
+            text
+        }
+        _ => String::new(),
+    }
+}
+
+fn buddy_user_prompt_text(entry: &Value) -> String {
+    let text = buddy_content_text(entry.get("content"));
+    let extracted = text
+        .find("<user_query>")
+        .and_then(|start| {
+            let body_start = start + "<user_query>".len();
+            text.get(body_start..)?
+                .find("</user_query>")
+                .map(|end| &text[body_start..body_start + end])
+        })
+        .unwrap_or(&text);
+    clean_buddy_whitespace(extracted)
+}
+
+fn buddy_synthetic_prompt_text(text: &str) -> bool {
+    let trimmed = jssemantics::js_trim(text);
+    if trimmed.is_empty() {
+        return true;
+    }
+    let Some(tag) = trimmed.strip_prefix('<') else {
+        return false;
+    };
+    let tag = tag.strip_prefix('/').unwrap_or(tag);
+    for name in [
+        "command-name",
+        "command-message",
+        "command-args",
+        "local-command-stdout",
+        "local-command-caveat",
+        "bash-input",
+        "bash-stdout",
+        "bash-stderr",
+        "system-reminder",
+        "task-notification",
+        "teammate-message",
+        "conversation_history_summary",
+        "cb_summary",
+    ] {
+        if tag.starts_with(name)
+            && tag
+                .as_bytes()
+                .get(name.len())
+                .is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn buddy_user_prompt_record(entry: &Value) -> bool {
+    if entry.get("type").and_then(Value::as_str) != Some("message")
+        || entry.get("role").and_then(Value::as_str) != Some("user")
+    {
+        return false;
+    }
+    if let Some(provider_data) = entry.get("providerData").filter(|value| value.is_object()) {
+        for flag in [
+            "skipRun",
+            "isMeta",
+            "isCompactInternal",
+            "isSummary",
+            "isCompacted",
+            "isSubAgent",
+        ] {
+            if provider_data.get(flag) == Some(&Value::Bool(true)) {
+                return false;
+            }
+        }
+    }
+    !buddy_synthetic_prompt_text(&buddy_user_prompt_text(entry))
+}
+
+fn buddy_assistant_status(entry: &Value) -> &'static str {
+    if entry.get("type").and_then(Value::as_str) != Some("message")
+        || entry.get("role").and_then(Value::as_str) != Some("assistant")
+    {
+        return "";
+    }
+    match entry.get("status").and_then(Value::as_str) {
+        Some("completed") => "completed",
+        Some("incomplete") => "incomplete",
+        _ => "",
+    }
+}
+
+fn apply_buddy_metadata_line(state: &mut BuddyScanState, line: &[u8]) {
+    if line.is_empty() {
+        return;
+    }
+    let text = String::from_utf8_lossy(line);
+    let Ok(entry) = serde_json::from_str::<Value>(&text) else {
+        return;
+    };
+    let record_type = entry.get("type").and_then(Value::as_str);
+    if record_type == Some("custom-title") || record_type == Some("ai-title") {
+        let raw = match entry.get("customTitle") {
+            Some(value) if !value.is_null() => Some(value),
+            _ => entry.get("aiTitle"),
+        };
+        let title = clean_buddy_title(raw);
+        if title.is_empty() {
+            return;
+        }
+        if record_type == Some("custom-title") {
+            state.custom_title = title;
+        } else {
+            state.ai_title = title;
+        }
+        return;
+    }
+    let status = buddy_assistant_status(&entry);
+    if !status.is_empty() {
+        state.status = status.to_string();
+        state.user_since_stop = false;
+        return;
+    }
+    if buddy_user_prompt_record(&entry) {
+        state.user_since_stop = true;
+    }
+}
+
+fn consume_buddy_metadata_bytes(state: &mut BuddyScanState, chunk: &[u8]) {
+    if state.head.len() < BUDDY_HEAD_PROJECT_BYTES {
+        let needed = BUDDY_HEAD_PROJECT_BYTES - state.head.len();
+        state
+            .head
+            .extend_from_slice(&chunk[..chunk.len().min(needed)]);
+    }
+    if chunk.len() >= BUDDY_TAIL_TIMESTAMP_BYTES {
+        state.tail.clear();
+        state
+            .tail
+            .extend_from_slice(&chunk[chunk.len() - BUDDY_TAIL_TIMESTAMP_BYTES..]);
+    } else {
+        state.tail.extend_from_slice(chunk);
+        if state.tail.len() > BUDDY_TAIL_TIMESTAMP_BYTES {
+            let excess = state.tail.len() - BUDDY_TAIL_TIMESTAMP_BYTES;
+            state.tail.drain(..excess);
+        }
+    }
+
+    let bytes = if state.trailing.is_empty() {
+        chunk.to_vec()
+    } else {
+        let mut combined = std::mem::take(&mut state.trailing);
+        combined.extend_from_slice(chunk);
+        combined
+    };
+    let mut line_start = 0;
+    for position in 0..bytes.len() {
+        if bytes[position] != b'\n' {
+            continue;
+        }
+        if !state.dropping_long_line {
+            let mut line_end = position;
+            if line_end > line_start && bytes[line_end - 1] == b'\r' {
+                line_end -= 1;
+            }
+            let line = &bytes[line_start..line_end];
+            if line.len() <= BUDDY_MAX_LINE_BYTES {
+                apply_buddy_metadata_line(state, line);
+            }
+        }
+        state.dropping_long_line = false;
+        line_start = position + 1;
+    }
+
+    let remainder = &bytes[line_start..];
+    if remainder.len() > BUDDY_MAX_LINE_BYTES {
+        state.dropping_long_line = true;
+        state.trailing.clear();
+    } else {
+        state.trailing = remainder.to_vec();
+    }
+}
+
+fn scan_buddy_range(
+    file: &mut std::fs::File,
+    size: u64,
+    state: &mut BuddyScanState,
+) -> Result<(), std::io::Error> {
+    use std::io::Read;
+
+    let mut remaining = size;
+    let mut buffer = vec![0u8; BUDDY_READ_CHUNK_BYTES];
+    while remaining > 0 {
+        let wanted = remaining.min(BUDDY_READ_CHUNK_BYTES as u64) as usize;
+        let read = file.read(&mut buffer[..wanted])?;
+        if read == 0 {
+            break;
+        }
+        consume_buddy_metadata_bytes(state, &buffer[..read]);
+        remaining -= read as u64;
+    }
+    if !state.dropping_long_line && !state.trailing.is_empty() {
+        let trailing = state.trailing.clone();
+        apply_buddy_metadata_line(state, &trailing);
+    }
+    Ok(())
+}
+
+fn buddy_project_path_from_head(head: &[u8]) -> String {
+    let text = String::from_utf8_lossy(head);
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if jssemantics::js_trim(line).is_empty() {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if obj
+            .get("payload")
+            .is_some_and(|value| jssemantics::truthy(value) && value.is_array())
+        {
+            continue;
+        }
+        let payload = match obj.get("payload") {
+            Some(value) if jssemantics::truthy(value) && value.is_object() => value,
+            _ => &obj,
+        };
+        let mut selected = None;
+        for field in [
+            "cwd",
+            "project_path",
+            "projectPath",
+            "workingDirectory",
+            "working_directory",
+        ] {
+            if let Some(value) = payload
+                .get(field)
+                .filter(|value| jssemantics::truthy(value))
+            {
+                selected = Some(value);
+                break;
+            }
+        }
+        if let Some(path) = selected
+            .and_then(Value::as_str)
+            .map(jssemantics::js_trim)
+            .filter(|path| !path.is_empty())
+        {
+            return path.to_string();
+        }
+    }
+    String::new()
+}
+
+fn buddy_timestamp_from_json_line(line: &str) -> String {
+    let Ok(obj) = serde_json::from_str::<Value>(line) else {
+        return String::new();
+    };
+    let mut selected = None;
+    for field in [
+        "timestamp",
+        "updatedAt",
+        "updated_at",
+        "createdAt",
+        "created_at",
+    ] {
+        if let Some(value) = obj.get(field).filter(|value| jssemantics::truthy(value)) {
+            selected = Some(value);
+            break;
+        }
+    }
+    selected
+        .and_then(jssemantics::date_constructor_ms)
+        .map(crate::runtime::iso_from_ms)
+        .unwrap_or_default()
+}
+
+fn buddy_tail_timestamp(tail: &[u8]) -> String {
+    let text = String::from_utf8_lossy(tail);
+    let lines = text
+        .split('\n')
+        .map(|line| jssemantics::js_trim(line.strip_suffix('\r').unwrap_or(line)))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    for line in lines.iter().rev() {
+        let timestamp = buddy_timestamp_from_json_line(line);
+        if !timestamp.is_empty() {
+            return timestamp;
+        }
+    }
+    String::new()
+}
+
+fn system_time_iso(time: std::time::SystemTime) -> String {
+    let ms = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => duration.as_millis() as i64,
+        Err(error) => -(error.duration().as_millis() as i64),
+    };
+    crate::runtime::iso_from_ms(ms)
+}
+
+fn buddy_project_identity(path: &str, data_dir: &Path) -> Option<(String, String)> {
+    if path.is_empty() {
+        return None;
+    }
+    let identity = crate::sessionmeta::project_identity(path, data_dir);
+    let project_id = identity.get("projectId").and_then(Value::as_str)?;
+    let project_label = identity
+        .get("projectLabel")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    Some((project_id.to_string(), project_label.to_string()))
+}
+
+fn buddy_cached_evidence(
+    cached: &BuddyTranscriptCacheEntry,
+    data_dir: &Path,
+    resolve_project: bool,
+) -> BuddyTranscriptEvidence {
+    let mut evidence = cached.evidence.clone();
+    if resolve_project {
+        evidence.project = buddy_project_identity(&cached.project_path, data_dir);
+    }
+    evidence
+}
+
+// Unlike the append-resume Claude/Codex indexes, any Buddy transcript change
+// invalidates the whole reading. The file cache is deliberately unbounded, as
+// in the JS reader; the raw project path stays in memory only so worktree
+// resolution can be re-evaluated without another transcript read.
+#[cfg(test)]
+fn scan_buddy_transcript_evidence(
+    path: &Path,
+    cache: &mut BuddyTitleCache,
+    data_dir: &Path,
+) -> BuddyTranscriptEvidence {
+    scan_buddy_transcript_evidence_with_project(path, cache, data_dir, true)
+}
+
+fn scan_buddy_transcript_evidence_with_project(
+    path: &Path,
+    cache: &mut BuddyTitleCache,
+    data_dir: &Path,
+    resolve_project: bool,
+) -> BuddyTranscriptEvidence {
+    let cached_evidence = || {
+        cache
+            .transcripts
+            .get(path)
+            .map(|cached| buddy_cached_evidence(cached, data_dir, resolve_project))
+    };
+    let Ok(stat) = std::fs::metadata(path) else {
+        return cached_evidence().unwrap_or_default();
+    };
+    let identity = claude_stat_identity(&stat);
+    let modified = stat.modified().ok();
+    if let Some(cached) = cache.transcripts.get(path)
+        && cached.identity == identity
+        && cached.size == stat.len()
+        && cached.modified == modified
+    {
+        return buddy_cached_evidence(cached, data_dir, resolve_project);
+    }
+
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return cached_evidence().unwrap_or_default(),
+    };
+    #[cfg(test)]
+    crate::testprobe::record_bytes("buddy-transcript-bytes", stat.len());
+    let mut state = BuddyScanState::default();
+    if scan_buddy_range(&mut file, stat.len(), &mut state).is_err() {
+        return cached_evidence().unwrap_or_default();
+    }
+
+    let title = if state.custom_title.is_empty() {
+        state.ai_title.clone()
+    } else {
+        state.custom_title.clone()
+    };
+    let turn_ended = if state.status.is_empty() {
+        None
+    } else if state.user_since_stop {
+        Some(false)
+    } else {
+        Some(state.status == "completed")
+    };
+    let project_path = buddy_project_path_from_head(&state.head);
+    let mut last_used_at = buddy_tail_timestamp(&state.tail);
+    if last_used_at.is_empty() {
+        last_used_at = modified.map(system_time_iso).unwrap_or_default();
+    }
+    let evidence = BuddyTranscriptEvidence {
+        title,
+        turn_ended,
+        project: None,
+        last_used_at,
+        observed: true,
+    };
+    cache.transcripts.insert(
+        path.to_path_buf(),
+        BuddyTranscriptCacheEntry {
+            identity,
+            size: stat.len(),
+            modified,
+            project_path: project_path.clone(),
+            evidence: evidence.clone(),
+        },
+    );
+    BuddyTranscriptEvidence {
+        project: resolve_project
+            .then(|| buddy_project_identity(&project_path, data_dir))
+            .flatten(),
+        ..evidence
+    }
+}
+
+fn buddy_projects_roots(client: &str, home: &Path) -> Vec<PathBuf> {
+    if client == "workbuddy" {
+        vec![
+            home.join(".workbuddy").join("projects"),
+            home.join(".workbuddy-ai").join("projects"),
+        ]
+    } else {
+        vec![home.join(".codebuddy").join("projects")]
+    }
+}
+
+fn find_buddy_session_files_in_root(
+    root: &Path,
+    wanted: &HashSet<String>,
+    found: &mut HashMap<String, PathBuf>,
+) {
+    if found.len() == wanted.len() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if found.len() == wanted.len() {
+            return;
+        }
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            find_buddy_session_files_in_root(&path, wanted, found);
+        } else if file_type.is_file()
+            && let Some(name) = path.file_name().and_then(|name| name.to_str())
+            && let Some(session_id) = name.strip_suffix(".jsonl")
+            && wanted.contains(session_id)
+        {
+            found.insert(session_id.to_string(), path);
+        }
+    }
+}
+
+fn find_buddy_session_files(roots: &[PathBuf], session_ids: &[String]) -> HashMap<String, PathBuf> {
+    let wanted = session_ids
+        .iter()
+        .filter(|id| safe_session_id(id))
+        .cloned()
+        .collect::<HashSet<_>>();
+    let mut files = HashMap::new();
+    for root in roots {
+        let mut root_files = HashMap::new();
+        find_buddy_session_files_in_root(root, &wanted, &mut root_files);
+        for (session_id, path) in root_files {
+            files.entry(session_id).or_insert(path);
+        }
+    }
+    files
+}
+
+fn digits_at(text: &str, start: usize, count: usize) -> Option<&str> {
+    let part = text.get(start..start + count)?;
+    part.bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then_some(part)
+}
+
+fn find_iso_timestamp_in_session_id(raw: &str) -> Option<&str> {
+    let bytes = raw.as_bytes();
+    for start in 0..bytes.len().saturating_sub(19) {
+        if digits_at(raw, start, 4).is_none()
+            || bytes.get(start + 4) != Some(&b'-')
+            || digits_at(raw, start + 5, 2).is_none()
+            || bytes.get(start + 7) != Some(&b'-')
+            || digits_at(raw, start + 8, 2).is_none()
+            || bytes.get(start + 10) != Some(&b'T')
+            || digits_at(raw, start + 11, 2).is_none()
+            || bytes.get(start + 13) != Some(&b':')
+            || digits_at(raw, start + 14, 2).is_none()
+            || bytes.get(start + 16) != Some(&b':')
+            || digits_at(raw, start + 17, 2).is_none()
+        {
+            continue;
+        }
+        let mut end = start + 19;
+        if bytes.get(end) == Some(&b'.') {
+            let fraction_start = end + 1;
+            let mut fraction_end = fraction_start;
+            while bytes.get(fraction_end).is_some_and(u8::is_ascii_digit) {
+                fraction_end += 1;
+            }
+            if fraction_end == fraction_start {
+                continue;
+            }
+            end = fraction_end;
+        }
+        if bytes.get(end) == Some(&b'Z') {
+            return raw.get(start..end + 1);
+        }
+    }
+    None
+}
+
+fn find_local_timestamp_in_session_id(raw: &str) -> Option<i64> {
+    let bytes = raw.as_bytes();
+    for start in 0..bytes.len().saturating_sub(15) {
+        let Some(year) = digits_at(raw, start, 4).and_then(|value| value.parse::<i16>().ok())
+        else {
+            continue;
+        };
+        if bytes.get(start + 4) != Some(&b'-')
+            || bytes.get(start + 7) != Some(&b'-')
+            || bytes.get(start + 10) != Some(&b'T')
+        {
+            continue;
+        }
+        let Some(month) = digits_at(raw, start + 5, 2).and_then(|value| value.parse::<i8>().ok())
+        else {
+            continue;
+        };
+        let Some(day) = digits_at(raw, start + 8, 2).and_then(|value| value.parse::<i8>().ok())
+        else {
+            continue;
+        };
+        let Some(hour) = digits_at(raw, start + 11, 2).and_then(|value| value.parse::<i8>().ok())
+        else {
+            continue;
+        };
+        if !matches!(bytes.get(start + 13), Some(b':') | Some(b'-')) {
+            continue;
+        }
+        let Some(minute) = digits_at(raw, start + 14, 2).and_then(|value| value.parse::<i8>().ok())
+        else {
+            continue;
+        };
+        let mut second = 0;
+        if matches!(bytes.get(start + 16), Some(b':') | Some(b'-'))
+            && let Some(value) =
+                digits_at(raw, start + 17, 2).and_then(|value| value.parse::<i8>().ok())
+        {
+            second = value;
+        }
+        if let Ok(datetime) = jiff::civil::DateTime::new(year, month, day, hour, minute, second, 0)
+            && let Ok(zoned) = datetime.to_zoned(jiff::tz::TimeZone::system())
+        {
+            return Some(zoned.timestamp().as_millisecond());
+        }
+    }
+    None
+}
+
+fn timestamp_from_session_id(session_id: &str) -> String {
+    if let Some(iso) = find_iso_timestamp_in_session_id(session_id)
+        && let Some(ms) = jssemantics::parse_iso_ms(iso)
+    {
+        return crate::runtime::iso_from_ms(ms);
+    }
+    find_local_timestamp_in_session_id(session_id)
+        .map(crate::runtime::iso_from_ms)
+        .unwrap_or_default()
+}
+
+fn buddy_sessions_with_project(periods: &Map<String, Value>, client: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for period in periods.values() {
+        let Some(sessions) = period.get("sessions").and_then(Value::as_object) else {
+            continue;
+        };
+        for session in sessions.values() {
+            if session.get("client").and_then(Value::as_str) == Some(client)
+                && session
+                    .get("projectId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|project| !project.is_empty())
+                && let Some(session_id) = session.get("sessionId").and_then(Value::as_str)
+            {
+                out.insert(session_id.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn resolve_buddy_titles(
+    client: &str,
+    session_ids: &[String],
+    home: &Path,
+    cache: &mut BuddyTitleCache,
+    periods: &Map<String, Value>,
+    project_context: CatalogProjectContext<'_>,
+) -> HashMap<String, TitleAnswer> {
+    let files = find_buddy_session_files(&buddy_projects_roots(client, home), session_ids);
+    let attributed = buddy_sessions_with_project(periods, client);
+    let mut scans = HashMap::new();
+    for (session_id, path) in &files {
+        let evidence = scan_buddy_transcript_evidence_with_project(
+            path,
+            cache,
+            project_context.data_dir,
+            project_context.resolve_projects && !attributed.contains(session_id),
+        );
+        if evidence.observed {
+            cache.evidence_by_session.insert(
+                format!("{client}:{session_id}"),
+                BuddyTranscriptEvidence {
+                    project: None,
+                    last_used_at: String::new(),
+                    ..evidence.clone()
+                },
+            );
+            scans.insert(session_id.clone(), evidence);
+        }
+    }
+
+    let mut out = HashMap::new();
+    for session_id in session_ids {
+        let started_at = timestamp_from_session_id(session_id);
+        let scan = scans.get(session_id);
+        let retained = cache
+            .evidence_by_session
+            .get(&format!("{client}:{session_id}"));
+        let evidence = scan.or(retained);
+        let mut answer = TitleAnswer::default();
+        if let Some(evidence) = evidence {
+            if !evidence.title.is_empty() {
+                answer.title = Some(evidence.title.clone());
+            }
+            answer.turn_ended = evidence.turn_ended;
+        }
+        if let Some(scan_evidence) = scan {
+            answer.turn_state_authoritative = true;
+            if project_context.resolve_projects
+                && !attributed.contains(session_id)
+                && let Some(project) = &scan_evidence.project
+            {
+                answer.project = Some(project.clone());
+            }
+            let last_used_at = if scan_evidence.last_used_at.is_empty() {
+                started_at.clone()
+            } else {
+                scan_evidence.last_used_at.clone()
+            };
+            if !last_used_at.is_empty() {
+                answer.last_used_at = Some(last_used_at);
+            }
+        } else if !started_at.is_empty() {
+            // A missing transcript supplies only the generic id timestamp. The
+            // retained process reading above may fill an absent row boundary,
+            // but is not authoritative over scan-native evidence.
+            answer.last_used_at = Some(started_at.clone());
+        }
+        if !started_at.is_empty() {
+            answer.started_at = Some(started_at);
+        }
+        if answer.title.is_some()
+            || answer.turn_state_authoritative
+            || answer.turn_ended.is_some()
+            || answer.project.is_some()
+            || answer.started_at.is_some()
+            || answer.last_used_at.is_some()
+        {
+            out.insert(session_id.clone(), answer);
+        }
+    }
+    out
 }
 
 fn resolve_claude_titles(
@@ -4932,6 +5700,16 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
         .filter(|(client, _)| client == "codex")
         .map(|(_, id)| id.clone())
         .collect::<Vec<_>>();
+    let codebuddy_ids = refs
+        .iter()
+        .filter(|(client, _)| client == "codebuddy")
+        .map(|(_, id)| id.clone())
+        .collect::<Vec<_>>();
+    let workbuddy_ids = refs
+        .iter()
+        .filter(|(client, _)| client == "workbuddy")
+        .map(|(_, id)| id.clone())
+        .collect::<Vec<_>>();
     let antigravity_ids = refs
         .iter()
         .filter(|(client, _)| client == "antigravity")
@@ -4952,6 +5730,26 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
         metadata_now_ms,
     ) {
         answers.insert(format!("codex:{key}"), answer);
+    }
+    for (key, answer) in resolve_buddy_titles(
+        "codebuddy",
+        &codebuddy_ids,
+        home,
+        &mut title_cache.buddy,
+        periods,
+        project_context,
+    ) {
+        answers.insert(format!("codebuddy:{key}"), answer);
+    }
+    for (key, answer) in resolve_buddy_titles(
+        "workbuddy",
+        &workbuddy_ids,
+        home,
+        &mut title_cache.buddy,
+        periods,
+        project_context,
+    ) {
+        answers.insert(format!("workbuddy:{key}"), answer);
     }
     for (key, answer) in resolve_antigravity_titles(
         &antigravity_ids,
@@ -5088,7 +5886,17 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
             || answer.turn_ended.is_some()
         {
             let mut meta = Map::new();
+            insert_catalog_metadata(&mut meta, answer);
             insert_turn_metadata(&mut meta, answer);
+            if let Some(started_at) = &answer.started_at {
+                meta.insert(String::from("startedAt"), Value::String(started_at.clone()));
+            }
+            if let Some(last_used_at) = &answer.last_used_at {
+                meta.insert(
+                    String::from("lastUsedAt"),
+                    Value::String(last_used_at.clone()),
+                );
+            }
             state
                 .metadata_cache
                 .insert(key.clone(), Value::Object(meta));
@@ -5114,6 +5922,41 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
                     String::from("parentSessionId"),
                     Value::String(parent.clone()),
                 );
+            }
+            if let Some(started_at) = &answer.started_at {
+                let meta_ms = jssemantics::parse_lenient_date_ms(started_at);
+                let current_ms = row
+                    .get("startedAt")
+                    .and_then(Value::as_str)
+                    .and_then(jssemantics::parse_lenient_date_ms);
+                if row
+                    .get("startedAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
+                    || (meta_ms.is_some() && current_ms.is_some_and(|old| meta_ms < Some(old)))
+                {
+                    row.insert(String::from("startedAt"), Value::String(started_at.clone()));
+                }
+            }
+            if let Some(last_used_at) = &answer.last_used_at {
+                let meta_ms = jssemantics::parse_lenient_date_ms(last_used_at);
+                let current_ms = row
+                    .get("lastUsedAt")
+                    .and_then(Value::as_str)
+                    .and_then(jssemantics::parse_lenient_date_ms);
+                if row
+                    .get("lastUsedAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
+                    || (meta_ms.is_some() && current_ms.is_some_and(|old| meta_ms > Some(old)))
+                {
+                    row.insert(
+                        String::from("lastUsedAt"),
+                        Value::String(last_used_at.clone()),
+                    );
+                }
             }
             apply_catalog_project_to_row(period_name, key, row, answer, state);
             if answer.t3_thread_revoked {
@@ -9731,6 +10574,657 @@ mod tests {
             answers["s1"].turn_ended,
             Some(false),
             "candidate order keeps the first valid boundary"
+        );
+    }
+
+    fn write_buddy_transcript(
+        root: &Path,
+        client: &str,
+        session_id: &str,
+        bytes: &[u8],
+    ) -> PathBuf {
+        let base = if client == "workbuddy" {
+            ".workbuddy"
+        } else {
+            ".codebuddy"
+        };
+        let dir = root.join(base).join("projects").join("project");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{session_id}.jsonl"));
+        std::fs::write(&file, bytes).unwrap();
+        file
+    }
+
+    fn apply_buddy_row_with_cache(
+        root: &Path,
+        state: &mut SessionTitleState,
+        cache: &mut SessionTitleCache,
+        client: &str,
+        session_id: &str,
+        mut row: Value,
+    ) -> Value {
+        let env = HashMap::new();
+        row["client"] = Value::String(String::from(client));
+        row["sessionId"] = Value::String(String::from(session_id));
+        let key = format!("{client}:{session_id}");
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions": {key: row}}),
+        );
+        apply_session_title_metadata_with_cache(&mut periods, root, &env, state, true, cache);
+        periods["today"]["sessions"][format!("{client}:{session_id}")].clone()
+    }
+
+    #[test]
+    fn buddy_title_priority_cleanup_truncation_and_turn_classification() {
+        let root = temp_root("buddy-title-turn");
+        let file = write_buddy_transcript(
+            &root,
+            "codebuddy",
+            "s",
+            br#"{"type":"ai-title","aiTitle":"  first\n   generated  "}
+{"type":"custom-title","customTitle":"custom winner"}
+{"type":"ai-title","aiTitle":"newer generated"}
+{"type":"message","role":"assistant","status":"completed"}
+"#,
+        );
+        let mut cache = BuddyTitleCache::default();
+        let evidence = scan_buddy_transcript_evidence(&file, &mut cache, &root);
+        assert_eq!(evidence.title, "custom winner");
+        assert_eq!(evidence.turn_ended, Some(true));
+
+        append_file(
+            &file,
+            br#"{"type":"custom-title","customTitle":"   "}
+{"type":"function_call","role":"assistant","status":"incomplete"}
+{"type":"message","role":"user","providerData":{"skipRun":true},"content":"private skipped prompt"}
+{"type":"message","role":"user","content":"<system-reminder>private harness text</system-reminder>"}
+{"type":"message","role":"user","content":"   "}
+"#,
+        );
+        let evidence = scan_buddy_transcript_evidence(&file, &mut cache, &root);
+        assert_eq!(
+            evidence.title, "custom winner",
+            "empty title records do not erase prior titles"
+        );
+        assert_eq!(
+            evidence.turn_ended,
+            Some(true),
+            "function_call status and synthetic user records are not turn evidence"
+        );
+
+        append_file(
+            &file,
+            br#"{"type":"message","role":"user","content":"<b>ordinary markup is a prompt</b>"}
+"#,
+        );
+        assert_eq!(
+            scan_buddy_transcript_evidence(&file, &mut cache, &root).turn_ended,
+            Some(false)
+        );
+        append_file(
+            &file,
+            br#"{"type":"message","role":"assistant","status":"incomplete"}
+"#,
+        );
+        assert_eq!(
+            scan_buddy_transcript_evidence(&file, &mut cache, &root).turn_ended,
+            Some(false)
+        );
+        append_file(
+            &file,
+            br#"{"type":"message","role":"assistant","status":"completed"}
+"#,
+        );
+        assert_eq!(
+            scan_buddy_transcript_evidence(&file, &mut cache, &root).turn_ended,
+            Some(true)
+        );
+        append_file(&file, br#"{"type":"message","role":"user","content":"<system-reminder data-role=\"user-context\">private context</system-reminder><user_query> genuine wrapped prompt </user_query>"}
+"#);
+        assert_eq!(
+            scan_buddy_transcript_evidence(&file, &mut cache, &root).turn_ended,
+            Some(false)
+        );
+        append_file(
+            &file,
+            br#"{"type":"message","role":"assistant","status":"completed"}
+"#,
+        );
+        assert_eq!(
+            scan_buddy_transcript_evidence(&file, &mut cache, &root).turn_ended,
+            Some(true)
+        );
+        append_file(&file, br#"{"type":"message","role":"user","content":[{"type":"output_text","text":"not user input"}]}
+"#);
+        assert_eq!(
+            scan_buddy_transcript_evidence(&file, &mut cache, &root).turn_ended,
+            Some(true),
+            "non-input content stays synthetic"
+        );
+        append_file(&file, br#"{"type":"message","role":"user","content":["first part",{"type":"input_text","text":" second part"}]}
+"#);
+        assert_eq!(
+            scan_buddy_transcript_evidence(&file, &mut cache, &root).turn_ended,
+            Some(false),
+            "string and input_text array parts concatenate into a genuine prompt"
+        );
+
+        let ai_only = write_buddy_transcript(
+            &root,
+            "codebuddy",
+            "ai-only",
+            br#"{"type":"ai-title","aiTitle":"old"}
+{"type":"ai-title","aiTitle":""}
+{"type":"ai-title","aiTitle":"newest"}
+"#,
+        );
+        assert_eq!(
+            scan_buddy_transcript_evidence(&ai_only, &mut cache, &root).title,
+            "newest"
+        );
+
+        let long = format!(" \u{feff}{}\n x ", "a".repeat(97));
+        let cleaned = clean_buddy_title(Some(&Value::String(long)));
+        assert_eq!(cleaned.chars().count(), 96);
+        assert!(cleaned.ends_with('…'));
+        assert!(!cleaned.contains('\u{feff}'));
+    }
+
+    #[test]
+    fn buddy_record_boundaries_chunking_crlf_and_final_partial_records() {
+        let root = temp_root("buddy-boundaries");
+        let file = write_buddy_transcript(
+            &root,
+            "codebuddy",
+            "s",
+            br#"{"type":"ai-title","aiTitle":"CRLF title"}
+{"type":"message","role":"assistant","status":"completed"}"#,
+        );
+        let mut cache = BuddyTitleCache::default();
+        let evidence = scan_buddy_transcript_evidence(&file, &mut cache, &root);
+        assert_eq!(evidence.title, "CRLF title");
+        assert_eq!(
+            evidence.turn_ended,
+            Some(true),
+            "a final complete record needs no trailing newline"
+        );
+
+        append_file(
+            &file,
+            b"\n{\"type\":\"message\",\"role\":\"user\",\"content\":\"torn reopen\"",
+        );
+        assert_eq!(
+            scan_buddy_transcript_evidence(&file, &mut cache, &root).turn_ended,
+            Some(true),
+            "partial trailing bytes are ignored without losing prior evidence"
+        );
+
+        let prefix =
+            "{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"pad\":\"";
+        let suffix = "\"}";
+        let exact = format!(
+            "{prefix}{}{suffix}",
+            "x".repeat(BUDDY_MAX_LINE_BYTES - prefix.len() - suffix.len())
+        );
+        assert_eq!(exact.len(), BUDDY_MAX_LINE_BYTES);
+        let oversized_prompt = format!(
+            "{{\"type\":\"message\",\"role\":\"user\",\"content\":\"{}\"}}",
+            "p".repeat(BUDDY_MAX_LINE_BYTES)
+        );
+        assert!(oversized_prompt.len() > BUDDY_MAX_LINE_BYTES);
+        let bounded = write_buddy_transcript(
+            &root,
+            "codebuddy",
+            "bounded",
+            format!("{exact}\n{oversized_prompt}\n").as_bytes(),
+        );
+        assert_eq!(
+            scan_buddy_transcript_evidence(&bounded, &mut cache, &root).turn_ended,
+            Some(true),
+            "an exactly 64 KiB record parses while an oversized prompt is dropped whole"
+        );
+        append_file(
+            &bounded,
+            br#"{"type":"message","role":"user","content":"small genuine prompt"}
+"#,
+        );
+        assert_eq!(
+            scan_buddy_transcript_evidence(&bounded, &mut cache, &root).turn_ended,
+            Some(false),
+            "records after the oversized record still parse"
+        );
+
+        let filler_line = format!("{{\"type\":\"noise\",\"pad\":\"{}\"}}\n", "n".repeat(1024));
+        let mut crossed = String::new();
+        while crossed.len() <= BUDDY_READ_CHUNK_BYTES {
+            crossed.push_str(&filler_line);
+        }
+        crossed
+            .push_str("{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\"}\n");
+        let cross_file = write_buddy_transcript(&root, "codebuddy", "crossed", crossed.as_bytes());
+        assert_eq!(
+            scan_buddy_transcript_evidence(&cross_file, &mut cache, &root).turn_ended,
+            Some(true),
+            "evidence after the first 256 KiB read chunk is part of the same scan"
+        );
+    }
+
+    #[test]
+    fn buddy_cache_skips_unchanged_and_rereads_changed_or_replaced_files_in_full() {
+        let root = temp_root("buddy-cache");
+        let file = write_buddy_transcript(
+            &root,
+            "codebuddy",
+            "s",
+            br#"{"type":"ai-title","aiTitle":"aaaa"}
+"#,
+        );
+        let mut cache = BuddyTitleCache::default();
+        scan_buddy_transcript_evidence(&file, &mut cache, &root);
+        crate::testprobe::clear();
+        scan_buddy_transcript_evidence(&file, &mut cache, &root);
+        assert_eq!(
+            crate::testprobe::byte_count("buddy-transcript-bytes"),
+            0,
+            "unchanged identity+size+mtime is a cache hit"
+        );
+
+        append_file(
+            &file,
+            br#"{"type":"message","role":"assistant","status":"completed"}
+"#,
+        );
+        scan_buddy_transcript_evidence(&file, &mut cache, &root);
+        assert_eq!(
+            crate::testprobe::byte_count("buddy-transcript-bytes"),
+            std::fs::metadata(&file).unwrap().len(),
+            "any change rereads the whole file rather than resuming an append offset"
+        );
+
+        let replacement = root.join("replacement.jsonl");
+        std::fs::write(
+            &replacement,
+            br#"{"type":"ai-title","aiTitle":"bbbb"}
+{"type":"message","role":"assistant","status":"completed"}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&replacement).unwrap().len(),
+            std::fs::metadata(&file).unwrap().len()
+        );
+        crate::testprobe::clear();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::rename(&replacement, &file).unwrap();
+        let evidence = scan_buddy_transcript_evidence(&file, &mut cache, &root);
+        assert_eq!(evidence.title, "bbbb");
+        assert_eq!(
+            crate::testprobe::byte_count("buddy-transcript-bytes"),
+            std::fs::metadata(&file).unwrap().len(),
+            "same-size replacement with a new file identity is not mistaken for the old file"
+        );
+        crate::testprobe::clear();
+    }
+
+    #[test]
+    fn buddy_rows_apply_turn_three_states_and_missing_or_unreadable_retention() {
+        let root = temp_root("buddy-application");
+        let file = write_buddy_transcript(
+            &root,
+            "codebuddy",
+            "missing",
+            br#"{"type":"message","role":"assistant","status":"completed"}
+"#,
+        );
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let row = apply_buddy_row_with_cache(
+            &root,
+            &mut state,
+            &mut cache,
+            "codebuddy",
+            "missing",
+            serde_json::json!({"totalTokens":1,"turnEnded":false}),
+        );
+        assert_eq!(
+            row["turnEnded"], true,
+            "transcript true overrides scan-native false"
+        );
+
+        append_file(
+            &file,
+            br#"{"type":"message","role":"user","content":"private reopen prompt"}
+"#,
+        );
+        let row = apply_buddy_row_with_cache(
+            &root,
+            &mut state,
+            &mut cache,
+            "codebuddy",
+            "missing",
+            serde_json::json!({"totalTokens":1,"turnEnded":true}),
+        );
+        assert_eq!(row["turnEnded"], false, "false must override an older true");
+
+        std::fs::write(
+            &file,
+            br#"{"type":"ai-title","aiTitle":"No status"}
+"#,
+        )
+        .unwrap();
+        let row = apply_buddy_row_with_cache(
+            &root,
+            &mut state,
+            &mut cache,
+            "codebuddy",
+            "missing",
+            serde_json::json!({"totalTokens":1,"turnEnded":false}),
+        );
+        assert!(
+            row.get("turnEnded").is_none(),
+            "a readable transcript with no status is authoritative empty evidence"
+        );
+        assert_eq!(row["title"], "No status");
+
+        std::fs::write(
+            &file,
+            br#"{"type":"message","role":"assistant","status":"completed"}
+"#,
+        )
+        .unwrap();
+        let _ = apply_buddy_row_with_cache(
+            &root,
+            &mut state,
+            &mut cache,
+            "codebuddy",
+            "missing",
+            serde_json::json!({"totalTokens":1}),
+        );
+        std::fs::remove_file(&file).unwrap();
+        let row = apply_buddy_row_with_cache(
+            &root,
+            &mut state,
+            &mut cache,
+            "codebuddy",
+            "missing",
+            serde_json::json!({"totalTokens":1}),
+        );
+        assert_eq!(
+            row["turnEnded"], true,
+            "a missing transcript retains the process cache reading"
+        );
+        let row = apply_buddy_row_with_cache(
+            &root,
+            &mut state,
+            &mut cache,
+            "codebuddy",
+            "missing",
+            serde_json::json!({"totalTokens":1,"turnEnded":false}),
+        );
+        assert_eq!(
+            row["turnEnded"], false,
+            "retained missing-file evidence fills but does not override scan-native evidence"
+        );
+        let mut cold_cache = SessionTitleCache::default();
+        let row = apply_buddy_row_with_cache(
+            &root,
+            &mut state,
+            &mut cold_cache,
+            "codebuddy",
+            "missing",
+            serde_json::json!({"totalTokens":1,"turnEnded":true}),
+        );
+        assert_eq!(
+            row["turnEnded"], true,
+            "a cold process has no missing-transcript evidence"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn buddy_unreadable_transcript_retains_process_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("buddy-unreadable");
+        let file = write_buddy_transcript(
+            &root,
+            "codebuddy",
+            "s",
+            br#"{"type":"message","role":"assistant","status":"completed"}
+"#,
+        );
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let _ = apply_buddy_row_with_cache(
+            &root,
+            &mut state,
+            &mut cache,
+            "codebuddy",
+            "s",
+            serde_json::json!({"totalTokens":1}),
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o0)).unwrap();
+        let row = apply_buddy_row_with_cache(
+            &root,
+            &mut state,
+            &mut cache,
+            "codebuddy",
+            "s",
+            serde_json::json!({"totalTokens":1}),
+        );
+        let mut cold_cache = SessionTitleCache::default();
+        let cold = apply_buddy_row_with_cache(
+            &root,
+            &mut state,
+            &mut cold_cache,
+            "codebuddy",
+            "s",
+            serde_json::json!({"totalTokens":1,"turnEnded":false}),
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(row["turnEnded"], true);
+        assert_eq!(
+            cold["turnEnded"], false,
+            "a cold process has no unreadable-transcript evidence"
+        );
+    }
+
+    #[test]
+    fn buddy_roots_order_and_client_namespaces_are_isolated() {
+        let root = temp_root("buddy-roots");
+        write_buddy_transcript(
+            &root,
+            "codebuddy",
+            "same",
+            br#"{"type":"ai-title","aiTitle":"CodeBuddy"}
+"#,
+        );
+        write_buddy_transcript(
+            &root,
+            "workbuddy",
+            "same",
+            br#"{"type":"ai-title","aiTitle":"WorkBuddy first"}
+"#,
+        );
+        let second_dir = root.join(".workbuddy-ai/projects/project");
+        std::fs::create_dir_all(&second_dir).unwrap();
+        std::fs::write(
+            second_dir.join("same.jsonl"),
+            br#"{"type":"ai-title","aiTitle":"WorkBuddy second"}
+"#,
+        )
+        .unwrap();
+
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions": {
+                "codebuddy:same": {"client":"codebuddy","sessionId":"same","totalTokens":1},
+                "workbuddy:same": {"client":"workbuddy","sessionId":"same","totalTokens":1}
+            }}),
+        );
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+        );
+        assert_eq!(
+            periods["today"]["sessions"]["codebuddy:same"]["title"],
+            "CodeBuddy"
+        );
+        assert_eq!(
+            periods["today"]["sessions"]["workbuddy:same"]["title"], "WorkBuddy first",
+            "WorkBuddy roots keep first-hit order and equal ids remain client-namespaced"
+        );
+    }
+
+    #[test]
+    fn buddy_project_timestamps_scan_priority_head_cap_and_privacy() {
+        let root = temp_root("buddy-project-time");
+        let session_id = "2026-01-02T03:04:05Z-cli";
+        let project_path = "/workspace/private-project";
+        let _file = write_buddy_transcript(
+            &root,
+            "codebuddy",
+            session_id,
+            format!(
+                "{{\"type\":\"ai-title\",\"aiTitle\":\"Project title\"}}\n{{\"type\":\"message\",\"role\":\"user\",\"cwd\":\"{project_path}\",\"content\":\"private buddy prompt\",\"timestamp\":\"2026-01-02T03:04:06Z\"}}\n{{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"timestamp\":\"2026-01-02T03:04:08Z\"}}\n"
+            ).as_bytes(),
+        );
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let row = apply_buddy_row_with_cache(
+            &root,
+            &mut state,
+            &mut cache,
+            "codebuddy",
+            session_id,
+            serde_json::json!({"totalTokens":7,"cost":0.25}),
+        );
+        let expected = crate::sessionmeta::project_identity(project_path, &root);
+        assert_eq!(row["projectId"], expected["projectId"]);
+        assert_eq!(row["projectLabel"], "private-project");
+        assert_eq!(row["startedAt"], "2026-01-02T03:04:05.000Z");
+        assert_eq!(row["lastUsedAt"], "2026-01-02T03:04:08.000Z");
+        assert_eq!(row["totalTokens"], 7);
+        let serialized = format!(
+            "{}{}",
+            serde_json::to_string(&row).unwrap(),
+            serde_json::to_string(&state.metadata_cache).unwrap()
+        );
+        assert!(!serialized.contains("private buddy prompt"));
+        assert!(
+            !serialized.contains(project_path),
+            "raw transcript cwd stays out of rows and metadata cache"
+        );
+
+        let row = apply_buddy_row_with_cache(
+            &root,
+            &mut state,
+            &mut cache,
+            "codebuddy",
+            session_id,
+            serde_json::json!({"totalTokens":7,"projectId":"scan-project","projectLabel":"Scan","lastUsedAt":"2027-01-01T00:00:00.000Z"}),
+        );
+        assert_eq!(
+            row["projectId"], "scan-project",
+            "scan-native project identity wins over transcript cwd"
+        );
+        assert_eq!(
+            row["lastUsedAt"], "2027-01-01T00:00:00.000Z",
+            "older transcript tail timestamps do not regress newer scan activity"
+        );
+
+        let filler_line = format!("{{\"type\":\"noise\",\"pad\":\"{}\"}}\n", "n".repeat(1024));
+        let mut capped = String::from(
+            "{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\"}\n",
+        );
+        while capped.len() <= BUDDY_HEAD_PROJECT_BYTES {
+            capped.push_str(&filler_line);
+        }
+        capped.push_str("{\"type\":\"noise\",\"cwd\":\"/workspace/after-cap\"}\n");
+        let capped_file = write_buddy_transcript(&root, "codebuddy", "capped", capped.as_bytes());
+        let evidence = scan_buddy_transcript_evidence(&capped_file, &mut cache.buddy, &root);
+        assert!(
+            evidence.project.is_none(),
+            "cwd first seen after the 256 KiB head cap is not project evidence"
+        );
+
+        let tail_id = "tail";
+        let filler = filler_line.repeat((BUDDY_TAIL_TIMESTAMP_BYTES / filler_line.len()) + 2);
+        let tail_file = write_buddy_transcript(
+            &root,
+            "codebuddy",
+            tail_id,
+            format!("{{\"timestamp\":\"2020-01-01T00:00:00Z\"}}\n{filler}").as_bytes(),
+        );
+        let evidence = scan_buddy_transcript_evidence(&tail_file, &mut cache.buddy, &root);
+        let mtime = std::fs::metadata(&tail_file).unwrap().modified().unwrap();
+        assert_eq!(
+            evidence.last_used_at,
+            system_time_iso(mtime),
+            "a timestamp outside the 64 KiB tail falls back to file mtime"
+        );
+        append_file(
+            &tail_file,
+            br#"{"timestamp":"2021-02-03T04:05:06Z"}
+"#,
+        );
+        assert_eq!(
+            scan_buddy_transcript_evidence(&tail_file, &mut cache.buddy, &root).last_used_at,
+            "2021-02-03T04:05:06.000Z"
+        );
+    }
+
+    #[test]
+    fn buddy_watch_propagation_copies_identity_without_usage_changes() {
+        let root = temp_root("buddy-propagation");
+        write_buddy_transcript(
+            &root,
+            "codebuddy",
+            "s",
+            br#"{"type":"ai-title","aiTitle":"Propagated"}
+{"type":"message","role":"assistant","status":"completed"}
+"#,
+        );
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions": {"codebuddy:s": {"client":"codebuddy","sessionId":"s","totalTokens":11,"cost":0.5}}}),
+        );
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+        );
+        let today = periods["today"].clone();
+        let mut derived = Map::new();
+        derived.insert(
+            String::from("month"),
+            serde_json::json!({"sessions": {"codebuddy:s": {"client":"codebuddy","sessionId":"s","totalTokens":101,"cost":2.5,"turnEnded":false}}}),
+        );
+        let mut propagation = state.propagation_metadata();
+        crate::sessionpropagation::propagate_today_projects(&today, &mut derived, &mut propagation);
+        let row = &derived["month"]["sessions"]["codebuddy:s"];
+        assert_eq!(row["title"], "Propagated");
+        assert_eq!(row["turnEnded"], true);
+        assert_eq!(row["totalTokens"], 101);
+        assert_eq!(
+            row["cost"], 2.5,
+            "propagation carries identity evidence without changing usage accounting"
         );
     }
 }
