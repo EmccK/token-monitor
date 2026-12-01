@@ -1450,6 +1450,9 @@ async fn collect_usage_once_with_command(
         state
             .session_title_cache
             .seed_claude_turn_fallbacks(&turn_seed_periods);
+        state
+            .session_title_cache
+            .seed_codex_transcript_fallbacks(&turn_seed_periods);
     }
     title_state.seed_scan_title_fallbacks(scan_title_fallbacks);
     let mut title_periods = serde_json::Map::new();
@@ -2491,6 +2494,7 @@ pub(crate) async fn collect_watch_usage_run_with_cursor_and_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::path::PathBuf;
 
     #[cfg(unix)]
@@ -5197,6 +5201,247 @@ else:
         for period in ["today", "month", "allTime"] {
             assert!(
                 cleared_missing.summary[period]["sessions"]["claude:s1"]
+                    .get("turnEnded")
+                    .is_none(),
+                "{period}: authoritative empty evidence is not resurrected from the anchor"
+            );
+        }
+        assert_usage_unchanged!(cleared_missing.summary);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watch_applies_codex_transcript_metadata_without_usage_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-codex-metadata-watch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let collected_ms = collection_clock_ms();
+        let today_key = local_today_key(collected_ms).unwrap();
+        let session_id = "rollout-2026-01-02T03-04-05-123e4567-e89b-42d3-a456-426614174000";
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+today = '__TODAY__'
+row = {
+    'client': 'codex', 'sessionId': '__SESSION_ID__', 'totalTokens': 10,
+    'inputTokens': 6, 'outputTokens': 4, 'cacheReadTokens': 0, 'cacheCreationTokens': 0,
+    'costUsd': 0.5, 'messageCount': 1, 'model': 'scan-model',
+    'sessionTitle': 'Scan label', 'date': today, 'lastUsedAt': '__LAST_USED__'
+}
+if '--help' in args or '-h' in args:
+    print('Usage: tokscale [options] [command]\n--client <clients> [possible values: codex]')
+elif '--window' in args:
+    windows = {}
+    index = 0
+    while index < len(args):
+        if args[index] == '--window' and index + 1 < len(args):
+            windows[args[index + 1].split(':', 1)[0]] = {'entries': [dict(row)]}
+            index += 2
+        else:
+            index += 1
+    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+else:
+    print(json.dumps({'entries': [row]}))
+"#
+        .replace("__TODAY__", &today_key)
+        .replace("__SESSION_ID__", session_id)
+        .replace("__LAST_USED__", &crate::runtime::iso_from_ms(collected_ms));
+        let command = fake_tokscale(&script, "codex-metadata-watch-test");
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let argv = vec![
+            String::from("--clients"),
+            String::from("codex"),
+            String::from("--projects"),
+            String::from("0"),
+            String::from("--history"),
+            String::from("0"),
+        ];
+        let config = crate::config::config_from(&argv, &env, "codex-metadata-watch-test");
+        let mut state = CollectionState::default();
+        let transcript = home.join(format!(".codex/sessions/2026/01/02/{session_id}.jsonl"));
+        let write_transcript = |bytes: &str| {
+            std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+            std::fs::write(&transcript, bytes).unwrap();
+        };
+        write_transcript(concat!(
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
+            "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.1-codex\",\"effort\":\"high\",\"instructions\":\"private instructions\"}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"total_tokens\":60},\"model_context_window\":100}}}\n"
+        ));
+
+        macro_rules! collect_once {
+            ($mode:expr, $at:expr) => {
+                collect_usage_once_with_command(
+                    &config,
+                    &env,
+                    &data_dir,
+                    "codex-metadata-host",
+                    $mode,
+                    &mut state,
+                    None,
+                    &command,
+                    $at,
+                    Some("UTC"),
+                )
+                .await
+                .unwrap()
+            };
+        }
+        macro_rules! assert_usage_unchanged {
+            ($summary:expr) => {
+                for period in ["today", "month", "allTime"] {
+                    let row = &$summary[period]["sessions"][format!("codex:{session_id}")];
+                    assert_eq!(row["totalTokens"], 10, "{period}: token usage is unchanged");
+                    assert_eq!(row["costUsd"], 0.5, "{period}: cost usage is unchanged");
+                }
+            };
+        }
+
+        let initial = collect_once!(
+            CollectionMode::Full {
+                force_history: false,
+            },
+            collected_ms
+        );
+        assert_usage_unchanged!(initial.summary);
+        for period in ["today", "month", "allTime"] {
+            let row = &initial.summary[period]["sessions"][format!("codex:{session_id}")];
+            assert_eq!(
+                row["turnEnded"], false,
+                "{period}: task_started is an open turn"
+            );
+            assert_eq!(
+                row["latestModel"], "gpt-5.1-codex",
+                "{period}: model propagates"
+            );
+            assert_eq!(
+                row["reasoningEffort"], "high",
+                "{period}: effort propagates"
+            );
+            assert_eq!(row["contextTokens"], 60, "{period}: context propagates");
+            assert_eq!(row["contextWindow"], 100);
+            assert_eq!(
+                row["promptCache"],
+                serde_json::Value::Null,
+                "{period}: Codex cache is authoritative null"
+            );
+        }
+        let wire = serde_json::to_string(&initial.summary).unwrap();
+        assert!(!wire.contains("private instructions"));
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap()
+            .write_all(b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n")
+            .unwrap();
+        let ended = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            collected_ms + 1_000
+        );
+        for period in ["today", "month", "allTime"] {
+            assert_eq!(
+                ended.summary[period]["sessions"][format!("codex:{session_id}")]["turnEnded"],
+                true,
+                "{period}: task_complete reaches wider periods on a watch tick"
+            );
+        }
+        assert_usage_unchanged!(ended.summary);
+
+        let _ = std::fs::remove_file(&transcript);
+        let missing = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            collected_ms + 2_000
+        );
+        for period in ["today", "month", "allTime"] {
+            let row = &missing.summary[period]["sessions"][format!("codex:{session_id}")];
+            assert_eq!(
+                row["turnEnded"], true,
+                "{period}: missing transcript retains evidence"
+            );
+            assert_eq!(row["latestModel"], "gpt-5.1-codex");
+            assert_eq!(row["reasoningEffort"], "high");
+            assert_eq!(row["contextTokens"], 60);
+            assert_eq!(row["promptCache"], serde_json::Value::Null);
+        }
+        assert_usage_unchanged!(missing.summary);
+
+        let mut restarted_state = CollectionState {
+            usage_anchor: state.usage_anchor.clone(),
+            ..CollectionState::default()
+        };
+        let cold_missing = collect_usage_once_with_command(
+            &config,
+            &env,
+            &data_dir,
+            "codex-metadata-host",
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            &mut restarted_state,
+            None,
+            &command,
+            collected_ms + 2_500,
+            Some("UTC"),
+        )
+        .await
+        .unwrap();
+        for period in ["today", "month", "allTime"] {
+            let cold_row = &cold_missing.summary[period]["sessions"][format!("codex:{session_id}")];
+            assert_eq!(
+                cold_row["turnEnded"], true,
+                "{period}: anchor rows seed the cold missing-transcript fallback"
+            );
+            assert_eq!(cold_row["latestModel"], "gpt-5.1-codex");
+            assert_eq!(cold_row["reasoningEffort"], "high");
+            assert_eq!(cold_row["promptCache"], serde_json::Value::Null);
+            assert_eq!(cold_row["contextTokens"], 60);
+        }
+
+        write_transcript(
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"text\":\"unrelated output\"}}\n",
+        );
+        let empty = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            collected_ms + 3_000
+        );
+        for period in ["today", "month", "allTime"] {
+            let row = &empty.summary[period]["sessions"][format!("codex:{session_id}")];
+            assert!(
+                row.get("turnEnded").is_none(),
+                "{period}: a readable transcript without boundary evidence is authoritative empty"
+            );
+        }
+        assert_usage_unchanged!(empty.summary);
+
+        let _ = std::fs::remove_file(&transcript);
+        let cleared_missing = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            collected_ms + 4_000
+        );
+        for period in ["today", "month", "allTime"] {
+            assert!(
+                cleared_missing.summary[period]["sessions"][format!("codex:{session_id}")]
                     .get("turnEnded")
                     .is_none(),
                 "{period}: authoritative empty evidence is not resurrected from the anchor"

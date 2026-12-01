@@ -23,6 +23,10 @@ pub mod testprobe {
             .lock()
             .unwrap()
             .remove(&std::thread::current().id());
+        byte_events()
+            .lock()
+            .unwrap()
+            .remove(&std::thread::current().id());
     }
 
     pub fn snapshot() -> Vec<&'static str> {
@@ -32,6 +36,31 @@ pub mod testprobe {
             .get(&std::thread::current().id())
             .cloned()
             .unwrap_or_default()
+    }
+
+    fn byte_events() -> &'static Mutex<HashMap<ThreadId, HashMap<&'static str, u64>>> {
+        static EVENTS: OnceLock<Mutex<HashMap<ThreadId, HashMap<&'static str, u64>>>> =
+            OnceLock::new();
+        EVENTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub fn record_bytes(event: &'static str, bytes: u64) {
+        let mut events = byte_events().lock().unwrap();
+        *events
+            .entry(std::thread::current().id())
+            .or_default()
+            .entry(event)
+            .or_insert(0) += bytes;
+    }
+
+    pub fn byte_count(event: &'static str) -> u64 {
+        byte_events()
+            .lock()
+            .unwrap()
+            .get(&std::thread::current().id())
+            .and_then(|events| events.get(event))
+            .copied()
+            .unwrap_or(0)
     }
 }
 

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 const MAX_HEADER_BYTES: usize = 8 * 1024 * 1024;
 
-fn is_safe_session_id(session_id: &str) -> bool {
+pub(crate) fn is_safe_session_id(session_id: &str) -> bool {
     !session_id.is_empty()
         && session_id != "."
         && session_id != ".."
@@ -50,7 +50,7 @@ fn existing_file(path: &Path) -> bool {
     }
 }
 
-fn codex_session_file(codex_home: &Path, session_id: &str) -> Option<PathBuf> {
+pub(crate) fn codex_session_file(codex_home: &Path, session_id: &str) -> Option<PathBuf> {
     if !is_safe_session_id(session_id) || !session_id.starts_with("rollout-") {
         return None;
     }
@@ -102,7 +102,7 @@ fn codex_session_file(codex_home: &Path, session_id: &str) -> Option<PathBuf> {
     None
 }
 
-fn find_session_files(
+pub(crate) fn find_session_files(
     codex_home: &Path,
     wanted: &std::collections::HashSet<String>,
 ) -> HashMap<String, PathBuf> {

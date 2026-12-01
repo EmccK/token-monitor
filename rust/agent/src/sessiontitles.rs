@@ -63,7 +63,7 @@ struct TitleAnswer {
     turn_ended: Option<bool>,
     turn_last_used_at: Option<String>,
     turn_state_authoritative: bool,
-    latest_model: Option<String>,
+    latest_model: Option<Value>,
     reasoning_effort: Option<Value>,
     prompt_cache: Option<Value>,
     context: Option<(f64, f64)>,
@@ -126,7 +126,7 @@ struct ClaudeTranscriptIndex {
     ai_title: String,
     stop_reason: String,
     user_since_stop: bool,
-    latest_model: Option<String>,
+    latest_model: Option<Value>,
     // Absent means no configuration evidence; `Some(Null)` is the explicit unknown/clear state.
     reasoning_effort: Option<Value>,
     prompt_cache_state: ClaudePromptCacheState,
@@ -157,7 +157,7 @@ pub struct ClaudeTitleCache {
 struct ClaudeTranscriptEvidence {
     title: String,
     turn_ended: Option<bool>,
-    latest_model: Option<String>,
+    latest_model: Option<Value>,
     reasoning_effort: Option<Value>,
     prompt_cache: Option<Value>,
     context_observed: bool,
@@ -166,8 +166,48 @@ struct ClaudeTranscriptEvidence {
 }
 
 #[derive(Clone, Debug, Default)]
+struct CodexTranscriptIndex {
+    // Absent means the bounded transcript scan supplied no configuration evidence.
+    // `Some(Null)` is an authoritative unknown/clear reading.
+    latest_model: Option<Value>,
+    reasoning_effort: Option<Value>,
+    turn_ended: Option<bool>,
+    context_observed: bool,
+    context_tokens: f64,
+    context_window: f64,
+    trailing: Vec<u8>,
+    dropping_line: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CodexTranscriptCacheEntry {
+    identity: String,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    index: CodexTranscriptIndex,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CodexTranscriptEvidence {
+    latest_model: Option<Value>,
+    reasoning_effort: Option<Value>,
+    turn_ended: Option<bool>,
+    prompt_cache_observed: bool,
+    context_observed: bool,
+    context_tokens: f64,
+    context_window: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CodexTitleCache {
+    transcripts: HashMap<PathBuf, CodexTranscriptCacheEntry>,
+    evidence_by_session: HashMap<String, CodexTranscriptEvidence>,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct SessionTitleCache {
     claude: ClaudeTitleCache,
+    codex: CodexTitleCache,
     antigravity: AntigravityTitleCache,
     cursor: CursorTitleCache,
 }
@@ -197,7 +237,7 @@ impl SessionTitleCache {
                     .and_then(Value::as_str)
                     .filter(|model| !model.is_empty())
                 {
-                    evidence.latest_model = Some(model.to_string());
+                    evidence.latest_model = Some(Value::String(model.to_string()));
                 }
                 if let Some(effort) = session.get("reasoningEffort")
                     && (effort.is_null() || effort.is_string())
@@ -229,6 +269,64 @@ impl SessionTitleCache {
                     || evidence.context_observed;
                 if seeded {
                     self.claude
+                        .evidence_by_session
+                        .insert(session_id.to_string(), evidence);
+                }
+            }
+        }
+    }
+
+    pub fn seed_codex_transcript_fallbacks(&mut self, periods: &[&Value]) {
+        for period in periods {
+            let Some(sessions) = period.get("sessions").and_then(Value::as_object) else {
+                continue;
+            };
+            for session in sessions.values() {
+                if session.get("client").and_then(Value::as_str) != Some("codex") {
+                    continue;
+                }
+                let Some(session_id) = session.get("sessionId").and_then(Value::as_str) else {
+                    continue;
+                };
+                if self.codex.evidence_by_session.contains_key(session_id) {
+                    continue;
+                }
+                let mut evidence = CodexTranscriptEvidence::default();
+                if let Some(ended) = session.get("turnEnded").and_then(Value::as_bool) {
+                    evidence.turn_ended = Some(ended);
+                }
+                if let Some(model) = session.get("latestModel")
+                    && (model.is_null() || model.is_string())
+                {
+                    evidence.latest_model = Some(model.clone());
+                }
+                if let Some(effort) = session.get("reasoningEffort")
+                    && (effort.is_null() || effort.is_string())
+                {
+                    evidence.reasoning_effort = Some(effort.clone());
+                }
+                let tokens = session
+                    .get("contextTokens")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let window = session
+                    .get("contextWindow")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                if tokens > 0.0 && window > 0.0 {
+                    evidence.context_observed = true;
+                    evidence.context_tokens = tokens;
+                    evidence.context_window = window;
+                }
+                evidence.prompt_cache_observed =
+                    session.get("promptCache").is_some_and(Value::is_null);
+                let seeded = evidence.turn_ended.is_some()
+                    || evidence.latest_model.is_some()
+                    || evidence.reasoning_effort.is_some()
+                    || evidence.context_observed
+                    || evidence.prompt_cache_observed;
+                if seeded {
+                    self.codex
                         .evidence_by_session
                         .insert(session_id.to_string(), evidence);
                 }
@@ -1036,7 +1134,7 @@ fn claude_apply_latest_model(index: &mut ClaudeTranscriptIndex, entry: &Value) {
         return;
     };
     if !model.trim().is_empty() && model != "<synthetic>" {
-        index.latest_model = Some(model.to_string());
+        index.latest_model = Some(Value::String(model.to_string()));
     }
 }
 
@@ -1695,6 +1793,479 @@ fn claude_transcript_evidence_by_session(
     out
 }
 
+const CODEX_APPEND_READ_CHUNK_BYTES: usize = 256 * 1024;
+const CODEX_CONTEXT_READ_BYTES: u64 = 1024 * 1024;
+const CODEX_TURN_READ_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const CODEX_MAX_METADATA_LINE_BYTES: usize = 64 * 1024;
+
+fn json_type_value_is(text: &[u8], expected: &str) -> bool {
+    let mut from = 0;
+    while let Some((_, value_start)) = json_key_value_start(text, "type", from) {
+        if json_string_value_at(text, value_start) == Some(expected.as_bytes()) {
+            return true;
+        }
+        from = value_start.max(1);
+    }
+    false
+}
+
+fn codex_ascii_ws(bytes: &[u8], mut position: usize) -> usize {
+    while position < bytes.len() && bytes[position].is_ascii_whitespace() {
+        position += 1;
+    }
+    position
+}
+
+fn codex_key_at(bytes: &[u8], mut position: usize, key: &str) -> Option<usize> {
+    position = codex_ascii_ws(bytes, position);
+    let needle = format!("\"{key}\"").into_bytes();
+    if bytes.get(position..position + needle.len()) != Some(needle.as_slice()) {
+        return None;
+    }
+    position = codex_ascii_ws(bytes, position + needle.len());
+    if bytes.get(position) != Some(&b':') {
+        return None;
+    }
+    Some(codex_ascii_ws(bytes, position + 1))
+}
+
+fn codex_json_string_end(bytes: &[u8], mut position: usize) -> Option<usize> {
+    if bytes.get(position) != Some(&b'"') {
+        return None;
+    }
+    position += 1;
+    while position < bytes.len() {
+        match bytes[position] {
+            b'\\' => {
+                position += 1;
+                if position >= bytes.len() {
+                    return None;
+                }
+            }
+            b'"' => return Some(position + 1),
+            _ => {}
+        }
+        position += 1;
+    }
+    None
+}
+
+fn codex_json_number_end(bytes: &[u8], mut position: usize) -> Option<usize> {
+    if bytes.get(position) == Some(&b'0') {
+        return Some(position + 1);
+    }
+    if !bytes
+        .get(position)
+        .is_some_and(|byte| (b'1'..=b'9').contains(byte))
+    {
+        return None;
+    }
+    position += 1;
+    while position < bytes.len() && bytes[position].is_ascii_digit() {
+        position += 1;
+    }
+    Some(position)
+}
+
+// The invalidation test deliberately recognizes only the envelope shapes Codex
+// writes at the root: type-first, timestamp-first, or an ordinal page. Nested
+// tool/function-call objects with the same keys do not match.
+fn codex_root_turn_context_prefix(bytes: &[u8]) -> bool {
+    let mut position = codex_ascii_ws(bytes, 0);
+    if bytes.get(position) != Some(&b'{') {
+        return false;
+    }
+    position += 1;
+    if let Some(value_at) = codex_key_at(bytes, position, "timestamp")
+        && let Some(end) = codex_json_string_end(bytes, value_at)
+    {
+        position = codex_ascii_ws(bytes, end);
+        if bytes.get(position) != Some(&b',') {
+            return false;
+        }
+        position += 1;
+    }
+    if let Some(value_at) = codex_key_at(bytes, position, "ordinal")
+        && let Some(end) = codex_json_number_end(bytes, value_at)
+    {
+        position = codex_ascii_ws(bytes, end);
+        if bytes.get(position) != Some(&b',') {
+            return false;
+        }
+        position += 1;
+    }
+    let Some(value_at) = codex_key_at(bytes, position, "type") else {
+        return false;
+    };
+    if bytes.get(value_at..value_at + b"\"turn_context\"".len())
+        != Some(b"\"turn_context\"".as_slice())
+    {
+        return false;
+    }
+    position = codex_ascii_ws(bytes, value_at + b"\"turn_context\"".len());
+    matches!(bytes.get(position), Some(b',') | Some(b'}'))
+}
+
+fn codex_positive_integer(value: Option<&Value>) -> Option<f64> {
+    let number = match value {
+        Some(Value::Number(number)) => number.as_f64()?,
+        Some(Value::String(text)) if !text.trim().is_empty() => jssemantics::string_to_number(text),
+        _ => return None,
+    };
+    (number.is_finite() && number > 0.0).then_some((number + 0.5).floor())
+}
+
+fn codex_nullish(value: Option<&Value>) -> bool {
+    value.is_none_or(Value::is_null)
+}
+
+fn codex_context_from_info(info: &Value) -> Option<(f64, f64)> {
+    let last_snake = info.get("last_token_usage");
+    let usage = if jssemantics::truthy(last_snake.unwrap_or(&Value::Null)) {
+        last_snake
+    } else {
+        info.get("lastTokenUsage")
+    };
+    let context_tokens = if usage.is_some_and(Value::is_object) {
+        let snake = usage.and_then(|usage| usage.get("total_tokens"));
+        let camel = usage.and_then(|usage| usage.get("totalTokens"));
+        codex_positive_integer(if codex_nullish(snake) { camel } else { snake })
+    } else {
+        None
+    };
+    let window = [
+        info.get("model_context_window"),
+        info.get("modelContextWindow"),
+        info.get("context_window"),
+        info.get("contextWindow"),
+    ]
+    .into_iter()
+    .find(|value| !codex_nullish(*value))
+    .flatten();
+    let context_window = codex_positive_integer(window);
+    Some((context_tokens?, context_window?))
+}
+
+fn codex_normalize_reasoning_effort(value: Option<&Value>) -> Value {
+    usage_rs::sessionlive_port::normalize_reasoning_effort(value.cloned().unwrap_or(Value::Null))
+        .expect("reasoning effort normalization is total")
+}
+
+fn apply_codex_metadata_line(
+    index: &mut CodexTranscriptIndex,
+    line: &[u8],
+    position: u64,
+    context_start: u64,
+) {
+    let prefix = &line[..line.len().min(512)];
+    if json_type_value_is(prefix, "turn_context") && position >= context_start {
+        index.reasoning_effort = Some(Value::Null);
+    }
+    if position >= context_start && codex_root_turn_context_prefix(prefix) {
+        index.latest_model = Some(Value::Null);
+    }
+    if line.is_empty() || line.len() > CODEX_MAX_METADATA_LINE_BYTES {
+        return;
+    }
+    let text = String::from_utf8_lossy(line);
+    let Ok(entry) = serde_json::from_str::<Value>(&text) else {
+        return;
+    };
+    if !entry.is_object() {
+        return;
+    }
+    let payload = if entry.get("payload").is_some_and(Value::is_object) {
+        entry.get("payload").unwrap_or(&Value::Null)
+    } else {
+        &entry
+    };
+    if entry.get("type").and_then(Value::as_str) == Some("turn_context")
+        && position >= context_start
+    {
+        index.latest_model = Some(
+            payload
+                .get("model")
+                .and_then(Value::as_str)
+                .map(|model| Value::String(model.to_string()))
+                .unwrap_or(Value::Null),
+        );
+        let configured = if payload
+            .as_object()
+            .is_some_and(|object| object.contains_key("effort"))
+        {
+            payload.get("effort")
+        } else {
+            payload.get("reasoning_effort")
+        };
+        index.reasoning_effort = Some(codex_normalize_reasoning_effort(configured));
+    }
+    if payload.get("type").and_then(Value::as_str) == Some("token_count")
+        && payload.get("info").is_some_and(jssemantics::truthy)
+        && position >= context_start
+        && let Some((tokens, window)) =
+            codex_context_from_info(payload.get("info").unwrap_or(&Value::Null))
+    {
+        index.context_observed = true;
+        index.context_tokens = tokens;
+        index.context_window = window;
+    }
+    match payload.get("type").and_then(Value::as_str) {
+        Some("task_complete") | Some("turn_aborted") => {
+            index.turn_ended = Some(true);
+        }
+        Some("task_started") => {
+            index.reasoning_effort = Some(Value::Null);
+            index.turn_ended = Some(false);
+        }
+        _ => {}
+    }
+}
+
+fn consume_codex_metadata_bytes(
+    index: &mut CodexTranscriptIndex,
+    chunk: &[u8],
+    start: u64,
+    context_start: u64,
+) {
+    let prefix_len = index.trailing.len() as u64;
+    let bytes = if index.trailing.is_empty() {
+        chunk.to_vec()
+    } else {
+        let mut combined = std::mem::take(&mut index.trailing);
+        combined.extend_from_slice(chunk);
+        combined
+    };
+    let base = start.saturating_sub(prefix_len);
+    let mut line_start = 0usize;
+    for position in 0..bytes.len() {
+        if bytes[position] != b'\n' {
+            continue;
+        }
+        if !index.dropping_line {
+            apply_codex_metadata_line(
+                index,
+                &bytes[line_start..position],
+                base + line_start as u64,
+                context_start,
+            );
+        }
+        index.dropping_line = false;
+        line_start = position + 1;
+    }
+    let remainder = &bytes[line_start..];
+    if index.dropping_line || remainder.len() > CODEX_MAX_METADATA_LINE_BYTES {
+        if !index.dropping_line {
+            apply_codex_metadata_line(index, remainder, base + line_start as u64, context_start);
+        }
+        index.trailing.clear();
+        index.dropping_line = true;
+    } else {
+        index.trailing = remainder.to_vec();
+    }
+}
+
+fn read_exact_at(
+    file: &mut std::fs::File,
+    start: u64,
+    length: usize,
+) -> Result<Vec<u8>, std::io::Error> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = vec![0u8; length];
+    file.read_exact(&mut bytes)?;
+    #[cfg(test)]
+    crate::testprobe::record_bytes("codex-transcript-bytes", length as u64);
+    Ok(bytes)
+}
+
+fn codex_boundary_type_in_text(bytes: &[u8]) -> bool {
+    json_type_value_is(bytes, "task_complete")
+        || json_type_value_is(bytes, "task_started")
+        || json_type_value_is(bytes, "turn_aborted")
+}
+
+fn scan_codex_plain_transcript(
+    file: &mut std::fs::File,
+    stat_len: u64,
+    cached: Option<&CodexTranscriptCacheEntry>,
+    index: &mut CodexTranscriptIndex,
+) -> Result<(), std::io::Error> {
+    let append_only = cached.is_some_and(|cached| stat_len > cached.size);
+    if append_only {
+        let mut position = cached.map(|cached| cached.size).unwrap_or(0);
+        while position < stat_len {
+            let length = ((stat_len - position).min(CODEX_APPEND_READ_CHUNK_BYTES as u64)) as usize;
+            let bytes = read_exact_at(file, position, length)?;
+            consume_codex_metadata_bytes(index, &bytes, position, 0);
+            position += length as u64;
+        }
+    } else {
+        let mut start = stat_len;
+        let mut chunks: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut boundary_found = false;
+        while start > 0 && stat_len - start < CODEX_TURN_READ_MAX_BYTES {
+            let width = if chunks.is_empty() {
+                CODEX_CONTEXT_READ_BYTES
+            } else {
+                CODEX_APPEND_READ_CHUNK_BYTES as u64
+            };
+            let length = width.min(start) as usize;
+            start -= length as u64;
+            let bytes = read_exact_at(file, start, length)?;
+            chunks.insert(0, (start, bytes));
+            let mut boundary_text = chunks[0].1.clone();
+            if let Some((_, next)) = chunks.get(1) {
+                boundary_text.extend_from_slice(&next[..next.len().min(128)]);
+            }
+            boundary_found = codex_boundary_type_in_text(&boundary_text) || boundary_found;
+            if stat_len - start >= CODEX_CONTEXT_READ_BYTES && boundary_found {
+                break;
+            }
+        }
+        index.dropping_line = start > 0;
+        let context_start = stat_len.saturating_sub(CODEX_CONTEXT_READ_BYTES);
+        for (position, bytes) in chunks {
+            consume_codex_metadata_bytes(index, &bytes, position, context_start);
+        }
+    }
+    if !index.dropping_line && !index.trailing.is_empty() {
+        let trailing = index.trailing.clone();
+        let position = stat_len.saturating_sub(trailing.len() as u64);
+        let context_start = if append_only {
+            0
+        } else {
+            stat_len.saturating_sub(CODEX_CONTEXT_READ_BYTES)
+        };
+        apply_codex_metadata_line(index, &trailing, position, context_start);
+    }
+    Ok(())
+}
+
+fn codex_evidence(index: &CodexTranscriptIndex) -> CodexTranscriptEvidence {
+    CodexTranscriptEvidence {
+        latest_model: index.latest_model.clone(),
+        reasoning_effort: index.reasoning_effort.clone(),
+        turn_ended: index.turn_ended,
+        prompt_cache_observed: true,
+        context_observed: index.context_observed,
+        context_tokens: index.context_tokens,
+        context_window: index.context_window,
+    }
+}
+
+fn scan_codex_transcript_evidence(
+    path: &Path,
+    cache: &mut CodexTitleCache,
+) -> Option<CodexTranscriptEvidence> {
+    if path.extension().and_then(|extension| extension.to_str()) == Some("zst") {
+        return None;
+    }
+    let Ok(stat) = std::fs::metadata(path) else {
+        return None;
+    };
+    let identity = claude_stat_identity(&stat);
+    let modified = stat.modified().ok();
+    if let Some(cached) = cache.transcripts.get(path)
+        && cached.identity == identity
+        && cached.size == stat.len()
+        && cached.modified == modified
+    {
+        return Some(codex_evidence(&cached.index));
+    }
+    let append_only = cache
+        .transcripts
+        .get(path)
+        .is_some_and(|cached| cached.identity == identity && stat.len() > cached.size);
+    let cached_index = if append_only {
+        cache
+            .transcripts
+            .get(path)
+            .map(|cached| cached.index.clone())
+    } else {
+        None
+    };
+    let mut index = cached_index.unwrap_or_default();
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return None,
+    };
+    #[cfg(test)]
+    crate::testprobe::record("codex-transcript-opened");
+    let cached_entry = if append_only {
+        cache.transcripts.get(path)
+    } else {
+        None
+    };
+    if scan_codex_plain_transcript(&mut file, stat.len(), cached_entry, &mut index).is_err() {
+        return None;
+    }
+    let evidence = codex_evidence(&index);
+    if cache.transcripts.len() >= 512
+        && !cache.transcripts.contains_key(path)
+        && let Some(oldest) = cache.transcripts.keys().next().cloned()
+    {
+        cache.transcripts.remove(&oldest);
+    }
+    cache.transcripts.insert(
+        path.to_path_buf(),
+        CodexTranscriptCacheEntry {
+            identity,
+            size: stat.len(),
+            modified,
+            index,
+        },
+    );
+    Some(evidence)
+}
+
+fn codex_files_for_session_ids(
+    session_ids: &[String],
+    home: &Path,
+    env: &HashMap<String, String>,
+) -> HashMap<String, PathBuf> {
+    let wanted = session_ids
+        .iter()
+        .filter(|id| crate::codexidentity::is_safe_session_id(id))
+        .cloned()
+        .collect::<HashSet<_>>();
+    let mut files = HashMap::new();
+    let mut missing = wanted;
+    for root in codex_homes(home, env) {
+        if missing.is_empty() {
+            break;
+        }
+        for id in missing.clone() {
+            if let Some(file) = crate::codexidentity::codex_session_file(&root, &id) {
+                files.insert(id.clone(), file);
+                missing.remove(&id);
+            }
+        }
+        for (id, file) in crate::codexidentity::find_session_files(&root, &missing) {
+            files.insert(id.clone(), file);
+            missing.remove(&id);
+        }
+    }
+    files
+}
+
+fn codex_row_is_recent(
+    periods: &Map<String, Value>,
+    session_id: &str,
+    metadata_now_ms: i64,
+) -> bool {
+    let key = format!("codex:{session_id}");
+    periods.values().any(|period| {
+        period
+            .get("sessions")
+            .and_then(Value::as_object)
+            .and_then(|sessions| sessions.get(&key))
+            .and_then(|session| session.get("lastUsedAt"))
+            .and_then(Value::as_str)
+            .and_then(jssemantics::parse_lenient_date_ms)
+            .is_some_and(|last| last >= metadata_now_ms - 30 * 60 * 1000)
+    })
+}
+
 fn claude_config_dir(home: &Path, env: &HashMap<String, String>) -> PathBuf {
     let configured = env
         .get("CLAUDE_CONFIG_DIR")
@@ -2091,10 +2662,12 @@ fn codex_db_paths(home: &Path, env: &HashMap<String, String>) -> Vec<PathBuf> {
     out
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct CodexCatalogRow {
     title: String,
     generated: bool,
+    latest_model: Option<Value>,
+    reasoning_effort: Option<Value>,
 }
 
 fn read_codex_catalog(
@@ -2141,11 +2714,13 @@ fn read_codex_catalog(
                 continue;
             }
             let sql = format!(
-                "SELECT id, {}, {}, {}, {} FROM threads WHERE id IN ({})",
+                "SELECT id, {}, {}, {}, {}, {}, {} FROM threads WHERE id IN ({})",
                 select("name"),
                 select("title"),
                 select("thread_source"),
                 select("source"),
+                select("model"),
+                select("reasoning_effort"),
                 chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",")
             );
             let Ok(mut statement) = db.prepare(&sql) else {
@@ -2159,6 +2734,8 @@ fn read_codex_catalog(
                     row.get::<_, String>(2).unwrap_or_default(),
                     row.get::<_, String>(3).unwrap_or_default(),
                     row.get::<_, String>(4).unwrap_or_default(),
+                    row.get::<_, String>(5).unwrap_or_default(),
+                    row.get::<_, String>(6).unwrap_or_default(),
                 ))
             }) else {
                 continue;
@@ -2187,12 +2764,24 @@ fn read_codex_catalog(
                 } else {
                     name.clone()
                 };
-                if !title.is_empty() {
+                let latest_model = usage_rs::port::normalize_latest_model(Some(vec![
+                    Value::String(row.5.clone()),
+                    Value::String(String::from("codex")),
+                ]))
+                .expect("latest model normalization is total");
+                let reasoning_effort = usage_rs::sessionlive_port::normalize_reasoning_effort(
+                    Value::String(row.6.clone()),
+                )
+                .expect("reasoning effort normalization is total");
+                if !title.is_empty() || !latest_model.is_null() || !reasoning_effort.is_null() {
                     by_thread.insert(
                         row.0,
                         CodexCatalogRow {
                             title,
                             generated: !name.is_empty(),
+                            latest_model: (!latest_model.is_null()).then_some(latest_model),
+                            reasoning_effort: (!reasoning_effort.is_null())
+                                .then_some(reasoning_effort),
                         },
                     );
                 }
@@ -2202,24 +2791,62 @@ fn read_codex_catalog(
     let mut out = HashMap::new();
     for (session_id, ids) in candidates {
         if let Some(row) = ids.iter().find_map(|id| by_thread.get(id)) {
-            out.insert(
-                session_id,
-                CodexCatalogRow {
-                    title: row.title.clone(),
-                    generated: row.generated,
-                },
-            );
+            out.insert(session_id, row.clone());
         }
     }
     out
+}
+
+fn codex_row_last_used_at(periods: &Map<String, Value>, session_id: &str) -> Option<String> {
+    let key = format!("codex:{session_id}");
+    let mut newest: Option<(i64, String)> = None;
+    for period in periods.values() {
+        let Some(value) = period
+            .get("sessions")
+            .and_then(Value::as_object)
+            .and_then(|sessions| sessions.get(&key))
+            .and_then(|session| session.get("lastUsedAt"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let Some(ms) = jssemantics::parse_lenient_date_ms(value) else {
+            continue;
+        };
+        if newest.as_ref().is_none_or(|(old, _)| ms > *old) {
+            newest = Some((ms, value.to_string()));
+        }
+    }
+    newest.map(|(_, value)| value)
 }
 
 fn resolve_codex_titles(
     session_ids: &[String],
     home: &Path,
     env: &HashMap<String, String>,
+    cache: &mut CodexTitleCache,
+    periods: &Map<String, Value>,
+    metadata_now_ms: i64,
 ) -> HashMap<String, TitleAnswer> {
     let catalog = read_codex_catalog(session_ids, home, env);
+    let files = codex_files_for_session_ids(session_ids, home, env);
+    let mut scans = HashMap::<String, CodexTranscriptEvidence>::new();
+    for session_id in session_ids {
+        let Some(path) = files.get(session_id) else {
+            continue;
+        };
+        if path.extension().and_then(|extension| extension.to_str()) == Some("zst")
+            || !codex_row_is_recent(periods, session_id, metadata_now_ms)
+        {
+            continue;
+        }
+        if let Some(evidence) = scan_codex_transcript_evidence(path, cache) {
+            cache
+                .evidence_by_session
+                .insert(session_id.clone(), evidence.clone());
+            scans.insert(session_id.clone(), evidence);
+        }
+    }
     let t3_ids = session_ids
         .iter()
         .filter(|id| !catalog.get(*id).is_some_and(|row| row.generated))
@@ -2229,38 +2856,90 @@ fn resolve_codex_titles(
     let mut out = HashMap::new();
     for session_id in session_ids {
         let catalog_row = catalog.get(session_id);
-        let catalog_title = catalog_row.map(|row| row.title.clone());
+        let catalog_title = catalog_row
+            .map(|row| row.title.clone())
+            .filter(|title| !title.is_empty());
+        let mut answer = TitleAnswer::default();
         if let Some(row) = catalog_row
             && row.generated
         {
-            out.insert(
-                session_id.clone(),
-                TitleAnswer {
-                    title: Some(row.title.clone()),
-                    native_fallback: Some(row.title.clone()),
-                    ..TitleAnswer::default()
-                },
-            );
-            continue;
-        }
-        if let Some(title) = t3_titles.get(session_id) {
-            out.insert(
-                session_id.clone(),
-                TitleAnswer {
-                    title: Some(title.clone()),
-                    native_fallback: catalog_title,
-                    ..TitleAnswer::default()
-                },
-            );
+            answer.title = Some(row.title.clone());
+            answer.native_fallback = Some(row.title.clone());
+        } else if let Some(title) = t3_titles.get(session_id) {
+            answer.title = Some(title.clone());
+            answer.native_fallback = catalog_title;
         } else if let Some(title) = catalog_title {
-            out.insert(
-                session_id.clone(),
-                TitleAnswer {
-                    title: Some(title.clone()),
-                    native_fallback: Some(title),
-                    ..TitleAnswer::default()
-                },
-            );
+            answer.title = Some(title.clone());
+            answer.native_fallback = Some(title);
+        }
+
+        let path = files.get(session_id);
+        let compressed = path.is_some_and(|path| {
+            path.extension().and_then(|extension| extension.to_str()) == Some("zst")
+        });
+        let recent = codex_row_is_recent(periods, session_id, metadata_now_ms);
+        let scan = scans.get(session_id);
+        let retained = cache.evidence_by_session.get(session_id);
+        let use_retained = path.is_none() || compressed || (recent && scan.is_none());
+        // Transcript evidence wins even when it is authoritative null. When the
+        // transcript cannot currently be read, retained transcript evidence wins
+        // over the persistent catalog setting for the same reason.
+        let transcript_or_retained = |field: fn(&CodexTranscriptEvidence) -> &Option<Value>| {
+            scan.and_then(|evidence| field(evidence).as_ref())
+                .or_else(|| {
+                    if use_retained {
+                        retained.and_then(|evidence| field(evidence).as_ref())
+                    } else {
+                        None
+                    }
+                })
+                .cloned()
+        };
+        answer.latest_model = transcript_or_retained(|evidence| &evidence.latest_model)
+            .or_else(|| catalog_row.and_then(|row| row.latest_model.clone()));
+        answer.reasoning_effort = transcript_or_retained(|evidence| &evidence.reasoning_effort)
+            .or_else(|| catalog_row.and_then(|row| row.reasoning_effort.clone()));
+        answer.turn_ended = scan.and_then(|evidence| evidence.turn_ended).or_else(|| {
+            if use_retained {
+                retained.and_then(|evidence| evidence.turn_ended)
+            } else {
+                None
+            }
+        });
+        let context = scan
+            .filter(|evidence| evidence.context_observed)
+            .map(|evidence| (evidence.context_tokens, evidence.context_window))
+            .or_else(|| {
+                if use_retained {
+                    retained
+                        .filter(|evidence| evidence.context_observed)
+                        .map(|evidence| (evidence.context_tokens, evidence.context_window))
+                } else {
+                    None
+                }
+            });
+        answer.context = context;
+        answer.prompt_cache = if path.is_some()
+            || (use_retained && retained.is_some_and(|evidence| evidence.prompt_cache_observed))
+        {
+            Some(Value::Null)
+        } else {
+            None
+        };
+        answer.turn_state_authoritative =
+            path.is_some() && !compressed && (scan.is_some() || !recent);
+        if answer.turn_state_authoritative {
+            answer.turn_last_used_at = codex_row_last_used_at(periods, session_id);
+        }
+        if answer.title.is_some()
+            || answer.latest_model.is_some()
+            || answer.reasoning_effort.is_some()
+            || answer.prompt_cache.is_some()
+            || answer.context.is_some()
+            || answer.turn_state_authoritative
+            || answer.turn_ended.is_some()
+        {
+            out.insert(session_id.clone(), answer);
         }
     }
     out
@@ -3934,12 +4613,12 @@ fn json_scalar_number(value: f64) -> Value {
     }
 }
 
-fn normalized_claude_latest_model(model: &str) -> Value {
+fn normalized_transcript_latest_model(model: &Value, client: &str) -> Value {
     usage_rs::port::normalize_latest_model(Some(vec![
-        Value::String(model.to_string()),
-        Value::String(String::from("claude")),
+        model.clone(),
+        Value::String(String::from(client)),
     ]))
-    .expect("latest model normalization is total for a string model and fixed client")
+    .expect("latest model normalization is total")
 }
 
 fn normalized_claude_reasoning_effort(value: &Value) -> Value {
@@ -3983,15 +4662,16 @@ fn should_read_claude_context(last_used_ms: Option<i64>, now_ms: i64) -> bool {
     last >= now_ms - 30 * 60 * 1000
 }
 
-fn insert_claude_transcript_evidence_into_row(
+fn insert_transcript_evidence_into_row(
     row: &mut Map<String, Value>,
     answer: &TitleAnswer,
     metadata_now_ms: i64,
+    client: &str,
 ) {
     if let Some(model) = &answer.latest_model {
         row.insert(
             String::from("latestModel"),
-            normalized_claude_latest_model(model),
+            normalized_transcript_latest_model(model, client),
         );
     }
     if let Some(effort) = &answer.reasoning_effort {
@@ -4023,7 +4703,7 @@ fn insert_claude_transcript_evidence_into_row(
 
 fn insert_turn_metadata(meta: &mut Map<String, Value>, answer: &TitleAnswer) {
     if let Some(model) = &answer.latest_model {
-        meta.insert(String::from("latestModel"), Value::String(model.clone()));
+        meta.insert(String::from("latestModel"), model.clone());
     }
     if let Some(effort) = &answer.reasoning_effort {
         meta.insert(String::from("reasoningEffort"), effort.clone());
@@ -4263,7 +4943,14 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
     {
         answers.insert(format!("claude:{key}"), answer);
     }
-    for (key, answer) in resolve_codex_titles(&codex_ids, home, env) {
+    for (key, answer) in resolve_codex_titles(
+        &codex_ids,
+        home,
+        env,
+        &mut title_cache.codex,
+        periods,
+        metadata_now_ms,
+    ) {
         answers.insert(format!("codex:{key}"), answer);
     }
     for (key, answer) in resolve_antigravity_titles(
@@ -4393,7 +5080,13 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
             state
                 .metadata_cache
                 .insert(key.clone(), Value::Object(meta));
-        } else if answer.turn_state_authoritative {
+        } else if answer.turn_state_authoritative
+            || answer.latest_model.is_some()
+            || answer.reasoning_effort.is_some()
+            || answer.prompt_cache.is_some()
+            || answer.context.is_some()
+            || answer.turn_ended.is_some()
+        {
             let mut meta = Map::new();
             insert_turn_metadata(&mut meta, answer);
             state
@@ -4449,7 +5142,11 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
                 row.entry(String::from("turnEnded"))
                     .or_insert(Value::Bool(ended));
             }
-            insert_claude_transcript_evidence_into_row(row, answer, metadata_now_ms);
+            let client = key
+                .split_once(':')
+                .map(|(client, _)| client)
+                .unwrap_or_default();
+            insert_transcript_evidence_into_row(row, answer, metadata_now_ms, client);
             if answer.catalog_title_null || answer.invalidated_catalog.is_some() {
                 if let Some(native) = answer
                     .native_fallback
@@ -4476,6 +5173,7 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     fn temp_root(name: &str) -> PathBuf {
         let root =
@@ -4769,7 +5467,10 @@ mod tests {
         );
         let mut cache = ClaudeTitleCache::default();
         let evidence = scan_claude_transcript_evidence(&file, &mut cache);
-        assert_eq!(evidence.latest_model.as_deref(), Some("older"));
+        assert_eq!(
+            evidence.latest_model.as_ref().and_then(Value::as_str),
+            Some("older")
+        );
         assert_eq!(
             evidence.reasoning_effort,
             Some(Value::String(String::from("high")))
@@ -4784,7 +5485,7 @@ mod tests {
         );
         let evidence = scan_claude_transcript_evidence(&file, &mut cache);
         assert_eq!(
-            evidence.latest_model.as_deref(),
+            evidence.latest_model.as_ref().and_then(Value::as_str),
             Some("older"),
             "sidechain, synthetic and empty model records do not replace main evidence"
         );
@@ -4811,7 +5512,10 @@ mod tests {
 "#,
         );
         let evidence = scan_claude_transcript_evidence(&file, &mut cache);
-        assert_eq!(evidence.latest_model.as_deref(), Some("newer"));
+        assert_eq!(
+            evidence.latest_model.as_ref().and_then(Value::as_str),
+            Some("newer")
+        );
         assert_eq!(
             evidence.reasoning_effort,
             Some(Value::Null),
@@ -5013,7 +5717,10 @@ mod tests {
 
         append_file(&file, b"\n");
         let evidence = scan_claude_transcript_evidence(&file, &mut cache);
-        assert_eq!(evidence.latest_model.as_deref(), Some("claude-opus-5"));
+        assert_eq!(
+            evidence.latest_model.as_ref().and_then(Value::as_str),
+            Some("claude-opus-5")
+        );
         assert_eq!(
             evidence.reasoning_effort,
             Some(Value::String(String::from("low")))
@@ -5052,7 +5759,10 @@ mod tests {
         );
         let first = write_claude_transcript(&root, "head", model_first.as_bytes());
         let evidence = scan_claude_transcript_evidence(&first, &mut ClaudeTitleCache::default());
-        assert_eq!(evidence.latest_model.as_deref(), Some("head-model"));
+        assert_eq!(
+            evidence.latest_model.as_ref().and_then(Value::as_str),
+            Some("head-model")
+        );
         assert_eq!(evidence.context_window, 200_000.0);
 
         let model_after_content = format!(
@@ -5060,7 +5770,10 @@ mod tests {
         );
         let tail = write_claude_transcript(&root, "tail", model_after_content.as_bytes());
         let evidence = scan_claude_transcript_evidence(&tail, &mut ClaudeTitleCache::default());
-        assert_eq!(evidence.latest_model.as_deref(), Some("claude-opus-5"));
+        assert_eq!(
+            evidence.latest_model.as_ref().and_then(Value::as_str),
+            Some("claude-opus-5")
+        );
         assert_eq!(evidence.context_window, 1_000_000.0);
         assert_eq!(
             evidence.reasoning_effort,
@@ -5451,6 +6164,802 @@ mod tests {
         );
         let wire = serde_json::to_string(&periods).unwrap();
         assert!(!wire.contains("private prompt title"));
+    }
+
+    fn write_codex_transcript(root: &Path, session_id: &str, bytes: &[u8]) -> PathBuf {
+        let dir = root.join(".codex/sessions/2026/01/02");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{session_id}.jsonl"));
+        std::fs::write(&file, bytes).unwrap();
+        file
+    }
+
+    fn codex_fixture_id() -> String {
+        String::from("rollout-2026-01-02T03-04-05-123e4567-e89b-42d3-a456-426614174000")
+    }
+
+    fn codex_line(type_name: &str, payload: &str) -> String {
+        format!(
+            "{{\"type\":\"{type_name}\",\"payload\":{payload},\"timestamp\":\"2026-01-02T03:04:06.000Z\"}}\n"
+        )
+    }
+
+    #[test]
+    fn codex_transcript_metadata_tracks_model_effort_context_and_turn_events() {
+        let root = temp_root("codex-metadata");
+        let id = codex_fixture_id();
+        let file = write_codex_transcript(
+            &root,
+            &id,
+            format!(
+                "{}{}{}{}",
+                codex_line("event_msg", "{\"type\":\"task_started\"}"),
+                codex_line(
+                    "turn_context",
+                    "{\"model\":\" GPT-5-Codex \",\"effort\":\" Low \"}"
+                ),
+                codex_line(
+                    "event_msg",
+                    "{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"total_tokens\":11},\"model_context_window\":100}}"
+                ),
+                codex_line("event_msg", "{\"type\":\"task_complete\"}")
+            )
+            .as_bytes(),
+        );
+        let mut cache = CodexTitleCache::default();
+        let evidence = scan_codex_transcript_evidence(&file, &mut cache).unwrap();
+        assert_eq!(
+            evidence.latest_model.as_ref().and_then(Value::as_str),
+            Some(" GPT-5-Codex ")
+        );
+        assert_eq!(
+            evidence.reasoning_effort.as_ref().and_then(Value::as_str),
+            Some("Low")
+        );
+        assert!(evidence.context_observed);
+        assert_eq!(evidence.context_tokens, 11.0);
+        assert_eq!(evidence.context_window, 100.0);
+        assert_eq!(evidence.turn_ended, Some(true));
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(codex_line("event_msg", "{\"type\":\"task_started\"}").as_bytes())
+            .unwrap();
+        let evidence = scan_codex_transcript_evidence(&file, &mut cache).unwrap();
+        assert_eq!(evidence.turn_ended, Some(false));
+        assert_eq!(evidence.reasoning_effort, Some(Value::Null));
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(codex_line("event_msg", "{\"type\":\"turn_aborted\"}").as_bytes())
+            .unwrap();
+        let evidence = scan_codex_transcript_evidence(&file, &mut cache).unwrap();
+        assert_eq!(evidence.turn_ended, Some(true));
+    }
+
+    #[test]
+    fn codex_effort_normalization_legacy_fallback_and_nested_rejection() {
+        let root = temp_root("codex-effort-normalization");
+        let id = codex_fixture_id();
+        let file = write_codex_transcript(
+            &root,
+            &id,
+            codex_line("turn_context", "{\"model\":\"outer\",\"effort\":\"high\"}").as_bytes(),
+        );
+        let mut cache = CodexTitleCache::default();
+        assert_eq!(
+            scan_codex_transcript_evidence(&file, &mut cache)
+                .unwrap()
+                .reasoning_effort
+                .as_ref()
+                .and_then(Value::as_str),
+            Some("high")
+        );
+        let append = |bytes: String| {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .unwrap()
+                .write_all(bytes.as_bytes())
+                .unwrap();
+        };
+        append(codex_line(
+            "response_item",
+            "{\"type\":\"function_call\",\"arguments\":{\"type\":\"turn_context\",\"model\":\"nested-tool-data\"}}",
+        ));
+        let evidence = scan_codex_transcript_evidence(&file, &mut cache).unwrap();
+        assert_eq!(
+            evidence.latest_model.as_ref().and_then(Value::as_str),
+            Some("outer"),
+            "nested tool data cannot replace the root configuration"
+        );
+        for invalid in [
+            "null",
+            "\"\"",
+            "\" \"",
+            "{}",
+            "[]",
+            "7",
+            "\"unknown\"",
+            "\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"",
+        ] {
+            append(codex_line("turn_context", "{\"effort\":\"high\"}"));
+            append(codex_line(
+                "turn_context",
+                &format!("{{\"effort\":{invalid}}}"),
+            ));
+            assert_eq!(
+                scan_codex_transcript_evidence(&file, &mut cache)
+                    .unwrap()
+                    .reasoning_effort,
+                Some(Value::Null),
+                "{invalid}"
+            );
+        }
+        append(codex_line(
+            "turn_context",
+            "{\"reasoning_effort\":\"xhigh\"}",
+        ));
+        assert_eq!(
+            scan_codex_transcript_evidence(&file, &mut cache)
+                .unwrap()
+                .reasoning_effort
+                .as_ref()
+                .and_then(Value::as_str),
+            Some("xhigh")
+        );
+        append(codex_line(
+            "turn_context",
+            "{\"effort\":null,\"reasoning_effort\":\"high\"}",
+        ));
+        assert_eq!(
+            scan_codex_transcript_evidence(&file, &mut cache)
+                .unwrap()
+                .reasoning_effort,
+            Some(Value::Null),
+            "an explicit primary clear is authoritative"
+        );
+    }
+
+    #[test]
+    fn codex_partial_records_and_oversized_configuration_cannot_retain_effort() {
+        let root = temp_root("codex-partial-effort");
+        let id = codex_fixture_id();
+        let file = write_codex_transcript(
+            &root,
+            &id,
+            format!(
+                "{}{}",
+                codex_line("turn_context", "{\"effort\":\"high\"}"),
+                codex_line("event_msg", "{\"type\":\"task_started\"}")
+            )
+            .as_bytes(),
+        );
+        let mut cache = CodexTitleCache::default();
+        assert_eq!(
+            scan_codex_transcript_evidence(&file, &mut cache)
+                .unwrap()
+                .reasoning_effort,
+            Some(Value::Null)
+        );
+        let full = codex_line("turn_context", "{\"effort\":\"low\"}");
+        let full_without_newline = full.trim_end().to_string();
+        let split = full_without_newline.len() - 2;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(&full_without_newline.as_bytes()[..split])
+            .unwrap();
+        assert_eq!(
+            scan_codex_transcript_evidence(&file, &mut cache)
+                .unwrap()
+                .reasoning_effort,
+            Some(Value::Null),
+            "an incomplete JSON record is not configuration"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(&full_without_newline.as_bytes()[split..])
+            .unwrap();
+        assert_eq!(
+            scan_codex_transcript_evidence(&file, &mut cache)
+                .unwrap()
+                .reasoning_effort
+                .as_ref()
+                .and_then(Value::as_str),
+            Some("low"),
+            "complete final JSON without a newline is valid"
+        );
+
+        let padding = "x".repeat(70_000);
+        let oversized = codex_line(
+            "turn_context",
+            &format!("{{\"effort\":\"high\",\"padding\":\"{padding}\"}}"),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(oversized.as_bytes())
+            .unwrap();
+        assert_eq!(
+            scan_codex_transcript_evidence(&file, &mut cache)
+                .unwrap()
+                .reasoning_effort,
+            Some(Value::Null),
+            "a bounded-out configuration cannot retain the previous setting"
+        );
+    }
+
+    #[test]
+    fn codex_truncation_and_replacement_reset_incremental_state() {
+        let root = temp_root("codex-reset");
+        let id = codex_fixture_id();
+        let file = write_codex_transcript(
+            &root,
+            &id,
+            format!(
+                "{}{}",
+                codex_line("turn_context", "{\"model\":\"older\",\"effort\":\"high\"}"),
+                codex_line("event_msg", "{\"type\":\"task_complete\"}")
+            )
+            .as_bytes(),
+        );
+        let mut cache = CodexTitleCache::default();
+        let evidence = scan_codex_transcript_evidence(&file, &mut cache).unwrap();
+        assert_eq!(evidence.turn_ended, Some(true));
+        std::fs::write(
+            &file,
+            codex_line("event_msg", "{\"type\":\"task_started\"}"),
+        )
+        .unwrap();
+        let evidence = scan_codex_transcript_evidence(&file, &mut cache).unwrap();
+        assert_eq!(evidence.turn_ended, Some(false));
+        assert_eq!(evidence.reasoning_effort, Some(Value::Null));
+        assert_eq!(
+            evidence.latest_model, None,
+            "shrink resets older transcript state"
+        );
+
+        let replacement = root.join("replacement.jsonl");
+        std::fs::write(
+            &replacement,
+            codex_line(
+                "turn_context",
+                "{\"model\":\"replacement\",\"effort\":\"low\"}",
+            ),
+        )
+        .unwrap();
+        std::fs::rename(&replacement, &file).unwrap();
+        let evidence = scan_codex_transcript_evidence(&file, &mut cache).unwrap();
+        assert_eq!(
+            evidence.latest_model.as_ref().and_then(Value::as_str),
+            Some("replacement")
+        );
+        assert_eq!(
+            evidence.reasoning_effort.as_ref().and_then(Value::as_str),
+            Some("low")
+        );
+    }
+
+    #[test]
+    fn codex_context_aliases_and_invalid_measurements_preserve_last_valid_pair() {
+        let root = temp_root("codex-context-validity");
+        let id = codex_fixture_id();
+        let file = write_codex_transcript(
+            &root,
+            &id,
+            codex_line(
+                "event_msg",
+                "{\"type\":\"token_count\",\"info\":{\"lastTokenUsage\":{\"totalTokens\":\"11\"},\"modelContextWindow\":\"100\"}}"
+            )
+            .as_bytes(),
+        );
+        let mut cache = CodexTitleCache::default();
+        let evidence = scan_codex_transcript_evidence(&file, &mut cache).unwrap();
+        assert!(evidence.context_observed);
+        assert_eq!(
+            (evidence.context_tokens, evidence.context_window),
+            (11.0, 100.0)
+        );
+        for info in [
+            "{\"last_token_usage\":{\"total_tokens\":0},\"model_context_window\":100}",
+            "{\"last_token_usage\":{\"total_tokens\":12},\"model_context_window\":0}",
+            "{\"last_token_usage\":{},\"model_context_window\":100}",
+        ] {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .unwrap()
+                .write_all(
+                    codex_line(
+                        "event_msg",
+                        &format!("{{\"type\":\"token_count\",\"info\":{info}}}"),
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            let evidence = scan_codex_transcript_evidence(&file, &mut cache).unwrap();
+            assert_eq!(
+                (evidence.context_tokens, evidence.context_window),
+                (11.0, 100.0),
+                "invalid measurement must not erase the last valid pair: {info}"
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_normalization_remains_client_gated() {
+        let normalized = usage_rs::port::normalize_period(Some(vec![serde_json::json!({"sessions": {
+            "codex:s": {"client":"codex","sessionId":"s","totalTokens":1,"reasoningEffort":" High "},
+            "gemini:g": {"client":"gemini","sessionId":"g","totalTokens":1,"reasoningEffort":"high"}
+        }})]))
+        .unwrap();
+        assert_eq!(normalized["sessions"]["codex:s"]["reasoningEffort"], "High");
+        assert!(
+            normalized["sessions"]["gemini:g"]
+                .get("reasoningEffort")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn codex_completed_turn_context_retention_matches_ten_minute_boundary() {
+        let at = "2026-01-02T03:04:06.000Z";
+        let at_ms = jssemantics::parse_lenient_date_ms(at).unwrap() as f64;
+        let session = serde_json::json!({
+            "client": "codex",
+            "lastUsedAt": at,
+            "turnEnded": true,
+            "contextTokens": 60,
+            "contextWindow": 100,
+            "promptCache": Value::Null
+        });
+        let before = usage_rs::sessionlive_port::session_context_for_row(
+            session.clone(),
+            Some(Value::from(at_ms + 600_000.0)),
+        )
+        .unwrap();
+        assert_eq!(before["percentUsed"], 60);
+        let at_boundary = usage_rs::sessionlive_port::session_context_for_row(
+            session.clone(),
+            Some(Value::from(at_ms + 600_001.0)),
+        )
+        .unwrap();
+        assert_eq!(at_boundary, serde_json::json!({"$undefined": true}));
+        assert_eq!(
+            usage_rs::sessionlive_port::session_prompt_cache_for_row(
+                session,
+                Some(Value::from(at_ms + 600_000.0)),
+            )
+            .unwrap(),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn codex_transcript_read_gate_is_exactly_thirty_minutes() {
+        crate::testprobe::clear();
+        let root = temp_root("codex-read-gate");
+        let id = codex_fixture_id();
+        write_codex_transcript(
+            &root,
+            &id,
+            codex_line("turn_context", "{\"model\":\"gpt-5\",\"effort\":\"high\"}").as_bytes(),
+        );
+        let last_used = "2026-01-02T03:04:06.000Z";
+        let last_ms = jssemantics::parse_lenient_date_ms(last_used).unwrap();
+        let make_periods = || {
+            let mut periods = Map::new();
+            periods.insert(String::from("today"), serde_json::json!({"sessions": {
+                format!("codex:{id}"): {"client":"codex","sessionId":id,"totalTokens":1,"lastUsedAt":last_used}
+            }}));
+            periods
+        };
+        let env = HashMap::new();
+        let mut cache = SessionTitleCache::default();
+        let mut state = SessionTitleState::default();
+        let apply_at = |periods: &mut Map<String, Value>,
+                        cache: &mut SessionTitleCache,
+                        state: &mut SessionTitleState,
+                        now: i64| {
+            apply_session_title_metadata_with_cache_projects_and_now(
+                periods,
+                &root,
+                &env,
+                state,
+                true,
+                cache,
+                CatalogProjectContext {
+                    resolve_projects: false,
+                    data_dir: &root,
+                    windows_file_urls: false,
+                },
+                now,
+            );
+        };
+        let mut periods = make_periods();
+        apply_at(&mut periods, &mut cache, &mut state, last_ms + 1_800_000);
+        assert_eq!(
+            periods["today"]["sessions"][format!("codex:{id}")]["latestModel"],
+            "gpt-5"
+        );
+        let reads = crate::testprobe::byte_count("codex-transcript-bytes");
+        assert!(reads > 0);
+
+        crate::testprobe::clear();
+        let mut periods = make_periods();
+        apply_at(&mut periods, &mut cache, &mut state, last_ms + 1_800_001);
+        assert_eq!(crate::testprobe::byte_count("codex-transcript-bytes"), 0);
+        assert!(!crate::testprobe::snapshot().contains(&"codex-transcript-opened"));
+    }
+
+    #[test]
+    fn codex_latest_model_oversized_envelopes_and_token_count_cannot_restore() {
+        for envelope in ["type-first", "timestamp-first", "paginated"] {
+            let root = temp_root(&format!("codex-oversized-{envelope}"));
+            let id = codex_fixture_id();
+            let file = write_codex_transcript(
+                &root,
+                &id,
+                codex_line("turn_context", "{\"model\":\"older\",\"effort\":\"high\"}").as_bytes(),
+            );
+            let mut cache = CodexTitleCache::default();
+            assert_eq!(
+                scan_codex_transcript_evidence(&file, &mut cache)
+                    .unwrap()
+                    .latest_model
+                    .as_ref()
+                    .and_then(Value::as_str),
+                Some("older")
+            );
+            let padding = "x".repeat(70_000);
+            let nested = format!(
+                "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"turn_context\",\"model\":\"nested\",\"instructions\":\"{padding}\"}}}}\n"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .unwrap()
+                .write_all(nested.as_bytes())
+                .unwrap();
+            let evidence = scan_codex_transcript_evidence(&file, &mut cache).unwrap();
+            assert_eq!(
+                evidence.latest_model.as_ref().and_then(Value::as_str),
+                Some("older"),
+                "nested oversized tool metadata is not configuration"
+            );
+            let configuration = match envelope {
+                "type-first" => format!(
+                    "{{\"type\":\"turn_context\",\"payload\":{{\"model\":\"newer\",\"instructions\":\"{padding}\"}},\"timestamp\":\"2026-01-02T03:04:07.000Z\"}}\n"
+                ),
+                "timestamp-first" => format!(
+                    "{{\"timestamp\":\"2026-01-02T03:04:07.000Z\",\"type\":\"turn_context\",\"payload\":{{\"model\":\"newer\",\"instructions\":\"{padding}\"}}}}\n"
+                ),
+                _ => format!(
+                    "{{\"timestamp\":\"2026-01-02T03:04:07.000Z\",\"ordinal\":42,\"type\":\"turn_context\",\"payload\":{{\"model\":\"newer\",\"instructions\":\"{padding}\"}}}}\n"
+                ),
+            };
+            assert!(configuration.len() > CODEX_MAX_METADATA_LINE_BYTES);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .unwrap()
+                .write_all(configuration.as_bytes())
+                .unwrap();
+            let evidence = scan_codex_transcript_evidence(&file, &mut cache).unwrap();
+            assert_eq!(evidence.latest_model, Some(Value::Null), "{envelope}");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .unwrap()
+                .write_all(
+                    codex_line(
+                        "event_msg",
+                        "{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"total_tokens\":10},\"model_context_window\":100}}"
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            let evidence = scan_codex_transcript_evidence(&file, &mut cache).unwrap();
+            assert_eq!(evidence.latest_model, Some(Value::Null), "{envelope}");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .unwrap()
+                .write_all(codex_line("turn_context", "{\"model\":\"newest\"}").as_bytes())
+                .unwrap();
+            let evidence = scan_codex_transcript_evidence(&file, &mut cache).unwrap();
+            assert_eq!(
+                evidence.latest_model.as_ref().and_then(Value::as_str),
+                Some("newest")
+            );
+        }
+    }
+
+    #[test]
+    fn codex_incremental_index_uses_bounded_cold_reads_and_only_appended_bytes() {
+        crate::testprobe::clear();
+        let root = temp_root("codex-incremental");
+        let id = codex_fixture_id();
+        let mut transcript =
+            codex_line("turn_context", "{\"model\":\"older\",\"effort\":\"high\"}");
+        transcript.push_str(&"\n".repeat(1_200_000));
+        transcript.push_str(&codex_line("event_msg", "{\"type\":\"task_complete\"}"));
+        let file = write_codex_transcript(&root, &id, transcript.as_bytes());
+        let mut cache = CodexTitleCache::default();
+        let evidence = scan_codex_transcript_evidence(&file, &mut cache).unwrap();
+        assert_eq!(evidence.reasoning_effort, None);
+        assert_eq!(evidence.turn_ended, Some(true));
+        assert_eq!(
+            crate::testprobe::byte_count("codex-transcript-bytes"),
+            1024 * 1024
+        );
+
+        crate::testprobe::clear();
+        let unchanged = scan_codex_transcript_evidence(&file, &mut cache).unwrap();
+        assert_eq!(unchanged.turn_ended, Some(true));
+        assert_eq!(crate::testprobe::byte_count("codex-transcript-bytes"), 0);
+        assert!(!crate::testprobe::snapshot().contains(&"codex-transcript-opened"));
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let append = codex_line("event_msg", "{\"type\":\"task_started\"}");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(append.as_bytes())
+            .unwrap();
+        crate::testprobe::clear();
+        let evidence = scan_codex_transcript_evidence(&file, &mut cache).unwrap();
+        assert_eq!(evidence.turn_ended, Some(false));
+        assert_eq!(evidence.reasoning_effort, Some(Value::Null));
+        assert_eq!(
+            crate::testprobe::byte_count("codex-transcript-bytes"),
+            append.len() as u64
+        );
+    }
+
+    #[test]
+    fn codex_catalog_transcript_null_and_missing_retention_follow_evidence_lifetime() {
+        let root = temp_root("codex-evidence-lifecycle");
+        let thread = "123e4567-e89b-42d3-a456-426614174000";
+        let id = codex_fixture_id();
+        let codex_db = root.join(".codex/state_5.sqlite");
+        std::fs::create_dir_all(codex_db.parent().unwrap()).unwrap();
+        let db = Connection::open(&codex_db).unwrap();
+        db.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, title TEXT, thread_source TEXT, source TEXT, model TEXT, reasoning_effort TEXT)").unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES (?, 'Catalog title', 'private prompt', 'user', '', ' GPT-5-Codex ', ' High ')",
+            [thread],
+        )
+        .unwrap();
+        drop(db);
+        let now = jssemantics::parse_lenient_date_ms("2026-01-02T03:04:06.000Z").unwrap();
+        let mut periods = Map::new();
+        periods.insert(String::from("today"), serde_json::json!({"sessions": {
+            format!("codex:{id}"): {"client":"codex","sessionId":id,"totalTokens":1,"lastUsedAt":"2026-01-02T03:04:06.000Z"}
+        }}));
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let apply = |periods: &mut Map<String, Value>,
+                     cache: &mut SessionTitleCache,
+                     state: &mut SessionTitleState| {
+            apply_session_title_metadata_with_cache_projects_and_now(
+                periods,
+                &root,
+                &env,
+                state,
+                true,
+                cache,
+                CatalogProjectContext {
+                    resolve_projects: false,
+                    data_dir: &root,
+                    windows_file_urls: false,
+                },
+                now,
+            );
+        };
+        apply(&mut periods, &mut cache, &mut state);
+        let row = &periods["today"]["sessions"][format!("codex:{id}")];
+        assert_eq!(row["latestModel"], "gpt-5-codex");
+        assert_eq!(row["reasoningEffort"], "High");
+        assert_eq!(row["title"], "Catalog title");
+
+        write_codex_transcript(
+            &root,
+            &id,
+            format!(
+                "{}{}",
+                codex_line("event_msg", "{\"type\":\"task_started\"}"),
+                codex_line("turn_context", "{\"model\":\"gpt-5.1-codex\",\"effort\":\"xhigh\",\"instructions\":\"private instructions\"}")
+            )
+            .as_bytes(),
+        );
+        apply(&mut periods, &mut cache, &mut state);
+        let row = &periods["today"]["sessions"][format!("codex:{id}")];
+        assert_eq!(row["latestModel"], "gpt-5.1-codex");
+        assert_eq!(row["reasoningEffort"], "xhigh");
+        assert_eq!(row["turnEnded"], false);
+        assert_eq!(row["promptCache"], Value::Null);
+        let wire = serde_json::to_string(&periods).unwrap();
+        assert!(!wire.contains("private instructions"));
+
+        let clearing = root
+            .join(".codex/sessions/2026/01/02")
+            .join(format!("{id}.jsonl"));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&clearing)
+            .unwrap()
+            .write_all(codex_line("turn_context", "{\"effort\":null}").as_bytes())
+            .unwrap();
+        apply(&mut periods, &mut cache, &mut state);
+        let row = &periods["today"]["sessions"][format!("codex:{id}")];
+        assert_eq!(row["latestModel"], Value::Null);
+        assert_eq!(row["reasoningEffort"], Value::Null);
+
+        std::fs::remove_file(&clearing).unwrap();
+        apply(&mut periods, &mut cache, &mut state);
+        let row = &periods["today"]["sessions"][format!("codex:{id}")];
+        assert_eq!(
+            row["latestModel"],
+            Value::Null,
+            "retained authoritative null blocks catalog resurrection"
+        );
+        assert_eq!(row["reasoningEffort"], Value::Null);
+        assert_eq!(row["turnEnded"], false);
+        assert_eq!(row["promptCache"], Value::Null);
+    }
+
+    #[test]
+    fn codex_prompt_cache_null_clears_legacy_estimates_outside_read_window() {
+        let root = temp_root("codex-cache-clear");
+        let id = codex_fixture_id();
+        write_codex_transcript(
+            &root,
+            &id,
+            codex_line(
+                "event_msg",
+                "{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"total_tokens\":10},\"model_context_window\":100}}"
+            )
+            .as_bytes(),
+        );
+        let last_used = "2026-01-02T03:04:06.000Z";
+        let last_ms = jssemantics::parse_lenient_date_ms(last_used).unwrap();
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions": {
+                format!("codex:{id}"): {
+                    "client":"codex","sessionId":id,"totalTokens":1,"cacheReadTokens":900,
+                    "lastUsedAt":last_used,
+                    "promptCache":{"observedAt":last_used,"ttlSeconds":1800}
+                }
+            }}),
+        );
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        apply_session_title_metadata_with_cache_projects_and_now(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+            CatalogProjectContext {
+                resolve_projects: false,
+                data_dir: &root,
+                windows_file_urls: false,
+            },
+            last_ms + 3_600_000,
+        );
+        let row = &periods["today"]["sessions"][format!("codex:{id}")];
+        assert_eq!(row["promptCache"], Value::Null);
+        assert_eq!(row["cacheReadTokens"], 900);
+        assert!(!crate::testprobe::snapshot().contains(&"codex-transcript-opened"));
+    }
+
+    #[test]
+    fn codex_missing_transcript_does_not_invent_prompt_cache_null_from_unrelated_evidence() {
+        let root = temp_root("codex-promptcache-absent");
+        let id = codex_fixture_id();
+        let now = jssemantics::parse_lenient_date_ms("2026-01-02T03:04:06.000Z").unwrap();
+        let anchor = serde_json::json!({"sessions": {
+            format!("codex:{id}"): {"client":"codex","sessionId":id,"latestModel":"gpt-5"}
+        }});
+        let mut cache = SessionTitleCache::default();
+        cache.seed_codex_transcript_fallbacks(&[&anchor]);
+        let mut periods = Map::new();
+        periods.insert(String::from("today"), serde_json::json!({"sessions": {
+            format!("codex:{id}"): {"client":"codex","sessionId":id,"totalTokens":1,"lastUsedAt":"2026-01-02T03:04:06.000Z"}
+        }}));
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        apply_session_title_metadata_with_cache_projects_and_now(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+            CatalogProjectContext {
+                resolve_projects: false,
+                data_dir: &root,
+                windows_file_urls: false,
+            },
+            now,
+        );
+        let row = &periods["today"]["sessions"][format!("codex:{id}")];
+        assert_eq!(row["latestModel"], "gpt-5");
+        assert!(
+            row.get("promptCache").is_none(),
+            "unrelated retained evidence is not proof that a transcript ever supplied null"
+        );
+    }
+
+    #[test]
+    fn codex_compressed_transcript_is_fail_closed_without_identity_or_metadata_leak() {
+        let root = temp_root("codex-compressed");
+        let id = codex_fixture_id();
+        let plain_dir = root.join(".codex/sessions/2026/01/02");
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        std::fs::write(
+            plain_dir.join(format!("{id}.jsonl.zst")),
+            b"not a zstd frame and not transcript text",
+        )
+        .unwrap();
+        let now = jssemantics::parse_lenient_date_ms("2026-01-02T03:04:06.000Z").unwrap();
+        let mut periods = Map::new();
+        periods.insert(String::from("today"), serde_json::json!({"sessions": {
+            format!("codex:{id}"): {"client":"codex","sessionId":id,"totalTokens":1,"lastUsedAt":"2026-01-02T03:04:06.000Z"}
+        }}));
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        apply_session_title_metadata_with_cache_projects_and_now(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+            CatalogProjectContext {
+                resolve_projects: false,
+                data_dir: &root,
+                windows_file_urls: false,
+            },
+            now,
+        );
+        let row = &periods["today"]["sessions"][format!("codex:{id}")];
+        assert_eq!(row["promptCache"], Value::Null);
+        assert!(row.get("latestModel").is_none());
+        assert!(row.get("turnEnded").is_none());
+        assert_eq!(
+            crate::codexidentity::resolve_session_identities(&[id], &root, &env).len(),
+            0
+        );
     }
 
     #[test]
