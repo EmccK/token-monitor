@@ -4947,7 +4947,7 @@ row = {
     'client': 'claude', 'sessionId': 's1', 'totalTokens': 10,
     'inputTokens': 6, 'outputTokens': 4, 'cacheReadTokens': 0, 'cacheCreationTokens': 0,
     'costUsd': 0.5, 'messageCount': 1, 'model': 'claude-test-model',
-    'sessionTitle': 'Scan label', 'date': today, 'lastUsedAt': today + 'T01:00:00.000Z'
+    'sessionTitle': 'Scan label', 'date': today, 'lastUsedAt': '__LAST_USED__'
 }
 if '--help' in args or '-h' in args:
     print('Usage: tokscale [options] [command]\n--client <clients> [possible values: claude]')
@@ -4964,7 +4964,8 @@ elif '--window' in args:
 else:
     print(json.dumps({'entries': [row]}))
 "#
-        .replace("__TODAY__", &today_key);
+        .replace("__TODAY__", &today_key)
+        .replace("__LAST_USED__", &crate::runtime::iso_from_ms(collected_ms));
         let command = fake_tokscale(&script, "claude-turn-watch-test");
         let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
         let argv = vec![
@@ -4982,7 +4983,10 @@ else:
             std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
             std::fs::write(&transcript, bytes).unwrap();
         };
-        write_transcript("{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"tool_use\"}}\n");
+        write_transcript(&format!(
+            "{{\"timestamp\":\"{}\",\"type\":\"assistant\",\"effort\":\"high\",\"message\":{{\"id\":\"m1\",\"model\":\"claude-opus-5\",\"stop_reason\":\"tool_use\",\"usage\":{{\"input_tokens\":40,\"cache_creation_input_tokens\":5,\"cache_read_input_tokens\":3,\"cache_creation\":{{\"ephemeral_5m_input_tokens\":5}}}}}}}}\n",
+            crate::runtime::iso_from_ms(collected_ms)
+        ));
 
         macro_rules! collect_once {
             ($mode:expr, $at:expr) => {
@@ -5025,6 +5029,33 @@ else:
             );
         }
         assert_usage_unchanged!(initial.summary);
+        for period in ["today", "month", "allTime"] {
+            let row = &initial.summary[period]["sessions"]["claude:s1"];
+            assert_eq!(
+                row["latestModel"], "claude-opus-5",
+                "{period}: latest model propagates"
+            );
+            assert_eq!(
+                row["reasoningEffort"], "high",
+                "{period}: effort propagates"
+            );
+            assert_eq!(
+                row["contextTokens"], 48,
+                "{period}: context occupancy propagates"
+            );
+            assert_eq!(
+                row["contextWindow"], 1_000_000,
+                "{period}: context window propagates"
+            );
+            assert_eq!(
+                row["promptCache"],
+                serde_json::json!({
+                    "observedAt": crate::runtime::iso_from_ms(collected_ms),
+                    "ttlSeconds": 300
+                }),
+                "{period}: prompt-cache evidence propagates"
+            );
+        }
 
         let _ = std::fs::remove_file(&transcript);
         let missing = collect_once!(
@@ -5041,6 +5072,26 @@ else:
             );
         }
         assert_usage_unchanged!(missing.summary);
+        for period in ["today", "month", "allTime"] {
+            let row = &missing.summary[period]["sessions"]["claude:s1"];
+            assert_eq!(
+                row["latestModel"], "claude-opus-5",
+                "{period}: missing transcript retains model evidence"
+            );
+            assert_eq!(
+                row["reasoningEffort"], "high",
+                "{period}: missing transcript retains effort evidence"
+            );
+            assert_eq!(
+                row["contextTokens"], 48,
+                "{period}: missing transcript retains context evidence"
+            );
+            assert_eq!(row["contextWindow"], 1_000_000);
+            assert_eq!(
+                row["promptCache"]["ttlSeconds"], 300,
+                "{period}: missing transcript retains cache evidence"
+            );
+        }
 
         let mut restarted_state = CollectionState {
             usage_anchor: state.usage_anchor.clone(),
@@ -5067,6 +5118,12 @@ else:
             cold_missing.summary["today"]["sessions"]["claude:s1"]["turnEnded"], false,
             "an anchor row seeds the missing-transcript fallback when the process cache is cold"
         );
+        let cold_row = &cold_missing.summary["today"]["sessions"]["claude:s1"];
+        assert_eq!(cold_row["latestModel"], "claude-opus-5");
+        assert_eq!(cold_row["reasoningEffort"], "high");
+        assert_eq!(cold_row["contextTokens"], 48);
+        assert_eq!(cold_row["contextWindow"], 1_000_000);
+        assert_eq!(cold_row["promptCache"]["ttlSeconds"], 300);
 
         write_transcript("{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"end_turn\"}}\n");
         let ended = collect_once!(

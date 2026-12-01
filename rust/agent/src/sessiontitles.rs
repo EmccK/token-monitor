@@ -63,6 +63,10 @@ struct TitleAnswer {
     turn_ended: Option<bool>,
     turn_last_used_at: Option<String>,
     turn_state_authoritative: bool,
+    latest_model: Option<String>,
+    reasoning_effort: Option<Value>,
+    prompt_cache: Option<Value>,
+    context: Option<(f64, f64)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -109,11 +113,26 @@ pub struct CursorTitleCache {
 }
 
 #[derive(Clone, Debug, Default)]
+struct ClaudePromptCacheState {
+    // `None` is JavaScript `undefined`: no observation has ever been read.
+    // `Some(Null)` is an explicit cold/unknown observation and must survive as evidence.
+    observation: Option<Value>,
+    previous_message: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default)]
 struct ClaudeTranscriptIndex {
     custom_title: String,
     ai_title: String,
     stop_reason: String,
     user_since_stop: bool,
+    latest_model: Option<String>,
+    // Absent means no configuration evidence; `Some(Null)` is the explicit unknown/clear state.
+    reasoning_effort: Option<Value>,
+    prompt_cache_state: ClaudePromptCacheState,
+    context_observed: bool,
+    context_tokens: f64,
+    context_window: f64,
     trailing: Vec<u8>,
     dropping_long_line: bool,
     long_line_head: Vec<u8>,
@@ -131,13 +150,19 @@ struct ClaudeTranscriptCacheEntry {
 #[derive(Clone, Debug, Default)]
 pub struct ClaudeTitleCache {
     transcripts: HashMap<PathBuf, ClaudeTranscriptCacheEntry>,
-    turn_by_session: HashMap<String, Option<bool>>,
+    evidence_by_session: HashMap<String, ClaudeTranscriptEvidence>,
 }
 
 #[derive(Clone, Debug, Default)]
 struct ClaudeTranscriptEvidence {
     title: String,
     turn_ended: Option<bool>,
+    latest_model: Option<String>,
+    reasoning_effort: Option<Value>,
+    prompt_cache: Option<Value>,
+    context_observed: bool,
+    context_tokens: f64,
+    context_window: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -160,13 +185,53 @@ impl SessionTitleCache {
                 let Some(session_id) = session.get("sessionId").and_then(Value::as_str) else {
                     continue;
                 };
-                let Some(ended) = session.get("turnEnded").and_then(Value::as_bool) else {
+                if self.claude.evidence_by_session.contains_key(session_id) {
                     continue;
-                };
-                self.claude
-                    .turn_by_session
-                    .entry(session_id.to_string())
-                    .or_insert(Some(ended));
+                }
+                let mut evidence = ClaudeTranscriptEvidence::default();
+                if let Some(ended) = session.get("turnEnded").and_then(Value::as_bool) {
+                    evidence.turn_ended = Some(ended);
+                }
+                if let Some(model) = session
+                    .get("latestModel")
+                    .and_then(Value::as_str)
+                    .filter(|model| !model.is_empty())
+                {
+                    evidence.latest_model = Some(model.to_string());
+                }
+                if let Some(effort) = session.get("reasoningEffort")
+                    && (effort.is_null() || effort.is_string())
+                {
+                    evidence.reasoning_effort = Some(effort.clone());
+                }
+                if let Some(cache) = session.get("promptCache")
+                    && (cache.is_null() || cache.is_object())
+                {
+                    evidence.prompt_cache = Some(cache.clone());
+                }
+                let tokens = session
+                    .get("contextTokens")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let window = session
+                    .get("contextWindow")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                if tokens > 0.0 && window > 0.0 {
+                    evidence.context_observed = true;
+                    evidence.context_tokens = tokens;
+                    evidence.context_window = window;
+                }
+                let seeded = evidence.turn_ended.is_some()
+                    || evidence.latest_model.is_some()
+                    || evidence.reasoning_effort.is_some()
+                    || evidence.prompt_cache.is_some()
+                    || evidence.context_observed;
+                if seeded {
+                    self.claude
+                        .evidence_by_session
+                        .insert(session_id.to_string(), evidence);
+                }
             }
         }
     }
@@ -733,6 +798,303 @@ fn claude_oversized_record_kind(head: &[u8], tail: &[u8]) -> &'static str {
     ""
 }
 
+fn claude_normalize_reasoning_effort(value: Option<&Value>) -> Value {
+    let Some(text) = value.and_then(Value::as_str) else {
+        return Value::Null;
+    };
+    let effort = text.trim();
+    let valid = !effort.is_empty()
+        && effort.len() <= 32
+        && effort
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_alphabetic())
+        && effort.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '_' || character == '-'
+        })
+        && !effort.eq_ignore_ascii_case("unknown");
+    if valid {
+        Value::String(effort.to_string())
+    } else {
+        Value::Null
+    }
+}
+
+fn claude_model_delimited(value: &str, prefix: &str) -> bool {
+    let Some(rest) = value.strip_prefix(prefix) else {
+        return false;
+    };
+    rest.is_empty() || matches!(rest.as_bytes()[0], b'-' | b'@' | b':' | b'[')
+}
+
+fn claude_optional_one_model(value: &str, base: &str) -> bool {
+    claude_model_delimited(value, base)
+        || claude_model_delimited(value, &format!("{base}.1"))
+        || claude_model_delimited(value, &format!("{base}-1"))
+}
+
+fn claude_context_window(model: &str) -> f64 {
+    let value = model.to_lowercase();
+    if value.is_empty() {
+        return 0.0;
+    }
+    if value.contains("[1m]") {
+        return 1_000_000.0;
+    }
+    let native = claude_model_delimited(&value, "claude-opus-5")
+        || claude_model_delimited(&value, "claude-opus-4-7")
+        || claude_model_delimited(&value, "claude-opus-4-8")
+        || claude_model_delimited(&value, "claude-sonnet-5")
+        || claude_optional_one_model(&value, "claude-fable-5")
+        || claude_optional_one_model(&value, "claude-mythos-5")
+        || claude_model_delimited(&value, "claude-mythos-preview");
+    let provider_sonnet = ["", "global.", "us.", "eu.", "apac.", "au.", "jp."]
+        .iter()
+        .any(|prefix| {
+            claude_model_delimited(&value, &format!("{prefix}anthropic.claude-sonnet-5"))
+        });
+    if native || provider_sonnet {
+        1_000_000.0
+    } else {
+        200_000.0
+    }
+}
+
+fn claude_reported_token_count(value: Option<&Value>) -> Option<f64> {
+    let number = match value {
+        Some(Value::Number(number)) => number.as_f64()?,
+        Some(Value::String(text)) => {
+            if text.trim().is_empty() {
+                return None;
+            }
+            jssemantics::string_to_number(text)
+        }
+        _ => return None,
+    };
+    (number.is_finite() && number.fract() == 0.0 && number >= 0.0).then_some(number)
+}
+
+fn claude_current_context_usage(usage: &Value) -> Option<&Value> {
+    if !usage.is_object() {
+        return None;
+    }
+    if let Some(iterations) = usage.get("iterations").and_then(Value::as_array) {
+        for iteration in iterations.iter().rev() {
+            if matches!(
+                iteration.get("type").and_then(Value::as_str),
+                Some("message") | Some("fallback_message")
+            ) {
+                return Some(iteration);
+            }
+        }
+    }
+    Some(usage)
+}
+
+fn claude_clear_context_usage(index: &mut ClaudeTranscriptIndex) {
+    index.context_observed = true;
+    index.context_tokens = 0.0;
+    index.context_window = 0.0;
+}
+
+fn claude_apply_context_usage(index: &mut ClaudeTranscriptIndex, model: &str, usage: &Value) {
+    let Some(measurement) = claude_current_context_usage(usage) else {
+        return;
+    };
+    let Some(input_tokens) = claude_reported_token_count(measurement.get("input_tokens")) else {
+        return;
+    };
+    let optional_count = |key: &str| {
+        if !measurement
+            .as_object()
+            .is_some_and(|object| object.contains_key(key))
+        {
+            return Some(0.0);
+        }
+        claude_reported_token_count(measurement.get(key))
+    };
+    let Some(cache_creation_tokens) = optional_count("cache_creation_input_tokens") else {
+        return;
+    };
+    let Some(cache_read_tokens) = optional_count("cache_read_input_tokens") else {
+        return;
+    };
+    let total = input_tokens + cache_creation_tokens + cache_read_tokens;
+    if total == 0.0 {
+        return;
+    }
+    index.context_observed = true;
+    index.context_tokens = total;
+    index.context_window = claude_context_window(model);
+}
+
+fn claude_prompt_cache_count(value: Option<&Value>) -> Option<f64> {
+    let number = value.and_then(jssemantics::as_number)?;
+    (number.is_finite()
+        && number.fract() == 0.0
+        && (0.0..=9_007_199_254_740_991.0).contains(&number))
+    .then_some(number)
+}
+
+fn claude_apply_prompt_cache_entry(state: &mut ClaudePromptCacheState, entry: &Value) {
+    if !entry.is_object() {
+        return;
+    }
+    let timestamp_value = entry.get("timestamp").unwrap_or(&Value::Null);
+    if !jssemantics::truthy(timestamp_value) {
+        return;
+    }
+    let timestamp_text = jssemantics::string_convert(timestamp_value);
+    let Some(at) = jssemantics::parse_lenient_date_ms(&timestamp_text) else {
+        return;
+    };
+    if at <= 0 {
+        return;
+    }
+    if entry.get("isSidechain") == Some(&Value::Bool(true)) {
+        return;
+    }
+    if entry.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
+        || entry.get("isCompactSummary") == Some(&Value::Bool(true))
+    {
+        state.observation = Some(Value::Null);
+        state.previous_message = None;
+        return;
+    }
+    if entry.get("type").and_then(Value::as_str) != Some("assistant") {
+        return;
+    }
+    let Some(message) = entry.get("message") else {
+        return;
+    };
+    let usage = message.get("usage").unwrap_or(&Value::Null);
+    if !jssemantics::truthy(usage) || entry.get("isApiErrorMessage") == Some(&Value::Bool(true)) {
+        return;
+    }
+    let message_id = message.get("id").cloned().unwrap_or(Value::Null);
+    if jssemantics::truthy(&message_id) && Some(&message_id) == state.previous_message.as_ref() {
+        return;
+    }
+    state.previous_message = if jssemantics::truthy(&message_id) {
+        Some(message_id)
+    } else {
+        None
+    };
+    let measurement = usage
+        .get("iterations")
+        .and_then(Value::as_array)
+        .and_then(|iterations| {
+            iterations.iter().rfind(|iteration| {
+                matches!(
+                    iteration.get("type").and_then(Value::as_str),
+                    Some("message") | Some("fallback_message")
+                )
+            })
+        })
+        .unwrap_or(usage);
+    let read = claude_prompt_cache_count(measurement.get("cache_read_input_tokens"));
+    let write = claude_prompt_cache_count(measurement.get("cache_creation_input_tokens"));
+    let (Some(read), Some(write)) = (read, write) else {
+        state.observation = Some(Value::Null);
+        return;
+    };
+    if read + write == 0.0 {
+        state.observation = Some(Value::Null);
+        return;
+    }
+    let tiers = measurement.get("cache_creation").unwrap_or(&Value::Null);
+    let short = claude_prompt_cache_count(tiers.get("ephemeral_5m_input_tokens")).unwrap_or(0.0);
+    let long = claude_prompt_cache_count(tiers.get("ephemeral_1h_input_tokens")).unwrap_or(0.0);
+    let ttl_seconds = if short > 0.0 {
+        300
+    } else if long > 0.0 {
+        3600
+    } else {
+        0
+    };
+    state.observation = if ttl_seconds == 0 {
+        Some(Value::Null)
+    } else {
+        Some(serde_json::json!({
+            "observedAt": crate::runtime::iso_from_ms(at),
+            "ttlSeconds": ttl_seconds as u64,
+        }))
+    };
+}
+
+fn claude_apply_latest_model(index: &mut ClaudeTranscriptIndex, entry: &Value) {
+    if entry.get("isSidechain") == Some(&Value::Bool(true))
+        || entry.get("isApiErrorMessage") == Some(&Value::Bool(true))
+    {
+        return;
+    }
+    let Some(model) = entry
+        .get("message")
+        .and_then(|message| message.get("model"))
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    if !model.trim().is_empty() && model != "<synthetic>" {
+        index.latest_model = Some(model.to_string());
+    }
+}
+
+fn claude_apply_reasoning_effort(index: &mut ClaudeTranscriptIndex, entry: &Value) {
+    if entry.get("isSidechain") == Some(&Value::Bool(true))
+        || entry.get("isApiErrorMessage") == Some(&Value::Bool(true))
+    {
+        return;
+    }
+    let per_turn = entry.get("perTurnEffort");
+    let per_turn_configured = per_turn.is_some_and(|value| !value.is_null());
+    let has_configuration = entry
+        .as_object()
+        .is_some_and(|object| object.contains_key("effort"))
+        || per_turn_configured;
+    let stop_reason = entry
+        .get("message")
+        .and_then(|message| message.get("stop_reason"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !has_configuration && stop_reason.is_empty() {
+        return;
+    }
+    let selected = if per_turn_configured {
+        per_turn
+    } else {
+        entry.get("effort")
+    };
+    index.reasoning_effort = Some(claude_normalize_reasoning_effort(selected));
+}
+
+fn claude_apply_latest_model_and_effort_from_parts(
+    index: &mut ClaudeTranscriptIndex,
+    prefix: Option<&Value>,
+    metadata: Option<&Value>,
+    response_model: Option<String>,
+) {
+    let mut merged = Map::new();
+    if let Some(object) = prefix.and_then(Value::as_object) {
+        for (key, value) in object {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(object) = metadata.and_then(Value::as_object) {
+        for (key, value) in object {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    let mut model_message = Map::new();
+    if let Some(model) = response_model {
+        model_message.insert(String::from("model"), Value::String(model));
+    }
+    let mut model_entry = merged.clone();
+    model_entry.insert(String::from("message"), Value::Object(model_message));
+    claude_apply_latest_model(index, &Value::Object(model_entry));
+    claude_apply_reasoning_effort(index, &Value::Object(merged));
+}
+
 fn claude_is_user_prompt(value: &Value) -> bool {
     if value.get("isMeta") == Some(&Value::Bool(true))
         || value.get("isCompactSummary") == Some(&Value::Bool(true))
@@ -770,6 +1132,7 @@ fn apply_claude_metadata_line(index: &mut ClaudeTranscriptIndex, line: &[u8]) {
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
         return;
     };
+    claude_apply_prompt_cache_entry(&mut index.prompt_cache_state, &value);
     match value.get("type").and_then(Value::as_str) {
         Some("custom-title") => {
             let title = clean_catalog_title(value.get("customTitle"));
@@ -786,6 +1149,8 @@ fn apply_claude_metadata_line(index: &mut ClaudeTranscriptIndex, line: &[u8]) {
         _ => {}
     }
     if value.get("type").and_then(Value::as_str) == Some("assistant") {
+        claude_apply_latest_model(index, &value);
+        claude_apply_reasoning_effort(index, &value);
         if let Some(reason) = value
             .get("message")
             .and_then(|message| message.get("stop_reason"))
@@ -795,11 +1160,26 @@ fn apply_claude_metadata_line(index: &mut ClaudeTranscriptIndex, line: &[u8]) {
             index.stop_reason = reason.to_string();
             index.user_since_stop = false;
         }
-    } else if value.get("subtype").and_then(Value::as_str) != Some("compact_boundary")
-        && value.get("isCompactSummary") != Some(&Value::Bool(true))
-        && claude_is_user_prompt(&value)
+        if let Some(usage) = value
+            .get("message")
+            .and_then(|message| message.get("usage"))
+        {
+            let model = value
+                .get("message")
+                .and_then(|message| message.get("model"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            claude_apply_context_usage(index, model, usage);
+        }
+    } else if value.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
+        || value.get("isCompactSummary") == Some(&Value::Bool(true))
     {
+        claude_clear_context_usage(index);
+    } else if claude_is_user_prompt(&value) {
         index.user_since_stop = true;
+        if value.get("isSidechain") != Some(&Value::Bool(true)) {
+            index.reasoning_effort = Some(Value::Null);
+        }
     }
 }
 
@@ -816,11 +1196,235 @@ fn keep_claude_long_line_tail(index: &mut ClaudeTranscriptIndex, remainder: &[u8
     };
 }
 
-fn apply_claude_long_line_fragments(index: &mut ClaudeTranscriptIndex) {
+fn claude_json_key_positions(bytes: &[u8], keys: &[&str]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for key in keys {
+        let mut from = 0;
+        while let Some((position, _)) = json_key_value_start(bytes, key, from) {
+            out.push(position);
+            from = position + 1;
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn claude_assistant_metadata_from_tail(tail: &[u8]) -> Option<Value> {
+    for position in claude_json_key_positions(tail, &["model", "stop_reason", "usage"]) {
+        let suffix = String::from_utf8_lossy(&tail[position..]);
+        let candidate = format!("{{\"message\":{{{suffix}");
+        if let Ok(value) = serde_json::from_str::<Value>(&candidate) {
+            return Some(value);
+        }
+    }
+    for position in claude_json_key_positions(
+        tail,
+        &[
+            "effort",
+            "perTurnEffort",
+            "isSidechain",
+            "isApiErrorMessage",
+            "uuid",
+            "timestamp",
+            "sessionId",
+        ],
+    ) {
+        let suffix = String::from_utf8_lossy(&tail[position..]);
+        let candidate = format!("{{{suffix}");
+        if let Ok(value) = serde_json::from_str::<Value>(&candidate) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn claude_trim_trailing_comma(text: &str) -> &str {
+    let trimmed = text.trim_end();
+    trimmed.strip_suffix(',').unwrap_or(trimmed)
+}
+
+fn claude_root_prefix_metadata(head: &[u8]) -> Option<Value> {
+    let message_at = head
+        .windows(b"\"message\"".len())
+        .position(|window| window == b"\"message\"")?;
+    let prefix_text = String::from_utf8_lossy(&head[..message_at]);
+    let prefix = claude_trim_trailing_comma(&prefix_text);
+    serde_json::from_str::<Value>(&format!("{prefix}}}")).ok()
+}
+
+fn claude_response_model(head: &[u8], tail: &[u8], metadata: Option<&Value>) -> Option<String> {
+    if let Some(model) = metadata
+        .and_then(|value| value.get("message"))
+        .and_then(|message| message.get("model"))
+        .and_then(Value::as_str)
+    {
+        return Some(model.to_string());
+    }
+    let content_at = head
+        .windows(b"\"content\"".len())
+        .position(|window| window == b"\"content\"");
+    if let Some(content_at) = content_at {
+        let prefix_text = String::from_utf8_lossy(&head[..content_at]);
+        let prefix = claude_trim_trailing_comma(&prefix_text);
+        if let Ok(value) = serde_json::from_str::<Value>(&format!("{prefix}}}}}"))
+            && let Some(model) = value
+                .get("message")
+                .and_then(|message| message.get("model"))
+                .and_then(Value::as_str)
+        {
+            return Some(model.to_string());
+        }
+    }
+    let usage_at = tail
+        .windows(b"\"usage\"".len())
+        .rposition(|window| window == b"\"usage\"");
+    let content_at = content_at.map(|position| position as isize).unwrap_or(-1);
+    let head_model_at = head
+        .windows(b"\"model\"".len())
+        .position(|window| window == b"\"model\"")
+        .map(|position| position as isize)
+        .unwrap_or(-1);
+    if head_model_at >= 0
+        && (content_at < 0 || head_model_at < content_at)
+        && let Some(model) = json_string_values(&head[head_model_at as usize..], "model").first()
+    {
+        return Some(String::from_utf8_lossy(model).into_owned());
+    }
+    usage_at.and_then(|usage_at| {
+        json_string_values(&tail[..usage_at], "model")
+            .last()
+            .map(|model| String::from_utf8_lossy(model).into_owned())
+    })
+}
+
+fn claude_closed_usage_object(text: &[u8]) -> Option<&[u8]> {
+    let mut from = 0;
+    let mut start = None;
+    while let Some((key_start, value_start)) = json_key_value_start(text, "usage", from) {
+        if text.get(value_start) == Some(&b'{') {
+            start = Some(value_start);
+            break;
+        }
+        from = key_start + 1;
+    }
+    let start = start?;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for position in start..text.len() {
+        let byte = text[position];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&text[start..=position]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn claude_context_usage_from_fragments(head: &[u8], tail: &[u8]) -> Option<(String, Value)> {
+    let usage_at = tail
+        .windows(b"\"usage\"".len())
+        .rposition(|window| window == b"\"usage\"")?;
+    let usage_text = &tail[usage_at..];
+    let closed = claude_closed_usage_object(usage_text)?;
+    let usage = serde_json::from_str::<Value>(&String::from_utf8_lossy(closed)).ok()?;
+    let content_at = head
+        .windows(b"\"content\"".len())
+        .position(|window| window == b"\"content\"")
+        .map(|position| position as isize)
+        .unwrap_or(-1);
+    let head_model_at = head
+        .windows(b"\"model\"".len())
+        .position(|window| window == b"\"model\"")
+        .map(|position| position as isize)
+        .unwrap_or(-1);
+    let model = if head_model_at >= 0 && (content_at < 0 || head_model_at < content_at) {
+        json_string_values(&head[head_model_at as usize..], "model")
+            .first()
+            .map(|value| String::from_utf8_lossy(value).into_owned())
+    } else {
+        json_string_values(&tail[..usage_at], "model")
+            .last()
+            .map(|value| String::from_utf8_lossy(value).into_owned())
+    }
+    .unwrap_or_default();
+    Some((model, usage))
+}
+
+fn claude_fragment_flags(head: &[u8], tail: &[u8], key: &str) -> bool {
+    let mut flags = Vec::with_capacity(head.len() + tail.len() + 1);
+    flags.extend_from_slice(head);
+    flags.push(b'\n');
+    flags.extend_from_slice(tail);
+    json_key_has_true(&flags, key)
+}
+
+fn claude_first_fragment_string(head: &[u8], tail: &[u8], key: &str) -> Option<String> {
+    if let Some(value) = json_string_values(tail, key).first() {
+        return Some(String::from_utf8_lossy(value).into_owned());
+    }
+    json_string_values(head, key)
+        .first()
+        .map(|value| String::from_utf8_lossy(value).into_owned())
+}
+
+fn apply_claude_long_line_fragments(index: &mut ClaudeTranscriptIndex, line_terminated: bool) {
     let head = std::mem::take(&mut index.long_line_head);
     let tail = std::mem::take(&mut index.long_line_tail);
     match claude_oversized_record_kind(&head, &tail) {
         "assistant" => {
+            let metadata = if line_terminated {
+                claude_assistant_metadata_from_tail(&tail)
+            } else {
+                None
+            };
+            if line_terminated {
+                let prefix = claude_root_prefix_metadata(&head);
+                let response_model = claude_response_model(&head, &tail, metadata.as_ref());
+                claude_apply_latest_model_and_effort_from_parts(
+                    index,
+                    prefix.as_ref(),
+                    metadata.as_ref(),
+                    response_model,
+                );
+            }
+            if let Some((model, usage)) = claude_context_usage_from_fragments(&head, &tail) {
+                claude_apply_context_usage(index, &model, &usage);
+                let timestamp = claude_first_fragment_string(&head, &tail, "timestamp")
+                    .map(Value::String)
+                    .unwrap_or(Value::Null);
+                let id = json_string_values(&head, "id")
+                    .first()
+                    .map(|value| String::from_utf8_lossy(value).into_owned())
+                    .map(Value::String)
+                    .unwrap_or(Value::Null);
+                let entry = serde_json::json!({
+                    "timestamp": timestamp,
+                    "type": "assistant",
+                    "isSidechain": claude_fragment_flags(&head, &tail, "isSidechain"),
+                    "isApiErrorMessage": claude_fragment_flags(&head, &tail, "isApiErrorMessage"),
+                    "message": { "id": id, "usage": usage },
+                });
+                claude_apply_prompt_cache_entry(&mut index.prompt_cache_state, &entry);
+            }
             if let Some(reason) = json_string_values(&tail, "stop_reason").last()
                 && !reason.is_empty()
             {
@@ -829,43 +1433,47 @@ fn apply_claude_long_line_fragments(index: &mut ClaudeTranscriptIndex) {
             }
         }
         "user" => {
-            let mut flags = Vec::with_capacity(head.len() + tail.len() + 1);
-            flags.extend_from_slice(&head);
-            flags.push(b'\n');
-            flags.extend_from_slice(&tail);
-            let flags_meta = json_key_has_true(&flags, "isMeta");
-            let flags_compact = json_key_has_true(&flags, "isCompactSummary");
-            if flags_meta || flags_compact {
-                return;
-            }
-            let needle = b"\"content\"";
-            let Some(content_at) = head
-                .windows(needle.len())
-                .position(|window| window == needle)
-            else {
-                return;
-            };
-            let after = &head[content_at..];
-            if let Some(value_start) = json_key_value_at_start(after, "content")
-                && let Some(value) = json_string_prefix_at(after, value_start)
-            {
-                if !String::from_utf8_lossy(value).trim().is_empty() {
-                    index.user_since_stop = true;
+            let flags_meta = claude_fragment_flags(&head, &tail, "isMeta");
+            let flags_compact = claude_fragment_flags(&head, &tail, "isCompactSummary");
+            if !flags_meta {
+                if flags_compact {
+                    claude_clear_context_usage(index);
+                    index.prompt_cache_state.observation = Some(Value::Null);
+                    index.prompt_cache_state.previous_message = None;
+                } else {
+                    let needle = b"\"content\"";
+                    if let Some(content_at) = head
+                        .windows(needle.len())
+                        .position(|window| window == needle)
+                    {
+                        let after = &head[content_at..];
+                        let prompted = if let Some(value_start) =
+                            json_key_value_at_start(after, "content")
+                            && let Some(value) = json_string_prefix_at(after, value_start)
+                        {
+                            !String::from_utf8_lossy(value).trim().is_empty()
+                        } else {
+                            let window = &after[..after.len().min(400)];
+                            !json_key_has_string(window, "type", "tool_result")
+                                && (json_key_has_string(window, "type", "text")
+                                    || json_key_has_string(window, "type", "image"))
+                        };
+                        if prompted {
+                            index.user_since_stop = true;
+                            if line_terminated
+                                && !claude_fragment_flags(&head, &tail, "isSidechain")
+                            {
+                                index.reasoning_effort = Some(Value::Null);
+                            }
+                        }
+                    }
                 }
-                return;
-            }
-            let window = &after[..after.len().min(400)];
-            if json_key_has_string(window, "type", "tool_result") {
-                return;
-            }
-            if json_key_has_string(window, "type", "text")
-                || json_key_has_string(window, "type", "image")
-            {
-                index.user_since_stop = true;
             }
         }
         _ => {}
     }
+    index.long_line_head = head;
+    index.long_line_tail = tail;
 }
 
 fn consume_claude_metadata_bytes(index: &mut ClaudeTranscriptIndex, chunk: &[u8]) {
@@ -883,7 +1491,7 @@ fn consume_claude_metadata_bytes(index: &mut ClaudeTranscriptIndex, chunk: &[u8]
         }
         if index.dropping_long_line {
             keep_claude_long_line_tail(index, &bytes[line_start..position]);
-            apply_claude_long_line_fragments(index);
+            apply_claude_long_line_fragments(index, true);
             index.dropping_long_line = false;
         } else {
             let mut line_end = position;
@@ -931,7 +1539,7 @@ fn scan_claude_range(
     if index.dropping_long_line {
         let head = index.long_line_head.clone();
         let tail = index.long_line_tail.clone();
-        apply_claude_long_line_fragments(index);
+        apply_claude_long_line_fragments(index, false);
         index.long_line_head = head;
         index.long_line_tail = tail;
     } else if !index.trailing.is_empty() {
@@ -963,7 +1571,16 @@ fn claude_evidence(index: &ClaudeTranscriptIndex) -> ClaudeTranscriptEvidence {
     } else {
         Some(index.stop_reason != "tool_use" && !index.user_since_stop)
     };
-    ClaudeTranscriptEvidence { title, turn_ended }
+    ClaudeTranscriptEvidence {
+        title,
+        turn_ended,
+        latest_model: index.latest_model.clone(),
+        reasoning_effort: index.reasoning_effort.clone(),
+        prompt_cache: index.prompt_cache_state.observation.clone(),
+        context_observed: index.context_observed,
+        context_tokens: index.context_tokens,
+        context_window: index.context_window,
+    }
 }
 
 fn scan_claude_transcript_evidence(
@@ -1071,8 +1688,8 @@ fn claude_transcript_evidence_by_session(
     for (id, path) in files {
         let evidence = scan_claude_transcript_evidence(&path, cache);
         cache
-            .turn_by_session
-            .insert(id.clone(), evidence.turn_ended);
+            .evidence_by_session
+            .insert(id.clone(), evidence.clone());
         out.insert(id, evidence);
     }
     out
@@ -1189,6 +1806,12 @@ fn finish_claude_answer(
     if let Some(transcript) = transcript {
         answer.turn_ended = transcript.turn_ended;
         answer.turn_state_authoritative = true;
+        answer.latest_model = transcript.latest_model.clone();
+        answer.reasoning_effort = transcript.reasoning_effort.clone();
+        answer.prompt_cache = transcript.prompt_cache.clone();
+        if transcript.context_observed {
+            answer.context = Some((transcript.context_tokens, transcript.context_window));
+        }
     }
     answer
 }
@@ -1321,15 +1944,36 @@ fn resolve_claude_titles(
         if transcripts.contains_key(session_id) {
             continue;
         }
-        let Some(Some(ended)) = claude_cache.turn_by_session.get(session_id).copied() else {
+        let Some(retained) = claude_cache.evidence_by_session.get(session_id).cloned() else {
             continue;
         };
+        let has_retained_evidence = retained.turn_ended.is_some()
+            || retained.latest_model.is_some()
+            || retained.reasoning_effort.is_some()
+            || retained.prompt_cache.is_some()
+            || retained.context_observed;
+        if !has_retained_evidence {
+            continue;
+        }
         // A missing transcript states nothing. The last transcript reading is
         // therefore only a fill for an absent row boundary, never an override of
-        // scan-native evidence; a T3 title answer contributes no turn evidence
-        // of its own.
+        // scan-native evidence; a T3 title answer contributes no evidence of its own.
         let answer = out.entry(session_id.clone()).or_default();
-        answer.turn_ended = Some(ended);
+        if let Some(ended) = retained.turn_ended {
+            answer.turn_ended = Some(ended);
+        }
+        if answer.latest_model.is_none() {
+            answer.latest_model = retained.latest_model;
+        }
+        if answer.reasoning_effort.is_none() {
+            answer.reasoning_effort = retained.reasoning_effort;
+        }
+        if answer.prompt_cache.is_none() {
+            answer.prompt_cache = retained.prompt_cache;
+        }
+        if answer.context.is_none() && retained.context_observed {
+            answer.context = Some((retained.context_tokens, retained.context_window));
+        }
     }
     out
 }
@@ -3282,7 +3926,115 @@ impl SessionTitleState {
     }
 }
 
+fn json_scalar_number(value: f64) -> Value {
+    if value.fract() == 0.0 && value >= i64::MIN as f64 && value <= i64::MAX as f64 {
+        Value::from(value as i64)
+    } else {
+        Value::from(value)
+    }
+}
+
+fn normalized_claude_latest_model(model: &str) -> Value {
+    usage_rs::port::normalize_latest_model(Some(vec![
+        Value::String(model.to_string()),
+        Value::String(String::from("claude")),
+    ]))
+    .expect("latest model normalization is total for a string model and fixed client")
+}
+
+fn normalized_claude_reasoning_effort(value: &Value) -> Value {
+    usage_rs::sessionlive_port::normalize_reasoning_effort(value.clone())
+        .expect("reasoning effort normalization is total")
+}
+
+fn normalized_claude_prompt_cache(value: &Value) -> Value {
+    if value.is_null() {
+        return Value::Null;
+    }
+    let Some(object) = value.as_object() else {
+        return Value::Null;
+    };
+    let observed_at = object
+        .get("observedAt")
+        .and_then(Value::as_str)
+        .filter(|text| jssemantics::parse_iso_ms(text).is_some());
+    let ttl = object
+        .get("ttlSeconds")
+        .and_then(Value::as_f64)
+        .filter(|ttl| matches!(*ttl, 300.0 | 1800.0 | 3600.0));
+    let (Some(observed_at), Some(ttl)) = (observed_at, ttl) else {
+        return Value::Null;
+    };
+    serde_json::json!({
+        "observedAt": observed_at,
+        "ttlSeconds": ttl as u64,
+    })
+}
+
+fn claude_row_last_used_ms(row: &Map<String, Value>) -> Option<i64> {
+    let text = row.get("lastUsedAt").and_then(Value::as_str)?;
+    jssemantics::parse_lenient_date_ms(text)
+}
+
+fn should_read_claude_context(last_used_ms: Option<i64>, now_ms: i64) -> bool {
+    let Some(last) = last_used_ms else {
+        return false;
+    };
+    last >= now_ms - 30 * 60 * 1000
+}
+
+fn insert_claude_transcript_evidence_into_row(
+    row: &mut Map<String, Value>,
+    answer: &TitleAnswer,
+    metadata_now_ms: i64,
+) {
+    if let Some(model) = &answer.latest_model {
+        row.insert(
+            String::from("latestModel"),
+            normalized_claude_latest_model(model),
+        );
+    }
+    if let Some(effort) = &answer.reasoning_effort {
+        row.insert(
+            String::from("reasoningEffort"),
+            normalized_claude_reasoning_effort(effort),
+        );
+    }
+    if let Some(cache) = &answer.prompt_cache {
+        row.insert(
+            String::from("promptCache"),
+            normalized_claude_prompt_cache(cache),
+        );
+    }
+    if let Some((tokens, window)) = answer.context
+        && should_read_claude_context(claude_row_last_used_ms(row), metadata_now_ms)
+    {
+        let valid = tokens > 0.0 && window > 0.0;
+        row.insert(
+            String::from("contextTokens"),
+            json_scalar_number(if valid { tokens } else { 0.0 }),
+        );
+        row.insert(
+            String::from("contextWindow"),
+            json_scalar_number(if valid { window } else { 0.0 }),
+        );
+    }
+}
+
 fn insert_turn_metadata(meta: &mut Map<String, Value>, answer: &TitleAnswer) {
+    if let Some(model) = &answer.latest_model {
+        meta.insert(String::from("latestModel"), Value::String(model.clone()));
+    }
+    if let Some(effort) = &answer.reasoning_effort {
+        meta.insert(String::from("reasoningEffort"), effort.clone());
+    }
+    if let Some(cache) = &answer.prompt_cache {
+        meta.insert(String::from("promptCache"), cache.clone());
+    }
+    if let Some((tokens, window)) = answer.context {
+        meta.insert(String::from("contextTokens"), json_scalar_number(tokens));
+        meta.insert(String::from("contextWindow"), json_scalar_number(window));
+    }
     if !answer.turn_state_authoritative {
         return;
     }
@@ -3697,6 +4449,7 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
                 row.entry(String::from("turnEnded"))
                     .or_insert(Value::Bool(ended));
             }
+            insert_claude_transcript_evidence_into_row(row, answer, metadata_now_ms);
             if answer.catalog_title_null || answer.invalidated_catalog.is_some() {
                 if let Some(native) = answer
                     .native_fallback
@@ -4003,6 +4756,386 @@ mod tests {
             Some(false),
             "an oversized string prompt is recognized from its bounded head even before the closing quote"
         );
+    }
+
+    #[test]
+    fn claude_latest_model_and_reasoning_effort_follow_record_ownership() {
+        let root = temp_root("claude-model-effort");
+        let file = write_claude_transcript(
+            &root,
+            "s",
+            br#"{"type":"assistant","effort":"high","message":{"model":"older","stop_reason":"end_turn"}}
+"#,
+        );
+        let mut cache = ClaudeTitleCache::default();
+        let evidence = scan_claude_transcript_evidence(&file, &mut cache);
+        assert_eq!(evidence.latest_model.as_deref(), Some("older"));
+        assert_eq!(
+            evidence.reasoning_effort,
+            Some(Value::String(String::from("high")))
+        );
+
+        append_file(
+            &file,
+            br#"{"type":"assistant","isSidechain":true,"effort":"low","message":{"model":"child","stop_reason":"end_turn"}}
+{"type":"assistant","isApiErrorMessage":true,"perTurnEffort":"low","message":{"model":"<synthetic>","stop_reason":"end_turn"}}
+{"type":"assistant","effort":"xhigh","perTurnEffort":"low","message":{"model":"","stop_reason":"end_turn"}}
+"#,
+        );
+        let evidence = scan_claude_transcript_evidence(&file, &mut cache);
+        assert_eq!(
+            evidence.latest_model.as_deref(),
+            Some("older"),
+            "sidechain, synthetic and empty model records do not replace main evidence"
+        );
+        assert_eq!(
+            evidence.reasoning_effort,
+            Some(Value::String(String::from("low"))),
+            "a non-empty per-turn effort overrides the session effort"
+        );
+
+        append_file(
+            &file,
+            br#"{"type":"user","message":{"content":"next prompt"}}
+"#,
+        );
+        assert_eq!(
+            scan_claude_transcript_evidence(&file, &mut cache).reasoning_effort,
+            Some(Value::Null),
+            "a genuine non-sidechain prompt clears effort"
+        );
+        append_file(
+            &file,
+            br#"{"type":"assistant","effort":"high","message":{"model":"newer","stop_reason":"end_turn"}}
+{"type":"assistant","message":{"content":[],"stop_reason":"end_turn"}}
+"#,
+        );
+        let evidence = scan_claude_transcript_evidence(&file, &mut cache);
+        assert_eq!(evidence.latest_model.as_deref(), Some("newer"));
+        assert_eq!(
+            evidence.reasoning_effort,
+            Some(Value::Null),
+            "a completed response without configuration is authoritative unknown rather than stale effort"
+        );
+
+        let mut state = SessionTitleState::default();
+        let row = apply_claude_row(
+            &root,
+            &mut state,
+            "s",
+            serde_json::json!({"totalTokens":1,"latestModel":"scan-model","reasoningEffort":"high"}),
+        );
+        assert_eq!(row["latestModel"], "newer");
+        assert_eq!(row["reasoningEffort"], Value::Null);
+    }
+
+    #[test]
+    fn claude_context_usage_uses_final_message_iteration_and_compaction_clears() {
+        let root = temp_root("claude-context-usage");
+        let file = write_claude_transcript(
+            &root,
+            "s",
+            br#"{"type":"assistant","message":{"model":"claude-opus-5","usage":{"input_tokens":999,"cache_creation_input_tokens":"broken","cache_read_input_tokens":100}}}
+"#,
+        );
+        let mut cache = ClaudeTitleCache::default();
+        let evidence = scan_claude_transcript_evidence(&file, &mut cache);
+        assert!(
+            !evidence.context_observed,
+            "malformed cache counters invalidate the measurement"
+        );
+
+        append_file(
+            &file,
+            br#"{"type":"assistant","message":{"model":"claude-opus-5","usage":{"input_tokens":999,"cache_creation_input_tokens":100,"cache_read_input_tokens":100,"iterations":[{"type":"advisor_message","input_tokens":50},{"type":"message","input_tokens":20},{"type":"fallback_message","input_tokens":30}]}}}
+"#,
+        );
+        let evidence = scan_claude_transcript_evidence(&file, &mut cache);
+        assert!(evidence.context_observed);
+        assert_eq!(evidence.context_tokens, 30.0);
+        assert_eq!(evidence.context_window, 1_000_000.0);
+
+        let now = crate::runtime::now_ms();
+        let mut state = SessionTitleState::default();
+        let fresh = serde_json::json!({
+            "totalTokens": 1,
+            "lastUsedAt": crate::runtime::iso_from_ms(now),
+            "contextTokens": 7,
+            "contextWindow": 100
+        });
+        let row = apply_claude_row(&root, &mut state, "s", fresh.clone());
+        assert_eq!(row["contextTokens"], 30);
+        assert_eq!(row["contextWindow"], 1_000_000);
+
+        append_file(
+            &file,
+            br#"{"type":"assistant","message":{"model":"claude-opus-5","usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}
+{"type":"assistant","message":{"model":"claude-opus-5","usage":{"input_tokens":40,"cache_creation_input_tokens":1.5}}}
+"#,
+        );
+        let evidence = scan_claude_transcript_evidence(&file, &mut cache);
+        assert_eq!(
+            evidence.context_tokens, 30.0,
+            "zero totals and malformed counters keep the last reading"
+        );
+        let row = apply_claude_row(&root, &mut state, "s", fresh.clone());
+        assert_eq!(row["contextTokens"], 30);
+        assert_eq!(row["contextWindow"], 1_000_000);
+
+        append_file(
+            &file,
+            br#"{"type":"system","subtype":"compact_boundary"}
+"#,
+        );
+        let evidence = scan_claude_transcript_evidence(&file, &mut cache);
+        assert!(evidence.context_observed);
+        assert_eq!(
+            (evidence.context_tokens, evidence.context_window),
+            (0.0, 0.0)
+        );
+        let row = apply_claude_row(&root, &mut state, "s", fresh.clone());
+        assert_eq!(row["contextTokens"], 0);
+        assert_eq!(row["contextWindow"], 0);
+
+        let stale = serde_json::json!({
+            "totalTokens": 1,
+            "lastUsedAt": crate::runtime::iso_from_ms(now - 31 * 60 * 1000),
+            "contextTokens": 7,
+            "contextWindow": 100
+        });
+        let row = apply_claude_row(&root, &mut state, "s", stale);
+        assert_eq!(
+            row["contextTokens"], 7,
+            "the live-context age gate leaves historical rows untouched"
+        );
+        assert_eq!(row["contextWindow"], 100);
+    }
+
+    #[test]
+    fn claude_prompt_cache_observation_tracks_duplicates_tiers_and_compaction() {
+        let root = temp_root("claude-prompt-cache");
+        let at = "2026-09-30T09:00:00.000Z";
+        let later = "2026-09-30T09:10:00.000Z";
+        let file = write_claude_transcript(
+            &root,
+            "s",
+            format!(
+                "{{\"timestamp\":\"{at}\",\"type\":\"assistant\",\"message\":{{\"id\":\"msg\",\"usage\":{{\"cache_read_input_tokens\":1000,\"cache_creation_input_tokens\":20,\"cache_creation\":{{\"ephemeral_1h_input_tokens\":20,\"ephemeral_5m_input_tokens\":0}}}}}}}}\n"
+            ).as_bytes(),
+        );
+        let mut cache = ClaudeTitleCache::default();
+        let evidence = scan_claude_transcript_evidence(&file, &mut cache);
+        assert_eq!(
+            evidence.prompt_cache,
+            Some(serde_json::json!({"observedAt": at, "ttlSeconds": 3600}))
+        );
+
+        append_file(
+            &file,
+            format!(
+                "{{\"timestamp\":\"{later}\",\"type\":\"assistant\",\"message\":{{\"id\":\"msg\",\"usage\":{{\"cache_read_input_tokens\":1000,\"cache_creation_input_tokens\":20,\"cache_creation\":{{\"ephemeral_5m_input_tokens\":20}}}}}}}}\n{{\"timestamp\":\"{later}\",\"type\":\"assistant\",\"isSidechain\":true,\"message\":{{\"id\":\"sub\",\"usage\":{{\"cache_read_input_tokens\":1,\"cache_creation_input_tokens\":1,\"cache_creation\":{{\"ephemeral_5m_input_tokens\":1}}}}}}}}\n"
+            ).as_bytes(),
+        );
+        let evidence = scan_claude_transcript_evidence(&file, &mut cache);
+        assert_eq!(
+            evidence.prompt_cache,
+            Some(serde_json::json!({"observedAt": at, "ttlSeconds": 3600})),
+            "the persisted duplicate of one streamed response and sidechains do not replace the observation"
+        );
+
+        append_file(
+            &file,
+            format!(
+                "{{\"timestamp\":\"{later}\",\"type\":\"assistant\",\"message\":{{\"id\":\"next\",\"usage\":{{\"cache_read_input_tokens\":1000,\"cache_creation_input_tokens\":1,\"cache_creation\":{{\"ephemeral_5m_input_tokens\":1,\"ephemeral_1h_input_tokens\":1}}}}}}}}\n"
+            ).as_bytes(),
+        );
+        assert_eq!(
+            scan_claude_transcript_evidence(&file, &mut cache).prompt_cache,
+            Some(serde_json::json!({"observedAt": later, "ttlSeconds": 300})),
+            "mixed cache tiers use the shorter lifetime"
+        );
+        append_file(
+            &file,
+            format!(
+                "{{\"timestamp\":\"{later}\",\"type\":\"assistant\",\"message\":{{\"id\":\"broken\",\"usage\":{{\"cache_read_input_tokens\":\"broken\",\"cache_creation_input_tokens\":1,\"cache_creation\":{{\"ephemeral_5m_input_tokens\":1}}}}}}}}\n"
+            ).as_bytes(),
+        );
+        assert_eq!(
+            scan_claude_transcript_evidence(&file, &mut cache).prompt_cache,
+            Some(Value::Null),
+            "malformed cache counters are authoritative cold evidence"
+        );
+        append_file(
+            &file,
+            format!("{{\"timestamp\":\"{later}\",\"subtype\":\"compact_boundary\"}}\n").as_bytes(),
+        );
+        assert_eq!(
+            scan_claude_transcript_evidence(&file, &mut cache).prompt_cache,
+            Some(Value::Null),
+            "compaction clears the warm observation without making evidence absent"
+        );
+    }
+
+    #[test]
+    fn claude_oversized_usage_waits_for_closure_and_metadata_waits_for_newline() {
+        let root = temp_root("claude-oversized-metadata");
+        let padding = "x".repeat(150_000);
+        let full = format!(
+            "{{\"type\":\"assistant\",\"timestamp\":\"2026-09-30T09:00:00.000Z\",\"effort\":\"low\",\"message\":{{\"id\":\"m1\",\"model\":\"claude-opus-5\",\"content\":[{{\"type\":\"text\",\"text\":\"private {padding}\"}}],\"stop_reason\":\"end_turn\",\"usage\":{{\"input_tokens\":20,\"cache_read_input_tokens\":7,\"cache_creation_input_tokens\":5,\"cache_creation\":{{\"ephemeral_5m_input_tokens\":5,\"ephemeral_1h_input_tokens\":0}}}}}}}}\n"
+        );
+        let usage_at = full.find("\"usage\"").unwrap();
+        let split = usage_at + 30;
+        let file = write_claude_transcript(&root, "s", &full.as_bytes()[..split]);
+        let mut cache = ClaudeTitleCache::default();
+        let evidence = scan_claude_transcript_evidence(&file, &mut cache);
+        assert!(
+            !evidence.context_observed,
+            "an unclosed usage object cannot publish partial counts"
+        );
+        assert_eq!(evidence.prompt_cache, None);
+
+        append_file(&file, &full.as_bytes()[split..full.len() - 1]);
+        let evidence = scan_claude_transcript_evidence(&file, &mut cache);
+        assert_eq!(
+            evidence.context_tokens, 32.0,
+            "closing the usage object publishes its scalar counts"
+        );
+        assert_eq!(evidence.context_window, 1_000_000.0);
+        assert_eq!(
+            evidence.prompt_cache,
+            Some(serde_json::json!({"observedAt":"2026-09-30T09:00:00.000Z","ttlSeconds":300}))
+        );
+        assert_eq!(
+            evidence.reasoning_effort, None,
+            "oversized effort still waits for the line terminator"
+        );
+        assert_eq!(evidence.latest_model, None);
+
+        append_file(&file, b"\n");
+        let evidence = scan_claude_transcript_evidence(&file, &mut cache);
+        assert_eq!(evidence.latest_model.as_deref(), Some("claude-opus-5"));
+        assert_eq!(
+            evidence.reasoning_effort,
+            Some(Value::String(String::from("low")))
+        );
+        let serialized = format!("{evidence:?}");
+        assert!(
+            !serialized.contains("private"),
+            "fragments remain transient classification input"
+        );
+    }
+
+    #[test]
+    fn claude_context_window_matches_native_provider_bridge_and_override_spellings() {
+        for (model, expected) in [
+            ("claude-sonnet-4-5-20250929", 200_000.0),
+            ("claude-opus-5", 1_000_000.0),
+            ("us.anthropic.claude-sonnet-5-20250929", 1_000_000.0),
+            ("gateway/anthropic.claude-sonnet-5", 200_000.0),
+            ("deepseek-v4.1-flash", 200_000.0),
+            ("deepseek-v4.1-flash[1m]", 1_000_000.0),
+            ("", 0.0),
+        ] {
+            assert_eq!(claude_context_window(model), expected, "{model}");
+        }
+    }
+
+    #[test]
+    fn claude_oversized_model_uses_head_order_or_tail_suffix_and_root_effort() {
+        let root = temp_root("claude-oversized-model-order");
+        let padding = "x".repeat(150_000);
+        let content = format!(
+            "[{{\"type\":\"text\",\"text\":\"{padding}\"}},{{\"type\":\"tool_use\",\"input\":{{\"model\":\"nested-tool-model\"}}}}]"
+        );
+        let model_first = format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"model\":\"head-model\",\"content\":{content},\"stop_reason\":\"end_turn\",\"usage\":{{\"input_tokens\":20}}}}}}\n"
+        );
+        let first = write_claude_transcript(&root, "head", model_first.as_bytes());
+        let evidence = scan_claude_transcript_evidence(&first, &mut ClaudeTitleCache::default());
+        assert_eq!(evidence.latest_model.as_deref(), Some("head-model"));
+        assert_eq!(evidence.context_window, 200_000.0);
+
+        let model_after_content = format!(
+            "{{\"type\":\"assistant\",\"effort\":\"high\",\"message\":{{\"content\":{content},\"model\":\"claude-opus-5\",\"stop_reason\":\"end_turn\",\"usage\":{{\"input_tokens\":20}}}}}}\n"
+        );
+        let tail = write_claude_transcript(&root, "tail", model_after_content.as_bytes());
+        let evidence = scan_claude_transcript_evidence(&tail, &mut ClaudeTitleCache::default());
+        assert_eq!(evidence.latest_model.as_deref(), Some("claude-opus-5"));
+        assert_eq!(evidence.context_window, 1_000_000.0);
+        assert_eq!(
+            evidence.reasoning_effort,
+            Some(Value::String(String::from("high")))
+        );
+
+        let suffix = format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"content\":{content},\"model\":\"claude-opus-5\",\"stop_reason\":\"end_turn\",\"usage\":{{\"input_tokens\":20}}}},\"effort\":\"max\",\"isSidechain\":true}}\n"
+        );
+        let suffix_file = write_claude_transcript(&root, "suffix", suffix.as_bytes());
+        let evidence =
+            scan_claude_transcript_evidence(&suffix_file, &mut ClaudeTitleCache::default());
+        assert_eq!(
+            evidence.latest_model, None,
+            "root ownership flags parsed from the bounded suffix still exclude sidechains"
+        );
+        assert_eq!(evidence.reasoning_effort, None);
+    }
+
+    #[test]
+    fn claude_oversized_nested_suffix_cannot_close_outer_response() {
+        let root = temp_root("claude-oversized-nested-suffix");
+        let padding = "x".repeat(150_000);
+        let prefix = format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"input\":{{\"padding\":\"{padding}\",\"nested\":{{\"stop_reason\":\"end_turn\"}}}}"
+        );
+        let file = write_claude_transcript(
+            &root,
+            "s",
+            br#"{"type":"assistant","effort":"high","message":{"stop_reason":"end_turn"}}
+"#,
+        );
+        append_file(&file, prefix.as_bytes());
+        let mut cache = ClaudeTitleCache::default();
+        assert_eq!(
+            scan_claude_transcript_evidence(&file, &mut cache).reasoning_effort,
+            Some(Value::String(String::from("high"))),
+            "a nested fake suffix is not proof that the outer response finished"
+        );
+        append_file(&file, b"}}],\"stop_reason\":\"end_turn\"}}\n");
+        assert_eq!(
+            scan_claude_transcript_evidence(&file, &mut cache).reasoning_effort,
+            Some(Value::Null),
+            "the real completed response without configuration clears effort"
+        );
+    }
+
+    #[test]
+    fn claude_absent_metadata_keys_leave_existing_row_values_untouched() {
+        let root = temp_root("claude-absent-metadata-tristate");
+        write_claude_transcript(
+            &root,
+            "s",
+            br#"{"type":"ai-title","aiTitle":"Safe title"}
+"#,
+        );
+        let mut state = SessionTitleState::default();
+        let row = apply_claude_row(
+            &root,
+            &mut state,
+            "s",
+            serde_json::json!({
+                "totalTokens": 1,
+                "latestModel": "scan-model",
+                "reasoningEffort": "medium",
+                "promptCache": {"observedAt":"2026-09-30T09:00:00.000Z","ttlSeconds":300},
+                "contextTokens": 7,
+                "contextWindow": 100
+            }),
+        );
+        assert_eq!(row["latestModel"], "scan-model");
+        assert_eq!(row["reasoningEffort"], "medium");
+        assert_eq!(row["promptCache"]["ttlSeconds"], 300);
+        assert_eq!(row["contextTokens"], 7);
+        assert_eq!(row["contextWindow"], 100);
     }
 
     #[cfg(unix)]
