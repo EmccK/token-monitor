@@ -4875,6 +4875,178 @@ else:
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn watch_applies_devin_sessions_db_metadata_without_usage_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-devin-db-watch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let collected_ms = collection_clock_ms();
+        let today_key = local_today_key(collected_ms).unwrap();
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+today = '__TODAY__'
+row = {
+    'client': 'devin-cli', 'sessionId': 's1', 'totalTokens': 10,
+    'inputTokens': 6, 'outputTokens': 4, 'cacheReadTokens': 0, 'cacheCreationTokens': 0,
+    'costUsd': 0.5, 'messageCount': 1, 'model': 'swe-2-max',
+    'sessionTitle': 'Scan label', 'date': today
+}
+scan_session = {
+    'client': 'devin-cli', 'sessionId': 's1',
+    'firstActiveMs': 1500, 'lastActiveMs': 5000, 'title': 'Scan label'
+}
+payload = {'entries': [dict(row)], 'sessions': [dict(scan_session)]}
+if '--help' in args or '-h' in args:
+    print('Usage: tokscale [options] [command]\n--client <clients> [possible values: devin-cli,devin-desktop]')
+elif '--window' in args:
+    windows = {}
+    index = 0
+    while index < len(args):
+        if args[index] == '--window' and index + 1 < len(args):
+            windows[args[index + 1].split(':', 1)[0]] = {'entries': [dict(row)], 'sessions': [dict(scan_session)]}
+            index += 2
+        else:
+            index += 1
+    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+else:
+    print(json.dumps(payload))
+"#
+        .replace("__TODAY__", &today_key);
+        let command = fake_tokscale(&script, "devin-db-watch-test");
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let argv = vec![
+            String::from("--clients"),
+            String::from("devin"),
+            String::from("--projects"),
+            String::from("1"),
+            String::from("--history"),
+            String::from("0"),
+        ];
+        let config = crate::config::config_from(&argv, &env, "devin-db-watch-test");
+        let db_path = home.join(".local/share/devin/cli/sessions.db");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, working_directory TEXT, created_at INTEGER, last_activity_at INTEGER)",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO sessions VALUES ('s1', 'Devin db title', '/workspace/private-devin', 1, 4)",
+                [],
+            )
+            .unwrap();
+        }
+        let write_title = |title: &str| {
+            {
+                let db = rusqlite::Connection::open(&db_path).unwrap();
+                db.execute("UPDATE sessions SET title = ? WHERE id = 's1'", [title])
+                    .unwrap();
+            }
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&db_path)
+                .unwrap();
+            file.set_modified(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2_000_000),
+            )
+            .unwrap();
+        };
+        let mut state = CollectionState::default();
+
+        macro_rules! collect_once {
+            ($mode:expr, $at:expr) => {
+                collect_usage_once_with_command(
+                    &config,
+                    &env,
+                    &data_dir,
+                    "devin-db-host",
+                    $mode,
+                    &mut state,
+                    None,
+                    &command,
+                    $at,
+                    Some("UTC"),
+                )
+                .await
+                .unwrap()
+            };
+        }
+        let initial = collect_once!(
+            CollectionMode::Full {
+                force_history: false,
+            },
+            collected_ms
+        );
+        let expected_project =
+            crate::sessionmeta::project_identity("/workspace/private-devin", &data_dir);
+        for period in ["today", "month", "allTime"] {
+            let row = &initial.summary[period]["sessions"]["devin:s1"];
+            assert_eq!(
+                row["title"], "Devin db title",
+                "{period}: database title wins over the scan label"
+            );
+            assert_eq!(row["projectId"], expected_project["projectId"]);
+            assert_eq!(row["projectLabel"], "private-devin");
+            assert_eq!(
+                row["startedAt"], "1970-01-01T00:00:01.000Z",
+                "{period}: earliest scan/database start wins"
+            );
+            assert_eq!(
+                row["lastUsedAt"], "1970-01-01T00:00:05.000Z",
+                "{period}: latest scan/database activity wins"
+            );
+            assert_eq!(row["totalTokens"], 10);
+            assert_eq!(row["costUsd"], 0.5);
+            assert!(
+                row.get("turnEnded").is_none(),
+                "{period}: sessions.db never synthesizes turn state"
+            );
+            assert!(row.get("nativeSessions").is_none());
+        }
+        let serialized = serde_json::to_string(&initial.summary).unwrap();
+        assert!(!serialized.contains("/workspace/private-devin"));
+
+        write_title("Renamed devin db title");
+        let renamed = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            collected_ms + 1_000
+        );
+        for period in ["today", "month", "allTime"] {
+            let row = &renamed.summary[period]["sessions"]["devin:s1"];
+            let before = &initial.summary[period]["sessions"]["devin:s1"];
+            assert_eq!(
+                row["title"], "Renamed devin db title",
+                "{period}: fingerprint invalidation reaches watch propagation"
+            );
+            assert_eq!(row["projectId"], before["projectId"]);
+            assert_eq!(row["startedAt"], before["startedAt"]);
+            assert_eq!(row["lastUsedAt"], before["lastUsedAt"]);
+            assert_eq!(
+                row["totalTokens"], before["totalTokens"],
+                "{period}: metadata does not alter token accounting"
+            );
+            assert_eq!(
+                row["costUsd"], before["costUsd"],
+                "{period}: metadata does not alter cost accounting"
+            );
+            assert!(row.get("turnEnded").is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn watch_applies_cursor_plain_title_without_usage_changes() {
         let root = std::env::temp_dir().join(format!(
             "token-monitor-agent-cursor-title-watch-{}",

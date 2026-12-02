@@ -231,6 +231,17 @@ pub struct BuddyTitleCache {
     evidence_by_session: HashMap<String, BuddyTranscriptEvidence>,
 }
 
+#[derive(Clone, Debug)]
+struct DevinDbRowsCacheEntry {
+    fingerprint: String,
+    rows: HashMap<String, DevinSessionRow>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct DevinTitleCache {
+    stores: HashMap<PathBuf, DevinDbRowsCacheEntry>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SessionTitleCache {
     claude: ClaudeTitleCache,
@@ -238,6 +249,7 @@ pub struct SessionTitleCache {
     antigravity: AntigravityTitleCache,
     cursor: CursorTitleCache,
     buddy: BuddyTitleCache,
+    devin: DevinTitleCache,
 }
 
 impl SessionTitleCache {
@@ -3222,7 +3234,7 @@ fn droid_iso_from_epoch(value: Option<&Value>) -> String {
     crate::archivehelpers::iso_string(ms.trunc() as i64)
 }
 
-fn droid_index_project(path: &str, data_dir: &Path) -> Option<(String, String)> {
+fn path_project_identity(path: &str, data_dir: &Path) -> Option<(String, String)> {
     let identity = crate::sessionmeta::project_identity(path, data_dir);
     let project_id = identity.get("projectId").and_then(Value::as_str)?;
     let project_label = identity
@@ -3261,7 +3273,7 @@ fn droid_metadata_from_entry(
         .map(jssemantics::js_trim)
         .unwrap_or("");
     let project = if resolve_projects && !cwd.is_empty() {
-        droid_index_project(cwd, data_dir)
+        path_project_identity(cwd, data_dir)
     } else {
         None
     };
@@ -3347,6 +3359,360 @@ fn resolve_droid_index_titles(
         )
     })
     .collect()
+}
+
+#[derive(Clone, Debug)]
+enum DevinSqlScalar {
+    Null,
+    Number(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+#[derive(Clone, Debug)]
+struct DevinSessionRow {
+    id: DevinSqlScalar,
+    title: DevinSqlScalar,
+    working_directory: DevinSqlScalar,
+    created_at: DevinSqlScalar,
+    last_activity_at: DevinSqlScalar,
+}
+
+fn devin_scalar(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<DevinSqlScalar> {
+    Ok(match row.get_ref(index)? {
+        ValueRef::Null => DevinSqlScalar::Null,
+        // node:sqlite exposes integers as JavaScript numbers. Convert here so
+        // values outside the safe-integer range round exactly like the JS read.
+        ValueRef::Integer(value) => DevinSqlScalar::Number(value as f64),
+        ValueRef::Real(value) => DevinSqlScalar::Number(value),
+        ValueRef::Text(bytes) => DevinSqlScalar::Text(String::from_utf8_lossy(bytes).into_owned()),
+        ValueRef::Blob(bytes) => DevinSqlScalar::Blob(bytes.to_vec()),
+    })
+}
+
+fn devin_row(row: &rusqlite::Row<'_>, wide: bool) -> rusqlite::Result<DevinSessionRow> {
+    Ok(DevinSessionRow {
+        id: devin_scalar(row, 0)?,
+        title: if wide {
+            devin_scalar(row, 1)?
+        } else {
+            DevinSqlScalar::Null
+        },
+        working_directory: if wide {
+            devin_scalar(row, 2)?
+        } else {
+            DevinSqlScalar::Null
+        },
+        created_at: devin_scalar(row, if wide { 3 } else { 1 })?,
+        last_activity_at: devin_scalar(row, if wide { 4 } else { 2 })?,
+    })
+}
+
+const DEVIN_SESSIONS_WIDE_SQL: &str =
+    "SELECT id, title, working_directory, created_at, last_activity_at FROM sessions";
+const DEVIN_SESSIONS_NARROW_SQL: &str = "SELECT id, created_at, last_activity_at FROM sessions";
+
+fn devin_query_rows(
+    db: &Connection,
+    sql: &str,
+    wide: bool,
+) -> Result<HashMap<String, DevinSessionRow>, String> {
+    let mut statement = db.prepare(sql).map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| devin_row(row, wide))
+        .map_err(|error| error.to_string())?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let row = row.map_err(|error| error.to_string())?;
+        let id = devin_trimmed_scalar_string(&row.id);
+        if !id.is_empty() {
+            out.insert(id, row);
+        }
+    }
+    Ok(out)
+}
+
+fn devin_missing_column(error: &str) -> bool {
+    error.to_ascii_lowercase().contains("no such column")
+}
+
+fn devin_rows_from_wide_result(
+    wide: Result<HashMap<String, DevinSessionRow>, String>,
+    narrow: impl FnOnce() -> Result<HashMap<String, DevinSessionRow>, String>,
+) -> Option<HashMap<String, DevinSessionRow>> {
+    match wide {
+        Ok(rows) => Some(rows),
+        Err(error) if devin_missing_column(&error) => narrow().ok(),
+        Err(_) => None,
+    }
+}
+
+fn read_devin_rows(db_path: &Path) -> Option<HashMap<String, DevinSessionRow>> {
+    let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    // The CLI writes this database live under WAL. As in the JS adapter, a
+    // pragma failure itself is not evidence of failure and is ignored.
+    let _ = db.execute_batch("PRAGMA busy_timeout = 250");
+    devin_rows_from_wide_result(devin_query_rows(&db, DEVIN_SESSIONS_WIDE_SQL, true), || {
+        devin_query_rows(&db, DEVIN_SESSIONS_NARROW_SQL, false)
+    })
+}
+
+fn devin_scalar_truthy(value: &DevinSqlScalar) -> bool {
+    match value {
+        DevinSqlScalar::Null => false,
+        DevinSqlScalar::Number(number) => *number != 0.0 && !number.is_nan(),
+        DevinSqlScalar::Text(text) => !text.is_empty(),
+        // A Uint8Array is an object and therefore truthy even when empty.
+        DevinSqlScalar::Blob(_) => true,
+    }
+}
+
+fn devin_scalar_string(value: &DevinSqlScalar) -> String {
+    match value {
+        DevinSqlScalar::Null => String::from("null"),
+        DevinSqlScalar::Number(number) => jssemantics::number_to_string(*number),
+        DevinSqlScalar::Text(text) => text.clone(),
+        DevinSqlScalar::Blob(bytes) => bytes
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+    }
+}
+
+fn devin_scalar_string_or_empty(value: &DevinSqlScalar) -> String {
+    if devin_scalar_truthy(value) {
+        devin_scalar_string(value)
+    } else {
+        String::new()
+    }
+}
+
+fn devin_trimmed_scalar_string(value: &DevinSqlScalar) -> String {
+    jssemantics::js_trim(&devin_scalar_string_or_empty(value)).to_string()
+}
+
+fn devin_scalar_number(value: &DevinSqlScalar) -> f64 {
+    match value {
+        DevinSqlScalar::Null => 0.0,
+        DevinSqlScalar::Number(number) => *number,
+        DevinSqlScalar::Text(text) => jssemantics::string_to_number(text),
+        DevinSqlScalar::Blob(bytes) => match bytes.len() {
+            0 => 0.0,
+            1 => f64::from(bytes[0]),
+            _ => f64::NAN,
+        },
+    }
+}
+
+fn devin_iso_from_unix_seconds(value: &DevinSqlScalar) -> String {
+    let ms = devin_scalar_number(value) * 1000.0;
+    // isoFromDate receives `new Date(ms || '')`: exactly zero and NaN take the
+    // empty-string branch, while nonzero sub-millisecond values are still valid
+    // dates and are truncated toward zero by TimeClip.
+    if ms == 0.0 || !ms.is_finite() || ms.abs() > 8_640_000_000_000_000.0 {
+        return String::new();
+    }
+    crate::archivehelpers::iso_string(ms.trunc() as i64)
+}
+
+fn devin_mtime_ms_text(time: std::io::Result<std::time::SystemTime>) -> String {
+    let Ok(time) = time else {
+        return String::from("0");
+    };
+    let ms = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => {
+            duration.as_secs() as f64 * 1000.0 + f64::from(duration.subsec_nanos()) / 1e6
+        }
+        Err(error) => {
+            let duration = error.duration();
+            -(duration.as_secs() as f64 * 1000.0 + f64::from(duration.subsec_nanos()) / 1e6)
+        }
+    };
+    jssemantics::number_to_string(ms)
+}
+
+fn devin_file_stamp(path: &Path) -> String {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return String::from("missing");
+    };
+    format!(
+        "{}:{}",
+        metadata.len(),
+        devin_mtime_ms_text(metadata.modified())
+    )
+}
+
+fn devin_db_fingerprint(db_path: &Path) -> String {
+    let main = devin_file_stamp(db_path);
+    if main == "missing" {
+        return String::new();
+    }
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.to_string_lossy()));
+    format!("{}|{}", main, devin_file_stamp(&wal_path))
+}
+
+fn devin_rows_for_db_with_reader<'a>(
+    db_path: &'a Path,
+    cache: &mut DevinTitleCache,
+    mut read_rows: impl FnMut(&'a Path) -> Option<HashMap<String, DevinSessionRow>>,
+) -> HashMap<String, DevinSessionRow> {
+    let fingerprint = devin_db_fingerprint(db_path);
+    if fingerprint.is_empty() {
+        return HashMap::new();
+    }
+    if let Some(cached) = cache.stores.get(db_path)
+        && cached.fingerprint == fingerprint
+    {
+        return cached.rows.clone();
+    }
+    let Some(rows) = read_rows(db_path) else {
+        return HashMap::new();
+    };
+    cache.stores.insert(
+        db_path.to_path_buf(),
+        DevinDbRowsCacheEntry {
+            fingerprint,
+            rows: rows.clone(),
+        },
+    );
+    rows
+}
+
+fn devin_rows_for_db(
+    db_path: &Path,
+    cache: &mut DevinTitleCache,
+) -> HashMap<String, DevinSessionRow> {
+    devin_rows_for_db_with_reader(db_path, cache, read_devin_rows)
+}
+
+fn devin_env_json(env: &HashMap<String, String>) -> Value {
+    Value::Object(
+        env.iter()
+            .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+            .collect::<Map<_, _>>(),
+    )
+}
+
+fn devin_cli_db_paths(
+    home: &Path,
+    env: &HashMap<String, String>,
+    platform: &str,
+    use_env_roots: bool,
+) -> Vec<PathBuf> {
+    let env_value = if use_env_roots {
+        devin_env_json(env)
+    } else {
+        Value::Object(Map::new())
+    };
+    let options = serde_json::json!({
+        "env": env_value,
+        "homeDir": home.to_string_lossy(),
+        "platform": platform,
+    });
+    devinpaths_rs::port::devin_cli_db_paths(options)
+        .ok()
+        .and_then(|paths| {
+            paths.as_array().map(|paths| {
+                paths
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(PathBuf::from)
+                    .collect::<Vec<_>>()
+            })
+        })
+        .unwrap_or_default()
+}
+
+fn devin_project(
+    value: &DevinSqlScalar,
+    resolve_projects: bool,
+    data_dir: &Path,
+) -> Option<(String, String)> {
+    if !resolve_projects {
+        return None;
+    }
+    // The JS resolver passes the database value directly to projectIdentity;
+    // unlike Droid there is no string type check or trim at this boundary.
+    let path = devin_scalar_string_or_empty(value);
+    path_project_identity(&path, data_dir)
+}
+
+fn devin_answer_from_row(
+    row: &DevinSessionRow,
+    project_context: CatalogProjectContext<'_>,
+) -> Option<TitleAnswer> {
+    let started_at = devin_iso_from_unix_seconds(&row.created_at);
+    let last_used_at = devin_iso_from_unix_seconds(&row.last_activity_at);
+    let title = devin_trimmed_scalar_string(&row.title);
+    let project = devin_project(
+        &row.working_directory,
+        project_context.resolve_projects,
+        project_context.data_dir,
+    );
+    if started_at.is_empty() && last_used_at.is_empty() && title.is_empty() && project.is_none() {
+        return None;
+    }
+    Some(TitleAnswer {
+        title: (!title.is_empty()).then_some(title),
+        preserve_title: true,
+        project,
+        started_at: (!started_at.is_empty()).then_some(started_at),
+        last_used_at: (!last_used_at.is_empty()).then_some(last_used_at),
+        ..TitleAnswer::default()
+    })
+}
+
+fn resolve_devin_session_metadata_for_paths(
+    session_ids: &[String],
+    db_paths: &[PathBuf],
+    cache: &mut DevinTitleCache,
+    project_context: CatalogProjectContext<'_>,
+) -> HashMap<String, TitleAnswer> {
+    let mut out = HashMap::new();
+    if session_ids.is_empty() {
+        return out;
+    }
+    for db_path in db_paths {
+        let rows = devin_rows_for_db(db_path, cache);
+        if rows.is_empty() {
+            continue;
+        }
+        for session_id in session_ids {
+            if out.contains_key(session_id) {
+                continue;
+            }
+            let Some(row) = rows.get(session_id) else {
+                continue;
+            };
+            if let Some(answer) = devin_answer_from_row(row, project_context) {
+                out.insert(session_id.clone(), answer);
+            }
+        }
+    }
+    out
+}
+
+fn resolve_devin_titles_with_env_roots(
+    session_ids: &[String],
+    home: &Path,
+    env: &HashMap<String, String>,
+    cache: &mut DevinTitleCache,
+    project_context: CatalogProjectContext<'_>,
+    use_env_roots: bool,
+) -> HashMap<String, TitleAnswer> {
+    let paths = devin_cli_db_paths(home, env, crate::pricing::host_platform(), use_env_roots);
+    resolve_devin_session_metadata_for_paths(session_ids, &paths, cache, project_context)
+}
+
+fn resolve_devin_titles(
+    session_ids: &[String],
+    home: &Path,
+    env: &HashMap<String, String>,
+    cache: &mut DevinTitleCache,
+    project_context: CatalogProjectContext<'_>,
+) -> HashMap<String, TitleAnswer> {
+    resolve_devin_titles_with_env_roots(session_ids, home, env, cache, project_context, true)
 }
 
 fn resolve_claude_titles(
@@ -5909,6 +6275,11 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
         .filter(|(client, _)| client == "droid")
         .map(|(_, id)| id.clone())
         .collect::<Vec<_>>();
+    let devin_ids = refs
+        .iter()
+        .filter(|(client, _)| client == "devin")
+        .map(|(_, id)| id.clone())
+        .collect::<Vec<_>>();
     let antigravity_ids = refs
         .iter()
         .filter(|(client, _)| client == "antigravity")
@@ -5952,6 +6323,15 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
     }
     for (key, answer) in resolve_droid_index_titles(&droid_ids, home, project_context) {
         answers.insert(format!("droid:{key}"), answer);
+    }
+    for (key, answer) in resolve_devin_titles(
+        &devin_ids,
+        home,
+        env,
+        &mut title_cache.devin,
+        project_context,
+    ) {
+        answers.insert(format!("devin:{key}"), answer);
     }
     for (key, answer) in resolve_antigravity_titles(
         &antigravity_ids,
@@ -11939,5 +12319,744 @@ mod tests {
             scan_derived["month"]["sessions"]["droid:s"]["projectId"], "scan-native-month",
             "propagation keeps the existing scan-native priority contract"
         );
+    }
+
+    fn sqlite_test_value(value: &Value) -> rusqlite::types::Value {
+        match value {
+            Value::Null => rusqlite::types::Value::Null,
+            Value::Bool(value) => rusqlite::types::Value::Integer(i64::from(*value)),
+            Value::Number(number) => {
+                if let Some(value) = number.as_i64() {
+                    rusqlite::types::Value::Integer(value)
+                } else {
+                    rusqlite::types::Value::Real(number.as_f64().unwrap_or(f64::NAN))
+                }
+            }
+            Value::String(text) => rusqlite::types::Value::Text(text.clone()),
+            Value::Array(items) => rusqlite::types::Value::Blob(
+                items
+                    .iter()
+                    .filter_map(|item| item.as_u64().map(|byte| byte as u8))
+                    .collect(),
+            ),
+            Value::Object(_) => rusqlite::types::Value::Text(jssemantics::string_convert(value)),
+        }
+    }
+
+    fn write_devin_db(path: &Path, wide: bool, rows: &[Vec<Value>]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let db = Connection::open(path).unwrap();
+        let schema = if wide {
+            "CREATE TABLE sessions (id, title, working_directory, created_at, last_activity_at)"
+        } else {
+            "CREATE TABLE sessions (id, created_at, last_activity_at)"
+        };
+        db.execute_batch(schema).unwrap();
+        for row in rows {
+            let placeholders = row.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!("INSERT INTO sessions VALUES ({placeholders})");
+            let bound = row.iter().map(sqlite_test_value).collect::<Vec<_>>();
+            db.execute(&sql, rusqlite::params_from_iter(bound)).unwrap();
+        }
+    }
+
+    fn devin_home_db(root: &Path) -> PathBuf {
+        root.join(".local/share/devin/cli/sessions.db")
+    }
+
+    fn write_devin_home_db(root: &Path, wide: bool, rows: &[Vec<Value>]) -> PathBuf {
+        let path = devin_home_db(root);
+        write_devin_db(&path, wide, rows);
+        path
+    }
+
+    fn devin_project_context(root: &Path, resolve_projects: bool) -> CatalogProjectContext<'_> {
+        CatalogProjectContext {
+            resolve_projects,
+            data_dir: root,
+            windows_file_urls: false,
+        }
+    }
+
+    fn resolve_devin_home(
+        root: &Path,
+        cache: &mut DevinTitleCache,
+        ids: &[&str],
+        resolve_projects: bool,
+    ) -> HashMap<String, TitleAnswer> {
+        let env = HashMap::new();
+        resolve_devin_titles(
+            &ids.iter().map(|id| String::from(*id)).collect::<Vec<_>>(),
+            root,
+            &env,
+            cache,
+            devin_project_context(root, resolve_projects),
+        )
+    }
+
+    fn apply_devin_rows_with_projects(
+        root: &Path,
+        state: &mut SessionTitleState,
+        cache: &mut SessionTitleCache,
+        today: Value,
+        resolve_projects: bool,
+    ) -> Value {
+        let env = HashMap::new();
+        let mut periods = Map::new();
+        periods.insert(String::from("today"), today);
+        apply_session_title_metadata_with_cache_and_projects(
+            &mut periods,
+            root,
+            &env,
+            state,
+            true,
+            cache,
+            devin_project_context(root, resolve_projects),
+        );
+        periods.remove("today").unwrap()
+    }
+
+    #[test]
+    fn devin_wide_rows_and_narrow_schema_fallback_follow_js_contract() {
+        let root = temp_root("devin-wide");
+        write_devin_home_db(
+            &root,
+            true,
+            &[
+                vec![
+                    Value::from("titled"),
+                    Value::from("  alpha   beta  "),
+                    Value::from("/workspace/devin-private"),
+                    Value::from(1),
+                    Value::from(4),
+                ],
+                vec![
+                    Value::from("nulltitle"),
+                    Value::Null,
+                    Value::Null,
+                    Value::from(2),
+                    Value::from(3),
+                ],
+                vec![
+                    Value::from("texttime"),
+                    Value::Null,
+                    Value::Null,
+                    Value::from("1.5"),
+                    Value::from("2.5"),
+                ],
+                vec![
+                    Value::from("no-evidence"),
+                    Value::from(0),
+                    Value::Null,
+                    Value::Null,
+                    Value::from(0),
+                ],
+            ],
+        );
+        let mut cache = DevinTitleCache::default();
+        let resolved = resolve_devin_home(
+            &root,
+            &mut cache,
+            &["titled", "nulltitle", "texttime", "no-evidence"],
+            true,
+        );
+        let titled = &resolved["titled"];
+        assert_eq!(titled.title.as_deref(), Some("alpha   beta"));
+        assert_eq!(
+            titled.started_at.as_deref(),
+            Some("1970-01-01T00:00:01.000Z")
+        );
+        assert_eq!(
+            titled.last_used_at.as_deref(),
+            Some("1970-01-01T00:00:04.000Z")
+        );
+        let expected = crate::sessionmeta::project_identity("/workspace/devin-private", &root);
+        assert_eq!(
+            titled.project.as_ref().map(|project| project.0.as_str()),
+            expected["projectId"].as_str()
+        );
+        assert_eq!(
+            titled.project.as_ref().map(|project| project.1.as_str()),
+            Some("devin-private")
+        );
+        let untitled = &resolved["nulltitle"];
+        assert_eq!(
+            untitled.title, None,
+            "probe: null takes the || '' branch; it never becomes the string 'null'"
+        );
+        assert_eq!(
+            untitled.started_at.as_deref(),
+            Some("1970-01-01T00:00:02.000Z")
+        );
+        assert_eq!(
+            resolved["texttime"].started_at.as_deref(),
+            Some("1970-01-01T00:00:01.500Z"),
+            "SQLite text timestamps use the same JavaScript Number conversion"
+        );
+        assert_eq!(
+            resolved["texttime"].last_used_at.as_deref(),
+            Some("1970-01-01T00:00:02.500Z")
+        );
+        assert!(!resolved.contains_key("no-evidence"));
+
+        let narrow_root = temp_root("devin-narrow");
+        write_devin_home_db(
+            &narrow_root,
+            false,
+            &[vec![Value::from("old"), Value::from(5), Value::from(6)]],
+        );
+        let mut narrow_cache = DevinTitleCache::default();
+        let narrow = resolve_devin_home(&narrow_root, &mut narrow_cache, &["old"], true);
+        let row = &narrow["old"];
+        assert_eq!(row.started_at.as_deref(), Some("1970-01-01T00:00:05.000Z"));
+        assert_eq!(
+            row.last_used_at.as_deref(),
+            Some("1970-01-01T00:00:06.000Z")
+        );
+        assert_eq!(row.title, None);
+        assert_eq!(row.project, None);
+    }
+
+    #[test]
+    fn devin_only_missing_column_errors_downgrade_to_the_narrow_query() {
+        let mut narrow_calls = 0;
+        let missing =
+            devin_rows_from_wide_result(Err(String::from("no such column: title")), || {
+                narrow_calls += 1;
+                Ok(HashMap::new())
+            });
+        assert!(missing.is_some());
+        assert_eq!(narrow_calls, 1);
+
+        let mut busy_narrow_calls = 0;
+        let busy = devin_rows_from_wide_result(Err(String::from("database is locked")), || {
+            busy_narrow_calls += 1;
+            Ok(HashMap::new())
+        });
+        assert!(busy.is_none(), "SQLITE_BUSY must stay a failed read");
+        assert_eq!(
+            busy_narrow_calls, 0,
+            "non-missing-column failures never probe the narrow query"
+        );
+    }
+
+    #[test]
+    fn devin_busy_read_is_not_cached_and_retries_the_unchanged_fingerprint() {
+        let root = temp_root("devin-busy");
+        let path = write_devin_home_db(
+            &root,
+            true,
+            &[vec![
+                Value::from("s"),
+                Value::from("Recovered"),
+                Value::Null,
+                Value::from(1),
+                Value::from(2),
+            ]],
+        );
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let mut cache = DevinTitleCache::default();
+        assert!(resolve_devin_home(&root, &mut cache, &["s"], true).is_empty());
+        assert!(
+            cache.stores.is_empty(),
+            "a failed read must not cache even an empty row set"
+        );
+        writer.execute_batch("ROLLBACK").unwrap();
+        drop(writer);
+        let resolved = resolve_devin_home(&root, &mut cache, &["s"], true);
+        assert_eq!(resolved["s"].title.as_deref(), Some("Recovered"));
+    }
+
+    #[test]
+    fn devin_successful_empty_reads_cache_and_fingerprint_includes_main_and_wal() {
+        let root = temp_root("devin-cache");
+        let path = write_devin_home_db(&root, true, &[]);
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let read_count = reads.clone();
+        let mut reader = move |_| {
+            read_count.set(read_count.get() + 1);
+            Some(HashMap::new())
+        };
+        let mut cache = DevinTitleCache::default();
+        assert!(devin_rows_for_db_with_reader(&path, &mut cache, &mut reader).is_empty());
+        assert!(devin_rows_for_db_with_reader(&path, &mut cache, &mut reader).is_empty());
+        assert_eq!(reads.get(), 1, "successful empty reads are cacheable");
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
+        let _ = devin_rows_for_db_with_reader(&path, &mut cache, &mut reader);
+        assert_eq!(
+            reads.get(),
+            2,
+            "main size/mtime changes invalidate the cache"
+        );
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2_000),
+        )
+        .unwrap();
+        let _ = devin_rows_for_db_with_reader(&path, &mut cache, &mut reader);
+        assert_eq!(
+            reads.get(),
+            3,
+            "mtime-only main changes invalidate the cache"
+        );
+
+        let wal = PathBuf::from(format!("{}-wal", path.to_string_lossy()));
+        std::fs::write(&wal, b"w").unwrap();
+        let _ = devin_rows_for_db_with_reader(&path, &mut cache, &mut reader);
+        assert_eq!(
+            reads.get(),
+            4,
+            "a wal sibling appearing invalidates the cache"
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&wal)
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
+        let _ = devin_rows_for_db_with_reader(&path, &mut cache, &mut reader);
+        assert_eq!(
+            reads.get(),
+            5,
+            "wal size/mtime changes invalidate the cache"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(devin_rows_for_db_with_reader(&path, &mut cache, &mut reader).is_empty());
+        assert_eq!(
+            reads.get(),
+            5,
+            "a missing main file is no evidence and is never opened"
+        );
+    }
+
+    #[test]
+    fn devin_multidb_first_hit_wins_and_duplicate_ids_use_last_write() {
+        let root = temp_root("devin-multidb");
+        write_devin_home_db(
+            &root,
+            true,
+            &[
+                vec![
+                    Value::from("dup"),
+                    Value::from("first"),
+                    Value::Null,
+                    Value::from(1),
+                    Value::from(2),
+                ],
+                vec![
+                    Value::from("dup"),
+                    Value::from("second"),
+                    Value::Null,
+                    Value::from(3),
+                    Value::from(4),
+                ],
+                vec![
+                    Value::from("only-first"),
+                    Value::from("first only"),
+                    Value::Null,
+                    Value::from(5),
+                    Value::from(6),
+                ],
+            ],
+        );
+        write_devin_db(
+            &root.join("AppData/Roaming/devin/cli/sessions.db"),
+            true,
+            &[
+                vec![
+                    Value::from("dup"),
+                    Value::from("fallback"),
+                    Value::Null,
+                    Value::from(7),
+                    Value::from(8),
+                ],
+                vec![
+                    Value::from("only-second"),
+                    Value::from("second only"),
+                    Value::Null,
+                    Value::from(9),
+                    Value::from(10),
+                ],
+            ],
+        );
+        let env = HashMap::new();
+        let paths = devin_cli_db_paths(&root, &env, "linux", true);
+        let mut cache = DevinTitleCache::default();
+        let ids = ["dup", "only-first", "only-second"].map(String::from);
+        let resolved = resolve_devin_session_metadata_for_paths(
+            &ids,
+            &paths,
+            &mut cache,
+            devin_project_context(&root, true),
+        );
+        assert_eq!(resolved["dup"].title.as_deref(), Some("second"));
+        assert_eq!(
+            resolved["dup"].started_at.as_deref(),
+            Some("1970-01-01T00:00:03.000Z")
+        );
+        assert_eq!(resolved["only-first"].title.as_deref(), Some("first only"));
+        assert_eq!(
+            resolved["only-second"].title.as_deref(),
+            Some("second only")
+        );
+    }
+
+    #[test]
+    fn devin_unix_second_conversion_matches_js_number_and_date_edges() {
+        let cases = [
+            (DevinSqlScalar::Number(1.0), "1970-01-01T00:00:01.000Z"),
+            (
+                DevinSqlScalar::Text(String::from("1")),
+                "1970-01-01T00:00:01.000Z",
+            ),
+            (
+                DevinSqlScalar::Text(String::from(" 1.5 ")),
+                "1970-01-01T00:00:01.500Z",
+            ),
+            (DevinSqlScalar::Number(-1.0), "1969-12-31T23:59:59.000Z"),
+            (DevinSqlScalar::Number(-0.0015), "1969-12-31T23:59:59.999Z"),
+            (DevinSqlScalar::Number(0.000001), "1970-01-01T00:00:00.000Z"),
+            (
+                DevinSqlScalar::Number(8_640_000_000_000.0),
+                "+275760-09-13T00:00:00.000Z",
+            ),
+            (DevinSqlScalar::Blob(vec![50]), "1970-01-01T00:00:50.000Z"),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(devin_iso_from_unix_seconds(&value), expected);
+        }
+        for value in [
+            DevinSqlScalar::Null,
+            DevinSqlScalar::Number(0.0),
+            DevinSqlScalar::Text(String::from("0")),
+            DevinSqlScalar::Text(String::from("NaN")),
+            DevinSqlScalar::Text(String::from("not numeric")),
+            DevinSqlScalar::Number(8_640_000_000_001.0),
+            DevinSqlScalar::Number(-8_640_000_000_001.0),
+            DevinSqlScalar::Blob(vec![49, 50]),
+        ] {
+            assert_eq!(devin_iso_from_unix_seconds(&value), "");
+        }
+    }
+
+    #[test]
+    fn devin_empty_and_long_titles_are_field_absence_not_clears_or_truncation() {
+        let root = temp_root("devin-title-exact");
+        let long_title = format!("{}   end", "x".repeat(160));
+        write_devin_home_db(
+            &root,
+            true,
+            &[
+                vec![
+                    Value::from("empty"),
+                    Value::from("   "),
+                    Value::Null,
+                    Value::from(1),
+                    Value::from(2),
+                ],
+                vec![
+                    Value::from("long"),
+                    Value::from(format!("  {long_title}  ")),
+                    Value::Null,
+                    Value::from(1),
+                    Value::from(2),
+                ],
+            ],
+        );
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let today = apply_devin_rows_with_projects(
+            &root,
+            &mut state,
+            &mut cache,
+            serde_json::json!({"sessions":{
+                "devin:empty":{"client":"devin","sessionId":"empty","title":"Existing","totalTokens":1},
+                "devin:long":{"client":"devin","sessionId":"long","totalTokens":1}
+            }}),
+            true,
+        );
+        assert_eq!(today["sessions"]["devin:empty"]["title"], "Existing");
+        assert_eq!(
+            today["sessions"]["devin:long"]["title"],
+            Value::String(long_title),
+            "Devin titles keep trim-only semantics: no whitespace collapse or code-point cap"
+        );
+    }
+
+    #[test]
+    fn devin_project_identity_uses_the_raw_js_scalar_conversion() {
+        assert_eq!(devin_trimmed_scalar_string(&DevinSqlScalar::Null), "");
+        assert_eq!(
+            devin_trimmed_scalar_string(&DevinSqlScalar::Number(0.0)),
+            ""
+        );
+        assert_eq!(
+            devin_trimmed_scalar_string(&DevinSqlScalar::Blob(vec![50])),
+            "50"
+        );
+
+        let root = temp_root("devin-project-scalars");
+        write_devin_home_db(
+            &root,
+            true,
+            &[
+                vec![
+                    Value::from("numeric"),
+                    Value::Null,
+                    Value::from(5),
+                    Value::from(1),
+                    Value::from(2),
+                ],
+                vec![
+                    Value::from("empty"),
+                    Value::Null,
+                    Value::from("  "),
+                    Value::from(1),
+                    Value::from(2),
+                ],
+                vec![
+                    Value::from("null"),
+                    Value::Null,
+                    Value::Null,
+                    Value::from(1),
+                    Value::from(2),
+                ],
+            ],
+        );
+        let mut cache = DevinTitleCache::default();
+        let resolved = resolve_devin_home(&root, &mut cache, &["numeric", "empty", "null"], true);
+        assert_eq!(
+            resolved["numeric"]
+                .project
+                .as_ref()
+                .map(|project| project.1.as_str()),
+            Some("5")
+        );
+        assert_eq!(resolved["empty"].project, None);
+        assert_eq!(resolved["null"].project, None);
+
+        let mut disabled_cache = DevinTitleCache::default();
+        let disabled = resolve_devin_home(&root, &mut disabled_cache, &["numeric"], false);
+        assert_eq!(disabled["numeric"].project, None);
+    }
+
+    #[test]
+    fn devin_scoped_home_uses_an_empty_environment_for_database_paths() {
+        let root = temp_root("devin-scoped-env");
+        let env = HashMap::from([(
+            String::from("XDG_DATA_HOME"),
+            String::from("/redirected/xdg"),
+        )]);
+        let host = devin_cli_db_paths(&root, &env, "linux", true);
+        assert_eq!(
+            host[0],
+            PathBuf::from("/redirected/xdg/devin/cli/sessions.db")
+        );
+        let scoped = devin_cli_db_paths(&root, &env, "linux", false);
+        assert_eq!(scoped[0], root.join(".local/share/devin/cli/sessions.db"));
+
+        write_devin_home_db(
+            &root,
+            true,
+            &[vec![
+                Value::from("s"),
+                Value::from("Scoped"),
+                Value::Null,
+                Value::from(1),
+                Value::from(2),
+            ]],
+        );
+        let mut cache = DevinTitleCache::default();
+        let resolved = resolve_devin_titles_with_env_roots(
+            &[String::from("s")],
+            &root,
+            &env,
+            &mut cache,
+            devin_project_context(&root, true),
+            false,
+        );
+        assert_eq!(resolved["s"].title.as_deref(), Some("Scoped"));
+    }
+
+    #[test]
+    fn devin_scan_reconcile_project_priority_privacy_and_turn_boundary_are_stable() {
+        let root = temp_root("devin-apply");
+        write_devin_home_db(
+            &root,
+            true,
+            &[
+                vec![
+                    Value::from("scan"),
+                    Value::from("Db title"),
+                    Value::from("/workspace/private-devin"),
+                    Value::from(2),
+                    Value::from(4),
+                ],
+                vec![
+                    Value::from("plain"),
+                    Value::from("Db title"),
+                    Value::from("/workspace/private-devin"),
+                    Value::from(2),
+                    Value::from(4),
+                ],
+            ],
+        );
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let today = apply_devin_rows_with_projects(
+            &root,
+            &mut state,
+            &mut cache,
+            serde_json::json!({"sessions":{
+                "devin:scan":{"client":"devin","sessionId":"scan","totalTokens":7,"costUsd":0.5,"turnEnded":true,
+                    "projectId":"scan-project","projectLabel":"Scan","startedAt":"1970-01-01T00:00:01.000Z","lastUsedAt":"1970-01-01T00:00:05.000Z","nativeSessions":[{"state":"running"}]},
+                "devin:plain":{"client":"devin","sessionId":"plain","totalTokens":3,"costUsd":0.25,
+                    "startedAt":"1970-01-01T00:00:03.000Z","lastUsedAt":"1970-01-01T00:00:03.000Z"}
+            }}),
+            true,
+        );
+        let scan = &today["sessions"]["devin:scan"];
+        assert_eq!(scan["title"], "Db title");
+        assert_eq!(
+            scan["projectId"], "scan-project",
+            "scan-native attribution wins"
+        );
+        assert_eq!(
+            scan["startedAt"], "1970-01-01T00:00:01.000Z",
+            "earlier scan start never regresses"
+        );
+        assert_eq!(
+            scan["lastUsedAt"], "1970-01-01T00:00:05.000Z",
+            "later scan activity never regresses"
+        );
+        assert_eq!(scan["turnEnded"], true);
+        assert_eq!(scan["totalTokens"], 7);
+        assert_eq!(scan["costUsd"], 0.5);
+        assert!(scan.get("nativeSessions").is_some());
+
+        let plain = &today["sessions"]["devin:plain"];
+        assert_eq!(plain["projectLabel"], "private-devin");
+        assert_eq!(plain["startedAt"], "1970-01-01T00:00:02.000Z");
+        assert_eq!(plain["lastUsedAt"], "1970-01-01T00:00:04.000Z");
+        assert!(
+            plain.get("turnEnded").is_none(),
+            "Devin must not synthesize turn evidence"
+        );
+        let serialized = format!(
+            "{}{}",
+            serde_json::to_string(&today).unwrap(),
+            serde_json::to_string(&state.metadata_cache).unwrap()
+        );
+        assert!(!serialized.contains("/workspace/private-devin"));
+    }
+
+    #[test]
+    fn devin_no_answer_or_absent_fields_do_not_clear_existing_row_evidence() {
+        for (name, write_valid_db) in [("missing", false), ("malformed", false), ("partial", true)]
+        {
+            let root = temp_root(&format!("devin-preserve-{name}"));
+            if name == "malformed" {
+                let path = devin_home_db(&root);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, b"not sqlite").unwrap();
+            } else if write_valid_db {
+                write_devin_home_db(
+                    &root,
+                    true,
+                    &[vec![
+                        Value::from("s"),
+                        Value::Null,
+                        Value::Null,
+                        Value::from(2),
+                        Value::Null,
+                    ]],
+                );
+            }
+            let mut state = SessionTitleState::default();
+            let mut cache = SessionTitleCache::default();
+            let today = apply_devin_rows_with_projects(
+                &root,
+                &mut state,
+                &mut cache,
+                serde_json::json!({"sessions":{"devin:s":{
+                    "client":"devin","sessionId":"s","title":"Existing","projectId":"existing-project","projectLabel":"Existing",
+                    "startedAt":"2026-01-01T00:00:00.000Z","lastUsedAt":"2026-01-02T00:00:00.000Z","turnEnded":true,"totalTokens":7,"costUsd":0.5
+                }}}),
+                true,
+            );
+            let row = &today["sessions"]["devin:s"];
+            assert_eq!(
+                row["title"], "Existing",
+                "{name}: absent title evidence is not a clear"
+            );
+            assert_eq!(row["projectId"], "existing-project");
+            assert_eq!(row["turnEnded"], true);
+            assert_eq!(row["totalTokens"], 7);
+            assert_eq!(row["costUsd"], 0.5);
+            if name == "partial" {
+                assert_eq!(
+                    row["startedAt"], "1970-01-01T00:00:02.000Z",
+                    "a present field can reconcile backward"
+                );
+                assert_eq!(
+                    row["lastUsedAt"], "2026-01-02T00:00:00.000Z",
+                    "an absent field never clears or regresses activity"
+                );
+            } else {
+                assert_eq!(row["startedAt"], "2026-01-01T00:00:00.000Z");
+                assert_eq!(row["lastUsedAt"], "2026-01-02T00:00:00.000Z");
+            }
+        }
+    }
+
+    #[test]
+    fn devin_watch_propagation_copies_metadata_without_usage_changes() {
+        let root = temp_root("devin-propagation");
+        write_devin_home_db(
+            &root,
+            true,
+            &[vec![
+                Value::from("s"),
+                Value::from("Devin propagated"),
+                Value::from("/workspace/devin-prop"),
+                Value::from(1),
+                Value::from(4),
+            ]],
+        );
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let today = apply_devin_rows_with_projects(
+            &root,
+            &mut state,
+            &mut cache,
+            serde_json::json!({"sessions":{"devin:s":{"client":"devin","sessionId":"s","totalTokens":11,"costUsd":0.5}}}),
+            true,
+        );
+        let mut derived = Map::new();
+        derived.insert(
+            String::from("month"),
+            serde_json::json!({"sessions":{"devin:s":{"client":"devin","sessionId":"s","totalTokens":101,"costUsd":2.5}}}),
+        );
+        let mut propagation = state.propagation_metadata();
+        crate::sessionpropagation::propagate_today_projects(&today, &mut derived, &mut propagation);
+        let row = &derived["month"]["sessions"]["devin:s"];
+        assert_eq!(row["title"], "Devin propagated");
+        assert_eq!(row["projectLabel"], "devin-prop");
+        assert_eq!(row["startedAt"], "1970-01-01T00:00:01.000Z");
+        assert_eq!(row["lastUsedAt"], "1970-01-01T00:00:04.000Z");
+        assert!(row.get("turnEnded").is_none());
+        assert_eq!(row["totalTokens"], 101);
+        assert_eq!(row["costUsd"], 2.5);
+        assert!(row.get("nativeSessions").is_none());
     }
 }
