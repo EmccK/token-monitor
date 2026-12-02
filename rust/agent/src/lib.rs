@@ -82,6 +82,7 @@ pub mod cursorusageevents;
 pub mod cursorusagesource;
 pub mod dailyhistoryarchive;
 pub mod dotenv;
+pub mod dshsession;
 pub mod hostmeta;
 pub mod nativerange;
 pub mod ompreconciliation;

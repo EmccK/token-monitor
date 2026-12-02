@@ -5574,6 +5574,196 @@ else: print(json.dumps({'entries':[dict(row)]}))
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn watch_applies_dsh_transcript_metadata_without_usage_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-dsh-transcript-watch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let collected_ms = collection_clock_ms();
+        let today_key = local_today_key(collected_ms).unwrap();
+        let script = r#"#!/usr/bin/env python3
+import json,sys
+args=sys.argv[1:]
+row={'client':'dsh','sessionId':'session_d','totalTokens':10,'inputTokens':6,'outputTokens':4,'cacheReadTokens':0,'cacheCreationTokens':0,'costUsd':0.5,'messageCount':1,'model':'scan-model','date':'__TODAY__'}
+if '--help' in args or '-h' in args: print('Usage: tokscale [options] [command]\n--client <clients> [possible values: dsh]')
+elif '--window' in args:
+ w={};i=0
+ while i<len(args):
+  if args[i]=='--window' and i+1<len(args): w[args[i+1].split(':',1)[0]]={'entries':[dict(row)]};i+=2
+  else:i+=1
+ print(json.dumps({'schemaVersion':1,'windows':w}))
+else: print(json.dumps({'entries':[dict(row)]}))
+"#
+        .replace("__TODAY__", &today_key);
+        let command = fake_tokscale(&script, "dsh-transcript-watch-test");
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let config = crate::config::config_from(
+            &[
+                String::from("--clients"),
+                String::from("dsh"),
+                String::from("--projects"),
+                String::from("1"),
+                String::from("--history"),
+                String::from("0"),
+            ],
+            &env,
+            "dsh-transcript-watch-test",
+        );
+        let transcript = home.join(".dsh/sessions/project/session_d/session.jsonl.zstd");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let encode = |text: &str| zstd::stream::encode_all(text.as_bytes(), 1).unwrap();
+        let header = serde_json::json!({
+            "type":"session",
+            "id":"session_d",
+            "createdAt":1750000000000_i64,
+            "cwd":"/workspace/private-dsh"
+        })
+        .to_string()
+            + "\n";
+        let initial_title = serde_json::json!({
+            "type":"session/title",
+            "data":{"title":"  Initial   DSH title  "}
+        })
+        .to_string()
+            + "\n";
+        let private_noise = concat!(
+            "{\"type\":\"message\",\"data\":{\"content\":\"private prompt\"}}\n",
+            "{\"type\":\"tool\",\"data\":{\"output\":\"private tool output\"}}\n"
+        );
+        let mut initial_bytes = encode(&header);
+        initial_bytes.extend_from_slice(&encode(&(initial_title + private_noise)));
+        std::fs::write(&transcript, &initial_bytes).unwrap();
+        let file_iso = |path: &PathBuf| {
+            let metadata = std::fs::metadata(path).unwrap();
+            let duration = metadata
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            crate::archivehelpers::iso_string(
+                (duration.as_secs() * 1000 + u64::from(duration.subsec_millis())) as i64,
+            )
+        };
+        let initial_mtime_iso = file_iso(&transcript);
+        let mut state = CollectionState::default();
+        macro_rules! collect_once {
+            ($mode:expr,$at:expr) => {
+                collect_usage_once_with_command(
+                    &config,
+                    &env,
+                    &data_dir,
+                    "dsh-transcript-host",
+                    $mode,
+                    &mut state,
+                    None,
+                    &command,
+                    $at,
+                    Some("UTC"),
+                )
+                .await
+                .unwrap()
+            };
+        }
+        let initial = collect_once!(
+            CollectionMode::Full {
+                force_history: false
+            },
+            collected_ms
+        );
+        let expected_project =
+            crate::sessionmeta::project_identity("/workspace/private-dsh", &data_dir);
+        for period in ["today", "month", "allTime"] {
+            let row = &initial.summary[period]["sessions"]["dsh:session_d"];
+            assert_eq!(row["title"], "  Initial   DSH title  ", "{period}");
+            assert_eq!(
+                row["startedAt"],
+                crate::archivehelpers::iso_string(1750000000000),
+                "{period}"
+            );
+            assert_eq!(row["lastUsedAt"], initial_mtime_iso, "{period}");
+            assert_eq!(row["projectId"], expected_project["projectId"], "{period}");
+            assert_eq!(row["projectLabel"], "private-dsh", "{period}");
+            assert_eq!(row["totalTokens"], 10, "{period}");
+            assert_eq!(row["costUsd"], 0.5, "{period}");
+        }
+
+        let renamed_title = serde_json::json!({
+            "type":"session/title",
+            "data":{"title":"  Renamed   DSH title  "}
+        })
+        .to_string()
+            + "\n";
+        let mut output = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        output.write_all(&encode(&renamed_title)).unwrap();
+        output.sync_all().unwrap();
+        drop(output);
+        let renamed_mtime_iso = file_iso(&transcript);
+        let renamed = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false
+            },
+            collected_ms + 1000
+        );
+        for period in ["today", "month", "allTime"] {
+            let row = &renamed.summary[period]["sessions"]["dsh:session_d"];
+            let before = &initial.summary[period]["sessions"]["dsh:session_d"];
+            assert_eq!(row["title"], "  Renamed   DSH title  ", "{period}");
+            assert_eq!(row["lastUsedAt"], renamed_mtime_iso, "{period}");
+            assert_eq!(row["startedAt"], before["startedAt"], "{period}");
+            assert_eq!(row["projectId"], before["projectId"], "{period}");
+            assert_eq!(row["totalTokens"], before["totalTokens"], "{period}");
+            assert_eq!(row["costUsd"], before["costUsd"], "{period}");
+            assert_eq!(row.get("turnEnded"), before.get("turnEnded"), "{period}");
+            assert_eq!(
+                row.get("contextTokens"),
+                before.get("contextTokens"),
+                "{period}"
+            );
+            assert_eq!(
+                row.get("contextWindow"),
+                before.get("contextWindow"),
+                "{period}"
+            );
+            assert_eq!(
+                row.get("nativeSessions"),
+                before.get("nativeSessions"),
+                "{period}"
+            );
+        }
+        let upload = crate::upload::build_upload_payload(&renamed.summary).unwrap();
+        let serialized = format!(
+            "{}{}{}",
+            serde_json::to_string(&renamed.summary).unwrap(),
+            serde_json::to_string(&upload).unwrap(),
+            serde_json::to_string(&state.usage_anchor.as_ref().map(|anchor| {
+                serde_json::json!({
+                    "today": anchor.today,
+                    "month": anchor.month,
+                    "allTime": anchor.all_time,
+                    "catalogProjects": anchor.catalog_projects,
+                })
+            }))
+            .unwrap()
+        );
+        assert!(!serialized.contains("/workspace/private-dsh"));
+        assert!(!serialized.contains(".dsh/sessions"));
+        assert!(!serialized.contains("session.jsonl.zstd"));
+        assert!(!serialized.contains("private prompt"));
+        assert!(!serialized.contains("private tool output"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn watch_applies_opencode_db_metadata_without_usage_changes() {
         let root = std::env::temp_dir().join(format!(
             "token-monitor-agent-opencode-db-watch-{}",

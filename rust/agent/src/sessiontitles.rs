@@ -264,6 +264,7 @@ pub struct SessionTitleCache {
     buddy: BuddyTitleCache,
     devin: DevinTitleCache,
     zcode: ZcodeTitleCache,
+    dsh: crate::dshsession::DshSessionCache,
 }
 
 impl SessionTitleCache {
@@ -5138,6 +5139,57 @@ fn resolve_kimi_titles(
     resolve_kimi_titles_with_env_roots(session_ids, home, env, project_context, true, platform)
 }
 
+fn resolve_dsh_titles(
+    session_ids: &[String],
+    home: &Path,
+    env: &HashMap<String, String>,
+    dsh_cache: &mut crate::dshsession::DshSessionCache,
+    project_context: CatalogProjectContext<'_>,
+) -> HashMap<String, TitleAnswer> {
+    let platform = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        _ => "linux",
+    };
+    let metadata = crate::dshsession::resolve_dsh_session_metadata(
+        session_ids,
+        home,
+        env,
+        dsh_cache,
+        true,
+        platform,
+    );
+    let mut answers = HashMap::new();
+    for (session_id, metadata) in metadata {
+        let project = if project_context.resolve_projects {
+            metadata
+                .project_path
+                .as_deref()
+                .and_then(|path| path_project_identity(path, project_context.data_dir))
+        } else {
+            None
+        };
+        let title = (!metadata.title.is_empty()).then_some(metadata.title);
+        let started_at = (!metadata.started_at.is_empty()).then_some(metadata.started_at);
+        let last_used_at = (!metadata.last_used_at.is_empty()).then_some(metadata.last_used_at);
+        if project.is_none() && title.is_none() && started_at.is_none() && last_used_at.is_none() {
+            continue;
+        }
+        answers.insert(
+            session_id,
+            TitleAnswer {
+                title,
+                preserve_title: true,
+                project,
+                started_at,
+                last_used_at,
+                ..TitleAnswer::default()
+            },
+        );
+    }
+    answers
+}
+
 fn resolve_claude_titles(
     session_ids: &[String],
     home: &Path,
@@ -7723,6 +7775,11 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
         .filter(|(client, _)| client == "kimi")
         .map(|(_, id)| id.clone())
         .collect::<Vec<_>>();
+    let dsh_ids = refs
+        .iter()
+        .filter(|(client, _)| client == "dsh")
+        .map(|(_, id)| id.clone())
+        .collect::<Vec<_>>();
     let antigravity_ids = refs
         .iter()
         .filter(|(client, _)| client == "antigravity")
@@ -7787,6 +7844,11 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
     }
     for (key, answer) in resolve_kimi_titles(&kimi_ids, home, env, project_context) {
         answers.insert(format!("kimi:{key}"), answer);
+    }
+    for (key, answer) in
+        resolve_dsh_titles(&dsh_ids, home, env, &mut title_cache.dsh, project_context)
+    {
+        answers.insert(format!("dsh:{key}"), answer);
     }
     for (key, answer) in resolve_antigravity_titles(
         &antigravity_ids,
@@ -16768,5 +16830,227 @@ mod tests {
         assert!(!serialized.contains("/workspace/private-kimi"));
         assert!(!serialized.contains("state.json"));
         assert!(!serialized.contains(".kimi-code"));
+    }
+
+    fn write_dsh_transcript(
+        home: &Path,
+        session_id: &str,
+        bytes: &[u8],
+        versioned: bool,
+    ) -> PathBuf {
+        let dir = home.join(".dsh/sessions/project").join(session_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(if versioned {
+            "session.v3.jsonl"
+        } else {
+            "session.jsonl"
+        });
+        std::fs::write(&file, bytes).unwrap();
+        file
+    }
+
+    fn dsh_transcript_bytes(
+        session_id: &str,
+        created_at: i64,
+        cwd: Option<&str>,
+        events: &[serde_json::Value],
+    ) -> Vec<u8> {
+        let mut header =
+            serde_json::json!({"type":"session","id":session_id,"createdAt":created_at});
+        if let Some(cwd) = cwd {
+            header["cwd"] = Value::from(cwd);
+        }
+        let mut text = header.to_string() + "\n";
+        for event in events {
+            text.push_str(&event.to_string());
+            text.push('\n');
+        }
+        text.into_bytes()
+    }
+
+    fn apply_dsh_rows(
+        root: &Path,
+        state: &mut SessionTitleState,
+        title_cache: &mut SessionTitleCache,
+        today: Value,
+        resolve_projects: bool,
+    ) -> Value {
+        let mut periods = Map::new();
+        periods.insert(String::from("today"), today);
+        apply_session_title_metadata_with_cache_and_projects(
+            &mut periods,
+            root,
+            &HashMap::new(),
+            state,
+            true,
+            title_cache,
+            CatalogProjectContext {
+                resolve_projects,
+                data_dir: root,
+                windows_file_urls: false,
+            },
+        );
+        periods.remove("today").unwrap()
+    }
+
+    #[test]
+    fn dsh_application_exact_title_scan_priority_absent_fields_usage_and_privacy() {
+        let root = temp_root("dsh-apply");
+        let exact_title = "  DSH   exact	title  ";
+        write_dsh_transcript(
+            &root,
+            "s",
+            &dsh_transcript_bytes(
+                "s",
+                1750000000000,
+                Some("/workspace/private-dsh"),
+                &[
+                    serde_json::json!({"type":"session/title","data":{"title":exact_title}}),
+                    serde_json::json!({"type":"message","data":{"content":"private prompt"}}),
+                ],
+            ),
+            false,
+        );
+        write_dsh_transcript(
+            &root,
+            "notitle",
+            &dsh_transcript_bytes("notitle", 1750000000000, None, &[]),
+            false,
+        );
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let today = apply_dsh_rows(
+            &root,
+            &mut state,
+            &mut cache,
+            serde_json::json!({"sessions":{
+                "dsh:s":{"client":"dsh","sessionId":"s","title":"Scan","projectId":"scan-native","projectLabel":"Scan","startedAt":"2020-01-01T00:00:00.000Z","lastUsedAt":"2030-01-01T00:00:00.000Z","totalTokens":3,"costUsd":0.1,"turnEnded":true,"contextTokens":2,"contextWindow":9,"nativeSessions":[{"state":"running"}]},
+                "dsh:notitle":{"client":"dsh","sessionId":"notitle","title":"Existing","projectId":"existing","totalTokens":1}
+            }}),
+            true,
+        );
+        let row = &today["sessions"]["dsh:s"];
+        assert_eq!(row["title"], exact_title);
+        assert_eq!(row["projectId"], "scan-native");
+        assert_eq!(row["projectLabel"], "Scan");
+        assert_eq!(row["startedAt"], "2020-01-01T00:00:00.000Z");
+        assert_eq!(row["lastUsedAt"], "2030-01-01T00:00:00.000Z");
+        assert_eq!(row["totalTokens"], 3);
+        assert_eq!(row["costUsd"], 0.1);
+        assert_eq!(row["turnEnded"], true);
+        assert_eq!(row["contextTokens"], 2);
+        assert_eq!(row["contextWindow"], 9);
+        assert!(row.get("nativeSessions").is_some());
+        assert!(row.get("latestModel").is_none());
+        assert_eq!(today["sessions"]["dsh:notitle"]["title"], "Existing");
+        assert_eq!(today["sessions"]["dsh:notitle"]["projectId"], "existing");
+        let serialized = format!(
+            "{}{}",
+            serde_json::to_string(&today).unwrap(),
+            serde_json::to_string(&state.metadata_cache).unwrap()
+        );
+        assert!(!serialized.contains("/workspace/private-dsh"));
+        assert!(!serialized.contains(".dsh/sessions"));
+        assert!(!serialized.contains("session.jsonl"));
+        assert!(!serialized.contains("private prompt"));
+    }
+
+    #[test]
+    fn dsh_project_worktree_identity_and_projects_switch() {
+        let root = temp_root("dsh-project");
+        let repo = root.join("repo");
+        let git_dir = repo.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(git_dir.join("commondir"), "../..").unwrap();
+        let worktree = root.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}", git_dir.display()),
+        )
+        .unwrap();
+        write_dsh_transcript(
+            &root,
+            "s",
+            &dsh_transcript_bytes("s", 1750000000000, Some(&worktree.to_string_lossy()), &[]),
+            false,
+        );
+        let ids = vec![String::from("s")];
+        let mut cache = SessionTitleCache::default();
+        let enabled = resolve_dsh_titles(
+            &ids,
+            &root,
+            &HashMap::new(),
+            &mut cache.dsh,
+            CatalogProjectContext {
+                resolve_projects: true,
+                data_dir: &root,
+                windows_file_urls: false,
+            },
+        );
+        let expected = crate::sessionmeta::project_identity(repo.to_str().unwrap(), &root);
+        assert_eq!(
+            enabled["s"].project.as_ref().map(|(id, _)| id.as_str()),
+            expected["projectId"].as_str()
+        );
+        assert_eq!(
+            enabled["s"]
+                .project
+                .as_ref()
+                .map(|(_, label)| label.as_str()),
+            Some("repo")
+        );
+        let disabled = resolve_dsh_titles(
+            &ids,
+            &root,
+            &HashMap::new(),
+            &mut cache.dsh,
+            CatalogProjectContext {
+                resolve_projects: false,
+                data_dir: &root,
+                windows_file_urls: false,
+            },
+        );
+        assert!(disabled["s"].project.is_none());
+    }
+
+    #[test]
+    fn dsh_persistent_cache_applies_latest_title_after_append_and_missing_answer_preserves_row() {
+        let root = temp_root("dsh-cache-apply");
+        let file = write_dsh_transcript(
+            &root,
+            "s",
+            &dsh_transcript_bytes(
+                "s",
+                1750000000000,
+                None,
+                &[serde_json::json!({"type":"session/title","data":{"title":"Initial"}})],
+            ),
+            false,
+        );
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let make_rows = || {
+            serde_json::json!({"sessions":{
+                "dsh:s":{"client":"dsh","sessionId":"s","totalTokens":7},
+                "dsh:missing":{"client":"dsh","sessionId":"missing","title":"Keep me","projectId":"keep"}
+            }})
+        };
+        let first = apply_dsh_rows(&root, &mut state, &mut cache, make_rows(), true);
+        assert_eq!(first["sessions"]["dsh:s"]["title"], "Initial");
+        assert_eq!(first["sessions"]["dsh:missing"]["title"], "Keep me");
+        assert_eq!(first["sessions"]["dsh:missing"]["projectId"], "keep");
+        append_file(
+            &file,
+            (serde_json::json!({"type":"session/title","data":{"title":"  Renamed   exact  "}})
+                .to_string()
+                + "\n")
+                .as_bytes(),
+        );
+        let second = apply_dsh_rows(&root, &mut state, &mut cache, make_rows(), true);
+        assert_eq!(second["sessions"]["dsh:s"]["title"], "  Renamed   exact  ");
+        assert_eq!(second["sessions"]["dsh:s"]["totalTokens"], 7);
+        assert!(second["sessions"]["dsh:s"].get("turnEnded").is_none());
+        assert!(second["sessions"]["dsh:s"].get("contextTokens").is_none());
     }
 }
