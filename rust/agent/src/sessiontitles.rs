@@ -4050,6 +4050,448 @@ fn resolve_zcode_titles(
     resolve_zcode_titles_with_reader(session_ids, home, cache, read_zcode_session_rows)
 }
 
+fn grok_sessions_root(home: &Path, env: &HashMap<String, String>) -> PathBuf {
+    let explicit = env
+        .get("GROK_HOME")
+        .map(|value| trim_ecma_whitespace(value))
+        .unwrap_or("");
+    if explicit.is_empty() {
+        home.join(".grok").join("sessions")
+    } else {
+        PathBuf::from(explicit).join("sessions")
+    }
+}
+
+fn absolute_lexical(path: &Path) -> PathBuf {
+    let input = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in input.components() {
+        match component {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                out.push(component.as_os_str());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+fn grok_sessions_root_from_scan_path(scan_path: &str) -> PathBuf {
+    let resolved = absolute_lexical(Path::new(scan_path));
+    if resolved.join("sessions").exists() {
+        return resolved.join("sessions");
+    }
+    for ancestor in resolved.ancestors() {
+        if ancestor
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("sessions"))
+        {
+            return ancestor.to_path_buf();
+        }
+    }
+    resolved.join("sessions")
+}
+
+fn canonical_grok_root(root: &Path) -> PathBuf {
+    let resolved = absolute_lexical(root);
+    std::fs::canonicalize(&resolved).unwrap_or(resolved)
+}
+
+fn collect_grok_summary_files(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(workspaces) = std::fs::read_dir(root) else {
+        return out;
+    };
+    for workspace in workspaces.flatten() {
+        if !workspace
+            .file_type()
+            .is_ok_and(|file_type| file_type.is_dir())
+        {
+            continue;
+        }
+        let workspace_path = workspace.path();
+        let Ok(sessions) = std::fs::read_dir(&workspace_path) else {
+            continue;
+        };
+        for session in sessions.flatten() {
+            if !session
+                .file_type()
+                .is_ok_and(|file_type| file_type.is_dir())
+            {
+                continue;
+            }
+            let session_id = session.file_name().to_string_lossy().into_owned();
+            out.push((
+                session_id,
+                workspace_path
+                    .join(session.file_name())
+                    .join("summary.json"),
+            ));
+        }
+    }
+    out
+}
+
+fn read_grok_summary(path: &Path) -> Option<Map<String, Value>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+}
+
+fn iso_days_time_local_ms(days: i64, time_ms: i64) -> Option<i64> {
+    let total_days = days + time_ms.div_euclid(86_400_000);
+    let remainder = time_ms.rem_euclid(86_400_000);
+    let (year, month, day) = crate::archivehelpers::civil_from_days(total_days);
+    if !(-9999..=9999).contains(&year) {
+        return None;
+    }
+    let hour = remainder / 3_600_000;
+    let minute = remainder % 3_600_000 / 60_000;
+    let second = remainder % 60_000 / 1_000;
+    let millisecond = remainder % 1_000;
+    let datetime = jiff::civil::DateTime::new(
+        year as i16,
+        month as i8,
+        day as i8,
+        hour as i8,
+        minute as i8,
+        second as i8,
+        millisecond as i32,
+    )
+    .ok()?;
+    let zoned = datetime.to_zoned(jiff::tz::TimeZone::system()).ok()?;
+    Some(zoned.timestamp().as_millisecond())
+}
+
+fn grok_digits(text: &str, position: usize, count: usize) -> Option<i64> {
+    let part = text.get(position..position + count)?;
+    if !part.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    part.parse().ok()
+}
+
+fn grok_iso_year(text: &str) -> Option<(i64, usize)> {
+    let bytes = text.as_bytes();
+    if matches!(bytes.first(), Some(b'+') | Some(b'-')) {
+        let year = grok_digits(text, 1, 6)?;
+        return Some((if bytes[0] == b'-' { -year } else { year }, 7));
+    }
+    Some((grok_digits(text, 0, 4)?, 4))
+}
+
+fn parse_grok_iso_date_ms(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    let (year, mut index) = grok_iso_year(text)?;
+    let mut month = 1;
+    let mut day = 1;
+    if index < bytes.len() {
+        if bytes.get(index) != Some(&b'-') {
+            return None;
+        }
+        month = grok_digits(text, index + 1, 2)?;
+        index += 3;
+        if index < bytes.len() {
+            if bytes.get(index) != Some(&b'-') {
+                return None;
+            }
+            day = grok_digits(text, index + 1, 2)?;
+            index += 3;
+        }
+    }
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let days = crate::archivehelpers::days_from_civil(year, month, day);
+    if index == bytes.len() {
+        return Some(days * 86_400_000);
+    }
+    if !matches!(bytes.get(index), Some(b'T') | Some(b't') | Some(b' ')) {
+        return None;
+    }
+    index += 1;
+    let hour = grok_digits(text, index, 2)?;
+    index += 2;
+    if bytes.get(index) != Some(&b':') {
+        return None;
+    }
+    let minute = grok_digits(text, index + 1, 2)?;
+    index += 3;
+    if minute > 59 {
+        return None;
+    }
+    let mut second = 0;
+    let mut millisecond = 0;
+    if bytes.get(index) == Some(&b':') {
+        second = grok_digits(text, index + 1, 2)?;
+        index += 3;
+        if second > 59 {
+            return None;
+        }
+        if bytes.get(index) == Some(&b'.') {
+            let start = index + 1;
+            let mut end = start;
+            while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                end += 1;
+            }
+            if end == start {
+                return None;
+            }
+            let digits = &text[start..end];
+            let mut scaled = digits[..digits.len().min(3)].to_string();
+            while scaled.len() < 3 {
+                scaled.push('0');
+            }
+            millisecond = scaled.parse::<i64>().ok()?;
+            index = end;
+        }
+    }
+    if hour > 24 || (hour == 24 && (minute != 0 || second != 0 || millisecond != 0)) {
+        return None;
+    }
+    let time_ms = (hour * 3_600 + minute * 60 + second) * 1_000 + millisecond;
+    match bytes.get(index) {
+        None => iso_days_time_local_ms(days, time_ms),
+        Some(b'Z') | Some(b'z') if index + 1 == bytes.len() => Some(days * 86_400_000 + time_ms),
+        Some(sign @ (b'+' | b'-')) => {
+            let offset_hour = grok_digits(text, index + 1, 2)?;
+            let after_hour = index + 3;
+            let (offset_minute, end) = if bytes.get(after_hour) == Some(&b':') {
+                (grok_digits(text, after_hour + 1, 2)?, after_hour + 3)
+            } else {
+                (grok_digits(text, after_hour, 2)?, after_hour + 2)
+            };
+            if end != bytes.len() || offset_hour > 23 || offset_minute > 59 {
+                return None;
+            }
+            let offset = (offset_hour * 60 + offset_minute) * 60_000;
+            let signed = if *sign == b'+' { -offset } else { offset };
+            Some(days * 86_400_000 + time_ms + signed)
+        }
+        _ => None,
+    }
+}
+
+fn looks_like_grok_iso_date(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if matches!(bytes.first(), Some(b'+') | Some(b'-')) {
+        return bytes.len() > 7
+            && text[1..7].bytes().all(|byte| byte.is_ascii_digit())
+            && bytes.get(7) == Some(&b'-');
+    }
+    bytes.len() > 4
+        && text[..4].bytes().all(|byte| byte.is_ascii_digit())
+        && bytes.get(4) == Some(&b'-')
+}
+
+fn grok_date_parse_ms(text: &str) -> Option<i64> {
+    let trimmed = trim_ecma_whitespace(text);
+    if looks_like_grok_iso_date(trimmed)
+        && (text == trimmed
+            || trimmed
+                .chars()
+                .any(|character| matches!(character, 'T' | 't')))
+    {
+        let ms = parse_grok_iso_date_ms(text)?;
+        return (ms.abs() <= 8_640_000_000_000_000).then_some(ms);
+    }
+    let ms = jssemantics::parse_lenient_date_ms(text)?;
+    (ms.abs() <= 8_640_000_000_000_000).then_some(ms)
+}
+
+fn grok_timestamp(value: Option<&Value>) -> String {
+    let Some(text) = value.and_then(Value::as_str) else {
+        return String::new();
+    };
+    if trim_ecma_whitespace(text).is_empty() {
+        return String::new();
+    }
+    grok_date_parse_ms(text)
+        .map(crate::archivehelpers::iso_string)
+        .unwrap_or_default()
+}
+
+fn grok_last_used_at(summary: &Map<String, Value>) -> String {
+    let last_active = grok_timestamp(summary.get("last_active_at"));
+    if !last_active.is_empty() {
+        return last_active;
+    }
+    let updated = grok_timestamp(summary.get("updated_at"));
+    if !updated.is_empty() {
+        return updated;
+    }
+    grok_timestamp(summary.get("created_at"))
+}
+
+fn grok_inherited_extra_roots(env: &HashMap<String, String>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for entry in env
+        .get("TOKSCALE_EXTRA_DIRS")
+        .map(String::as_str)
+        .unwrap_or("")
+        .split(',')
+    {
+        let Some((client, path)) = entry.split_once(':') else {
+            continue;
+        };
+        let path = trim_ecma_whitespace(path);
+        if trim_ecma_whitespace(client) == "grok" && !path.is_empty() {
+            roots.push(grok_sessions_root_from_scan_path(path));
+        }
+    }
+    roots
+}
+
+fn grok_project(
+    summary: &Map<String, Value>,
+    resolve_projects: bool,
+    data_dir: &Path,
+) -> Option<(String, String)> {
+    if !resolve_projects {
+        return None;
+    }
+    let source = summary
+        .get("source_workspace_dir")
+        .and_then(Value::as_str)
+        .map(trim_ecma_whitespace)
+        .unwrap_or("");
+    let path = if !source.is_empty() {
+        source.to_string()
+    } else {
+        summary
+            .get("info")
+            .and_then(Value::as_object)
+            .and_then(|info| info.get("cwd"))
+            .filter(|value| jssemantics::truthy(value))
+            .map(jssemantics::string_convert)
+            .unwrap_or_default()
+    };
+    if path.is_empty() {
+        return None;
+    }
+    path_project_identity(&path, data_dir)
+}
+
+fn resolve_grok_titles_with_env_roots(
+    session_ids: &[String],
+    home: &Path,
+    env: &HashMap<String, String>,
+    project_context: CatalogProjectContext<'_>,
+    use_env_roots: bool,
+) -> HashMap<String, TitleAnswer> {
+    let mut answers = HashMap::new();
+    let wanted = session_ids.iter().cloned().collect::<HashSet<_>>();
+    if wanted.is_empty() {
+        return answers;
+    }
+    let empty_env = HashMap::new();
+    let effective_env = if use_env_roots { env } else { &empty_env };
+    let mut roots = vec![grok_sessions_root(home, effective_env)];
+    if use_env_roots {
+        roots.extend(grok_inherited_extra_roots(effective_env));
+    }
+    let mut candidates_by_id = HashMap::<String, Vec<PathBuf>>::new();
+    let mut visited = HashSet::new();
+    for root in roots {
+        let canonical = canonical_grok_root(&root);
+        if !visited.insert(canonical.clone()) {
+            continue;
+        }
+        for (session_id, summary_path) in collect_grok_summary_files(&canonical) {
+            if !wanted.contains(&session_id) {
+                continue;
+            }
+            let regular = std::fs::symlink_metadata(&summary_path)
+                .map(|metadata| metadata.file_type().is_file())
+                .unwrap_or(false);
+            if regular {
+                candidates_by_id
+                    .entry(session_id)
+                    .or_default()
+                    .push(summary_path);
+            }
+        }
+    }
+    for (session_id, candidates) in candidates_by_id {
+        if candidates.len() != 1 {
+            continue;
+        }
+        let Some(summary) = read_grok_summary(&candidates[0]) else {
+            continue;
+        };
+        let claimed = summary
+            .get("info")
+            .and_then(Value::as_object)
+            .and_then(|info| info.get("id"))
+            .and_then(Value::as_str)
+            .map(trim_ecma_whitespace)
+            .unwrap_or("");
+        if !claimed.is_empty() && claimed != session_id {
+            continue;
+        }
+        let started_at = grok_timestamp(summary.get("created_at"));
+        let last_used_at = grok_last_used_at(&summary);
+        let title = summary
+            .get("generated_title")
+            .and_then(Value::as_str)
+            .map(zcode_clean_title)
+            .unwrap_or_default();
+        let latest_model = summary
+            .get("current_model_id")
+            .and_then(Value::as_str)
+            .map(trim_ecma_whitespace)
+            .filter(|model| !model.is_empty())
+            .map(str::to_string);
+        let project = grok_project(
+            &summary,
+            project_context.resolve_projects,
+            project_context.data_dir,
+        );
+        if started_at.is_empty()
+            && last_used_at.is_empty()
+            && title.is_empty()
+            && latest_model.is_none()
+            && project.is_none()
+        {
+            continue;
+        }
+        answers.insert(
+            session_id,
+            TitleAnswer {
+                title: (!title.is_empty()).then_some(title),
+                preserve_title: true,
+                project,
+                started_at: (!started_at.is_empty()).then_some(started_at),
+                last_used_at: (!last_used_at.is_empty()).then_some(last_used_at),
+                latest_model: latest_model.map(Value::String),
+                ..TitleAnswer::default()
+            },
+        );
+    }
+    answers
+}
+
+fn resolve_grok_titles(
+    session_ids: &[String],
+    home: &Path,
+    env: &HashMap<String, String>,
+    project_context: CatalogProjectContext<'_>,
+) -> HashMap<String, TitleAnswer> {
+    resolve_grok_titles_with_env_roots(session_ids, home, env, project_context, true)
+}
+
 fn resolve_claude_titles(
     session_ids: &[String],
     home: &Path,
@@ -6620,6 +7062,11 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
         .filter(|(client, _)| client == "zcode")
         .map(|(_, id)| id.clone())
         .collect::<Vec<_>>();
+    let grok_ids = refs
+        .iter()
+        .filter(|(client, _)| client == "grok")
+        .map(|(_, id)| id.clone())
+        .collect::<Vec<_>>();
     let antigravity_ids = refs
         .iter()
         .filter(|(client, _)| client == "antigravity")
@@ -6675,6 +7122,9 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
     }
     for (key, answer) in resolve_zcode_titles(&zcode_ids, home, &mut title_cache.zcode) {
         answers.insert(format!("zcode:{key}"), answer);
+    }
+    for (key, answer) in resolve_grok_titles(&grok_ids, home, env, project_context) {
+        answers.insert(format!("grok:{key}"), answer);
     }
     for (key, answer) in resolve_antigravity_titles(
         &antigravity_ids,
@@ -14301,5 +14751,616 @@ mod tests {
         assert!(child.get("startedAt").is_none());
         assert!(parent.get("projectId").is_none());
         assert!(child.get("projectId").is_none());
+    }
+
+    fn write_grok_summary(
+        home: &Path,
+        workspace: &str,
+        session_id: &str,
+        summary: Value,
+    ) -> PathBuf {
+        let dir = home.join(".grok/sessions").join(workspace).join(session_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("summary.json");
+        std::fs::write(&path, serde_json::to_string(&summary).unwrap()).unwrap();
+        path
+    }
+
+    fn grok_test_ids(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| String::from(*id)).collect()
+    }
+
+    fn grok_test_project_context(root: &Path, resolve_projects: bool) -> CatalogProjectContext<'_> {
+        CatalogProjectContext {
+            resolve_projects,
+            data_dir: root,
+            windows_file_urls: false,
+        }
+    }
+
+    fn apply_grok_rows_with_env(
+        root: &Path,
+        env: &HashMap<String, String>,
+        state: &mut SessionTitleState,
+        today: Value,
+    ) -> Value {
+        let mut periods = Map::new();
+        periods.insert(String::from("today"), today);
+        apply_session_title_metadata_with_cache_and_projects(
+            &mut periods,
+            root,
+            env,
+            state,
+            true,
+            &mut SessionTitleCache::default(),
+            grok_test_project_context(root, true),
+        );
+        periods.remove("today").unwrap()
+    }
+
+    #[test]
+    fn grok_roots_env_scoped_extra_and_scan_path_shapes_follow_js() {
+        let root = temp_root("grok-roots");
+        write_grok_summary(
+            &root,
+            "%2Fwork",
+            "default",
+            serde_json::json!({
+                "info":{"id":"default","cwd":"/work"},"generated_title":"Default root"
+            }),
+        );
+        let ids = grok_test_ids(&["default"]);
+        let env = HashMap::new();
+        assert_eq!(
+            resolve_grok_titles(&ids, &root, &env, grok_test_project_context(&root, true))["default"]
+                .title
+                .as_deref(),
+            Some("Default root")
+        );
+
+        let custom = temp_root("grok-custom-home");
+        write_grok_summary(
+            &custom,
+            "%2Fwork",
+            "custom",
+            serde_json::json!({
+                "info":{"id":"custom","cwd":"/work"},"generated_title":"GROK_HOME"
+            }),
+        );
+        let env = HashMap::from([(
+            String::from("GROK_HOME"),
+            custom.join(".grok").to_string_lossy().into_owned(),
+        )]);
+        let resolved = resolve_grok_titles(
+            &grok_test_ids(&["default", "custom"]),
+            &root,
+            &env,
+            grok_test_project_context(&root, true),
+        );
+        assert!(!resolved.contains_key("default"));
+        assert_eq!(resolved["custom"].title.as_deref(), Some("GROK_HOME"));
+
+        let extra = temp_root("grok-extra-home");
+        write_grok_summary(
+            &extra,
+            "%2Fwork",
+            "extra",
+            serde_json::json!({
+                "info":{"id":"extra","cwd":"/work"},"generated_title":"Extra root"
+            }),
+        );
+        let grok_home = extra.join(".grok");
+        let nested = grok_home.join("sessions/%2Fwork/extra");
+        for scan_path in [grok_home.clone(), grok_home.join("sessions"), nested] {
+            let env = HashMap::from([(
+                String::from("TOKSCALE_EXTRA_DIRS"),
+                format!("claude:/irrelevant,grok:{}", scan_path.display()),
+            )]);
+            let resolved = resolve_grok_titles(
+                &grok_test_ids(&["extra"]),
+                &root,
+                &env,
+                grok_test_project_context(&root, true),
+            );
+            assert_eq!(resolved["extra"].title.as_deref(), Some("Extra root"));
+        }
+
+        let decoy = temp_root("grok-scoped-decoy");
+        write_grok_summary(
+            &decoy,
+            "%2Fhost",
+            "host",
+            serde_json::json!({
+                "info":{"id":"host","cwd":"/host"},"generated_title":"Host"
+            }),
+        );
+        let scoped_env = HashMap::from([
+            (
+                String::from("GROK_HOME"),
+                decoy.join(".grok").to_string_lossy().into_owned(),
+            ),
+            (
+                String::from("TOKSCALE_EXTRA_DIRS"),
+                format!("grok:{}", decoy.join(".grok").display()),
+            ),
+        ]);
+        let scoped = resolve_grok_titles_with_env_roots(
+            &grok_test_ids(&["default", "host"]),
+            &root,
+            &scoped_env,
+            grok_test_project_context(&root, true),
+            false,
+        );
+        assert_eq!(scoped["default"].title.as_deref(), Some("Default root"));
+        assert!(!scoped.contains_key("host"));
+    }
+
+    #[test]
+    fn grok_scan_path_below_sessions_prefers_its_own_sessions_directory() {
+        let root = temp_root("grok-below-sessions");
+        let host = root.join("sessions/alt-host");
+        write_grok_summary(
+            &host,
+            "%2Fwork",
+            "nested-home",
+            serde_json::json!({
+                "info":{"id":"nested-home","cwd":"/work"},"generated_title":"Nested home"
+            }),
+        );
+        let env = HashMap::from([(
+            String::from("TOKSCALE_EXTRA_DIRS"),
+            format!("grok:{}", host.join(".grok").display()),
+        )]);
+        let resolved = resolve_grok_titles(
+            &grok_test_ids(&["nested-home"]),
+            &root,
+            &env,
+            grok_test_project_context(&root, true),
+        );
+        assert_eq!(
+            resolved["nested-home"].title.as_deref(),
+            Some("Nested home")
+        );
+    }
+
+    #[test]
+    fn grok_summary_enumeration_ambiguity_and_id_matching_follow_persisted_candidates() {
+        let root = temp_root("grok-enumeration");
+        write_grok_summary(
+            &root,
+            "%2Fwork-a",
+            "ambiguous",
+            serde_json::json!({
+                "info":{"id":"ambiguous"},"generated_title":"First"
+            }),
+        );
+        write_grok_summary(
+            &root,
+            "%2Fwork-b",
+            "ambiguous",
+            serde_json::json!({
+                "info":{"id":"ambiguous"},"generated_title":"Second"
+            }),
+        );
+        write_grok_summary(
+            &root,
+            "%2Fwork-a",
+            "single",
+            serde_json::json!({
+                "info":{"id":"single"},"generated_title":"Only summary"
+            }),
+        );
+        std::fs::create_dir_all(root.join(".grok/sessions/%2Fwork-b/single")).unwrap();
+        write_grok_summary(
+            &root,
+            "%2Fwork",
+            "mismatch",
+            serde_json::json!({
+                "info":{"id":"other"},"generated_title":"Wrong place"
+            }),
+        );
+        write_grok_summary(
+            &root,
+            "%2Fwork",
+            "blank-id",
+            serde_json::json!({
+                "info":{"id":"  "},"generated_title":"Blank accepted"
+            }),
+        );
+        write_grok_summary(
+            &root,
+            "%2Fwork",
+            "missing-id",
+            serde_json::json!({
+                "info":{},"generated_title":"Missing accepted"
+            }),
+        );
+        let malformed_dir = root.join(".grok/sessions/%2Fwork/malformed");
+        std::fs::create_dir_all(&malformed_dir).unwrap();
+        std::fs::write(malformed_dir.join("summary.json"), "{ not json").unwrap();
+        let nonobject = root.join(".grok/sessions/%2Fwork/nonobject");
+        std::fs::create_dir_all(&nonobject).unwrap();
+        std::fs::write(nonobject.join("summary.json"), "[]").unwrap();
+        let summary_dir = root.join(".grok/sessions/%2Fwork/not-regular/summary.json");
+        std::fs::create_dir_all(&summary_dir).unwrap();
+        let linked_session = root.join(".grok/sessions/%2Fwork/linked-summary");
+        std::fs::create_dir_all(&linked_session).unwrap();
+        let link_target = root.join("target-summary.json");
+        std::fs::write(&link_target, "{}").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&link_target, linked_session.join("summary.json")).unwrap();
+        let resolved = resolve_grok_titles(
+            &grok_test_ids(&[
+                "ambiguous",
+                "single",
+                "mismatch",
+                "blank-id",
+                "missing-id",
+                "malformed",
+                "nonobject",
+                "not-regular",
+                "linked-summary",
+            ]),
+            &root,
+            &HashMap::new(),
+            grok_test_project_context(&root, true),
+        );
+        assert!(!resolved.contains_key("ambiguous"));
+        assert_eq!(resolved["single"].title.as_deref(), Some("Only summary"));
+        assert!(!resolved.contains_key("mismatch"));
+        assert_eq!(
+            resolved["blank-id"].title.as_deref(),
+            Some("Blank accepted")
+        );
+        assert_eq!(
+            resolved["missing-id"].title.as_deref(),
+            Some("Missing accepted")
+        );
+        assert!(!resolved.contains_key("malformed"));
+        assert!(!resolved.contains_key("nonobject"));
+        assert!(!resolved.contains_key("not-regular"));
+        assert!(!resolved.contains_key("linked-summary"));
+    }
+
+    #[test]
+    fn grok_title_is_string_only_ecma_whitespace_and_code_point_capped() {
+        let root = temp_root("grok-title-clean");
+        write_grok_summary(
+            &root,
+            "%2Fwork",
+            "clean",
+            serde_json::json!({
+                "info":{"id":"clean"},"generated_title":"\u{feff}  帮我\t collapse\u{2028}标题  \u{a0}"
+            }),
+        );
+        write_grok_summary(
+            &root,
+            "%2Fwork",
+            "nel",
+            serde_json::json!({
+                "info":{"id":"nel"},"generated_title":"\u{0085}NEL\u{0085}title\u{0085}"
+            }),
+        );
+        write_grok_summary(
+            &root,
+            "%2Fwork",
+            "nonstring",
+            serde_json::json!({
+                "info":{"id":"nonstring"},"generated_title":42,"created_at":"2026-09-28T12:35:29Z"
+            }),
+        );
+        write_grok_summary(
+            &root,
+            "%2Fwork",
+            "long",
+            serde_json::json!({
+                "info":{"id":"long"},"generated_title":"😀".repeat(97)
+            }),
+        );
+        let resolved = resolve_grok_titles(
+            &grok_test_ids(&["clean", "nel", "nonstring", "long"]),
+            &root,
+            &HashMap::new(),
+            grok_test_project_context(&root, true),
+        );
+        assert_eq!(
+            resolved["clean"].title.as_deref(),
+            Some("帮我 collapse 标题")
+        );
+        assert_eq!(
+            resolved["nel"].title.as_deref(),
+            Some("\u{0085}NEL\u{0085}title\u{0085}")
+        );
+        assert_eq!(resolved["nonstring"].title, None);
+        let long = resolved["long"].title.as_deref().unwrap();
+        assert_eq!(long.chars().count(), 96);
+        assert_eq!(
+            long.chars().filter(|character| *character == '😀').count(),
+            95
+        );
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn grok_timestamps_truncate_nanoseconds_validate_and_fallback_in_order() {
+        assert_eq!(
+            grok_timestamp(Some(&Value::String(String::from(
+                "2026-08-19T07:53:22.948065400Z"
+            )))),
+            "2026-08-19T07:53:22.948Z"
+        );
+        assert_eq!(
+            grok_timestamp(Some(&Value::String(String::from(
+                "2026-08-19T07:53:22.9491Z"
+            )))),
+            "2026-08-19T07:53:22.949Z"
+        );
+        for (input, expected) in [
+            ("2026-02-30T07:53:22Z", "2026-03-02T07:53:22.000Z"),
+            ("2026-08-19T24:00:00Z", "2026-08-20T00:00:00.000Z"),
+            ("2026-08-19t07:53:22z", "2026-08-19T07:53:22.000Z"),
+            ("2026-08-19T07:53:22+02:30", "2026-08-19T05:23:22.000Z"),
+            ("2026-08-19T07:53:22+0230", "2026-08-19T05:23:22.000Z"),
+            ("+010000-01-01T00:00:00.000Z", "+010000-01-01T00:00:00.000Z"),
+        ] {
+            assert_eq!(
+                grok_timestamp(Some(&Value::String(String::from(input)))),
+                expected,
+                "{input}"
+            );
+        }
+        for invalid in [
+            "not a date",
+            "2026-13-01T07:53:22Z",
+            "2026-08-19T25:53:22Z",
+            "2026-08-19T07:53:60Z",
+            " 2026-08-19T07:53:22Z ",
+        ] {
+            assert_eq!(
+                grok_timestamp(Some(&Value::String(String::from(invalid)))),
+                "",
+                "{invalid}"
+            );
+        }
+
+        let root = temp_root("grok-times");
+        write_grok_summary(
+            &root,
+            "%2Fwork",
+            "ordered",
+            serde_json::json!({
+                "info":{"id":"ordered"},
+                "created_at":"2026-08-19T07:53:22.948065400Z",
+                "updated_at":"2026-08-27T09:00:00.000000000Z",
+                "last_active_at":"2026-08-19T07:54:23.084040300Z"
+            }),
+        );
+        write_grok_summary(
+            &root,
+            "%2Fwork",
+            "updated",
+            serde_json::json!({
+                "info":{"id":"updated"},"created_at":"2026-08-19T07:53:22Z",
+                "updated_at":"2026-08-19T08:00:00Z","last_active_at":"not a date"
+            }),
+        );
+        write_grok_summary(
+            &root,
+            "%2Fwork",
+            "created",
+            serde_json::json!({
+                "info":{"id":"created"},"created_at":"2026-08-19T07:53:22Z",
+                "updated_at":"not a date","last_active_at":42
+            }),
+        );
+        let resolved = resolve_grok_titles(
+            &grok_test_ids(&["ordered", "updated", "created"]),
+            &root,
+            &HashMap::new(),
+            grok_test_project_context(&root, true),
+        );
+        assert_eq!(
+            resolved["ordered"].started_at.as_deref(),
+            Some("2026-08-19T07:53:22.948Z")
+        );
+        assert_eq!(
+            resolved["ordered"].last_used_at.as_deref(),
+            Some("2026-08-19T07:54:23.084Z")
+        );
+        assert_eq!(
+            resolved["updated"].last_used_at.as_deref(),
+            Some("2026-08-19T08:00:00.000Z")
+        );
+        assert_eq!(
+            resolved["created"].last_used_at.as_deref(),
+            Some("2026-08-19T07:53:22.000Z")
+        );
+    }
+
+    #[test]
+    fn grok_project_source_priority_worktree_fallback_and_projects_switch() {
+        let root = temp_root("grok-projects");
+        write_grok_summary(
+            &root,
+            "%2Fwt",
+            "source",
+            serde_json::json!({
+                "info":{"id":"source","cwd":"/fallback/cwd"},
+                "source_workspace_dir":"  /workspace/source-repo  ",
+                "created_at":"2026-09-28T12:35:29Z"
+            }),
+        );
+        let repo = root.join("repo");
+        let worktree = root.join("wt");
+        let git_dir = repo.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(git_dir.join("commondir"), "../..").unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: ../repo/.git/worktrees/wt").unwrap();
+        write_grok_summary(
+            &root,
+            "%2Fwt2",
+            "worktree",
+            serde_json::json!({
+                "info":{"id":"worktree","cwd":worktree.to_string_lossy()},
+                "source_workspace_dir":"  ",
+                "created_at":"2026-09-28T12:35:29Z"
+            }),
+        );
+        let ids = grok_test_ids(&["source", "worktree"]);
+        let resolved = resolve_grok_titles(
+            &ids,
+            &root,
+            &HashMap::new(),
+            grok_test_project_context(&root, true),
+        );
+        let source_identity = crate::sessionmeta::project_identity("/workspace/source-repo", &root);
+        assert_eq!(
+            resolved["source"]
+                .project
+                .as_ref()
+                .map(|project| project.1.as_str()),
+            source_identity["projectLabel"].as_str()
+        );
+        assert_eq!(
+            resolved["worktree"]
+                .project
+                .as_ref()
+                .map(|project| project.1.as_str()),
+            Some("repo")
+        );
+        let disabled = resolve_grok_titles(
+            &ids,
+            &root,
+            &HashMap::new(),
+            grok_test_project_context(&root, false),
+        );
+        assert!(disabled.values().all(|answer| answer.project.is_none()));
+    }
+
+    #[test]
+    fn grok_application_scan_priority_latest_model_reconcile_absent_fields_and_privacy() {
+        let root = temp_root("grok-apply");
+        write_grok_summary(
+            &root,
+            "%2Fprivate",
+            "s",
+            serde_json::json!({
+                "info":{"id":"s","cwd":"/workspace/private-grok"},
+                "source_workspace_dir":"/workspace/private-source",
+                "created_at":"2026-09-28T12:35:29.829384700Z",
+                "last_active_at":"2026-09-28T12:51:40.045452400Z",
+                "generated_title":" Grok   Title ",
+                "current_model_id":" Grok-Code-Fast-1 "
+            }),
+        );
+        write_grok_summary(
+            &root,
+            "%2Fprivate",
+            "titleonly",
+            serde_json::json!({
+                "info":{"id":"titleonly"},"generated_title":"Title only"
+            }),
+        );
+        write_grok_summary(
+            &root,
+            "%2Fprivate",
+            "empty",
+            serde_json::json!({"info":{"id":"empty"}}),
+        );
+        write_grok_summary(
+            &root,
+            "%2Fprivate",
+            "longmodel",
+            serde_json::json!({
+                "info":{"id":"longmodel"},"current_model_id":"x".repeat(257)
+            }),
+        );
+        write_grok_summary(
+            &root,
+            "%2Fprivate",
+            "nonstringmodel",
+            serde_json::json!({
+                "info":{"id":"nonstringmodel"},"current_model_id":42,
+                "created_at":"2026-09-28T12:35:29Z"
+            }),
+        );
+        write_grok_summary(
+            &root,
+            "%2Fprivate",
+            "blankmodel",
+            serde_json::json!({
+                "info":{"id":"blankmodel"},"current_model_id":"   ",
+                "created_at":"2026-09-28T12:35:29Z"
+            }),
+        );
+        let mut state = SessionTitleState::default();
+        let today = apply_grok_rows_with_env(
+            &root,
+            &HashMap::new(),
+            &mut state,
+            serde_json::json!({"sessions":{
+                "grok:s":{"client":"grok","sessionId":"s","title":"Scan title","projectId":"scan-project",
+                    "startedAt":"2026-09-28T12:40:00.000Z","lastUsedAt":"2026-09-28T12:50:00.000Z",
+                    "totalTokens":7,"costUsd":0.5,"turnEnded":true,"contextTokens":12,"contextWindow":100,
+                    "nativeSessions":[{"state":"running"}]},
+                "grok:titleonly":{"client":"grok","sessionId":"titleonly","title":"Existing",
+                    "projectId":"existing-project","startedAt":"2026-01-01T00:00:00.000Z",
+                    "lastUsedAt":"2026-01-02T00:00:00.000Z","latestModel":"existing-model","totalTokens":1},
+                "grok:empty":{"client":"grok","sessionId":"empty","title":"Existing","projectId":"existing-project","totalTokens":1},
+                "grok:longmodel":{"client":"grok","sessionId":"longmodel","totalTokens":1},
+                "grok:nonstringmodel":{"client":"grok","sessionId":"nonstringmodel","latestModel":"existing-nonstring","totalTokens":1},
+                "grok:blankmodel":{"client":"grok","sessionId":"blankmodel","latestModel":"existing-blank","totalTokens":1}
+            }}),
+        );
+        let sessions = &today["sessions"];
+        let row = &sessions["grok:s"];
+        assert_eq!(row["title"], "Grok Title");
+        assert_eq!(row["latestModel"], "grok-code-fast-1");
+        assert_eq!(
+            row["projectId"], "scan-project",
+            "scan-native project keeps priority"
+        );
+        assert_eq!(row["startedAt"], "2026-09-28T12:35:29.829Z");
+        assert_eq!(row["lastUsedAt"], "2026-09-28T12:51:40.045Z");
+        assert_eq!(row["totalTokens"], 7);
+        assert_eq!(row["costUsd"], 0.5);
+        assert_eq!(row["turnEnded"], true);
+        assert_eq!(row["contextTokens"], 12);
+        assert_eq!(row["contextWindow"], 100);
+        assert!(row.get("nativeSessions").is_some());
+
+        let titleonly = &sessions["grok:titleonly"];
+        assert_eq!(titleonly["title"], "Title only");
+        assert_eq!(titleonly["projectId"], "existing-project");
+        assert_eq!(titleonly["startedAt"], "2026-01-01T00:00:00.000Z");
+        assert_eq!(titleonly["lastUsedAt"], "2026-01-02T00:00:00.000Z");
+        assert_eq!(titleonly["latestModel"], "existing-model");
+        let empty = &sessions["grok:empty"];
+        assert_eq!(empty["title"], "Existing");
+        assert_eq!(empty["projectId"], "existing-project");
+        assert_eq!(sessions["grok:longmodel"]["latestModel"], Value::Null);
+        assert_eq!(
+            sessions["grok:nonstringmodel"]["latestModel"],
+            "existing-nonstring"
+        );
+        assert_eq!(sessions["grok:blankmodel"]["latestModel"], "existing-blank");
+
+        let serialized = format!(
+            "{}{}",
+            serde_json::to_string(&today).unwrap(),
+            serde_json::to_string(&state.metadata_cache).unwrap()
+        );
+        for private in [
+            "/workspace/private-grok",
+            "/workspace/private-source",
+            ".grok/sessions",
+            "summary.json",
+        ] {
+            assert!(
+                !serialized.contains(private),
+                "serialized metadata contains {private}"
+            );
+        }
     }
 }

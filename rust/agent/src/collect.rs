@@ -5274,6 +5274,174 @@ else:
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn watch_applies_grok_summary_metadata_without_usage_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-grok-summary-watch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let collected_ms = collection_clock_ms();
+        let today_key = local_today_key(collected_ms).unwrap();
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+today = '__TODAY__'
+row = {
+    'client': 'grok', 'sessionId': 'gs', 'totalTokens': 10,
+    'inputTokens': 6, 'outputTokens': 4, 'cacheReadTokens': 0, 'cacheCreationTokens': 0,
+    'costUsd': 0.5, 'messageCount': 1, 'model': 'scan-model', 'date': today,
+    'turnEnded': False, 'contextWindow': 1000, 'contextTokens': 12,
+    'lastUsedAt': '2026-01-01T00:00:00.000Z'
+}
+payload = {'entries': [dict(row)]}
+if '--help' in args or '-h' in args:
+    print('Usage: tokscale [options] [command]\n--client <clients> [possible values: grok]')
+elif '--window' in args:
+    windows = {}
+    index = 0
+    while index < len(args):
+        if args[index] == '--window' and index + 1 < len(args):
+            windows[args[index + 1].split(':', 1)[0]] = {'entries': [dict(row)]}
+            index += 2
+        else:
+            index += 1
+    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+else:
+    print(json.dumps(payload))
+"#
+        .replace("__TODAY__", &today_key);
+        let command = fake_tokscale(&script, "grok-summary-watch-test");
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let argv = vec![
+            String::from("--clients"),
+            String::from("grok"),
+            String::from("--projects"),
+            String::from("1"),
+            String::from("--history"),
+            String::from("0"),
+        ];
+        let config = crate::config::config_from(&argv, &env, "grok-summary-watch-test");
+        let summary_path = home.join(".grok/sessions/%2Fworkspace%2Fprivate-grok/gs/summary.json");
+        std::fs::create_dir_all(summary_path.parent().unwrap()).unwrap();
+        let write_summary = |title: &str, model: &str, cwd: &str, last_active: &str| {
+            std::fs::write(
+                &summary_path,
+                serde_json::json!({
+                    "info": {"id":"gs", "cwd":cwd},
+                    "created_at":"2027-09-28T12:35:29.829384700Z",
+                    "updated_at":"2027-09-28T12:56:30.856000000Z",
+                    "last_active_at":last_active,
+                    "generated_title":title,
+                    "current_model_id":model
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_summary(
+            " Initial   Grok title ",
+            " Grok-Code-Fast-1 ",
+            "/workspace/private-grok",
+            "2027-09-28T12:51:40.045452400Z",
+        );
+        let mut state = CollectionState::default();
+        macro_rules! collect_once {
+            ($mode:expr, $at:expr) => {
+                collect_usage_once_with_command(
+                    &config,
+                    &env,
+                    &data_dir,
+                    "grok-summary-host",
+                    $mode,
+                    &mut state,
+                    None,
+                    &command,
+                    $at,
+                    Some("UTC"),
+                )
+                .await
+                .unwrap()
+            };
+        }
+        let initial = collect_once!(
+            CollectionMode::Full {
+                force_history: false,
+            },
+            collected_ms
+        );
+        let initial_project =
+            crate::sessionmeta::project_identity("/workspace/private-grok", &data_dir);
+        for period in ["today", "month", "allTime"] {
+            let row = &initial.summary[period]["sessions"]["grok:gs"];
+            assert_eq!(row["title"], "Initial Grok title", "{period}");
+            assert_eq!(row["startedAt"], "2027-09-28T12:35:29.829Z", "{period}");
+            assert_eq!(row["lastUsedAt"], "2027-09-28T12:51:40.045Z", "{period}");
+            assert_eq!(row["latestModel"], "grok-code-fast-1", "{period}");
+            assert_eq!(row["projectId"], initial_project["projectId"], "{period}");
+            assert_eq!(
+                row["projectLabel"], initial_project["projectLabel"],
+                "{period}"
+            );
+            assert_eq!(row["totalTokens"], 10, "{period}");
+            assert_eq!(row["costUsd"], 0.5, "{period}");
+        }
+        let serialized = serde_json::to_string(&initial.summary).unwrap();
+        assert!(!serialized.contains("/workspace/private-grok"));
+        assert!(!serialized.contains(".grok/sessions"));
+        assert!(!serialized.contains("summary.json"));
+
+        write_summary(
+            "Renamed Grok title",
+            " Other-Model ",
+            "/workspace/other-private-grok",
+            "2027-09-29T01:02:03.123456789Z",
+        );
+        let renamed = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            collected_ms + 1_000
+        );
+        let renamed_project =
+            crate::sessionmeta::project_identity("/workspace/other-private-grok", &data_dir);
+        for period in ["today", "month", "allTime"] {
+            let row = &renamed.summary[period]["sessions"]["grok:gs"];
+            let before = &initial.summary[period]["sessions"]["grok:gs"];
+            assert_eq!(row["title"], "Renamed Grok title", "{period}");
+            assert_eq!(row["startedAt"], "2027-09-28T12:35:29.829Z", "{period}");
+            assert_eq!(row["lastUsedAt"], "2027-09-29T01:02:03.123Z", "{period}");
+            assert_eq!(row["latestModel"], "other-model", "{period}");
+            assert_eq!(row["projectId"], renamed_project["projectId"], "{period}");
+            assert_eq!(
+                row["projectLabel"], renamed_project["projectLabel"],
+                "{period}"
+            );
+            assert_eq!(row["totalTokens"], before["totalTokens"], "{period}");
+            assert_eq!(row["costUsd"], before["costUsd"], "{period}");
+            assert_eq!(row["turnEnded"], before["turnEnded"], "{period}");
+            assert_eq!(row["contextWindow"], before["contextWindow"], "{period}");
+            assert_eq!(row["contextTokens"], before["contextTokens"], "{period}");
+            assert_eq!(
+                row.get("nativeSessions"),
+                before.get("nativeSessions"),
+                "{period}"
+            );
+        }
+        let serialized = serde_json::to_string(&renamed.summary).unwrap();
+        assert!(!serialized.contains("/workspace/other-private-grok"));
+        assert!(!serialized.contains(".grok/sessions"));
+        assert!(!serialized.contains("summary.json"));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn watch_applies_cursor_plain_title_without_usage_changes() {
         let root = std::env::temp_dir().join(format!(
             "token-monitor-agent-cursor-title-watch-{}",
