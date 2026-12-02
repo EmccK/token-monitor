@@ -5574,6 +5574,182 @@ else: print(json.dumps({'entries':[dict(row)]}))
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn watch_applies_opencode_db_metadata_without_usage_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-opencode-db-watch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let collected_ms = collection_clock_ms();
+        let today_key = local_today_key(collected_ms).unwrap();
+        let script=r#"#!/usr/bin/env python3
+import json,sys
+args=sys.argv[1:]
+row={'client':'opencode','sessionId':'session_o','totalTokens':10,'inputTokens':6,'outputTokens':4,'cacheReadTokens':0,'cacheCreationTokens':0,'costUsd':0.5,'messageCount':1,'model':'scan-model','date':'__TODAY__'}
+if '--help' in args or '-h' in args: print('Usage: tokscale [options] [command]\n--client <clients> [possible values: opencode]')
+elif '--window' in args:
+ w={};i=0
+ while i<len(args):
+  if args[i]=='--window' and i+1<len(args): w[args[i+1].split(':',1)[0]]={'entries':[dict(row)]};i+=2
+  else:i+=1
+ print(json.dumps({'schemaVersion':1,'windows':w}))
+else: print(json.dumps({'entries':[dict(row)]}))
+"#.replace("__TODAY__",&today_key);
+        let command = fake_tokscale(&script, "opencode-db-watch-test");
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let config = crate::config::config_from(
+            &[
+                String::from("--clients"),
+                String::from("opencode"),
+                String::from("--projects"),
+                String::from("1"),
+                String::from("--history"),
+                String::from("0"),
+            ],
+            &env,
+            "opencode-db-watch-test",
+        );
+        let db_path = home.join(".local/share/opencode/opencode.db");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let write_db = |title: &str, directory: &str, message_ms: i64| {
+            let _ = std::fs::remove_file(&db_path);
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);\
+                 CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO session_v2 VALUES (?,?,?,?,?)",
+                rusqlite::params![
+                    "session_o",
+                    title,
+                    directory,
+                    1_822_134_929_829i64,
+                    1_822_179_999_999i64
+                ],
+            )
+            .unwrap();
+            let data = format!(
+                "{{\"time\":{{\"created\":{message_ms}}},\"text\":\"private opencode prompt\",\"toolOutput\":\"private tool output\"}}"
+            );
+            db.execute(
+                "INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+                rusqlite::params!["m", "session_o", "user", 0, message_ms, message_ms, data],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+                rusqlite::params![
+                    "setting",
+                    "session_o",
+                    "agent-switched",
+                    1,
+                    message_ms + 100_000,
+                    message_ms + 100_000,
+                    format!("{{\"time\":{{\"created\":{}}}}}", message_ms + 100_000)
+                ],
+            )
+            .unwrap();
+            drop(db);
+        };
+        write_db(
+            "  Initial   OpenCode title  ",
+            "/workspace/private-opencode",
+            1_822_135_900_045,
+        );
+        let mut state = CollectionState::default();
+        macro_rules! collect_once {
+            ($mode:expr,$at:expr) => {
+                collect_usage_once_with_command(
+                    &config,
+                    &env,
+                    &data_dir,
+                    "opencode-db-host",
+                    $mode,
+                    &mut state,
+                    None,
+                    &command,
+                    $at,
+                    Some("UTC"),
+                )
+                .await
+                .unwrap()
+            };
+        }
+        let initial = collect_once!(
+            CollectionMode::Full {
+                force_history: false
+            },
+            collected_ms
+        );
+        let first_project =
+            crate::sessionmeta::project_identity("/workspace/private-opencode", &data_dir);
+        for period in ["today", "month", "allTime"] {
+            let row = &initial.summary[period]["sessions"]["opencode:session_o"];
+            assert_eq!(row["title"], "Initial   OpenCode title", "{period}");
+            assert_eq!(row["startedAt"], "2027-09-28T12:35:29.829Z", "{period}");
+            assert_eq!(row["lastUsedAt"], "2027-09-28T12:51:40.045Z", "{period}");
+            assert_eq!(row["projectId"], first_project["projectId"], "{period}");
+            assert_eq!(row["totalTokens"], 10, "{period}");
+            assert_eq!(row["costUsd"], 0.5, "{period}");
+        }
+        write_db(
+            "Renamed OpenCode title",
+            "/workspace/other-private-opencode",
+            1_822_179_723_123,
+        );
+        let renamed = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false
+            },
+            collected_ms + 1000
+        );
+        let second_project =
+            crate::sessionmeta::project_identity("/workspace/other-private-opencode", &data_dir);
+        for period in ["today", "month", "allTime"] {
+            let row = &renamed.summary[period]["sessions"]["opencode:session_o"];
+            let before = &initial.summary[period]["sessions"]["opencode:session_o"];
+            assert_eq!(row["title"], "Renamed OpenCode title", "{period}");
+            assert_eq!(row["startedAt"], "2027-09-28T12:35:29.829Z", "{period}");
+            assert_eq!(row["lastUsedAt"], "2027-09-29T01:02:03.123Z", "{period}");
+            assert_eq!(row["projectId"], second_project["projectId"], "{period}");
+            assert_eq!(
+                row["projectLabel"], second_project["projectLabel"],
+                "{period}"
+            );
+            assert_eq!(row["totalTokens"], before["totalTokens"], "{period}");
+            assert_eq!(row["costUsd"], before["costUsd"], "{period}");
+            assert_eq!(row["turnEnded"], before["turnEnded"], "{period}");
+            assert_eq!(row["contextWindow"], before["contextWindow"], "{period}");
+            assert_eq!(row["contextTokens"], before["contextTokens"], "{period}");
+            assert_eq!(
+                row.get("nativeSessions"),
+                before.get("nativeSessions"),
+                "{period}"
+            );
+        }
+        let serialized = serde_json::to_string(&renamed.summary).unwrap();
+        assert!(!serialized.contains("/workspace/other-private-opencode"));
+        assert!(!serialized.contains("opencode.db"));
+        assert!(!serialized.contains("private opencode prompt"));
+        assert!(!serialized.contains("private tool output"));
+        let upload = crate::upload::build_upload_payload(&renamed.summary).unwrap();
+        let upload_serialized = serde_json::to_string(&upload).unwrap();
+        assert!(!upload_serialized.contains("/workspace/other-private-opencode"));
+        assert!(!upload_serialized.contains("opencode.db"));
+        assert!(!upload_serialized.contains("private opencode prompt"));
+        assert!(!upload_serialized.contains("private tool output"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn watch_applies_cursor_plain_title_without_usage_changes() {
         let root = std::env::temp_dir().join(format!(
             "token-monitor-agent-cursor-title-watch-{}",

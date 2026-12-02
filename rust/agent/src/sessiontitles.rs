@@ -4050,6 +4050,413 @@ fn resolve_zcode_titles(
     resolve_zcode_titles_with_reader(session_ids, home, cache, read_zcode_session_rows)
 }
 
+#[derive(Clone, Copy)]
+struct OpencodeShape {
+    session_table: &'static str,
+    message_table: &'static str,
+    content_in_row: bool,
+}
+
+fn opencode_shapes(db: &Connection) -> Vec<OpencodeShape> {
+    let mut shapes = Vec::new();
+    if table_columns(db, "session_v2").contains("id") {
+        shapes.push(OpencodeShape {
+            session_table: "session_v2",
+            message_table: "session_message",
+            content_in_row: true,
+        });
+    }
+    if table_columns(db, "session").contains("id") {
+        shapes.push(OpencodeShape {
+            session_table: "session",
+            message_table: "message",
+            content_in_row: false,
+        });
+    }
+    shapes
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum OpencodeSqlScalar {
+    Null,
+    Number(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+fn opencode_scalar(row: &rusqlite::Row<'_>, index: usize) -> Result<OpencodeSqlScalar, String> {
+    let value = row.get_ref(index).map_err(|error| error.to_string())?;
+    match value {
+        ValueRef::Null => Ok(OpencodeSqlScalar::Null),
+        // node:sqlite materializes integers as JS numbers only while they are
+        // safe integers; outside that range the row read itself is transient.
+        ValueRef::Integer(value) if value.unsigned_abs() > 9_007_199_254_740_991 => Err(
+            String::from("sqlite integer outside the JS safe-integer range"),
+        ),
+        ValueRef::Integer(value) => Ok(OpencodeSqlScalar::Number(value as f64)),
+        ValueRef::Real(value) => Ok(OpencodeSqlScalar::Number(value)),
+        ValueRef::Text(bytes) => Ok(OpencodeSqlScalar::Text(
+            String::from_utf8_lossy(bytes).into_owned(),
+        )),
+        ValueRef::Blob(bytes) => Ok(OpencodeSqlScalar::Blob(bytes.to_vec())),
+    }
+}
+
+fn opencode_scalar_truthy(value: &OpencodeSqlScalar) -> bool {
+    match value {
+        OpencodeSqlScalar::Null => false,
+        OpencodeSqlScalar::Number(number) => *number != 0.0 && !number.is_nan(),
+        OpencodeSqlScalar::Text(text) => !text.is_empty(),
+        // node:sqlite exposes a blob as Uint8Array, which is truthy even when empty.
+        OpencodeSqlScalar::Blob(_) => true,
+    }
+}
+
+fn opencode_scalar_string(value: &OpencodeSqlScalar) -> String {
+    match value {
+        OpencodeSqlScalar::Null => String::from("null"),
+        OpencodeSqlScalar::Number(number) => jssemantics::number_to_string(*number),
+        OpencodeSqlScalar::Text(text) => text.clone(),
+        OpencodeSqlScalar::Blob(bytes) => bytes
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+    }
+}
+
+fn opencode_scalar_string_or_empty(value: &OpencodeSqlScalar) -> String {
+    if opencode_scalar_truthy(value) {
+        opencode_scalar_string(value)
+    } else {
+        String::new()
+    }
+}
+
+fn opencode_scalar_number(value: &OpencodeSqlScalar) -> f64 {
+    match value {
+        OpencodeSqlScalar::Null => 0.0,
+        OpencodeSqlScalar::Number(number) => *number,
+        OpencodeSqlScalar::Text(text) => jssemantics::string_to_number(text),
+        OpencodeSqlScalar::Blob(bytes) => match bytes.len() {
+            0 => 0.0,
+            1 => f64::from(bytes[0]),
+            _ => f64::NAN,
+        },
+    }
+}
+
+fn opencode_iso_from_ms(value: &OpencodeSqlScalar) -> String {
+    let ms = opencode_scalar_number(value);
+    if !ms.is_finite() || ms <= 0.0 || ms > 8_640_000_000_000_000.0 {
+        return String::new();
+    }
+    crate::archivehelpers::iso_string(ms.trunc() as i64)
+}
+
+fn opencode_resolve_data_dir(home: &Path, env: &HashMap<String, String>) -> PathBuf {
+    if let Some(xdg) = env.get("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+        return PathBuf::from(xdg).join("opencode");
+    }
+    let base = env
+        .get("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| env.get("USERPROFILE").filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.to_path_buf());
+    base.join(".local").join("share").join("opencode")
+}
+
+fn is_opencode_db_filename(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".db") else {
+        return false;
+    };
+    if stem == "opencode" {
+        return true;
+    }
+    let Some(channel) = stem.strip_prefix("opencode-") else {
+        return false;
+    };
+    !channel.is_empty()
+        && channel
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' || ch == '-')
+}
+
+fn discover_opencode_db_paths(home: &Path, env: &HashMap<String, String>) -> Vec<PathBuf> {
+    let override_path = env
+        .get("OPENCODE_DB")
+        .map(|value| trim_ecma_whitespace(value))
+        .unwrap_or("");
+    if !override_path.is_empty()
+        && std::fs::metadata(override_path)
+            .map(|metadata| metadata.is_file())
+            .unwrap_or(false)
+    {
+        return vec![PathBuf::from(override_path)];
+    }
+    let data_dir = opencode_resolve_data_dir(home, env);
+    let Ok(entries) = std::fs::read_dir(&data_dir) else {
+        return Vec::new();
+    };
+    let mut names = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| is_opencode_db_filename(name))
+        .collect::<Vec<_>>();
+    names.sort();
+    names.into_iter().map(|name| data_dir.join(name)).collect()
+}
+
+fn discover_opencode_db_paths_with_scope(
+    home: &Path,
+    env: &HashMap<String, String>,
+    use_env_roots: bool,
+) -> Vec<PathBuf> {
+    if use_env_roots {
+        return discover_opencode_db_paths(home, env);
+    }
+    let mut scoped = env.clone();
+    let home_text = home.to_string_lossy().into_owned();
+    scoped.insert(String::from("OPENCODE_DB"), String::new());
+    scoped.insert(
+        String::from("XDG_DATA_HOME"),
+        home.join(".local")
+            .join("share")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    scoped.insert(String::from("HOME"), home_text.clone());
+    scoped.insert(String::from("USERPROFILE"), home_text);
+    discover_opencode_db_paths(home, &scoped)
+}
+
+fn open_opencode_db(path: &Path) -> Option<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    db.execute_batch("PRAGMA busy_timeout = 250").ok()?;
+    Some(db)
+}
+
+fn read_opencode_message_activity(
+    db: &Connection,
+    shape: &OpencodeShape,
+    ids: &[String],
+) -> Result<HashMap<String, OpencodeSqlScalar>, String> {
+    let mut out = HashMap::new();
+    let columns = table_columns(db, shape.message_table);
+    if !columns.contains("session_id")
+        || !columns.contains("data")
+        || (shape.content_in_row && !columns.contains("type"))
+    {
+        return Ok(out);
+    }
+    let json_created =
+        "CASE WHEN json_valid(data) THEN CAST(json_extract(data,'$.time.created') AS INTEGER) END";
+    let fallback = if columns.contains("time_created") {
+        "time_created"
+    } else {
+        "NULL"
+    };
+    let created_ms = format!("CAST(COALESCE({json_created}, {fallback}) AS INTEGER)");
+    let activity_filter = if shape.content_in_row {
+        "AND type NOT IN ('model-switched', 'agent-switched', 'location-switched')"
+    } else {
+        ""
+    };
+    let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT session_id AS sessionId, MAX({created_ms}) AS lastMessageMs \
+         FROM {} WHERE session_id IN ({placeholders}) {activity_filter} GROUP BY session_id",
+        shape.message_table
+    );
+    let mut statement = db.prepare(&sql).map_err(|error| error.to_string())?;
+    let params = ids
+        .iter()
+        .map(|id| rusqlite::types::Value::Text(id.clone()))
+        .collect::<Vec<_>>();
+    let mut rows = statement
+        .query(rusqlite::params_from_iter(params))
+        .map_err(|error| error.to_string())?;
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        let session_id = opencode_scalar(row, 0)?;
+        let last_message = opencode_scalar(row, 1)?;
+        out.insert(opencode_scalar_string(&session_id), last_message);
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug, Default)]
+struct OpencodeSessionMeta {
+    started_at: String,
+    last_used_at: String,
+    title: String,
+    project_path: Option<String>,
+}
+
+fn read_opencode_session_rows(
+    db: &Connection,
+    shape: &OpencodeShape,
+    ids: &[String],
+    activity: &HashMap<String, OpencodeSqlScalar>,
+) -> Result<Vec<(String, OpencodeSessionMeta)>, String> {
+    let columns = table_columns(db, shape.session_table);
+    let title = if columns.contains("title") {
+        "COALESCE(title,'')"
+    } else {
+        "''"
+    };
+    let directory = if columns.contains("directory") {
+        "COALESCE(directory,'')"
+    } else {
+        "''"
+    };
+    let created = if columns.contains("time_created") {
+        "time_created"
+    } else {
+        "NULL"
+    };
+    let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT id, {title} AS title, {directory} AS directory, {created} AS created \
+         FROM {} WHERE id IN ({placeholders})",
+        shape.session_table
+    );
+    let mut statement = db.prepare(&sql).map_err(|error| error.to_string())?;
+    let params = ids
+        .iter()
+        .map(|id| rusqlite::types::Value::Text(id.clone()))
+        .collect::<Vec<_>>();
+    let mut rows = statement
+        .query(rusqlite::params_from_iter(params))
+        .map_err(|error| error.to_string())?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        let id = opencode_scalar(row, 0)?;
+        let title_value = opencode_scalar(row, 1)?;
+        let directory_value = opencode_scalar(row, 2)?;
+        let created_value = opencode_scalar(row, 3)?;
+        let id = opencode_scalar_string(&id);
+        let started_at = opencode_iso_from_ms(&created_value);
+        let message_last = activity
+            .get(&id)
+            .map(opencode_iso_from_ms)
+            .unwrap_or_default();
+        let last_used_at = if message_last.is_empty() {
+            started_at.clone()
+        } else {
+            message_last
+        };
+        let title =
+            trim_ecma_whitespace(&opencode_scalar_string_or_empty(&title_value)).to_string();
+        let project_path = opencode_scalar_truthy(&directory_value)
+            .then(|| opencode_scalar_string(&directory_value));
+        out.push((
+            id,
+            OpencodeSessionMeta {
+                started_at,
+                last_used_at,
+                title,
+                project_path,
+            },
+        ));
+    }
+    Ok(out)
+}
+
+fn read_opencode_session_meta(
+    session_ids: &[String],
+    db_paths: &[PathBuf],
+) -> HashMap<String, OpencodeSessionMeta> {
+    let mut out = HashMap::new();
+    if session_ids.is_empty() {
+        return out;
+    }
+    for db_path in db_paths {
+        let Some(db) = open_opencode_db(db_path) else {
+            continue;
+        };
+        for shape in opencode_shapes(&db) {
+            let missing = session_ids
+                .iter()
+                .filter(|id| !out.contains_key(*id))
+                .cloned()
+                .collect::<Vec<_>>();
+            if missing.is_empty() {
+                break;
+            }
+            let rows = (|| {
+                let activity = read_opencode_message_activity(&db, &shape, &missing)?;
+                read_opencode_session_rows(&db, &shape, &missing, &activity)
+            })();
+            let Ok(rows) = rows else {
+                // The JS adapter's db-wide catch abandons the remaining shapes in
+                // this database, but never blocks the next candidate database.
+                break;
+            };
+            for (id, meta) in rows {
+                out.entry(id).or_insert(meta);
+            }
+        }
+    }
+    out
+}
+
+fn resolve_opencode_titles_for_paths(
+    session_ids: &[String],
+    db_paths: &[PathBuf],
+    project_context: CatalogProjectContext<'_>,
+) -> HashMap<String, TitleAnswer> {
+    let mut out = HashMap::new();
+    for (session_id, meta) in read_opencode_session_meta(session_ids, db_paths) {
+        let project = if project_context.resolve_projects {
+            meta.project_path
+                .as_deref()
+                .and_then(|path| path_project_identity(path, project_context.data_dir))
+        } else {
+            None
+        };
+        let has_answer = !meta.started_at.is_empty()
+            || !meta.last_used_at.is_empty()
+            || !meta.title.is_empty()
+            || project.is_some();
+        if !has_answer {
+            continue;
+        }
+        out.insert(
+            session_id,
+            TitleAnswer {
+                title: (!meta.title.is_empty()).then_some(meta.title),
+                preserve_title: true,
+                project,
+                started_at: (!meta.started_at.is_empty()).then_some(meta.started_at),
+                last_used_at: (!meta.last_used_at.is_empty()).then_some(meta.last_used_at),
+                ..TitleAnswer::default()
+            },
+        );
+    }
+    out
+}
+
+fn resolve_opencode_titles_with_env_roots(
+    session_ids: &[String],
+    home: &Path,
+    env: &HashMap<String, String>,
+    project_context: CatalogProjectContext<'_>,
+    use_env_roots: bool,
+) -> HashMap<String, TitleAnswer> {
+    let paths = discover_opencode_db_paths_with_scope(home, env, use_env_roots);
+    resolve_opencode_titles_for_paths(session_ids, &paths, project_context)
+}
+
+fn resolve_opencode_titles(
+    session_ids: &[String],
+    home: &Path,
+    env: &HashMap<String, String>,
+    project_context: CatalogProjectContext<'_>,
+) -> HashMap<String, TitleAnswer> {
+    resolve_opencode_titles_with_env_roots(session_ids, home, env, project_context, true)
+}
+
 fn grok_sessions_root(home: &Path, env: &HashMap<String, String>) -> PathBuf {
     let explicit = env
         .get("GROK_HOME")
@@ -7301,6 +7708,11 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
         .filter(|(client, _)| client == "zcode")
         .map(|(_, id)| id.clone())
         .collect::<Vec<_>>();
+    let opencode_ids = refs
+        .iter()
+        .filter(|(client, _)| client == "opencode")
+        .map(|(_, id)| id.clone())
+        .collect::<Vec<_>>();
     let grok_ids = refs
         .iter()
         .filter(|(client, _)| client == "grok")
@@ -7366,6 +7778,9 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
     }
     for (key, answer) in resolve_zcode_titles(&zcode_ids, home, &mut title_cache.zcode) {
         answers.insert(format!("zcode:{key}"), answer);
+    }
+    for (key, answer) in resolve_opencode_titles(&opencode_ids, home, env, project_context) {
+        answers.insert(format!("opencode:{key}"), answer);
     }
     for (key, answer) in resolve_grok_titles(&grok_ids, home, env, project_context) {
         answers.insert(format!("grok:{key}"), answer);
@@ -14998,6 +15413,561 @@ mod tests {
         assert!(child.get("startedAt").is_none());
         assert!(parent.get("projectId").is_none());
         assert!(child.get("projectId").is_none());
+    }
+
+    fn write_opencode_db(
+        path: &Path,
+        current: bool,
+        sessions: &[Vec<Value>],
+        messages: &[Vec<Value>],
+    ) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let db = Connection::open(path).unwrap();
+        if current {
+            db.execute_batch(
+                "CREATE TABLE session_v2 (id, title, directory, time_created, time_updated);\
+                 CREATE TABLE session_message (id, session_id, type, seq, time_created, time_updated, data);",
+            )
+            .unwrap();
+        } else {
+            db.execute_batch(
+                "CREATE TABLE session (id, title, directory, time_created, time_updated);\
+                 CREATE TABLE message (id, session_id, time_created, time_updated, data);",
+            )
+            .unwrap();
+        }
+        let table = if current { "session_v2" } else { "session" };
+        for row in sessions {
+            let placeholders = row.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let bound = row.iter().map(sqlite_test_value).collect::<Vec<_>>();
+            db.execute(
+                &format!("INSERT INTO {table} VALUES ({placeholders})"),
+                rusqlite::params_from_iter(bound),
+            )
+            .unwrap();
+        }
+        let table = if current {
+            "session_message"
+        } else {
+            "message"
+        };
+        for row in messages {
+            let placeholders = row.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let bound = row.iter().map(sqlite_test_value).collect::<Vec<_>>();
+            db.execute(
+                &format!("INSERT INTO {table} VALUES ({placeholders})"),
+                rusqlite::params_from_iter(bound),
+            )
+            .unwrap();
+        }
+        drop(db);
+    }
+
+    fn opencode_ids(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| String::from(*id)).collect()
+    }
+
+    fn opencode_project_context(root: &Path, resolve_projects: bool) -> CatalogProjectContext<'_> {
+        CatalogProjectContext {
+            resolve_projects,
+            data_dir: root,
+            windows_file_urls: false,
+        }
+    }
+
+    fn opencode_message_json(ms: i64) -> Value {
+        Value::String(format!(
+            "{{\"time\":{{\"created\":{ms}}},\"text\":\"private message\"}}"
+        ))
+    }
+
+    #[test]
+    fn opencode_discovery_override_filter_sort_data_dir_and_scoped_isolation() {
+        let root = temp_root("opencode-discovery");
+        let data = root.join(".local/share/opencode");
+        std::fs::create_dir_all(&data).unwrap();
+        for name in [
+            "opencode.db",
+            "opencode-stable.db",
+            "opencode-beta.db",
+            "opencode.db-wal",
+            "opencode.db-shm",
+            "opencode.db-journal",
+            "opencode-.db",
+            "opencode-space space.db",
+            "notes.txt",
+        ] {
+            std::fs::write(data.join(name), "").unwrap();
+        }
+        let env = HashMap::from([(String::from("HOME"), root.to_string_lossy().into_owned())]);
+        let names = discover_opencode_db_paths(&root, &env)
+            .into_iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            ["opencode-beta.db", "opencode-stable.db", "opencode.db"]
+        );
+
+        let custom = root.join("custom.sqlite");
+        std::fs::write(&custom, "").unwrap();
+        let override_env = HashMap::from([
+            (
+                String::from("OPENCODE_DB"),
+                format!("  {}  ", custom.display()),
+            ),
+            (String::from("HOME"), root.to_string_lossy().into_owned()),
+        ]);
+        assert_eq!(discover_opencode_db_paths(&root, &override_env), [custom]);
+        let whitespace_override = HashMap::from([
+            (String::from("OPENCODE_DB"), String::from("   ")),
+            (String::from("HOME"), root.to_string_lossy().into_owned()),
+        ]);
+        assert_eq!(
+            discover_opencode_db_paths(&root, &whitespace_override).len(),
+            3
+        );
+
+        let xdg = root.join("xdg");
+        std::fs::create_dir_all(xdg.join("opencode")).unwrap();
+        std::fs::write(xdg.join("opencode/opencode-xdg.db"), "").unwrap();
+        let xdg_env = HashMap::from([
+            (
+                String::from("HOME"),
+                root.join("wrong-home").to_string_lossy().into_owned(),
+            ),
+            (
+                String::from("XDG_DATA_HOME"),
+                xdg.to_string_lossy().into_owned(),
+            ),
+        ]);
+        assert_eq!(
+            discover_opencode_db_paths(&root, &xdg_env),
+            [xdg.join("opencode/opencode-xdg.db")]
+        );
+
+        let scoped_home = root.join("wsl-home");
+        let scoped_data = scoped_home.join(".local/share/opencode");
+        std::fs::create_dir_all(&scoped_data).unwrap();
+        std::fs::write(scoped_data.join("opencode-scoped.db"), "").unwrap();
+        let scoped = discover_opencode_db_paths_with_scope(&scoped_home, &override_env, false);
+        assert_eq!(scoped, [scoped_data.join("opencode-scoped.db")]);
+    }
+
+    #[test]
+    fn opencode_shapes_multidb_first_hit_and_unreadable_candidates_follow_js() {
+        let root = temp_root("opencode-shapes");
+        let malformed = root.join("malformed.db");
+        std::fs::write(&malformed, b"not a sqlite database").unwrap();
+        let current = root.join("current.db");
+        write_opencode_db(
+            &current,
+            true,
+            &[vec![
+                Value::from("s"),
+                Value::from("Current"),
+                Value::from("/repo/current"),
+                Value::from(1000),
+                Value::from(999_999),
+            ]],
+            &[vec![
+                Value::from("m"),
+                Value::from("s"),
+                Value::from("user"),
+                Value::from(0),
+                Value::from(1000),
+                Value::from(1000),
+                opencode_message_json(4000),
+            ]],
+        );
+        let db = Connection::open(&current).unwrap();
+        db.execute_batch(
+            "CREATE TABLE session (id, title, directory, time_created, time_updated);\
+             CREATE TABLE message (id, session_id, time_created, time_updated, data);\
+             INSERT INTO session VALUES ('s','Legacy','/repo/legacy',1000,999999);\
+             INSERT INTO message VALUES ('lm','s',1000,1000,'{\"time\":{\"created\":5000}}');",
+        )
+        .unwrap();
+        drop(db);
+        let second = root.join("second.db");
+        write_opencode_db(
+            &second,
+            true,
+            &[
+                vec![
+                    Value::from("s"),
+                    Value::from("Second"),
+                    Value::from("/repo/second"),
+                    Value::from(1000),
+                    Value::from(1000),
+                ],
+                vec![
+                    Value::from("only-second"),
+                    Value::from("Only second"),
+                    Value::from("/repo/only-second"),
+                    Value::from(2000),
+                    Value::from(2000),
+                ],
+            ],
+            &[],
+        );
+        let empty_schema = root.join("empty-schema.db");
+        write_opencode_db(&empty_schema, true, &[], &[]);
+        let paths = vec![
+            root.join("missing.db"),
+            malformed,
+            empty_schema,
+            current,
+            second,
+        ];
+        let meta =
+            read_opencode_session_meta(&opencode_ids(&["s", "only-second", "missing"]), &paths);
+        assert_eq!(meta["s"].title, "Current");
+        assert_eq!(meta["s"].last_used_at, "1970-01-01T00:00:04.000Z");
+        assert_eq!(meta["only-second"].title, "Only second");
+        assert!(!meta.contains_key("missing"));
+
+        let legacy = root.join("legacy.db");
+        write_opencode_db(
+            &legacy,
+            false,
+            &[vec![
+                Value::from("legacy"),
+                Value::from("Legacy shape"),
+                Value::from("/repo/legacy-shape"),
+                Value::from(1000),
+                Value::from(999_999),
+            ]],
+            &[vec![
+                Value::from("m"),
+                Value::from("legacy"),
+                Value::from(1000),
+                Value::from(1000),
+                opencode_message_json(3000),
+            ]],
+        );
+        let meta = read_opencode_session_meta(&opencode_ids(&["legacy"]), &[legacy]);
+        assert_eq!(meta["legacy"].title, "Legacy shape");
+        assert_eq!(meta["legacy"].last_used_at, "1970-01-01T00:00:03.000Z");
+    }
+
+    #[test]
+    fn opencode_message_activity_json_fallback_settings_exclusion_and_no_messages() {
+        let root = temp_root("opencode-activity");
+        let file = root.join("opencode.db");
+        write_opencode_db(
+            &file,
+            true,
+            &[
+                vec![
+                    Value::from("s"),
+                    Value::from("Activity"),
+                    Value::from(""),
+                    Value::from(1000),
+                    Value::from(999_999),
+                ],
+                vec![
+                    Value::from("empty"),
+                    Value::from("Empty"),
+                    Value::from(""),
+                    Value::from(2000),
+                    Value::from(999_999),
+                ],
+            ],
+            &[
+                vec![
+                    Value::from("json"),
+                    Value::from("s"),
+                    Value::from("user"),
+                    Value::from(0),
+                    Value::from(1000),
+                    Value::from(1000),
+                    opencode_message_json(3000),
+                ],
+                vec![
+                    Value::from("column"),
+                    Value::from("s"),
+                    Value::from("assistant"),
+                    Value::from(1),
+                    Value::from(4000),
+                    Value::from(4000),
+                    Value::from("not json"),
+                ],
+                vec![
+                    Value::from("setting"),
+                    Value::from("s"),
+                    Value::from("model-switched"),
+                    Value::from(2),
+                    Value::from(9000),
+                    Value::from(9000),
+                    opencode_message_json(9000),
+                ],
+                vec![
+                    Value::from("agent-setting"),
+                    Value::from("s"),
+                    Value::from("agent-switched"),
+                    Value::from(3),
+                    Value::from(9500),
+                    Value::from(9500),
+                    opencode_message_json(9500),
+                ],
+                vec![
+                    Value::from("location-setting"),
+                    Value::from("s"),
+                    Value::from("location-switched"),
+                    Value::from(4),
+                    Value::from(9900),
+                    Value::from(9900),
+                    opencode_message_json(9900),
+                ],
+            ],
+        );
+        let meta =
+            read_opencode_session_meta(&opencode_ids(&["s", "empty"]), std::slice::from_ref(&file));
+        assert_eq!(meta["s"].last_used_at, "1970-01-01T00:00:04.000Z");
+        assert_eq!(meta["empty"].last_used_at, "1970-01-01T00:00:02.000Z");
+
+        let db = Connection::open(&file).unwrap();
+        db.execute("ALTER TABLE session_message DROP COLUMN type", [])
+            .unwrap();
+        drop(db);
+        let meta = read_opencode_session_meta(&opencode_ids(&["s"]), &[file]);
+        assert_eq!(meta["s"].last_used_at, "1970-01-01T00:00:01.000Z");
+    }
+
+    #[test]
+    fn opencode_title_is_trim_only_and_sqlite_scalars_follow_node_conversion() {
+        let root = temp_root("opencode-title-scalars");
+        let file = root.join("opencode.db");
+        let rows = [
+            ("text", Value::from("\u{feff}  keep   inner\tspaces \u{a0}")),
+            ("empty", Value::from("   ")),
+            ("null", Value::Null),
+            ("number", Value::from(42)),
+            ("zero", Value::from(0)),
+            ("real", Value::from(1.5)),
+            ("blob", Value::Array(vec![Value::from(65), Value::from(66)])),
+            ("long", Value::from("x".repeat(120))),
+        ];
+        let sessions = rows
+            .iter()
+            .map(|(id, title)| {
+                vec![
+                    Value::from(*id),
+                    title.clone(),
+                    Value::from(""),
+                    Value::from(1000),
+                    Value::from(1000),
+                ]
+            })
+            .collect::<Vec<_>>();
+        write_opencode_db(&file, true, &sessions, &[]);
+        let meta = read_opencode_session_meta(
+            &opencode_ids(&[
+                "text", "empty", "null", "number", "zero", "real", "blob", "long",
+            ]),
+            &[file],
+        );
+        assert_eq!(meta["text"].title, "keep   inner\tspaces");
+        assert_eq!(meta["empty"].title, "");
+        assert_eq!(meta["null"].title, "");
+        assert_eq!(meta["number"].title, "42");
+        assert_eq!(meta["zero"].title, "");
+        assert_eq!(meta["real"].title, "1.5");
+        assert_eq!(meta["blob"].title, "65,66");
+        assert_eq!(meta["long"].title.len(), 120);
+
+        let out_of_range = root.join("out-of-range.db");
+        write_opencode_db(
+            &out_of_range,
+            true,
+            &[vec![
+                Value::from("bad"),
+                Value::from(9_007_199_254_740_992i64),
+                Value::from(""),
+                Value::from(1000),
+                Value::from(1000),
+            ]],
+            &[],
+        );
+        assert!(read_opencode_session_meta(&opencode_ids(&["bad"]), &[out_of_range]).is_empty());
+    }
+
+    #[test]
+    fn opencode_project_resolution_worktree_disabled_and_scan_priority() {
+        let root = temp_root("opencode-project");
+        let repo = root.join("repo");
+        let git_dir = repo.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(git_dir.join("commondir"), "../..").unwrap();
+        let worktree = root.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}", git_dir.display()),
+        )
+        .unwrap();
+        let file = root.join("opencode.db");
+        write_opencode_db(
+            &file,
+            true,
+            &[vec![
+                Value::from("s"),
+                Value::from("Project"),
+                Value::from(worktree.to_string_lossy().into_owned()),
+                Value::from(1000),
+                Value::from(1000),
+            ]],
+            &[],
+        );
+        let ids = opencode_ids(&["s"]);
+        let enabled = resolve_opencode_titles_for_paths(
+            &ids,
+            std::slice::from_ref(&file),
+            opencode_project_context(&root, true),
+        );
+        let expected = crate::sessionmeta::project_identity(repo.to_str().unwrap(), &root);
+        assert_eq!(
+            enabled["s"].project.as_ref().map(|(id, _)| id.as_str()),
+            expected["projectId"].as_str()
+        );
+        assert_eq!(
+            enabled["s"]
+                .project
+                .as_ref()
+                .map(|(_, label)| label.as_str()),
+            Some("repo")
+        );
+        let disabled = resolve_opencode_titles_for_paths(
+            &ids,
+            std::slice::from_ref(&file),
+            opencode_project_context(&root, false),
+        );
+        assert!(disabled["s"].project.is_none());
+
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions":{"opencode:s":{
+                "client":"opencode","sessionId":"s","totalTokens":1,
+                "projectId":"scan-native","projectLabel":"Scan","title":"Scan title"
+            }}}),
+        );
+        let mut state = SessionTitleState::default();
+        let env = HashMap::from([(
+            String::from("OPENCODE_DB"),
+            file.to_string_lossy().into_owned(),
+        )]);
+        apply_session_title_metadata_with_cache_and_projects(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut SessionTitleCache::default(),
+            opencode_project_context(&root, true),
+        );
+        let row = &periods["today"]["sessions"]["opencode:s"];
+        assert_eq!(row["projectId"], "scan-native");
+        assert_eq!(row["projectLabel"], "Scan");
+        assert_eq!(row["title"], "Project");
+    }
+
+    #[test]
+    fn opencode_answer_absence_preserves_fields_and_scan_reconcile_uses_early_late() {
+        let root = temp_root("opencode-answer-absence");
+        let blank = root.join("blank.db");
+        write_opencode_db(
+            &blank,
+            true,
+            &[vec![
+                Value::from("s"),
+                Value::from(""),
+                Value::from(""),
+                Value::Null,
+                Value::from(999_999),
+            ]],
+            &[],
+        );
+        let evidence = root.join("evidence.db");
+        write_opencode_db(
+            &evidence,
+            true,
+            &[vec![
+                Value::from("s"),
+                Value::from("Later db must not win"),
+                Value::from(""),
+                Value::from(1000),
+                Value::from(1000),
+            ]],
+            &[],
+        );
+        let resolved = resolve_opencode_titles_for_paths(
+            &opencode_ids(&["s"]),
+            &[blank, evidence],
+            opencode_project_context(&root, true),
+        );
+        assert!(
+            !resolved.contains_key("s"),
+            "the first row hit blocks later databases even when it supplies no answer"
+        );
+
+        let file = root.join("timestamps.db");
+        write_opencode_db(
+            &file,
+            true,
+            &[vec![
+                Value::from("s"),
+                Value::from(""),
+                Value::from(""),
+                Value::from(2000),
+                Value::from(999_999),
+            ]],
+            &[vec![
+                Value::from("m"),
+                Value::from("s"),
+                Value::from("user"),
+                Value::from(0),
+                Value::from(3000),
+                Value::from(3000),
+                opencode_message_json(3000),
+            ]],
+        );
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions":{"opencode:s":{
+                "client":"opencode","sessionId":"s","totalTokens":1,"title":"Existing title",
+                "startedAt":"1970-01-01T00:00:01.000Z","lastUsedAt":"1970-01-01T00:00:02.500Z",
+                "turnEnded":true,"contextTokens":7,"contextWindow":8
+            }}}),
+        );
+        let mut state = SessionTitleState::default();
+        let env = HashMap::from([(
+            String::from("OPENCODE_DB"),
+            file.to_string_lossy().into_owned(),
+        )]);
+        apply_session_title_metadata_with_cache_and_projects(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut SessionTitleCache::default(),
+            opencode_project_context(&root, true),
+        );
+        let row = &periods["today"]["sessions"]["opencode:s"];
+        assert_eq!(
+            row["title"], "Existing title",
+            "an absent title is not a clear"
+        );
+        assert_eq!(row["startedAt"], "1970-01-01T00:00:01.000Z");
+        assert_eq!(row["lastUsedAt"], "1970-01-01T00:00:03.000Z");
+        assert_eq!(row["turnEnded"], true);
+        assert_eq!(row["contextTokens"], 7);
+        assert_eq!(row["contextWindow"], 8);
     }
 
     fn write_grok_summary(
