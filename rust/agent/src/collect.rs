@@ -5442,6 +5442,138 @@ else:
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn watch_applies_kimi_state_metadata_without_usage_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-kimi-state-watch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let collected_ms = collection_clock_ms();
+        let today_key = local_today_key(collected_ms).unwrap();
+        let script=r#"#!/usr/bin/env python3
+import json,sys
+args=sys.argv[1:]
+row={'client':'kimi','sessionId':'session_k','totalTokens':10,'inputTokens':6,'outputTokens':4,'cacheReadTokens':0,'cacheCreationTokens':0,'costUsd':0.5,'messageCount':1,'model':'scan-model','date':'__TODAY__'}
+if '--help' in args or '-h' in args: print('Usage: tokscale [options] [command]\n--client <clients> [possible values: kimi]')
+elif '--window' in args:
+ w={};i=0
+ while i<len(args):
+  if args[i]=='--window' and i+1<len(args): w[args[i+1].split(':',1)[0]]={'entries':[dict(row)]};i+=2
+  else:i+=1
+ print(json.dumps({'schemaVersion':1,'windows':w}))
+else: print(json.dumps({'entries':[dict(row)]}))
+"#.replace("__TODAY__",&today_key);
+        let command = fake_tokscale(&script, "kimi-state-watch-test");
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let config = crate::config::config_from(
+            &[
+                String::from("--clients"),
+                String::from("kimi"),
+                String::from("--projects"),
+                String::from("1"),
+                String::from("--history"),
+                String::from("0"),
+            ],
+            &env,
+            "kimi-state-watch-test",
+        );
+        let state_path = home.join(".kimi-code/sessions/wd/session_k/state.json");
+        std::fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        let write_state = |title: &str, cwd: &str, updated: &str| {
+            std::fs::write(&state_path,serde_json::json!({
+            "version":2,"cwd":cwd,"createdAt":"2027-09-28T12:35:29.829Z","updatedAt":updated,"title":title,"titleKind":"generated"
+        }).to_string()).unwrap()
+        };
+        write_state(
+            " Initial   Kimi title ",
+            "/workspace/private-kimi",
+            "2027-09-28T12:51:40.045Z",
+        );
+        let mut state = CollectionState::default();
+        macro_rules! collect_once {
+            ($mode:expr,$at:expr) => {
+                collect_usage_once_with_command(
+                    &config,
+                    &env,
+                    &data_dir,
+                    "kimi-state-host",
+                    $mode,
+                    &mut state,
+                    None,
+                    &command,
+                    $at,
+                    Some("UTC"),
+                )
+                .await
+                .unwrap()
+            };
+        }
+        let initial = collect_once!(
+            CollectionMode::Full {
+                force_history: false
+            },
+            collected_ms
+        );
+        let first_project =
+            crate::sessionmeta::project_identity("/workspace/private-kimi", &data_dir);
+        for period in ["today", "month", "allTime"] {
+            let row = &initial.summary[period]["sessions"]["kimi:session_k"];
+            assert_eq!(row["title"], "Initial Kimi title", "{period}");
+            assert_eq!(row["startedAt"], "2027-09-28T12:35:29.829Z", "{period}");
+            assert_eq!(row["lastUsedAt"], "2027-09-28T12:51:40.045Z", "{period}");
+            assert_eq!(row["projectId"], first_project["projectId"], "{period}");
+            assert_eq!(row["totalTokens"], 10, "{period}");
+            assert_eq!(row["costUsd"], 0.5, "{period}");
+        }
+        assert!(
+            !serde_json::to_string(&initial.summary)
+                .unwrap()
+                .contains("/workspace/private-kimi")
+        );
+        write_state(
+            "Renamed Kimi title",
+            "/workspace/other-private-kimi",
+            "2027-09-29T01:02:03.123Z",
+        );
+        let renamed = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false
+            },
+            collected_ms + 1000
+        );
+        let second_project =
+            crate::sessionmeta::project_identity("/workspace/other-private-kimi", &data_dir);
+        for period in ["today", "month", "allTime"] {
+            let row = &renamed.summary[period]["sessions"]["kimi:session_k"];
+            let before = &initial.summary[period]["sessions"]["kimi:session_k"];
+            assert_eq!(row["title"], "Renamed Kimi title", "{period}");
+            assert_eq!(row["lastUsedAt"], "2027-09-29T01:02:03.123Z", "{period}");
+            assert_eq!(row["projectId"], second_project["projectId"], "{period}");
+            assert_eq!(row["totalTokens"], before["totalTokens"], "{period}");
+            assert_eq!(row["costUsd"], before["costUsd"], "{period}");
+            assert_eq!(row["turnEnded"], before["turnEnded"], "{period}");
+            assert_eq!(row["contextWindow"], before["contextWindow"], "{period}");
+            assert_eq!(row["contextTokens"], before["contextTokens"], "{period}");
+            assert_eq!(
+                row.get("nativeSessions"),
+                before.get("nativeSessions"),
+                "{period}"
+            );
+        }
+        let serialized = serde_json::to_string(&renamed.summary).unwrap();
+        assert!(!serialized.contains("/workspace/other-private-kimi"));
+        assert!(!serialized.contains("state.json"));
+        assert!(!serialized.contains(".kimi-code"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn watch_applies_cursor_plain_title_without_usage_changes() {
         let root = std::env::temp_dir().join(format!(
             "token-monitor-agent-cursor-title-watch-{}",

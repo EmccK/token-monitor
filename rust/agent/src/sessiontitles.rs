@@ -4492,6 +4492,245 @@ fn resolve_grok_titles(
     resolve_grok_titles_with_env_roots(session_ids, home, env, project_context, true)
 }
 
+fn kimi_trimmed_string(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_str)
+        .map(trim_ecma_whitespace)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn kimi_code_sessions_root(home: &Path, env: &HashMap<String, String>, use_env: bool) -> PathBuf {
+    let configured = if use_env {
+        env.get("KIMI_CODE_HOME").map(String::as_str).unwrap_or("")
+    } else {
+        ""
+    };
+    if trim_ecma_whitespace(configured).is_empty() {
+        home.join(".kimi-code").join("sessions")
+    } else {
+        PathBuf::from(configured).join("sessions")
+    }
+}
+
+fn kimi_work_runtime_suffix() -> PathBuf {
+    ["daimon", "runtime", "kimi-code", "home", "sessions"]
+        .iter()
+        .collect()
+}
+
+fn kimi_work_share_suffix() -> PathBuf {
+    ["kimi-desktop", "daimon-share"]
+        .iter()
+        .collect::<PathBuf>()
+        .join(kimi_work_runtime_suffix())
+}
+
+fn kimi_work_share_root(app_data: &Path) -> PathBuf {
+    let config_path = app_data.join("kimi-desktop/daimon-storage.json");
+    let share_dir = std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| {
+            value
+                .get("shareDir")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    if trim_ecma_whitespace(&share_dir).is_empty() {
+        app_data.join(kimi_work_share_suffix())
+    } else {
+        PathBuf::from(share_dir).join(kimi_work_runtime_suffix())
+    }
+}
+
+fn kimi_work_sessions_roots(
+    home: &Path,
+    platform: &str,
+    env: &HashMap<String, String>,
+    use_env: bool,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if platform == "darwin" {
+        roots.push(
+            home.join("Library/Application Support")
+                .join(kimi_work_share_suffix()),
+        );
+    } else if platform == "win32" {
+        roots.push(home.join("AppData/Roaming").join(kimi_work_share_suffix()));
+        if use_env && let Some(app_data) = env.get("APPDATA").filter(|value| !value.is_empty()) {
+            roots.push(kimi_work_share_root(Path::new(app_data)));
+        }
+    }
+    let mut unique = Vec::new();
+    for root in roots {
+        if !unique.contains(&root) {
+            unique.push(root);
+        }
+    }
+    unique
+}
+
+fn read_kimi_state(path: &Path) -> Option<Map<String, Value>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+}
+
+fn find_kimi_state_files(roots: &[PathBuf], wanted: &HashSet<String>) -> HashMap<String, PathBuf> {
+    let mut found = HashMap::new();
+    for root in roots {
+        if found.len() >= wanted.len() {
+            break;
+        }
+        let Ok(workspaces) = std::fs::read_dir(root) else {
+            continue;
+        };
+        'workspace: for workspace in workspaces.flatten() {
+            if !workspace.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let workspace_path = workspace.path();
+            let Ok(sessions) = std::fs::read_dir(&workspace_path) else {
+                continue;
+            };
+            for session in sessions.flatten() {
+                let session_id = session.file_name().to_string_lossy().into_owned();
+                if !session.file_type().is_ok_and(|kind| kind.is_dir())
+                    || !wanted.contains(&session_id)
+                    || found.contains_key(&session_id)
+                {
+                    continue;
+                }
+                let state_path = workspace_path.join(session.file_name()).join("state.json");
+                if std::fs::metadata(&state_path).is_ok_and(|meta| meta.is_file()) {
+                    found.insert(session_id, state_path);
+                }
+                if found.len() >= wanted.len() {
+                    break 'workspace;
+                }
+            }
+        }
+    }
+    found
+}
+
+fn kimi_timestamp(value: Option<&Value>) -> String {
+    let ms = match value {
+        Some(Value::Number(number)) => {
+            let ms = number.as_f64().unwrap_or(f64::NAN);
+            if !ms.is_finite() || ms <= 0.0 || ms.abs() > 8_640_000_000_000_000.0 {
+                return String::new();
+            }
+            ms as i64
+        }
+        Some(Value::String(text)) => match grok_date_parse_ms(text) {
+            Some(ms) => ms,
+            None => return String::new(),
+        },
+        _ => return String::new(),
+    };
+    crate::archivehelpers::iso_string(ms)
+}
+
+fn kimi_state_metadata(state: &Map<String, Value>) -> (String, String, String, String) {
+    let project_path = [
+        state.get("cwd"),
+        state.get("workDir"),
+        state.get("custom").and_then(|custom| custom.get("cwd")),
+        state
+            .get("custom")
+            .and_then(|custom| custom.get("workspacePath")),
+    ]
+    .iter()
+    .map(|value| kimi_trimmed_string(*value))
+    .find(|value| !value.is_empty())
+    .unwrap_or_default();
+    let mut kind = kimi_trimmed_string(state.get("titleKind"));
+    if kind.is_empty() && state.get("isCustomTitle") == Some(&Value::Bool(true)) {
+        kind = String::from("custom");
+    }
+    let title = if matches!(kind.as_str(), "generated" | "custom") {
+        state
+            .get("title")
+            .and_then(Value::as_str)
+            .map(zcode_clean_title)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    (
+        project_path,
+        title,
+        kimi_timestamp(state.get("createdAt")),
+        kimi_timestamp(state.get("updatedAt")),
+    )
+}
+
+fn resolve_kimi_titles_with_env_roots(
+    session_ids: &[String],
+    home: &Path,
+    env: &HashMap<String, String>,
+    project_context: CatalogProjectContext<'_>,
+    use_env_roots: bool,
+    platform: &str,
+) -> HashMap<String, TitleAnswer> {
+    let wanted = session_ids.iter().cloned().collect::<HashSet<_>>();
+    let mut answers = HashMap::new();
+    if wanted.is_empty() {
+        return answers;
+    }
+    let mut roots = if use_env_roots {
+        kimi_work_sessions_roots(home, platform, env, true)
+    } else {
+        Vec::new()
+    };
+    roots.push(kimi_code_sessions_root(home, env, use_env_roots));
+    for (session_id, state_path) in find_kimi_state_files(&roots, &wanted) {
+        let Some(state) = read_kimi_state(&state_path) else {
+            continue;
+        };
+        let (project_path, title, started_at, last_used_at) = kimi_state_metadata(&state);
+        let project = if project_context.resolve_projects && !project_path.is_empty() {
+            path_project_identity(&project_path, project_context.data_dir)
+        } else {
+            None
+        };
+        if project.is_none() && title.is_empty() && started_at.is_empty() && last_used_at.is_empty()
+        {
+            continue;
+        }
+        answers.insert(
+            session_id,
+            TitleAnswer {
+                title: (!title.is_empty()).then_some(title),
+                preserve_title: true,
+                project,
+                started_at: (!started_at.is_empty()).then_some(started_at),
+                last_used_at: (!last_used_at.is_empty()).then_some(last_used_at),
+                ..TitleAnswer::default()
+            },
+        );
+    }
+    answers
+}
+
+fn resolve_kimi_titles(
+    session_ids: &[String],
+    home: &Path,
+    env: &HashMap<String, String>,
+    project_context: CatalogProjectContext<'_>,
+) -> HashMap<String, TitleAnswer> {
+    let platform = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        _ => "linux",
+    };
+    resolve_kimi_titles_with_env_roots(session_ids, home, env, project_context, true, platform)
+}
+
 fn resolve_claude_titles(
     session_ids: &[String],
     home: &Path,
@@ -7067,6 +7306,11 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
         .filter(|(client, _)| client == "grok")
         .map(|(_, id)| id.clone())
         .collect::<Vec<_>>();
+    let kimi_ids = refs
+        .iter()
+        .filter(|(client, _)| client == "kimi")
+        .map(|(_, id)| id.clone())
+        .collect::<Vec<_>>();
     let antigravity_ids = refs
         .iter()
         .filter(|(client, _)| client == "antigravity")
@@ -7125,6 +7369,9 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
     }
     for (key, answer) in resolve_grok_titles(&grok_ids, home, env, project_context) {
         answers.insert(format!("grok:{key}"), answer);
+    }
+    for (key, answer) in resolve_kimi_titles(&kimi_ids, home, env, project_context) {
+        answers.insert(format!("kimi:{key}"), answer);
     }
     for (key, answer) in resolve_antigravity_titles(
         &antigravity_ids,
@@ -15362,5 +15609,194 @@ mod tests {
                 "serialized metadata contains {private}"
             );
         }
+    }
+
+    fn write_kimi_state(home: &Path, workspace: &str, session: &str, state: Value) {
+        let dir = home
+            .join(".kimi-code/sessions")
+            .join(workspace)
+            .join(session);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_string(&state).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn kimi_roots_discovery_metadata_and_scoped_isolation_follow_js() {
+        let root = temp_root("kimi-meta");
+        write_kimi_state(
+            &root,
+            "wd",
+            "legacy",
+            serde_json::json!({
+                "workDir":"/projects/legacy","createdAt":"2000-01-01T00:00:00.000Z",
+                "updatedAt":"2000-01-01T01:00:00.000Z","title":"renamed\nby hand","isCustomTitle":true
+            }),
+        );
+        write_kimi_state(
+            &root,
+            "wd",
+            "v2",
+            serde_json::json!({
+                "cwd":"/projects/v2","workDir":"/projects/old","createdAt":946711251201.0,
+                "updatedAt":946711269024.0,"titleKind":"generated","title":"  Generated   Title  "
+            }),
+        );
+        write_kimi_state(
+            &root,
+            "wd",
+            "replaceable",
+            serde_json::json!({
+                "cwd":"/projects/x","titleKind":"replaceable","title":"prompt text","createdAt":1
+            }),
+        );
+        write_kimi_state(
+            &root,
+            "wd",
+            "badtime",
+            serde_json::json!({
+                "cwd":"/projects/x","createdAt":1e16,"updatedAt":0,"titleKind":"generated","title":"still resolved"
+            }),
+        );
+        let env = HashMap::new();
+        let ids = grok_test_ids(&["legacy", "v2", "replaceable", "badtime"]);
+        let answers = resolve_kimi_titles_with_env_roots(
+            &ids,
+            &root,
+            &env,
+            grok_test_project_context(&root, true),
+            true,
+            "linux",
+        );
+        assert_eq!(answers["legacy"].title.as_deref(), Some("renamed by hand"));
+        assert_eq!(
+            answers["legacy"].started_at.as_deref(),
+            Some("2000-01-01T00:00:00.000Z")
+        );
+        assert_eq!(
+            answers["legacy"].last_used_at.as_deref(),
+            Some("2000-01-01T01:00:00.000Z")
+        );
+        assert_eq!(answers["v2"].title.as_deref(), Some("Generated Title"));
+        assert_eq!(
+            answers["v2"].started_at.as_deref(),
+            Some("2000-01-01T07:20:51.201Z")
+        );
+        assert_eq!(
+            answers["v2"].last_used_at.as_deref(),
+            Some("2000-01-01T07:21:09.024Z")
+        );
+        assert_eq!(answers["replaceable"].title, None);
+        assert_eq!(answers["badtime"].title.as_deref(), Some("still resolved"));
+        assert_eq!(answers["badtime"].started_at, None);
+        assert_eq!(answers["badtime"].last_used_at, None);
+
+        let custom = temp_root("kimi-custom-root");
+        write_kimi_state(
+            &custom,
+            "wd",
+            "customroot",
+            serde_json::json!({"workDir":"/p","titleKind":"custom","title":"Custom root"}),
+        );
+        let env = HashMap::from([(
+            String::from("KIMI_CODE_HOME"),
+            custom.join(".kimi-code").to_string_lossy().into_owned(),
+        )]);
+        let host = resolve_kimi_titles_with_env_roots(
+            &grok_test_ids(&["customroot", "legacy"]),
+            &root,
+            &env,
+            grok_test_project_context(&root, true),
+            true,
+            "linux",
+        );
+        assert!(host.contains_key("customroot") && !host.contains_key("legacy"));
+        let scoped = resolve_kimi_titles_with_env_roots(
+            &grok_test_ids(&["customroot", "legacy"]),
+            &root,
+            &env,
+            grok_test_project_context(&root, true),
+            false,
+            "linux",
+        );
+        assert!(scoped.contains_key("legacy") && !scoped.contains_key("customroot"));
+
+        let share = temp_root("kimi-share");
+        std::fs::create_dir_all(share.join("kimi-desktop")).unwrap();
+        std::fs::write(
+            share.join("kimi-desktop/daimon-storage.json"),
+            serde_json::json!({"shareDir":share.join("relocated").to_string_lossy()}).to_string(),
+        )
+        .unwrap();
+        let roots = kimi_work_sessions_roots(
+            &root,
+            "win32",
+            &HashMap::from([(
+                String::from("APPDATA"),
+                share.to_string_lossy().into_owned(),
+            )]),
+            true,
+        );
+        assert_eq!(
+            roots[1],
+            share.join("relocated/daimon/runtime/kimi-code/home/sessions")
+        );
+        assert!(kimi_work_sessions_roots(&root, "linux", &HashMap::new(), true).is_empty());
+        assert_eq!(
+            kimi_work_sessions_roots(&root, "darwin", &HashMap::new(), true).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn kimi_application_reconcile_absent_fields_scan_priority_and_privacy() {
+        let root = temp_root("kimi-apply");
+        write_kimi_state(
+            &root,
+            "wd",
+            "s",
+            serde_json::json!({
+                "cwd":"/workspace/private-kimi","createdAt":1793339729829.0,"updatedAt":1793339700000.0,
+                "titleKind":"custom","title":" Kimi   Title "
+            }),
+        );
+        write_kimi_state(
+            &root,
+            "wd",
+            "empty",
+            serde_json::json!({"titleKind":"replaceable","title":"prompt"}),
+        );
+        let mut state = SessionTitleState::default();
+        let today = apply_grok_rows_with_env(
+            &root,
+            &HashMap::new(),
+            &mut state,
+            serde_json::json!({"sessions":{
+                "kimi:s":{"client":"kimi","sessionId":"s","title":"Scan","projectId":"scan-project","startedAt":"2026-10-01T00:00:00.000Z","lastUsedAt":"2027-01-01T00:00:00.000Z","totalTokens":3,"costUsd":0.1,"turnEnded":true,"contextTokens":2,"contextWindow":9,"nativeSessions":[{"state":"running"}]},
+                "kimi:empty":{"client":"kimi","sessionId":"empty","title":"Existing","projectId":"existing","totalTokens":1}
+            }}),
+        );
+        let row = &today["sessions"]["kimi:s"];
+        assert_eq!(row["title"], "Kimi Title");
+        assert_eq!(row["projectId"], "scan-project");
+        assert_eq!(row["startedAt"], "2026-10-01T00:00:00.000Z");
+        assert_eq!(row["lastUsedAt"], "2027-01-01T00:00:00.000Z");
+        assert_eq!(row["totalTokens"], 3);
+        assert_eq!(row["turnEnded"], true);
+        assert_eq!(row["contextTokens"], 2);
+        assert!(row.get("nativeSessions").is_some());
+        assert_eq!(today["sessions"]["kimi:empty"]["title"], "Existing");
+        assert_eq!(today["sessions"]["kimi:empty"]["projectId"], "existing");
+        let serialized = format!(
+            "{}{}",
+            serde_json::to_string(&today).unwrap(),
+            serde_json::to_string(&state.metadata_cache).unwrap()
+        );
+        assert!(!serialized.contains("/workspace/private-kimi"));
+        assert!(!serialized.contains("state.json"));
+        assert!(!serialized.contains(".kimi-code"));
     }
 }
