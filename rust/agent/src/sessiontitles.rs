@@ -243,6 +243,19 @@ struct DevinTitleCache {
 }
 
 #[derive(Clone, Debug, Default)]
+struct ZcodeDbCacheEntry {
+    stamp: String,
+    rows: HashMap<String, ZcodeSessionRow>,
+    misses: HashSet<String>,
+    supported: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ZcodeTitleCache {
+    stores: HashMap<PathBuf, ZcodeDbCacheEntry>,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct SessionTitleCache {
     claude: ClaudeTitleCache,
     codex: CodexTitleCache,
@@ -250,6 +263,7 @@ pub struct SessionTitleCache {
     cursor: CursorTitleCache,
     buddy: BuddyTitleCache,
     devin: DevinTitleCache,
+    zcode: ZcodeTitleCache,
 }
 
 impl SessionTitleCache {
@@ -3516,7 +3530,7 @@ fn devin_iso_from_unix_seconds(value: &DevinSqlScalar) -> String {
     crate::archivehelpers::iso_string(ms.trunc() as i64)
 }
 
-fn devin_mtime_ms_text(time: std::io::Result<std::time::SystemTime>) -> String {
+fn sqlite_mtime_ms_text(time: std::io::Result<std::time::SystemTime>) -> String {
     let Ok(time) = time else {
         return String::from("0");
     };
@@ -3539,7 +3553,7 @@ fn devin_file_stamp(path: &Path) -> String {
     format!(
         "{}:{}",
         metadata.len(),
-        devin_mtime_ms_text(metadata.modified())
+        sqlite_mtime_ms_text(metadata.modified())
     )
 }
 
@@ -3713,6 +3727,327 @@ fn resolve_devin_titles(
     project_context: CatalogProjectContext<'_>,
 ) -> HashMap<String, TitleAnswer> {
     resolve_devin_titles_with_env_roots(session_ids, home, env, cache, project_context, true)
+}
+
+// ECMAScript `\s` and trim whitespace: the Unicode space separators plus the
+// ASCII/Latin-1 line terminators and FEFF. Rust's Unicode White_Space property
+// additionally contains U+0085, which JavaScript explicitly does not treat as whitespace.
+fn is_ecma_whitespace(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0009}'..='\u{000d}'
+            | '\u{0020}'
+            | '\u{00a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}'
+            | '\u{feff}'
+    )
+}
+
+fn trim_ecma_whitespace(value: &str) -> &str {
+    value.trim_matches(is_ecma_whitespace)
+}
+
+fn collapse_ecma_whitespace(value: &str) -> String {
+    let mut out = String::new();
+    let mut in_run = false;
+    for character in value.chars() {
+        if is_ecma_whitespace(character) {
+            if !in_run {
+                out.push(' ');
+                in_run = true;
+            }
+        } else {
+            out.push(character);
+            in_run = false;
+        }
+    }
+    out
+}
+
+fn zcode_clean_title(value: &str) -> String {
+    let collapsed = collapse_ecma_whitespace(value);
+    truncate_title(
+        trim_ecma_whitespace(&collapsed),
+        TITLE_MAX_CODE_POINTS,
+        true,
+    )
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum ZcodeSqlScalar {
+    Null,
+    Number(f64),
+    Text(String),
+    Blob(Vec<u8>),
+    IntegerOutOfRange,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ZcodeSessionRow {
+    title: String,
+    parent_session_id: String,
+}
+
+#[derive(Clone, Debug)]
+struct ZcodeSessionRowsRead {
+    supported: bool,
+    rows: HashMap<String, ZcodeSessionRow>,
+    misses: HashSet<String>,
+}
+
+fn zcode_scalar(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<ZcodeSqlScalar> {
+    Ok(match row.get_ref(index)? {
+        ValueRef::Null => ZcodeSqlScalar::Null,
+        // node:sqlite converts integers to JavaScript numbers only while they
+        // are safe integers; at ±2^53 the row read itself throws instead.
+        ValueRef::Integer(value) if value.unsigned_abs() > 9_007_199_254_740_991 => {
+            ZcodeSqlScalar::IntegerOutOfRange
+        }
+        ValueRef::Integer(value) => ZcodeSqlScalar::Number(value as f64),
+        ValueRef::Real(value) => ZcodeSqlScalar::Number(value),
+        ValueRef::Text(bytes) => ZcodeSqlScalar::Text(String::from_utf8_lossy(bytes).into_owned()),
+        ValueRef::Blob(bytes) => ZcodeSqlScalar::Blob(bytes.to_vec()),
+    })
+}
+
+fn zcode_scalar_truthy(value: &ZcodeSqlScalar) -> bool {
+    match value {
+        ZcodeSqlScalar::Null | ZcodeSqlScalar::IntegerOutOfRange => false,
+        ZcodeSqlScalar::Number(number) => *number != 0.0 && !number.is_nan(),
+        ZcodeSqlScalar::Text(text) => !text.is_empty(),
+        // A Uint8Array is an object and therefore truthy even when empty.
+        ZcodeSqlScalar::Blob(_) => true,
+    }
+}
+
+fn zcode_scalar_string(value: &ZcodeSqlScalar) -> String {
+    match value {
+        ZcodeSqlScalar::Null => String::from("null"),
+        ZcodeSqlScalar::Number(number) => jssemantics::number_to_string(*number),
+        ZcodeSqlScalar::Text(text) => text.clone(),
+        ZcodeSqlScalar::Blob(bytes) => bytes
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+        ZcodeSqlScalar::IntegerOutOfRange => String::new(),
+    }
+}
+
+fn zcode_scalar_string_or_empty(value: &ZcodeSqlScalar) -> String {
+    if zcode_scalar_truthy(value) {
+        zcode_scalar_string(value)
+    } else {
+        String::new()
+    }
+}
+
+fn zcode_trimmed_scalar_string(value: &ZcodeSqlScalar) -> String {
+    trim_ecma_whitespace(&zcode_scalar_string_or_empty(value)).to_string()
+}
+
+fn zcode_database_path(home: &Path) -> PathBuf {
+    home.join(".zcode").join("cli").join("db").join("db.sqlite")
+}
+
+fn zcode_file_stamp(path: &Path) -> String {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    format!(
+        "{}:{}",
+        metadata.len(),
+        sqlite_mtime_ms_text(metadata.modified())
+    )
+}
+
+fn zcode_database_stamp(db_path: &Path) -> String {
+    let main = zcode_file_stamp(db_path);
+    if main.is_empty() {
+        return String::new();
+    }
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.to_string_lossy()));
+    format!("{}|{}", main, zcode_file_stamp(&wal_path))
+}
+
+fn zcode_session_columns(db: &Connection) -> Option<HashSet<String>> {
+    let mut statement = db.prepare("PRAGMA table_info(session)").ok()?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .ok()?;
+    let mut out = HashSet::new();
+    for row in rows {
+        out.insert(row.ok()?);
+    }
+    Some(out)
+}
+
+fn read_zcode_session_rows(db_path: &Path, wanted_ids: &[String]) -> Option<ZcodeSessionRowsRead> {
+    let db = open_readonly(db_path)?;
+    let columns = zcode_session_columns(&db)?;
+    if !columns.contains("id") || !columns.contains("title") {
+        return Some(ZcodeSessionRowsRead {
+            supported: false,
+            rows: HashMap::new(),
+            misses: HashSet::new(),
+        });
+    }
+    let select_parent = columns.contains("parent_id") && columns.contains("task_type");
+    let sql = if select_parent {
+        "SELECT title, task_type, parent_id FROM session WHERE id = ?"
+    } else {
+        "SELECT title FROM session WHERE id = ?"
+    };
+    let mut statement = db.prepare(sql).ok()?;
+    let mut rows = HashMap::new();
+    let mut misses = HashSet::new();
+    for id in wanted_ids {
+        let row = statement.query_row([id.as_str()], |row| {
+            let title = zcode_scalar(row, 0)?;
+            let task_type = if select_parent {
+                zcode_scalar(row, 1)?
+            } else {
+                ZcodeSqlScalar::Null
+            };
+            let parent_id = if select_parent {
+                zcode_scalar(row, 2)?
+            } else {
+                ZcodeSqlScalar::Null
+            };
+            Ok((title, task_type, parent_id))
+        });
+        let (title, task_type, parent_id) = match row {
+            Ok(row) => row,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                misses.insert(id.clone());
+                continue;
+            }
+            Err(_) => return None,
+        };
+        if matches!(title, ZcodeSqlScalar::IntegerOutOfRange)
+            || matches!(task_type, ZcodeSqlScalar::IntegerOutOfRange)
+            || matches!(parent_id, ZcodeSqlScalar::IntegerOutOfRange)
+        {
+            return None;
+        }
+        let title = match &title {
+            ZcodeSqlScalar::Text(text) => zcode_clean_title(text),
+            _ => String::new(),
+        };
+        let parent_session_id = if select_parent
+            && matches!(
+                zcode_scalar_string_or_empty(&task_type).as_str(),
+                "subagent_child" | "workflow_child"
+            ) {
+            let parent = zcode_trimmed_scalar_string(&parent_id);
+            if !parent.is_empty() && parent != *id {
+                parent
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        rows.insert(
+            id.clone(),
+            ZcodeSessionRow {
+                title,
+                parent_session_id,
+            },
+        );
+    }
+    Some(ZcodeSessionRowsRead {
+        supported: true,
+        rows,
+        misses,
+    })
+}
+
+fn resolve_zcode_titles_with_reader(
+    session_ids: &[String],
+    home: &Path,
+    cache: &mut ZcodeTitleCache,
+    mut read_rows: impl FnMut(&Path, &[String]) -> Option<ZcodeSessionRowsRead>,
+) -> HashMap<String, TitleAnswer> {
+    let mut answers = HashMap::new();
+    let mut seen = HashSet::new();
+    let session_ids = session_ids
+        .iter()
+        .filter(|id| seen.insert((*id).clone()))
+        .cloned()
+        .collect::<Vec<_>>();
+    if session_ids.is_empty() {
+        return answers;
+    }
+    let db_path = zcode_database_path(home);
+    let stamp = zcode_database_stamp(&db_path);
+    if stamp.is_empty() {
+        return answers;
+    }
+    let mut cached = cache
+        .stores
+        .get(&db_path)
+        .filter(|entry| entry.stamp == stamp)
+        .cloned()
+        .unwrap_or_else(|| ZcodeDbCacheEntry {
+            stamp: stamp.clone(),
+            rows: HashMap::new(),
+            misses: HashSet::new(),
+            supported: None,
+        });
+    if cached.supported != Some(false) {
+        let wanted = session_ids
+            .iter()
+            .filter(|id| !cached.rows.contains_key(*id) && !cached.misses.contains(*id))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !wanted.is_empty()
+            && let Some(read) = read_rows(&db_path, &wanted)
+        {
+            cached.supported = Some(read.supported);
+            for (id, row) in read.rows {
+                cached.rows.insert(id, row);
+            }
+            for id in read.misses {
+                cached.misses.insert(id);
+            }
+        }
+    }
+    cache.stores.insert(db_path, cached.clone());
+    for session_id in session_ids {
+        let Some(row) = cached.rows.get(&session_id) else {
+            continue;
+        };
+        let has_title = !row.title.is_empty();
+        let has_parent = !row.parent_session_id.is_empty();
+        if !has_title && !has_parent {
+            continue;
+        }
+        answers.insert(
+            session_id,
+            TitleAnswer {
+                title: has_title.then(|| row.title.clone()),
+                preserve_title: true,
+                parent_session_id: has_parent.then(|| row.parent_session_id.clone()),
+                ..TitleAnswer::default()
+            },
+        );
+    }
+    answers
+}
+
+fn resolve_zcode_titles(
+    session_ids: &[String],
+    home: &Path,
+    cache: &mut ZcodeTitleCache,
+) -> HashMap<String, TitleAnswer> {
+    resolve_zcode_titles_with_reader(session_ids, home, cache, read_zcode_session_rows)
 }
 
 fn resolve_claude_titles(
@@ -6280,6 +6615,11 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
         .filter(|(client, _)| client == "devin")
         .map(|(_, id)| id.clone())
         .collect::<Vec<_>>();
+    let zcode_ids = refs
+        .iter()
+        .filter(|(client, _)| client == "zcode")
+        .map(|(_, id)| id.clone())
+        .collect::<Vec<_>>();
     let antigravity_ids = refs
         .iter()
         .filter(|(client, _)| client == "antigravity")
@@ -6332,6 +6672,9 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
         project_context,
     ) {
         answers.insert(format!("devin:{key}"), answer);
+    }
+    for (key, answer) in resolve_zcode_titles(&zcode_ids, home, &mut title_cache.zcode) {
+        answers.insert(format!("zcode:{key}"), answer);
     }
     for (key, answer) in resolve_antigravity_titles(
         &antigravity_ids,
@@ -13058,5 +13401,905 @@ mod tests {
         assert_eq!(row["totalTokens"], 101);
         assert_eq!(row["costUsd"], 2.5);
         assert!(row.get("nativeSessions").is_none());
+    }
+
+    fn zcode_home_db(root: &Path) -> PathBuf {
+        root.join(".zcode/cli/db/db.sqlite")
+    }
+
+    fn write_zcode_db(path: &Path, schema: &str, rows: &[Vec<Value>]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let db = Connection::open(path).unwrap();
+        db.execute_batch(schema).unwrap();
+        for row in rows {
+            let placeholders = row.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!("INSERT INTO session VALUES ({placeholders})");
+            let bound = row.iter().map(sqlite_test_value).collect::<Vec<_>>();
+            db.execute(&sql, rusqlite::params_from_iter(bound)).unwrap();
+        }
+    }
+
+    fn write_zcode_home_db(root: &Path, schema: &str, rows: &[Vec<Value>]) -> PathBuf {
+        let path = zcode_home_db(root);
+        write_zcode_db(&path, schema, rows);
+        path
+    }
+
+    fn zcode_ids(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| String::from(*id)).collect()
+    }
+
+    fn zcode_project_context(root: &Path) -> CatalogProjectContext<'_> {
+        CatalogProjectContext {
+            resolve_projects: true,
+            data_dir: root,
+            windows_file_urls: false,
+        }
+    }
+
+    fn apply_zcode_rows_with_env(
+        root: &Path,
+        env: &HashMap<String, String>,
+        state: &mut SessionTitleState,
+        cache: &mut SessionTitleCache,
+        today: Value,
+    ) -> Value {
+        let mut periods = Map::new();
+        periods.insert(String::from("today"), today);
+        apply_session_title_metadata_with_cache_and_projects(
+            &mut periods,
+            root,
+            env,
+            state,
+            true,
+            cache,
+            zcode_project_context(root),
+        );
+        periods.remove("today").unwrap()
+    }
+
+    fn apply_zcode_rows(
+        root: &Path,
+        state: &mut SessionTitleState,
+        cache: &mut SessionTitleCache,
+        today: Value,
+    ) -> Value {
+        let env = HashMap::new();
+        apply_zcode_rows_with_env(root, &env, state, cache, today)
+    }
+
+    const ZCODE_SIMPLE_SCHEMA: &str = "CREATE TABLE session (id, title, task_type, parent_id)";
+    const ZCODE_FULL_SCHEMA: &str = "CREATE TABLE session (
+        id text primary key, project_id text, slug text, directory text,
+        title text, version text, time_created integer, time_updated integer,
+        task_type text, parent_id text
+    )";
+
+    fn zcode_full_row(id: &str, title: Value, task_type: Value, parent_id: Value) -> Vec<Value> {
+        vec![
+            Value::from(id),
+            Value::from("project"),
+            Value::from("slug"),
+            Value::from("/workspace/private-zcode"),
+            title,
+            Value::from("1"),
+            Value::from(1),
+            Value::from(2),
+            task_type,
+            parent_id,
+        ]
+    }
+
+    #[test]
+    fn zcode_clean_title_matches_js_whitespace_and_code_point_contract() {
+        assert_eq!(
+            zcode_clean_title("  帮我  分析\t这个项目  "),
+            "帮我 分析 这个项目"
+        );
+        assert_eq!(zcode_clean_title("\u{feff}x\u{feff}"), "x");
+        assert_eq!(zcode_clean_title("\u{a0}\u{2028}y\u{2029}\u{a0}"), "y");
+        assert_eq!(
+            zcode_clean_title("\u{0085}x\u{0085}"),
+            "\u{0085}x\u{0085}",
+            "probe: U+0085 is not JavaScript whitespace even though Rust considers it whitespace"
+        );
+        assert_eq!(zcode_clean_title("\u{001c}x\u{001f}"), "\u{001c}x\u{001f}");
+        assert_eq!(
+            zcode_clean_title("a\u{200b}b"),
+            "a\u{200b}b",
+            "zero-width space is not JavaScript whitespace"
+        );
+        assert_eq!(zcode_clean_title("   "), "");
+        assert_eq!(zcode_clean_title(&"x".repeat(95)).chars().count(), 95);
+        assert_eq!(zcode_clean_title(&"x".repeat(96)).chars().count(), 96);
+        let truncated = zcode_clean_title(&"x".repeat(97));
+        assert_eq!(truncated.chars().count(), 96);
+        assert!(truncated.ends_with('…'));
+        assert_eq!(truncated.chars().filter(|c| *c == 'x').count(), 95);
+        let emoji = zcode_clean_title(&"😀".repeat(97));
+        assert_eq!(emoji.chars().count(), 96);
+        assert_eq!(emoji.chars().filter(|c| *c == '😀').count(), 95);
+        assert!(emoji.ends_with('…'));
+    }
+
+    #[test]
+    fn zcode_database_path_stays_with_collector_home_under_env_redirects() {
+        let root = temp_root("zcode-home-scope");
+        let host_home = root.join("host-home");
+        let custom_base = root.join("custom-base");
+        for (base, title, parent) in [
+            (root.clone(), "Scanned session", "scanned-parent"),
+            (host_home.clone(), "Host session", "host-parent"),
+            (
+                custom_base.clone(),
+                "Redirected session",
+                "redirected-parent",
+            ),
+        ] {
+            write_zcode_home_db(
+                &base,
+                ZCODE_SIMPLE_SCHEMA,
+                &[vec![
+                    Value::from("sess_shared"),
+                    Value::from(title),
+                    Value::from("subagent_child"),
+                    Value::from(parent),
+                ]],
+            );
+        }
+        assert_eq!(
+            zcode_database_path(&root),
+            root.join(".zcode/cli/db/db.sqlite")
+        );
+        let env = HashMap::from([
+            (
+                String::from("HOME"),
+                host_home.to_string_lossy().into_owned(),
+            ),
+            (
+                String::from("ZCODE_DATA_BASE_DIR"),
+                custom_base.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let today = apply_zcode_rows_with_env(
+            &root,
+            &env,
+            &mut state,
+            &mut cache,
+            serde_json::json!({"sessions":{"zcode:sess_shared":{
+                "client":"zcode","sessionId":"sess_shared","totalTokens":1
+            }}}),
+        );
+        let row = &today["sessions"]["zcode:sess_shared"];
+        assert_eq!(row["title"], "Scanned session");
+        assert_eq!(row["parentSessionId"], "scanned-parent");
+    }
+
+    #[test]
+    fn zcode_schema_variants_control_parentage_and_support() {
+        let full = temp_root("zcode-schema-full");
+        let full_path = write_zcode_home_db(
+            &full,
+            ZCODE_FULL_SCHEMA,
+            &[zcode_full_row(
+                "s",
+                Value::from(" Full   Title "),
+                Value::from("subagent_child"),
+                Value::from("parent"),
+            )],
+        );
+        let read = read_zcode_session_rows(&full_path, &zcode_ids(&["s"])).unwrap();
+        assert!(read.supported);
+        assert_eq!(read.rows["s"].title, "Full Title");
+        assert_eq!(read.rows["s"].parent_session_id, "parent");
+
+        for (name, schema) in [
+            (
+                "title-only",
+                "CREATE TABLE session (id text primary key, title text)",
+            ),
+            (
+                "parent-without-task",
+                "CREATE TABLE session (id text primary key, title text, parent_id text)",
+            ),
+            (
+                "task-without-parent",
+                "CREATE TABLE session (id text primary key, title text, task_type text)",
+            ),
+        ] {
+            let root = temp_root(&format!("zcode-schema-{name}"));
+            let rows = if schema.contains("parent_id") {
+                vec![vec![
+                    Value::from("s"),
+                    Value::from(" Title "),
+                    Value::from("parent"),
+                ]]
+            } else if schema.contains("task_type") {
+                vec![vec![
+                    Value::from("s"),
+                    Value::from(" Title "),
+                    Value::from("subagent_child"),
+                ]]
+            } else {
+                vec![vec![Value::from("s"), Value::from(" Title ")]]
+            };
+            let path = write_zcode_home_db(&root, schema, &rows);
+            let read = read_zcode_session_rows(&path, &zcode_ids(&["s"])).unwrap();
+            assert!(read.supported, "{name}");
+            assert_eq!(read.rows["s"].title, "Title", "{name}");
+            assert_eq!(
+                read.rows["s"].parent_session_id, "",
+                "{name}: missing parent columns are no parent evidence, not a failure"
+            );
+        }
+
+        for (name, schema) in [
+            (
+                "missing-title",
+                "CREATE TABLE session (id text primary key, name text)",
+            ),
+            (
+                "missing-id",
+                "CREATE TABLE session (name text primary key, title text)",
+            ),
+        ] {
+            let root = temp_root(&format!("zcode-schema-{name}"));
+            let path = write_zcode_home_db(&root, schema, &[]);
+            let read = read_zcode_session_rows(&path, &zcode_ids(&["s"])).unwrap();
+            assert!(!read.supported, "{name}");
+            assert!(read.rows.is_empty(), "{name}");
+            assert!(read.misses.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn zcode_sqlite_scalar_conversion_matches_node_sqlite_probe() {
+        let root = temp_root("zcode-scalars");
+        let rows = [
+            (
+                "stringtitle",
+                serde_json::json!("  a  b  "),
+                serde_json::json!("interactive"),
+                Value::Null,
+            ),
+            (
+                "nulltitle",
+                Value::Null,
+                serde_json::json!("interactive"),
+                Value::Null,
+            ),
+            (
+                "numtitle",
+                serde_json::json!(42),
+                serde_json::json!("interactive"),
+                Value::Null,
+            ),
+            (
+                "zerotitle",
+                serde_json::json!(0),
+                serde_json::json!("interactive"),
+                Value::Null,
+            ),
+            (
+                "realtitle",
+                serde_json::json!(1.5),
+                serde_json::json!("interactive"),
+                Value::Null,
+            ),
+            (
+                "blobtitle",
+                serde_json::json!([65, 66]),
+                serde_json::json!("interactive"),
+                Value::Null,
+            ),
+            (
+                "emptyblobtitle",
+                serde_json::json!([]),
+                serde_json::json!("interactive"),
+                Value::Null,
+            ),
+            (
+                "tasknum",
+                serde_json::json!("title"),
+                serde_json::json!(1),
+                serde_json::json!("parent"),
+            ),
+            (
+                "taskzero",
+                serde_json::json!("title"),
+                serde_json::json!(0),
+                serde_json::json!("parent"),
+            ),
+            (
+                "taskblob",
+                serde_json::json!("title"),
+                serde_json::json!([115, 117, 98]),
+                serde_json::json!("parent"),
+            ),
+            (
+                "tasknull",
+                serde_json::json!("title"),
+                Value::Null,
+                serde_json::json!("parent"),
+            ),
+            (
+                "parentnum",
+                serde_json::json!("title"),
+                serde_json::json!("subagent_child"),
+                serde_json::json!(42),
+            ),
+            (
+                "parentzero",
+                serde_json::json!("title"),
+                serde_json::json!("subagent_child"),
+                serde_json::json!(0),
+            ),
+            (
+                "parentreal",
+                serde_json::json!("title"),
+                serde_json::json!("workflow_child"),
+                serde_json::json!(1.5),
+            ),
+            (
+                "parentblob",
+                serde_json::json!("title"),
+                serde_json::json!("subagent_child"),
+                serde_json::json!([112, 97]),
+            ),
+            (
+                "parentemptyblob",
+                serde_json::json!("title"),
+                serde_json::json!("subagent_child"),
+                serde_json::json!([]),
+            ),
+            (
+                "parentnull",
+                serde_json::json!("title"),
+                serde_json::json!("subagent_child"),
+                Value::Null,
+            ),
+            (
+                "parentemptytext",
+                serde_json::json!("title"),
+                serde_json::json!("subagent_child"),
+                serde_json::json!(""),
+            ),
+            (
+                "parentwhitespace",
+                serde_json::json!("title"),
+                serde_json::json!("subagent_child"),
+                serde_json::json!("\u{feff} parent \u{a0}"),
+            ),
+            (
+                "selffork",
+                serde_json::json!("title"),
+                serde_json::json!("fork"),
+                serde_json::json!("selffork"),
+            ),
+            (
+                "selfchild",
+                serde_json::json!("title"),
+                serde_json::json!("subagent_child"),
+                serde_json::json!("selfchild"),
+            ),
+        ];
+        let rows = rows
+            .into_iter()
+            .map(|(id, title, task_type, parent)| vec![Value::from(id), title, task_type, parent])
+            .collect::<Vec<_>>();
+        let path = write_zcode_home_db(&root, ZCODE_SIMPLE_SCHEMA, &rows);
+        let ids = rows
+            .iter()
+            .filter_map(|row| row[0].as_str())
+            .chain(["missing"])
+            .collect::<Vec<_>>();
+        let read = read_zcode_session_rows(&path, &zcode_ids(&ids)).unwrap();
+        assert!(read.supported);
+        assert_eq!(read.rows["stringtitle"].title, "a b");
+        for id in [
+            "nulltitle",
+            "numtitle",
+            "zerotitle",
+            "realtitle",
+            "blobtitle",
+            "emptyblobtitle",
+        ] {
+            assert!(
+                read.rows.contains_key(id),
+                "{id}: even unusable title values are definite rows"
+            );
+            assert_eq!(read.rows[id].title, "", "{id}: cleanTitle is string-only");
+        }
+        for id in ["tasknum", "taskzero", "taskblob", "tasknull"] {
+            assert_eq!(read.rows[id].parent_session_id, "", "{id}");
+        }
+        assert_eq!(read.rows["parentnum"].parent_session_id, "42");
+        assert_eq!(read.rows["parentzero"].parent_session_id, "");
+        assert_eq!(read.rows["parentreal"].parent_session_id, "1.5");
+        assert_eq!(read.rows["parentblob"].parent_session_id, "112,97");
+        assert_eq!(read.rows["parentemptyblob"].parent_session_id, "");
+        assert_eq!(read.rows["parentnull"].parent_session_id, "");
+        assert_eq!(read.rows["parentemptytext"].parent_session_id, "");
+        assert_eq!(read.rows["parentwhitespace"].parent_session_id, "parent");
+        assert_eq!(read.rows["selffork"].parent_session_id, "");
+        assert_eq!(read.rows["selfchild"].parent_session_id, "");
+        assert!(read.misses.contains("missing"));
+    }
+
+    #[test]
+    fn zcode_out_of_range_integer_is_a_transient_row_read_failure() {
+        let root = temp_root("zcode-int-range");
+        let path = write_zcode_home_db(
+            &root,
+            ZCODE_SIMPLE_SCHEMA,
+            &[
+                vec![
+                    Value::from("safe"),
+                    Value::from("title"),
+                    Value::from("subagent_child"),
+                    Value::from(9_007_199_254_740_991i64),
+                ],
+                vec![
+                    Value::from("bad"),
+                    Value::from("bad title"),
+                    Value::from("subagent_child"),
+                    Value::from(9_007_199_254_740_992i64),
+                ],
+            ],
+        );
+        let safe = read_zcode_session_rows(&path, &zcode_ids(&["safe"])).unwrap();
+        assert_eq!(
+            safe.rows["safe"].parent_session_id, "9007199254740991",
+            "the largest safe integer still follows node:sqlite conversion"
+        );
+        assert!(
+            read_zcode_session_rows(&path, &zcode_ids(&["bad"])).is_none(),
+            "at ±2^53 node:sqlite throws while materializing the row, so the whole batch is transient"
+        );
+        assert!(
+            read_zcode_session_rows(&path, &zcode_ids(&["safe", "bad"])).is_none(),
+            "one conversion failure discards the whole read rather than caching partial rows"
+        );
+    }
+
+    #[test]
+    fn zcode_parentage_folds_only_subagent_and_workflow_children() {
+        let root = temp_root("zcode-parent-types");
+        let rows = [
+            ("sub", "subagent_child", "parent"),
+            ("workflow", "workflow_child", "parent"),
+            ("fork", "fork", "parent"),
+            ("side", "selection_side_chat", "parent"),
+            ("unknown", "unknown_type", "parent"),
+            ("spaced", " subagent_child ", "parent"),
+            ("emptytask", "", "parent"),
+            ("emptyparent", "subagent_child", ""),
+            ("whitespaceparent", "subagent_child", "   "),
+            ("self", "subagent_child", "self"),
+        ]
+        .into_iter()
+        .map(|(id, task_type, parent)| {
+            vec![
+                Value::from(id),
+                Value::from("title"),
+                Value::from(task_type),
+                Value::from(parent),
+            ]
+        })
+        .collect::<Vec<_>>();
+        let path = write_zcode_home_db(&root, ZCODE_SIMPLE_SCHEMA, &rows);
+        let ids = rows
+            .iter()
+            .filter_map(|row| row[0].as_str())
+            .collect::<Vec<_>>();
+        let read = read_zcode_session_rows(&path, &zcode_ids(&ids)).unwrap();
+        assert_eq!(read.rows["sub"].parent_session_id, "parent");
+        assert_eq!(read.rows["workflow"].parent_session_id, "parent");
+        for id in [
+            "fork",
+            "side",
+            "unknown",
+            "spaced",
+            "emptytask",
+            "emptyparent",
+            "whitespaceparent",
+            "self",
+        ] {
+            assert_eq!(read.rows[id].parent_session_id, "", "{id}");
+        }
+    }
+
+    #[test]
+    fn zcode_cache_definite_rows_misses_and_fingerprint_invalidation_match_js() {
+        let root = temp_root("zcode-cache");
+        let path = zcode_home_db(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"db").unwrap();
+        let ids = zcode_ids(&["hit", "empty", "miss"]);
+        let calls = std::cell::RefCell::new(Vec::new());
+        let mut cache = ZcodeTitleCache::default();
+        let answers = resolve_zcode_titles_with_reader(&ids, &root, &mut cache, |_, wanted| {
+            calls.borrow_mut().push(wanted.to_vec());
+            Some(ZcodeSessionRowsRead {
+                supported: true,
+                rows: HashMap::from([
+                    (
+                        String::from("hit"),
+                        ZcodeSessionRow {
+                            title: String::from("First"),
+                            parent_session_id: String::new(),
+                        },
+                    ),
+                    (String::from("empty"), ZcodeSessionRow::default()),
+                ]),
+                misses: HashSet::from([String::from("miss")]),
+            })
+        });
+        assert_eq!(answers["hit"].title.as_deref(), Some("First"));
+        assert!(!answers.contains_key("empty"));
+        assert!(!answers.contains_key("miss"));
+        assert_eq!(calls.borrow().as_slice(), std::slice::from_ref(&ids));
+
+        let cached = resolve_zcode_titles_with_reader(&ids, &root, &mut cache, |_, _| {
+            panic!("definite rows and misses must not be queried again within one fingerprint")
+        });
+        assert_eq!(cached["hit"].title.as_deref(), Some("First"));
+        assert!(!cached.contains_key("empty"));
+        assert!(!cached.contains_key("miss"));
+        assert_eq!(calls.borrow().len(), 1);
+        let entry = cache.stores[&path].clone();
+        assert_eq!(entry.supported, Some(true));
+        assert!(entry.rows.contains_key("empty"));
+        assert!(entry.misses.contains("miss"));
+
+        std::fs::write(&path, b"db++").unwrap();
+        let renamed = resolve_zcode_titles_with_reader(&ids, &root, &mut cache, |_, wanted| {
+            calls.borrow_mut().push(wanted.to_vec());
+            Some(ZcodeSessionRowsRead {
+                supported: true,
+                rows: HashMap::from([(
+                    String::from("hit"),
+                    ZcodeSessionRow {
+                        title: String::from("Renamed"),
+                        parent_session_id: String::new(),
+                    },
+                )]),
+                misses: HashSet::from([String::from("miss")]),
+            })
+        });
+        assert_eq!(renamed["hit"].title.as_deref(), Some("Renamed"));
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[1], ids,
+            "a fingerprint change re-evaluates rows, misses and support instead of freezing prior answers"
+        );
+    }
+
+    #[test]
+    fn zcode_unsupported_schema_is_definite_within_one_fingerprint() {
+        let root = temp_root("zcode-unsupported-cache");
+        let path = zcode_home_db(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"db").unwrap();
+        let ids = zcode_ids(&["s"]);
+        let calls = std::cell::RefCell::new(0usize);
+        let mut cache = ZcodeTitleCache::default();
+        let answers = resolve_zcode_titles_with_reader(&ids, &root, &mut cache, |_, _| {
+            *calls.borrow_mut() += 1;
+            Some(ZcodeSessionRowsRead {
+                supported: false,
+                rows: HashMap::new(),
+                misses: HashSet::new(),
+            })
+        });
+        assert!(answers.is_empty());
+        assert_eq!(cache.stores[&path].supported, Some(false));
+        let second = resolve_zcode_titles_with_reader(&ids, &root, &mut cache, |_, _| {
+            panic!("supported:false is definite within one fingerprint")
+        });
+        assert!(second.is_empty());
+        assert_eq!(*calls.borrow(), 1);
+    }
+
+    #[test]
+    fn zcode_transient_failure_marks_nothing_and_retries_within_one_fingerprint() {
+        let root = temp_root("zcode-transient-cache");
+        let path = zcode_home_db(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"db").unwrap();
+        let ids = zcode_ids(&["s"]);
+        let calls = std::cell::RefCell::new(0usize);
+        let mut cache = ZcodeTitleCache::default();
+        let first = resolve_zcode_titles_with_reader(&ids, &root, &mut cache, |_, _| {
+            *calls.borrow_mut() += 1;
+            None
+        });
+        assert!(first.is_empty());
+        let entry = cache.stores[&path].clone();
+        assert_eq!(entry.supported, None);
+        assert!(entry.rows.is_empty());
+        assert!(entry.misses.is_empty());
+
+        let second = resolve_zcode_titles_with_reader(&ids, &root, &mut cache, |_, _| {
+            *calls.borrow_mut() += 1;
+            Some(ZcodeSessionRowsRead {
+                supported: true,
+                rows: HashMap::from([(
+                    String::from("s"),
+                    ZcodeSessionRow {
+                        title: String::from("Recovered"),
+                        parent_session_id: String::new(),
+                    },
+                )]),
+                misses: HashSet::new(),
+            })
+        });
+        assert_eq!(second["s"].title.as_deref(), Some("Recovered"));
+        assert_eq!(*calls.borrow(), 2);
+    }
+
+    #[test]
+    fn zcode_wal_fingerprint_refresh_observes_rename() {
+        let root = temp_root("zcode-wal-rename");
+        let path = zcode_home_db(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+            .unwrap();
+        writer
+            .execute_batch("CREATE TABLE session (id text primary key, title text, task_type text, parent_id text)")
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO session VALUES ('s', 'before', 'interactive', NULL)",
+                [],
+            )
+            .unwrap();
+        let ids = zcode_ids(&["s"]);
+        let mut cache = ZcodeTitleCache::default();
+        let first = resolve_zcode_titles(&ids, &root, &mut cache);
+        assert_eq!(first["s"].title.as_deref(), Some("before"));
+        let first_stamp = zcode_database_stamp(&path);
+
+        writer
+            .execute(
+                "UPDATE session SET title = 'after rename' WHERE id = 's'",
+                [],
+            )
+            .unwrap();
+        let wal_path = PathBuf::from(format!("{}-wal", path.to_string_lossy()));
+        assert!(
+            wal_path.exists(),
+            "the live writer keeps ZCode's WAL sibling present"
+        );
+        let second_stamp = zcode_database_stamp(&path);
+        assert_ne!(
+            first_stamp, second_stamp,
+            "the WAL sibling participates in the fingerprint"
+        );
+        let second = resolve_zcode_titles(&ids, &root, &mut cache);
+        assert_eq!(second["s"].title.as_deref(), Some("after rename"));
+        drop(writer);
+    }
+
+    #[test]
+    fn zcode_missing_malformed_and_answerless_rows_do_not_clear_existing_evidence() {
+        for name in ["missing", "malformed", "empty", "conversion-failure"] {
+            let root = temp_root(&format!("zcode-preserve-{name}"));
+            if name == "malformed" {
+                let path = zcode_home_db(&root);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, b"not sqlite").unwrap();
+            } else if name == "empty" {
+                write_zcode_home_db(
+                    &root,
+                    ZCODE_SIMPLE_SCHEMA,
+                    &[vec![
+                        Value::from("s"),
+                        Value::from(""),
+                        Value::from("subagent_child"),
+                        Value::from(""),
+                    ]],
+                );
+            } else if name == "conversion-failure" {
+                write_zcode_home_db(
+                    &root,
+                    ZCODE_SIMPLE_SCHEMA,
+                    &[vec![
+                        Value::from("s"),
+                        Value::from("Unreadable this tick"),
+                        Value::from("subagent_child"),
+                        Value::from(9_007_199_254_740_992i64),
+                    ]],
+                );
+            }
+            let mut state = SessionTitleState::default();
+            let mut cache = SessionTitleCache::default();
+            let today = apply_zcode_rows(
+                &root,
+                &mut state,
+                &mut cache,
+                serde_json::json!({"sessions":{"zcode:s":{
+                    "client":"zcode","sessionId":"s","title":"Existing","parentSessionId":"existing-parent",
+                    "projectId":"scan-project","turnEnded":true,"totalTokens":7,"costUsd":0.5
+                }}}),
+            );
+            let row = &today["sessions"]["zcode:s"];
+            assert_eq!(row["title"], "Existing", "{name}");
+            assert_eq!(row["parentSessionId"], "existing-parent", "{name}");
+            assert_eq!(row["projectId"], "scan-project", "{name}");
+            assert_eq!(row["turnEnded"], true, "{name}");
+            assert_eq!(row["totalTokens"], 7, "{name}");
+            assert_eq!(row["costUsd"], 0.5, "{name}");
+            assert!(row.get("startedAt").is_none(), "{name}");
+            assert!(row.get("lastUsedAt").is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn zcode_application_parent_priority_absent_fields_and_privacy_are_stable() {
+        let root = temp_root("zcode-apply");
+        write_zcode_home_db(
+            &root,
+            ZCODE_FULL_SCHEMA,
+            &[
+                zcode_full_row(
+                    "dbparent",
+                    Value::from(" Parent   Title "),
+                    Value::from("interactive"),
+                    Value::Null,
+                ),
+                zcode_full_row(
+                    "child",
+                    Value::from("Child title"),
+                    Value::from("subagent_child"),
+                    Value::from("dbparent"),
+                ),
+                zcode_full_row(
+                    "scanparent",
+                    Value::from("Scan parent title"),
+                    Value::from("workflow_child"),
+                    Value::from("dbparent"),
+                ),
+                zcode_full_row(
+                    "empty",
+                    Value::from(""),
+                    Value::from("subagent_child"),
+                    Value::from(""),
+                ),
+                zcode_full_row(
+                    "titleonly",
+                    Value::from("Title only"),
+                    Value::from("interactive"),
+                    Value::Null,
+                ),
+                zcode_full_row(
+                    "neltitle",
+                    Value::from("\u{0085}NEL\u{0085}\u{0085}title\u{0085}"),
+                    Value::from("interactive"),
+                    Value::Null,
+                ),
+            ],
+        );
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let today = apply_zcode_rows(
+            &root,
+            &mut state,
+            &mut cache,
+            serde_json::json!({"sessions":{
+                "zcode:dbparent":{"client":"zcode","sessionId":"dbparent","totalTokens":3,"costUsd":0.1,"turnEnded":true,"projectId":"scan-project","nativeSessions":[{"state":"running"}]},
+                "zcode:child":{"client":"zcode","sessionId":"child","totalTokens":5,"costUsd":0.2},
+                "zcode:scanparent":{"client":"zcode","sessionId":"scanparent","parentSessionId":"scan-owner","totalTokens":7,"costUsd":0.3},
+                "zcode:empty":{"client":"zcode","sessionId":"empty","title":"Existing","parentSessionId":"existing-parent","totalTokens":1},
+                "zcode:titleonly":{"client":"zcode","sessionId":"titleonly","parentSessionId":"existing-parent","totalTokens":2},
+                "zcode:neltitle":{"client":"zcode","sessionId":"neltitle","totalTokens":1}
+            }}),
+        );
+        let sessions = &today["sessions"];
+        assert_eq!(sessions["zcode:dbparent"]["title"], "Parent Title");
+        assert!(sessions["zcode:dbparent"].get("parentSessionId").is_none());
+        assert_eq!(sessions["zcode:child"]["parentSessionId"], "dbparent");
+        assert_eq!(
+            sessions["zcode:scanparent"]["parentSessionId"], "scan-owner",
+            "scan/native parent evidence keeps priority over ZCode"
+        );
+        assert_eq!(sessions["zcode:scanparent"]["title"], "Scan parent title");
+        assert_eq!(sessions["zcode:empty"]["title"], "Existing");
+        assert_eq!(
+            sessions["zcode:empty"]["parentSessionId"],
+            "existing-parent"
+        );
+        assert_eq!(sessions["zcode:titleonly"]["title"], "Title only");
+        assert_eq!(
+            sessions["zcode:titleonly"]["parentSessionId"], "existing-parent",
+            "an absent parent field is not an authoritative clear"
+        );
+        assert_eq!(
+            sessions["zcode:neltitle"]["title"], "\u{0085}NEL\u{0085}\u{0085}title\u{0085}",
+            "preserve_title keeps ZCode's final cleanTitle shape instead of re-collapsing non-JS whitespace"
+        );
+        let parent = &sessions["zcode:dbparent"];
+        assert_eq!(parent["projectId"], "scan-project");
+        assert_eq!(parent["turnEnded"], true);
+        assert_eq!(parent["totalTokens"], 3);
+        assert_eq!(parent["costUsd"], 0.1);
+        assert!(parent.get("nativeSessions").is_some());
+        for key in sessions.as_object().unwrap().keys() {
+            assert!(sessions[key].get("startedAt").is_none(), "{key}");
+            assert!(sessions[key].get("lastUsedAt").is_none(), "{key}");
+        }
+        let serialized = format!(
+            "{}{}",
+            serde_json::to_string(&today).unwrap(),
+            serde_json::to_string(&state.metadata_cache).unwrap()
+        );
+        assert!(!serialized.contains("/workspace/private-zcode"));
+        assert!(!serialized.contains(".zcode/cli/db/db.sqlite"));
+    }
+
+    #[test]
+    fn zcode_propagation_copies_title_parent_without_usage_or_turn_changes() {
+        let root = temp_root("zcode-propagation");
+        write_zcode_home_db(
+            &root,
+            ZCODE_SIMPLE_SCHEMA,
+            &[
+                vec![
+                    Value::from("parent"),
+                    Value::from("Parent title"),
+                    Value::from("interactive"),
+                    Value::Null,
+                ],
+                vec![
+                    Value::from("child"),
+                    Value::from("Child title"),
+                    Value::from("workflow_child"),
+                    Value::from("parent"),
+                ],
+            ],
+        );
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let today = apply_zcode_rows(
+            &root,
+            &mut state,
+            &mut cache,
+            serde_json::json!({"sessions":{
+                "zcode:parent":{"client":"zcode","sessionId":"parent","totalTokens":11,"costUsd":0.5},
+                "zcode:child":{"client":"zcode","sessionId":"child","totalTokens":7,"costUsd":0.25}
+            }}),
+        );
+        let mut derived = Map::new();
+        derived.insert(
+            String::from("month"),
+            serde_json::json!({"sessions":{
+                "zcode:parent":{"client":"zcode","sessionId":"parent","totalTokens":101,"costUsd":2.5},
+                "zcode:child":{"client":"zcode","sessionId":"child","totalTokens":77,"costUsd":1.25}
+            }}),
+        );
+        let mut propagation = state.propagation_metadata();
+        crate::sessionpropagation::propagate_today_projects(&today, &mut derived, &mut propagation);
+        let parent = &derived["month"]["sessions"]["zcode:parent"];
+        let child = &derived["month"]["sessions"]["zcode:child"];
+        assert_eq!(parent["title"], "Parent title");
+        assert_eq!(child["title"], "Child title");
+        assert_eq!(child["parentSessionId"], "parent");
+        assert_eq!(parent["totalTokens"], 101);
+        assert_eq!(parent["costUsd"], 2.5);
+        assert_eq!(child["totalTokens"], 77);
+        assert_eq!(child["costUsd"], 1.25);
+        assert!(parent.get("turnEnded").is_none());
+        assert!(child.get("turnEnded").is_none());
+        assert!(parent.get("startedAt").is_none());
+        assert!(child.get("startedAt").is_none());
+        assert!(parent.get("projectId").is_none());
+        assert!(child.get("projectId").is_none());
     }
 }

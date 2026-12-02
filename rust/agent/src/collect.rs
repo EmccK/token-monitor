@@ -5047,6 +5047,233 @@ else:
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn watch_applies_zcode_db_metadata_without_usage_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-zcode-db-watch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let collected_ms = collection_clock_ms();
+        let today_key = local_today_key(collected_ms).unwrap();
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+today = '__TODAY__'
+def usage_row(session_id, tokens, cost):
+    return {
+        'client': 'zcode', 'sessionId': session_id, 'totalTokens': tokens,
+        'inputTokens': tokens - 2, 'outputTokens': 2, 'cacheReadTokens': 0, 'cacheCreationTokens': 0,
+        'costUsd': cost, 'messageCount': 1, 'model': 'glm-test', 'date': today
+    }
+rows = [usage_row('zparent', 10, 0.5), usage_row('zchild', 6, 0.25)]
+payload = {'entries': [dict(row) for row in rows]}
+if '--help' in args or '-h' in args:
+    print('Usage: tokscale [options] [command]\n--client <clients> [possible values: zcode]')
+elif '--window' in args:
+    windows = {}
+    index = 0
+    while index < len(args):
+        if args[index] == '--window' and index + 1 < len(args):
+            windows[args[index + 1].split(':', 1)[0]] = {'entries': [dict(row) for row in rows]}
+            index += 2
+        else:
+            index += 1
+    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+else:
+    print(json.dumps(payload))
+"#
+        .replace("__TODAY__", &today_key);
+        let command = fake_tokscale(&script, "zcode-db-watch-test");
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let argv = vec![
+            String::from("--clients"),
+            String::from("zcode"),
+            String::from("--projects"),
+            String::from("1"),
+            String::from("--history"),
+            String::from("0"),
+        ];
+        let config = crate::config::config_from(&argv, &env, "zcode-db-watch-test");
+        let db_path = home.join(".zcode/cli/db/db.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE session (
+                    id text primary key, project_id text, slug text, directory text,
+                    title text, version text, time_created integer, time_updated integer,
+                    task_type text, parent_id text
+                )",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO session VALUES ('zparent', 'p', 's', '/workspace/private-zcode', 'ZCode parent title', '1', 100, 200, 'interactive', NULL)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO session VALUES ('zchild', 'p', 's', '/workspace/private-zcode-child', 'ZCode child title', '1', 100, 200, 'interactive', NULL)",
+                [],
+            )
+            .unwrap();
+        }
+        let touch_db = |seconds: u64| {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&db_path)
+                .unwrap();
+            file.set_modified(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds),
+            )
+            .unwrap();
+        };
+        touch_db(1_000_000);
+        let write_metadata =
+            |parent_title: &str, child_task_type: &str, child_parent: Option<&str>| {
+                {
+                    let db = rusqlite::Connection::open(&db_path).unwrap();
+                    db.execute(
+                        "UPDATE session SET title = ? WHERE id = 'zparent'",
+                        [parent_title],
+                    )
+                    .unwrap();
+                    db.execute(
+                        "UPDATE session SET task_type = ?, parent_id = ? WHERE id = 'zchild'",
+                        (child_task_type, child_parent),
+                    )
+                    .unwrap();
+                }
+                touch_db(2_000_000);
+            };
+        let mut state = CollectionState::default();
+
+        macro_rules! collect_once {
+            ($mode:expr, $at:expr) => {
+                collect_usage_once_with_command(
+                    &config,
+                    &env,
+                    &data_dir,
+                    "zcode-db-host",
+                    $mode,
+                    &mut state,
+                    None,
+                    &command,
+                    $at,
+                    Some("UTC"),
+                )
+                .await
+                .unwrap()
+            };
+        }
+        let initial = collect_once!(
+            CollectionMode::Full {
+                force_history: false,
+            },
+            collected_ms
+        );
+        for period in ["today", "month", "allTime"] {
+            let parent = &initial.summary[period]["sessions"]["zcode:zparent"];
+            let child = &initial.summary[period]["sessions"]["zcode:zchild"];
+            assert_eq!(parent["title"], "ZCode parent title", "{period}");
+            assert_eq!(child["title"], "ZCode child title", "{period}");
+            assert!(
+                child.get("parentSessionId").is_none(),
+                "{period}: interactive rows have no parent evidence"
+            );
+            for row in [parent, child] {
+                assert!(
+                    row.get("startedAt")
+                        .is_none_or(|value| value.as_str() == Some("")),
+                    "{period}"
+                );
+                assert!(
+                    row.get("lastUsedAt")
+                        .is_none_or(|value| value.as_str() == Some("")),
+                    "{period}"
+                );
+                assert!(
+                    row.get("projectId")
+                        .is_none_or(|value| value.as_str() == Some("")),
+                    "{period}"
+                );
+                assert_eq!(row.get("turnEnded"), None, "{period}");
+                assert_eq!(row.get("nativeSessions"), None, "{period}");
+            }
+            assert_eq!(parent["totalTokens"], 10, "{period}");
+            assert_eq!(parent["costUsd"], 0.5, "{period}");
+            assert_eq!(child["totalTokens"], 6, "{period}");
+            assert_eq!(child["costUsd"], 0.25, "{period}");
+        }
+        let serialized = serde_json::to_string(&initial.summary).unwrap();
+        assert!(!serialized.contains("/workspace/private-zcode"));
+        assert!(!serialized.contains(".zcode/cli/db/db.sqlite"));
+
+        write_metadata("Renamed zcode parent", "workflow_child", Some("zparent"));
+        let renamed = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            collected_ms + 1_000
+        );
+        for period in ["today", "month", "allTime"] {
+            let parent = &renamed.summary[period]["sessions"]["zcode:zparent"];
+            let child = &renamed.summary[period]["sessions"]["zcode:zchild"];
+            let before_parent = &initial.summary[period]["sessions"]["zcode:zparent"];
+            let before_child = &initial.summary[period]["sessions"]["zcode:zchild"];
+            assert_eq!(parent["title"], "Renamed zcode parent", "{period}");
+            assert_eq!(child["title"], "ZCode child title", "{period}");
+            assert_eq!(
+                child["parentSessionId"], "zparent",
+                "{period}: parent evidence propagates across collection periods"
+            );
+            assert_eq!(
+                parent["totalTokens"], before_parent["totalTokens"],
+                "{period}"
+            );
+            assert_eq!(parent["costUsd"], before_parent["costUsd"], "{period}");
+            assert_eq!(
+                child["totalTokens"], before_child["totalTokens"],
+                "{period}"
+            );
+            assert_eq!(child["costUsd"], before_child["costUsd"], "{period}");
+            assert_eq!(parent.get("turnEnded"), None, "{period}");
+            assert_eq!(child.get("turnEnded"), None, "{period}");
+            assert!(
+                parent
+                    .get("startedAt")
+                    .is_none_or(|value| value.as_str() == Some("")),
+                "{period}"
+            );
+            assert!(
+                child
+                    .get("startedAt")
+                    .is_none_or(|value| value.as_str() == Some("")),
+                "{period}"
+            );
+            for row in [parent, child] {
+                assert!(
+                    row.get("lastUsedAt")
+                        .is_none_or(|value| value.as_str() == Some("")),
+                    "{period}"
+                );
+                assert!(
+                    row.get("projectId")
+                        .is_none_or(|value| value.as_str() == Some("")),
+                    "{period}"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn watch_applies_cursor_plain_title_without_usage_changes() {
         let root = std::env::temp_dir().join(format!(
             "token-monitor-agent-cursor-title-watch-{}",
