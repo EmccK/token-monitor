@@ -49,6 +49,7 @@ impl Default for SessionTitleState {
 #[derive(Default, Debug, Clone)]
 struct TitleAnswer {
     title: Option<String>,
+    preserve_title: bool,
     native_fallback: Option<String>,
     catalog_title: Option<String>,
     catalog_title_null: bool,
@@ -3155,6 +3156,199 @@ fn resolve_buddy_titles(
     out
 }
 
+#[derive(Clone, Debug, Default)]
+struct DroidIndexMetadata {
+    title: Option<String>,
+    project: Option<(String, String)>,
+    started_at: Option<String>,
+    last_used_at: Option<String>,
+}
+
+impl DroidIndexMetadata {
+    fn has_evidence(&self) -> bool {
+        self.title.is_some()
+            || self.project.is_some()
+            || self.started_at.is_some()
+            || self.last_used_at.is_some()
+    }
+
+    fn merge_missing(&mut self, incoming: DroidIndexMetadata) {
+        if self.title.is_none() {
+            self.title = incoming.title;
+        }
+        if self.project.is_none() {
+            self.project = incoming.project;
+        }
+        if self.started_at.is_none() {
+            self.started_at = incoming.started_at;
+        }
+        if self.last_used_at.is_none() {
+            self.last_used_at = incoming.last_used_at;
+        }
+    }
+}
+
+fn droid_session_index_paths(home: &Path) -> [PathBuf; 2] {
+    [
+        home.join(".factory")
+            .join("cache")
+            .join("session-discovery-index.json"),
+        home.join(".factory").join("sessions-index.json"),
+    ]
+}
+
+fn read_droid_session_index(index_path: &Path) -> Vec<Value> {
+    let Ok(text) = std::fs::read_to_string(index_path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    match parsed.get("entries") {
+        Some(Value::Array(entries)) => entries.clone(),
+        Some(Value::Object(entries)) => entries.values().cloned().collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn droid_iso_from_epoch(value: Option<&Value>) -> String {
+    let Some(value) = value else {
+        return String::new();
+    };
+    let ms = jssemantics::to_number(value);
+    if !ms.is_finite() || ms <= 0.0 || ms > 8_640_000_000_000_000.0 {
+        return String::new();
+    }
+    crate::archivehelpers::iso_string(ms.trunc() as i64)
+}
+
+fn droid_index_project(path: &str, data_dir: &Path) -> Option<(String, String)> {
+    let identity = crate::sessionmeta::project_identity(path, data_dir);
+    let project_id = identity.get("projectId").and_then(Value::as_str)?;
+    let project_label = identity
+        .get("projectLabel")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    Some((project_id.to_string(), project_label.to_string()))
+}
+
+fn droid_metadata_from_entry(
+    entry: &Value,
+    resolve_projects: bool,
+    data_dir: &Path,
+) -> DroidIndexMetadata {
+    let Some(object) = entry.as_object() else {
+        return DroidIndexMetadata::default();
+    };
+    let started_at = droid_iso_from_epoch(object.get("createdTimeMs"));
+    let modified = match object.get("modifiedTimeMs") {
+        None | Some(Value::Null) => object.get("mtime"),
+        value => value,
+    };
+    let mut last_used_at = droid_iso_from_epoch(modified);
+    if last_used_at.is_empty() {
+        last_used_at = started_at.clone();
+    }
+    let title = object
+        .get("title")
+        .and_then(Value::as_str)
+        .map(jssemantics::js_trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_string);
+    let cwd = object
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(jssemantics::js_trim)
+        .unwrap_or("");
+    let project = if resolve_projects && !cwd.is_empty() {
+        droid_index_project(cwd, data_dir)
+    } else {
+        None
+    };
+    DroidIndexMetadata {
+        title,
+        project,
+        started_at: (!started_at.is_empty()).then_some(started_at),
+        last_used_at: (!last_used_at.is_empty()).then_some(last_used_at),
+    }
+}
+
+fn resolve_droid_session_index_metadata(
+    session_ids: &[String],
+    home: &Path,
+    resolve_projects: bool,
+    data_dir: &Path,
+) -> HashMap<String, DroidIndexMetadata> {
+    let wanted = session_ids.iter().cloned().collect::<HashSet<_>>();
+    let mut out = HashMap::<String, DroidIndexMetadata>::new();
+    if wanted.is_empty() {
+        return out;
+    }
+    for index_path in droid_session_index_paths(home) {
+        for entry in read_droid_session_index(&index_path) {
+            let object = entry.as_object();
+            let current_id = object
+                .and_then(|entry| entry.get("id"))
+                .and_then(Value::as_str)
+                .map(jssemantics::js_trim)
+                .unwrap_or("");
+            let legacy_id = object
+                .and_then(|entry| entry.get("sessionId"))
+                .and_then(Value::as_str)
+                .map(jssemantics::js_trim)
+                .unwrap_or("");
+            let session_id = if current_id.is_empty() {
+                legacy_id
+            } else {
+                current_id
+            };
+            if session_id.is_empty() || !wanted.contains(session_id) {
+                continue;
+            }
+            let metadata = droid_metadata_from_entry(&entry, resolve_projects, data_dir);
+            match out.entry(session_id.to_string()) {
+                std::collections::hash_map::Entry::Occupied(mut existing) => {
+                    existing.get_mut().merge_missing(metadata);
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    if metadata.has_evidence() {
+                        slot.insert(metadata);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn resolve_droid_index_titles(
+    session_ids: &[String],
+    home: &Path,
+    project_context: CatalogProjectContext<'_>,
+) -> HashMap<String, TitleAnswer> {
+    resolve_droid_session_index_metadata(
+        session_ids,
+        home,
+        project_context.resolve_projects,
+        project_context.data_dir,
+    )
+    .into_iter()
+    .map(|(session_id, metadata)| {
+        (
+            session_id,
+            TitleAnswer {
+                title: metadata.title,
+                preserve_title: true,
+                project: metadata.project,
+                started_at: metadata.started_at,
+                last_used_at: metadata.last_used_at,
+                ..TitleAnswer::default()
+            },
+        )
+    })
+    .collect()
+}
+
 fn resolve_claude_titles(
     session_ids: &[String],
     home: &Path,
@@ -5710,6 +5904,11 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
         .filter(|(client, _)| client == "workbuddy")
         .map(|(_, id)| id.clone())
         .collect::<Vec<_>>();
+    let droid_ids = refs
+        .iter()
+        .filter(|(client, _)| client == "droid")
+        .map(|(_, id)| id.clone())
+        .collect::<Vec<_>>();
     let antigravity_ids = refs
         .iter()
         .filter(|(client, _)| client == "antigravity")
@@ -5750,6 +5949,9 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
         project_context,
     ) {
         answers.insert(format!("workbuddy:{key}"), answer);
+    }
+    for (key, answer) in resolve_droid_index_titles(&droid_ids, home, project_context) {
+        answers.insert(format!("droid:{key}"), answer);
     }
     for (key, answer) in resolve_antigravity_titles(
         &antigravity_ids,
@@ -6007,7 +6209,12 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
                 continue;
             }
             if let Some(title) = &answer.title {
-                row.insert(String::from("title"), Value::String(canonical_title(title)));
+                let title = if answer.preserve_title {
+                    title.clone()
+                } else {
+                    canonical_title(title)
+                };
+                row.insert(String::from("title"), Value::String(title));
             }
         }
     }
@@ -11225,6 +11432,512 @@ mod tests {
         assert_eq!(
             row["cost"], 2.5,
             "propagation carries identity evidence without changing usage accounting"
+        );
+    }
+
+    fn write_droid_indexes(root: &Path, current: Option<&str>, legacy: Option<&str>) {
+        if let Some(payload) = current {
+            let dir = root.join(".factory/cache");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("session-discovery-index.json"), payload).unwrap();
+        }
+        if let Some(payload) = legacy {
+            let dir = root.join(".factory");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("sessions-index.json"), payload).unwrap();
+        }
+    }
+
+    fn apply_droid_rows_with_projects(
+        root: &Path,
+        state: &mut SessionTitleState,
+        cache: &mut SessionTitleCache,
+        rows: Value,
+        resolve_projects: bool,
+    ) -> Value {
+        let env = HashMap::from([
+            (
+                String::from("FACTORY_HOME_OVERRIDE"),
+                root.join("relocated").to_string_lossy().into_owned(),
+            ),
+            (
+                String::from("TOKSCALE_EXTRA_DIRS"),
+                String::from("droid:/elsewhere"),
+            ),
+        ]);
+        let mut periods = Map::new();
+        periods.insert(String::from("today"), rows);
+        apply_session_title_metadata_with_cache_and_projects(
+            &mut periods,
+            root,
+            &env,
+            state,
+            true,
+            cache,
+            CatalogProjectContext {
+                resolve_projects,
+                data_dir: root,
+                windows_file_urls: false,
+            },
+        );
+        periods.remove("today").unwrap()
+    }
+
+    #[test]
+    fn droid_index_current_legacy_shapes_and_first_hit_merge() {
+        let root = temp_root("droid-index-merge");
+        write_droid_indexes(
+            &root,
+            Some(
+                r#"{
+                "version": 6,
+                "entries": {
+                    "shared": {"id":"shared","title":"  current   spaced  ","cwd":"/workspace/droid-current","createdTimeMs":1789187684564.6,"modifiedTimeMs":"1789187723900.258"},
+                    "dup-first": {"id":"duplicate","title":"first"},
+                    "dup-second": {"id":"duplicate","title":"second","cwd":"/workspace/dup-second","createdTimeMs":1000,"modifiedTimeMs":2000},
+                    "bare": {"id":"bare","createdTimeMs":1000},
+                    "spaced-key": {"id":"  spaced  ","title":"spaced"},
+                    "legacy-fallback-key": {"id":"   ","sessionId":"  legacy-fallback  ","title":"fallback"},
+                    "unrequested": {"id":"unrequested","title":"hidden"}
+                }
+            }"#,
+            ),
+            Some(
+                r#"{
+                "version": 2,
+                "entries": [
+                    {"sessionId":"shared","title":"legacy","cwd":"/workspace/legacy-shared","mtime":3000},
+                    {"sessionId":"duplicate","title":"legacy duplicate","cwd":"/workspace/legacy-dup","mtime":3000},
+                    {"sessionId":"legacy","title":"old","cwd":"/workspace/legacy-only","mtime":1000}
+                ]
+            }"#,
+            ),
+        );
+        let ids = [
+            "shared",
+            "duplicate",
+            "bare",
+            "legacy",
+            "spaced",
+            "legacy-fallback",
+            "unknown",
+        ]
+        .map(String::from);
+        let resolved = resolve_droid_session_index_metadata(&ids, &root, true, &root);
+
+        let shared = &resolved["shared"];
+        assert_eq!(shared.title.as_deref(), Some("current   spaced"));
+        assert_eq!(
+            shared.started_at.as_deref(),
+            Some("2026-09-12T04:34:44.564Z")
+        );
+        assert_eq!(
+            shared.last_used_at.as_deref(),
+            Some("2026-09-12T04:35:23.900Z")
+        );
+        let shared_project =
+            crate::sessionmeta::project_identity("/workspace/droid-current", &root);
+        assert_eq!(
+            shared.project.as_ref().map(|(id, _)| id.as_str()),
+            shared_project["projectId"].as_str()
+        );
+        assert_eq!(
+            shared.project.as_ref().map(|(_, label)| label.as_str()),
+            Some("droid-current")
+        );
+
+        let duplicate = &resolved["duplicate"];
+        assert_eq!(duplicate.title.as_deref(), Some("first"));
+        assert_eq!(
+            duplicate.started_at.as_deref(),
+            Some("1970-01-01T00:00:01.000Z")
+        );
+        assert_eq!(
+            duplicate.last_used_at.as_deref(),
+            Some("1970-01-01T00:00:02.000Z")
+        );
+        assert_eq!(
+            duplicate.project.as_ref().map(|(_, label)| label.as_str()),
+            Some("dup-second"),
+            "a later duplicate may fill fields the first hit did not supply, but never replaces them"
+        );
+
+        let bare = &resolved["bare"];
+        assert_eq!(bare.started_at.as_deref(), Some("1970-01-01T00:00:01.000Z"));
+        assert_eq!(
+            bare.last_used_at.as_deref(),
+            Some("1970-01-01T00:00:01.000Z")
+        );
+
+        let legacy = &resolved["legacy"];
+        assert_eq!(legacy.title.as_deref(), Some("old"));
+        assert_eq!(
+            legacy.started_at, None,
+            "legacy mtime is never synthesized into startedAt"
+        );
+        assert_eq!(
+            legacy.last_used_at.as_deref(),
+            Some("1970-01-01T00:00:01.000Z")
+        );
+        assert_eq!(resolved["spaced"].title.as_deref(), Some("spaced"));
+        assert_eq!(
+            resolved["legacy-fallback"].title.as_deref(),
+            Some("fallback"),
+            "a blank current id falls back to the legacy sessionId after trimming"
+        );
+        assert!(!resolved.contains_key("unknown"));
+
+        let partial = temp_root("droid-index-partial-source");
+        write_droid_indexes(
+            &partial,
+            Some("{not json"),
+            Some(r#"{"entries":[{"sessionId":"legacy","title":"still read","mtime":1000}]}"#),
+        );
+        let resolved = resolve_droid_session_index_metadata(
+            &[String::from("legacy")],
+            &partial,
+            true,
+            &partial,
+        );
+        assert_eq!(
+            resolved["legacy"].title.as_deref(),
+            Some("still read"),
+            "an unreadable current index does not suppress independent legacy evidence"
+        );
+    }
+
+    #[test]
+    fn droid_index_epoch_conversion_edges_follow_js_number_and_date_rules() {
+        let root = temp_root("droid-index-times");
+        write_droid_indexes(
+            &root,
+            Some(
+                r#"{"entries":{
+                "fraction":{"id":"fraction","createdTimeMs":1000.9,"modifiedTimeMs":" 2000.9 "},
+                "bool":{"id":"bool","createdTimeMs":true,"modifiedTimeMs":true},
+                "null-modified":{"id":"null-modified","createdTimeMs":1000,"modifiedTimeMs":null,"mtime":2000},
+                "zero-modified":{"id":"zero-modified","createdTimeMs":1000,"modifiedTimeMs":0,"mtime":2000},
+                "null-created":{"id":"null-created","createdTimeMs":null,"modifiedTimeMs":null,"mtime":2000},
+                "zero":{"id":"zero","createdTimeMs":0,"mtime":0},
+                "negative":{"id":"negative","createdTimeMs":-1,"mtime":-1000},
+                "nan":{"id":"nan","createdTimeMs":"NaN","modifiedTimeMs":"not numeric"},
+                "infinite":{"id":"infinite","createdTimeMs":"Infinity","modifiedTimeMs":"-Infinity"},
+                "out-of-range":{"id":"out-of-range","title":"still usable","createdTimeMs":1e20,"modifiedTimeMs":8640000000000001},
+                "max":{"id":"max","createdTimeMs":8640000000000000}
+            }}"#,
+            ),
+            None,
+        );
+        let ids = [
+            "fraction",
+            "bool",
+            "null-modified",
+            "zero-modified",
+            "null-created",
+            "zero",
+            "negative",
+            "nan",
+            "infinite",
+            "out-of-range",
+            "max",
+        ]
+        .map(String::from);
+        let resolved = resolve_droid_session_index_metadata(&ids, &root, true, &root);
+
+        assert_eq!(
+            resolved["fraction"].started_at.as_deref(),
+            Some("1970-01-01T00:00:01.000Z")
+        );
+        assert_eq!(
+            resolved["fraction"].last_used_at.as_deref(),
+            Some("1970-01-01T00:00:02.000Z")
+        );
+        assert_eq!(
+            resolved["bool"].started_at.as_deref(),
+            Some("1970-01-01T00:00:00.001Z")
+        );
+        assert_eq!(
+            resolved["null-modified"].last_used_at.as_deref(),
+            Some("1970-01-01T00:00:02.000Z")
+        );
+        assert_eq!(
+            resolved["zero-modified"].last_used_at.as_deref(),
+            Some("1970-01-01T00:00:01.000Z"),
+            "0 is not nullish for ??, fails Date conversion, and then falls back only to startedAt"
+        );
+        assert_eq!(resolved["null-created"].started_at, None);
+        assert_eq!(
+            resolved["null-created"].last_used_at.as_deref(),
+            Some("1970-01-01T00:00:02.000Z")
+        );
+        for id in ["zero", "negative", "nan", "infinite"] {
+            assert!(
+                !resolved.contains_key(id),
+                "{id} supplies no evidence at all"
+            );
+        }
+        assert_eq!(
+            resolved["out-of-range"].title.as_deref(),
+            Some("still usable")
+        );
+        assert_eq!(resolved["out-of-range"].started_at, None);
+        assert_eq!(resolved["out-of-range"].last_used_at, None);
+        assert_eq!(
+            resolved["max"].started_at.as_deref(),
+            Some("+275760-09-13T00:00:00.000Z"),
+            "the inclusive JavaScript Date maximum remains evidence"
+        );
+    }
+
+    #[test]
+    fn droid_missing_malformed_or_entries_less_index_preserves_existing_rows() {
+        for (name, current, legacy) in [
+            ("missing", None, None),
+            (
+                "malformed",
+                Some("{not json"),
+                Some(r#"{"entries":"nope"}"#),
+            ),
+            (
+                "entries-less",
+                Some(r#"{"version":6}"#),
+                Some(r#"{"version":2}"#),
+            ),
+        ] {
+            let root = temp_root(&format!("droid-no-evidence-{name}"));
+            write_droid_indexes(&root, current, legacy);
+            let mut state = SessionTitleState::default();
+            let mut cache = SessionTitleCache::default();
+            let today = apply_droid_rows_with_projects(
+                &root,
+                &mut state,
+                &mut cache,
+                serde_json::json!({"sessions":{"droid:s":{
+                    "client":"droid","sessionId":"s","title":"Existing","projectId":"existing-project",
+                    "projectLabel":"Existing","startedAt":"2026-01-01T00:00:00.000Z",
+                    "lastUsedAt":"2026-01-02T00:00:00.000Z","turnEnded":true,"totalTokens":7
+                }}}),
+                true,
+            );
+            let row = &today["sessions"]["droid:s"];
+            assert_eq!(
+                row["title"], "Existing",
+                "{name}: missing evidence is not an authoritative clear"
+            );
+            assert_eq!(row["projectId"], "existing-project");
+            assert_eq!(row["startedAt"], "2026-01-01T00:00:00.000Z");
+            assert_eq!(row["lastUsedAt"], "2026-01-02T00:00:00.000Z");
+            assert_eq!(row["turnEnded"], true);
+            assert!(!state.metadata_cache.contains_key("droid:s"));
+        }
+    }
+
+    #[test]
+    fn droid_index_application_reconciles_scan_times_project_and_preserves_privacy() {
+        let root = temp_root("droid-apply");
+        write_droid_indexes(
+            &root,
+            Some(
+                r#"{"entries":{
+                "s":{"id":"s","title":"  index   title  ","cwd":"/workspace/private-droid","createdTimeMs":1000,"modifiedTimeMs":4000},
+                "p":{"id":"p","title":"  index   title  ","cwd":"/workspace/private-droid","createdTimeMs":1000,"modifiedTimeMs":4000}
+            }}"#,
+            ),
+            None,
+        );
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let today = apply_droid_rows_with_projects(
+            &root,
+            &mut state,
+            &mut cache,
+            serde_json::json!({"sessions":{
+                "droid:s":{"client":"droid","sessionId":"s","totalTokens":7,"costUsd":0.5,"turnEnded":true,
+                    "projectId":"scan-project","projectLabel":"Scan",
+                    "startedAt":"1970-01-01T00:00:00.500Z","lastUsedAt":"1970-01-01T00:00:05.000Z"},
+                "droid:p":{"client":"droid","sessionId":"p","totalTokens":3,"costUsd":0.25,
+                    "startedAt":"1970-01-01T00:00:02.000Z","lastUsedAt":"1970-01-01T00:00:03.000Z"}
+            }}),
+            true,
+        );
+        let scan_row = &today["sessions"]["droid:s"];
+        assert_eq!(scan_row["title"], "index   title");
+        assert_eq!(
+            scan_row["projectId"], "scan-project",
+            "scan-native attribution wins"
+        );
+        assert_eq!(
+            scan_row["startedAt"], "1970-01-01T00:00:00.500Z",
+            "earliest startedAt wins"
+        );
+        assert_eq!(
+            scan_row["lastUsedAt"], "1970-01-01T00:00:05.000Z",
+            "latest lastUsedAt wins"
+        );
+        assert_eq!(
+            scan_row["turnEnded"], true,
+            "index evidence never clears turn state"
+        );
+        assert_eq!(scan_row["totalTokens"], 7);
+        assert_eq!(scan_row["costUsd"], 0.5);
+
+        let projected = &today["sessions"]["droid:p"];
+        let expected = crate::sessionmeta::project_identity("/workspace/private-droid", &root);
+        assert_eq!(projected["projectId"], expected["projectId"]);
+        assert_eq!(projected["projectLabel"], "private-droid");
+        assert_eq!(projected["startedAt"], "1970-01-01T00:00:01.000Z");
+        assert_eq!(projected["lastUsedAt"], "1970-01-01T00:00:04.000Z");
+        assert!(
+            projected.get("turnEnded").is_none(),
+            "no false turn boundary is synthesized"
+        );
+        let serialized = format!(
+            "{}{}",
+            serde_json::to_string(&today).unwrap(),
+            serde_json::to_string(&state.metadata_cache).unwrap()
+        );
+        assert!(!serialized.contains("/workspace/private-droid"));
+        assert!(!serialized.contains("relocated-title"));
+    }
+
+    #[test]
+    fn droid_empty_nonstring_and_long_titles_follow_exact_index_contract() {
+        let root = temp_root("droid-title-contract");
+        let long_title = format!("{}   end", "x".repeat(160));
+        let index = serde_json::json!({"entries":{
+            "empty":{"id":"empty","title":"   ","modifiedTimeMs":1000},
+            "nonstring":{"id":"nonstring","title":42,"modifiedTimeMs":1000},
+            "long":{"id":"long","title":format!("  {long_title}  "),"modifiedTimeMs":1000}
+        }})
+        .to_string();
+        write_droid_indexes(&root, Some(&index), None);
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let today = apply_droid_rows_with_projects(
+            &root,
+            &mut state,
+            &mut cache,
+            serde_json::json!({"sessions":{
+                "droid:empty":{"client":"droid","sessionId":"empty","title":"Existing","projectId":"existing-project","turnEnded":true},
+                "droid:nonstring":{"client":"droid","sessionId":"nonstring","title":"Existing","projectId":"existing-project"},
+                "droid:long":{"client":"droid","sessionId":"long","totalTokens":1}
+            }}),
+            true,
+        );
+        for key in ["droid:empty", "droid:nonstring"] {
+            let row = &today["sessions"][key];
+            assert_eq!(
+                row["title"], "Existing",
+                "{key}: unusable index titles are absent, not authoritative clears"
+            );
+            assert_eq!(
+                row["projectId"], "existing-project",
+                "{key}: absent project evidence does not clear attribution"
+            );
+            assert_eq!(row["lastUsedAt"], "1970-01-01T00:00:01.000Z");
+        }
+        assert_eq!(today["sessions"]["droid:empty"]["turnEnded"], true);
+        assert_eq!(
+            today["sessions"]["droid:long"]["title"],
+            Value::String(long_title),
+            "application keeps the trimmed index title exact: no whitespace collapse or code-point cap"
+        );
+    }
+
+    #[test]
+    fn droid_project_resolution_disabled_or_empty_cwd_supplies_no_project_evidence() {
+        let root = temp_root("droid-projects-off");
+        write_droid_indexes(
+            &root,
+            Some(
+                r#"{"entries":{
+                "off":{"id":"off","cwd":"/workspace/disabled","modifiedTimeMs":1000},
+                "empty":{"id":"empty","cwd":"   ","modifiedTimeMs":1000}
+            }}"#,
+            ),
+            None,
+        );
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let today = apply_droid_rows_with_projects(
+            &root,
+            &mut state,
+            &mut cache,
+            serde_json::json!({"sessions":{
+                "droid:off":{"client":"droid","sessionId":"off","totalTokens":1},
+                "droid:empty":{"client":"droid","sessionId":"empty","totalTokens":1}
+            }}),
+            false,
+        );
+        assert!(today["sessions"]["droid:off"].get("projectId").is_none());
+        assert!(today["sessions"]["droid:empty"].get("projectId").is_none());
+        assert_eq!(
+            today["sessions"]["droid:off"]["lastUsedAt"],
+            "1970-01-01T00:00:01.000Z"
+        );
+
+        let resolved =
+            resolve_droid_session_index_metadata(&[String::from("empty")], &root, true, &root);
+        assert_eq!(resolved["empty"].project, None);
+        assert!(resolved["empty"].last_used_at.is_some());
+    }
+
+    #[test]
+    fn droid_watch_propagation_copies_index_identity_without_usage_changes() {
+        let root = temp_root("droid-propagation");
+        write_droid_indexes(
+            &root,
+            Some(
+                r#"{"entries":{"s":{"id":"s","title":"Droid propagated","cwd":"/workspace/droid-prop","createdTimeMs":1000,"modifiedTimeMs":4000}}}"#,
+            ),
+            None,
+        );
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let today = apply_droid_rows_with_projects(
+            &root,
+            &mut state,
+            &mut cache,
+            serde_json::json!({"sessions":{"droid:s":{"client":"droid","sessionId":"s","totalTokens":11,"costUsd":0.5}}}),
+            true,
+        );
+        let mut derived = Map::new();
+        derived.insert(
+            String::from("month"),
+            serde_json::json!({"sessions":{
+                "droid:s":{"client":"droid","sessionId":"s","totalTokens":101,"costUsd":2.5}
+            }}),
+        );
+        let mut propagation = state.propagation_metadata();
+        crate::sessionpropagation::propagate_today_projects(&today, &mut derived, &mut propagation);
+        let row = &derived["month"]["sessions"]["droid:s"];
+        assert_eq!(row["title"], "Droid propagated");
+        assert_eq!(row["projectLabel"], "droid-prop");
+        assert_eq!(row["startedAt"], "1970-01-01T00:00:01.000Z");
+        assert_eq!(row["lastUsedAt"], "1970-01-01T00:00:04.000Z");
+        assert!(row.get("turnEnded").is_none());
+        assert_eq!(row["totalTokens"], 101);
+        assert_eq!(row["costUsd"], 2.5);
+
+        let scan_native = serde_json::json!({"sessions":{"droid:s":{
+            "client":"droid","sessionId":"s","projectId":"scan-project","projectLabel":"Scan"
+        }}});
+        let mut scan_derived = Map::new();
+        scan_derived.insert(
+            String::from("month"),
+            serde_json::json!({"sessions":{"droid:s":{
+                "client":"droid","sessionId":"s","projectId":"scan-native-month","projectLabel":"Month scan"
+            }}}),
+        );
+        let mut propagation = state.propagation_metadata();
+        crate::sessionpropagation::propagate_today_projects(
+            &scan_native,
+            &mut scan_derived,
+            &mut propagation,
+        );
+        assert_eq!(
+            scan_derived["month"]["sessions"]["droid:s"]["projectId"], "scan-native-month",
+            "propagation keeps the existing scan-native priority contract"
         );
     }
 }

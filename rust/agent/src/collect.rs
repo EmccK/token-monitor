@@ -4700,6 +4700,181 @@ else:
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn watch_applies_droid_index_metadata_without_usage_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-droid-index-watch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        let override_home = root.join("relocated");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(override_home.join(".factory/cache")).unwrap();
+        std::fs::write(
+            override_home.join(".factory/cache/session-discovery-index.json"),
+            r#"{"entries":{"s1":{"id":"s1","title":"Wrong override title"}}}"#,
+        )
+        .unwrap();
+        let collected_ms = collection_clock_ms();
+        let today_key = local_today_key(collected_ms).unwrap();
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+today = '__TODAY__'
+row = {
+    'client': 'droid', 'sessionId': 's1', 'totalTokens': 10,
+    'inputTokens': 6, 'outputTokens': 4, 'cacheReadTokens': 0, 'cacheCreationTokens': 0,
+    'costUsd': 0.5, 'messageCount': 1, 'model': 'droid-test-model',
+    'sessionTitle': 'Scan label', 'date': today
+}
+scan_session = {
+    'client': 'droid', 'sessionId': 's1',
+    'firstActiveMs': 1500, 'lastActiveMs': 5000, 'title': 'Scan label'
+}
+payload = {'entries': [dict(row)], 'sessions': [dict(scan_session)]}
+if '--help' in args or '-h' in args:
+    print('Usage: tokscale [options] [command]\n--client <clients> [possible values: droid]')
+elif '--window' in args:
+    windows = {}
+    index = 0
+    while index < len(args):
+        if args[index] == '--window' and index + 1 < len(args):
+            windows[args[index + 1].split(':', 1)[0]] = {'entries': [dict(row)], 'sessions': [dict(scan_session)]}
+            index += 2
+        else:
+            index += 1
+    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+else:
+    print(json.dumps(payload))
+"#
+        .replace("__TODAY__", &today_key);
+        let command = fake_tokscale(&script, "droid-index-watch-test");
+        let env = HashMap::from([
+            (String::from("HOME"), home.to_string_lossy().into_owned()),
+            (
+                String::from("FACTORY_HOME_OVERRIDE"),
+                override_home.to_string_lossy().into_owned(),
+            ),
+            (
+                String::from("TOKSCALE_EXTRA_DIRS"),
+                String::from("droid:/elsewhere"),
+            ),
+        ]);
+        let argv = vec![
+            String::from("--clients"),
+            String::from("droid"),
+            String::from("--projects"),
+            String::from("1"),
+            String::from("--history"),
+            String::from("0"),
+        ];
+        let config = crate::config::config_from(&argv, &env, "droid-index-watch-test");
+        let index_dir = home.join(".factory/cache");
+        std::fs::create_dir_all(&index_dir).unwrap();
+        let index_path = index_dir.join("session-discovery-index.json");
+        let write_index = |title: &str| {
+            std::fs::write(
+                &index_path,
+                format!(
+                    r#"{{"entries":{{"s1":{{"id":"s1","title":"{}","cwd":"/workspace/private-droid","createdTimeMs":1000,"modifiedTimeMs":4000}}}}}}"#,
+                    title
+                ),
+            )
+            .unwrap();
+        };
+        write_index("Droid index title");
+        let mut state = CollectionState::default();
+
+        macro_rules! collect_once {
+            ($mode:expr, $at:expr) => {
+                collect_usage_once_with_command(
+                    &config,
+                    &env,
+                    &data_dir,
+                    "droid-index-host",
+                    $mode,
+                    &mut state,
+                    None,
+                    &command,
+                    $at,
+                    Some("UTC"),
+                )
+                .await
+                .unwrap()
+            };
+        }
+        let initial = collect_once!(
+            CollectionMode::Full {
+                force_history: false,
+            },
+            collected_ms
+        );
+        let expected_project =
+            crate::sessionmeta::project_identity("/workspace/private-droid", &data_dir);
+        for period in ["today", "month", "allTime"] {
+            let row = &initial.summary[period]["sessions"]["droid:s1"];
+            assert_eq!(
+                row["title"], "Droid index title",
+                "{period}: index title wins over the scan label"
+            );
+            assert_eq!(row["projectId"], expected_project["projectId"]);
+            assert_eq!(row["projectLabel"], "private-droid");
+            assert_eq!(
+                row["startedAt"], "1970-01-01T00:00:01.000Z",
+                "{period}: earliest scan/index start wins"
+            );
+            assert_eq!(
+                row["lastUsedAt"], "1970-01-01T00:00:05.000Z",
+                "{period}: latest scan/index activity wins"
+            );
+            assert_eq!(row["totalTokens"], 10);
+            assert_eq!(row["costUsd"], 0.5);
+            assert!(
+                row.get("turnEnded").is_none(),
+                "{period}: index evidence never synthesizes turn state"
+            );
+            assert!(row.get("nativeSessions").is_none());
+        }
+        let serialized = serde_json::to_string(&initial.summary).unwrap();
+        assert!(!serialized.contains("/workspace/private-droid"));
+        assert!(!serialized.contains("Wrong override title"));
+
+        write_index("Renamed droid index");
+        let renamed = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            collected_ms + 1_000
+        );
+        for period in ["today", "month", "allTime"] {
+            let row = &renamed.summary[period]["sessions"]["droid:s1"];
+            let before = &initial.summary[period]["sessions"]["droid:s1"];
+            assert_eq!(
+                row["title"], "Renamed droid index",
+                "{period}: watch propagation carries the updated index identity"
+            );
+            assert_eq!(row["projectId"], before["projectId"]);
+            assert_eq!(row["startedAt"], before["startedAt"]);
+            assert_eq!(row["lastUsedAt"], before["lastUsedAt"]);
+            assert_eq!(
+                row["totalTokens"], before["totalTokens"],
+                "{period}: index metadata does not alter token accounting"
+            );
+            assert_eq!(
+                row["costUsd"], before["costUsd"],
+                "{period}: index metadata does not alter cost accounting"
+            );
+            assert!(row.get("turnEnded").is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn watch_applies_cursor_plain_title_without_usage_changes() {
         let root = std::env::temp_dir().join(format!(
             "token-monitor-agent-cursor-title-watch-{}",
