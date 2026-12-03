@@ -859,6 +859,144 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unchanged_restart_resumes_active_consent_without_rewriting_or_revoking() {
+        let root = tempdir("unchanged-restart");
+        let server = hub(vec![
+            CAPABILITY,
+            "{\"ok\":true,\"enabled\":true,\"generation\":8}",
+            CAPABILITY,
+            "{\"ok\":true,\"enabled\":true,\"generation\":8}",
+        ]);
+        let first = controller(&root);
+        assert_eq!(
+            first
+                .negotiate(&server.url, "device", Some("Bearer secret"), true)
+                .await,
+            TitleSyncOptions::enabled(8)
+        );
+        recv(&server);
+        recv(&server);
+        let file = std::fs::read_to_string(root.join("agent-sync-credentials.json")).unwrap();
+        drop(first);
+
+        let resumed = controller(&root);
+        assert_eq!(
+            resumed
+                .negotiate(&server.url, "device", Some("Bearer secret"), true)
+                .await,
+            TitleSyncOptions::enabled(8)
+        );
+        recv(&server);
+        let second_on = recv(&server);
+        assert_eq!(second_on.2, "{\"enabled\":true}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("agent-sync-credentials.json")).unwrap(),
+            file
+        );
+        assert!(
+            server
+                .requests
+                .recv_timeout(Duration::from_millis(80))
+                .is_err(),
+            "an unchanged active admission must not queue a revocation"
+        );
+        assert_eq!(
+            resumed
+                .negotiate(&server.url, "device", Some("Bearer secret"), true)
+                .await,
+            TitleSyncOptions::enabled(8)
+        );
+        assert!(
+            server
+                .requests
+                .recv_timeout(Duration::from_millis(80))
+                .is_err(),
+            "the resumed controller must reuse its acknowledged cache inside the TTL"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn invalid_replacement_still_revokes_the_saved_destination() {
+        let root = tempdir("invalid-replacement");
+        let server = hub(vec![
+            CAPABILITY,
+            "{\"ok\":true,\"enabled\":true,\"generation\":8}",
+            "{\"ok\":true,\"enabled\":false,\"generation\":9}",
+        ]);
+        let first = controller(&root);
+        assert_eq!(
+            first
+                .negotiate(&server.url, "device", Some("Bearer secret"), true)
+                .await,
+            TitleSyncOptions::enabled(8)
+        );
+        recv(&server);
+        recv(&server);
+        drop(first);
+
+        let replacement = controller(&root);
+        assert_eq!(
+            replacement
+                .negotiate("not a URL", "device", Some("Bearer secret"), true)
+                .await,
+            TitleSyncOptions::disabled()
+        );
+        let off = recv(&server);
+        assert!(off.0.starts_with("PUT /api/sync/titles/device"));
+        assert_eq!(off.2, "{\"enabled\":false}");
+        let state = journal_state(&root);
+        assert!(state["active"].is_null());
+        assert_eq!(state["pending"].as_array().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn server_off_on_renews_generation_after_cleanup_acknowledgement() {
+        let root = tempdir("server-renewal");
+        let server_disabled_capability = "{\"ok\":true,\"version\":1,\"sharedSettings\":true,\"sessionTitles\":{\"enabled\":false}}";
+        let server = hub(vec![
+            CAPABILITY,
+            "{\"ok\":true,\"enabled\":true,\"generation\":8}",
+            server_disabled_capability,
+            "{\"ok\":true,\"enabled\":false,\"generation\":9}",
+            CAPABILITY,
+            "{\"ok\":true,\"enabled\":true,\"generation\":10}",
+        ]);
+        let sync = controller(&root);
+        assert_eq!(
+            sync.negotiate(&server.url, "device", Some("Bearer secret"), true)
+                .await,
+            TitleSyncOptions::enabled(8)
+        );
+        recv(&server);
+        recv(&server);
+
+        sync.invalidate();
+        assert_eq!(
+            sync.negotiate(&server.url, "device", Some("Bearer secret"), true)
+                .await,
+            TitleSyncOptions::disabled()
+        );
+        recv(&server);
+        let off = recv(&server);
+        assert_eq!(off.2, "{\"enabled\":false}");
+        assert!(journal_state(&root)["active"].is_null());
+
+        sync.invalidate();
+        assert_eq!(
+            sync.negotiate(&server.url, "device", Some("Bearer secret"), true)
+                .await,
+            TitleSyncOptions::enabled(10)
+        );
+        recv(&server);
+        let on = recv(&server);
+        assert_eq!(on.2, "{\"enabled\":true}");
+        assert_eq!(journal_state(&root)["active"]["deviceId"], "device");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn offline_revocation_blocks_same_target_admission_and_preserves_the_old_secret() {
         let root = tempdir("offline");
         let server = hub(vec![

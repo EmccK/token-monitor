@@ -2494,7 +2494,7 @@ pub(crate) async fn collect_watch_usage_run_with_cursor_and_history(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::path::PathBuf;
 
     #[cfg(unix)]
@@ -2515,6 +2515,62 @@ mod tests {
             env: vec![],
             identity: identity.into(),
         }
+    }
+
+    #[cfg(unix)]
+    fn ingest_recorder(
+        requests: usize,
+        device_id: &str,
+    ) -> (String, std::thread::JoinHandle<Vec<(String, String)>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let device = device_id.to_string();
+        let server = std::thread::spawn(move || {
+            let mut requests_captured = Vec::new();
+            for _ in 0..requests {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.windows(4).any(|tail| tail == b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    head.push(byte[0]);
+                }
+                let head_text = String::from_utf8_lossy(&head);
+                let mut request_line = head_text.lines().next().unwrap_or("").split_whitespace();
+                let method = request_line.next().unwrap_or("");
+                let path = request_line.next().unwrap_or("").to_string();
+                let length = head_text
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0u8; length];
+                stream.read_exact(&mut body).unwrap();
+                let body = String::from_utf8_lossy(&body).into_owned();
+                let response = if method == "GET" && path == "/api/sync/content" {
+                    String::from(
+                        "{\"ok\":true,\"version\":1,\"sharedSettings\":true,\"sessionTitles\":{\"enabled\":true}}",
+                    )
+                } else if method == "PUT" && path.starts_with("/api/sync/titles/") {
+                    String::from("{\"ok\":true,\"enabled\":true,\"generation\":7}")
+                } else {
+                    format!("{{\"ok\":true,\"deviceId\":\"{device}\"}}")
+                };
+                requests_captured.push((path, body));
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
+                    response.len()
+                )
+                .unwrap();
+            }
+            requests_captured
+        });
+        (format!("http://{address}"), server)
     }
 
     #[cfg(unix)]
@@ -4310,6 +4366,8 @@ row = {
     'messageCount': 1,
     'model': 'claude-test-model',
     'sessionTitle': 'Scan label',
+    'firstUserMessage': 'private scan prompt',
+    'customTitle': 'private custom title',
     'date': today,
     'lastUsedAt': today + 'T01:00:00.000Z'
 }
@@ -4408,10 +4466,11 @@ else:
             state.usage_anchor.as_ref().unwrap().t3_titles["claude:native"],
             Value::String(String::from("Late T3 title"))
         );
-        let saved_anchor: Value = serde_json::from_str(
-            &std::fs::read_to_string(data_dir.join("collector-anchor.json")).unwrap(),
-        )
-        .unwrap();
+        let saved_anchor_text =
+            std::fs::read_to_string(data_dir.join("collector-anchor.json")).unwrap();
+        assert!(!saved_anchor_text.contains("private scan prompt"));
+        assert!(!saved_anchor_text.contains("private custom title"));
+        let saved_anchor: Value = serde_json::from_str(&saved_anchor_text).unwrap();
         assert_eq!(saved_anchor["t3Titles"]["claude:native"], "Late T3 title");
         assert!(saved_anchor["catalogProjects"].get("today").is_some());
         let yesterday_key = crate::scan::day_key_add_days(&today_key, -1).unwrap();
@@ -4495,6 +4554,78 @@ else:
             state.usage_anchor.as_ref().unwrap().t3_titles["claude:native"],
             Value::Null
         );
+
+        for summary in [&initial.summary, &watch.summary, &invalidated.summary] {
+            let serialized = jssemantics::stringify(summary);
+            assert!(!serialized.contains("private scan prompt"));
+            assert!(!serialized.contains("private custom title"));
+        }
+        let device_id = initial.summary["deviceId"].as_str().unwrap().to_string();
+        let (hub, server) = ingest_recorder(5, &device_id);
+        let title_sync = crate::titlesync::AgentTitleSync::new(&data_dir);
+        let mut uploader = crate::upload::SyncUploader::default();
+        for summary in [&initial.summary, &watch.summary, &invalidated.summary] {
+            let title_options = title_sync.negotiate(&hub, &device_id, None, true).await;
+            assert_eq!(
+                title_options,
+                crate::titlenegotiator::TitleSyncOptions::enabled(7)
+            );
+            uploader
+                .post_usage_with_titles(&hub, "", summary, title_options)
+                .await
+                .unwrap();
+        }
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[0].0, "/api/sync/content");
+        assert_eq!(requests[1].0, format!("/api/sync/titles/{device_id}"));
+        assert_eq!(requests[1].1, "{\"enabled\":true}");
+        assert!(requests[2..].iter().all(|(path, _)| path == "/api/ingest"));
+        let titles: Vec<String> = requests[2..]
+            .iter()
+            .map(|(_, body)| {
+                let payload: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(payload["sessionTitleSyncGeneration"], 7);
+                assert_eq!(
+                    payload["today"]["sessions"]["claude:native"]["totalTokens"],
+                    10
+                );
+                assert_eq!(
+                    payload["today"]["sessions"]["claude:native"]["inputTokens"],
+                    6
+                );
+                assert_eq!(
+                    payload["today"]["sessions"]["claude:native"]["outputTokens"],
+                    4
+                );
+                assert_eq!(payload["today"]["sessions"]["claude:native"]["costUsd"], 0);
+                assert_eq!(
+                    payload["today"]["sessions"]["claude:native"]["messageCount"],
+                    1
+                );
+                assert_eq!(
+                    payload["today"]["sessions"]["claude:native"]["contextTokens"],
+                    0
+                );
+                assert_eq!(
+                    payload["today"]["sessions"]["claude:native"]["contextWindow"],
+                    0
+                );
+                assert!(
+                    payload["today"]["sessions"]["claude:native"]
+                        .get("turnEnded")
+                        .is_none()
+                );
+                assert!(!body.contains("private scan prompt"));
+                assert!(!body.contains("private custom title"));
+                assert!(!body.contains("nativeSessions"));
+                payload["today"]["sessions"]["claude:native"]["title"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(titles, ["Scan label", "Late T3 title", "Scan label"]);
         let _ = std::fs::remove_dir_all(root);
     }
 

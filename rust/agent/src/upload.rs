@@ -444,7 +444,10 @@ fn build_sync_payload(summary: &Value, options: BuildOptions) -> Result<Value, S
         source.remove("history");
     }
     let title_generation = valid_title_generation(options.title_options);
-    let stripped = strip_session_text(Value::Object(source), title_generation.is_some())?;
+    let stripped = strip_session_text(
+        Value::Object(source),
+        options.title_options.sync_session_titles,
+    )?;
     let mut payload = stripped
         .as_object()
         .cloned()
@@ -919,7 +922,7 @@ fn fixed_range_full_pages(
 ) -> Result<Option<Vec<Value>>, String> {
     let encoded = match fixedrangesync_rs::port::encode_fixed_range_snapshot(Some(vec![
         record.clone(),
-        serde_json::json!({"maxPageBytes":512*1024,"preserveSessionTitles":valid_title_generation(title_options).is_some()}),
+        serde_json::json!({"maxPageBytes":512*1024,"preserveSessionTitles":title_options.sync_session_titles}),
     ])) {
         Ok(encoded) => encoded,
         Err(error)
@@ -968,7 +971,9 @@ fn fixed_range_full_pages(
             "page": page,
             "rows": rows,
         });
-        if let Some(generation) = valid_title_generation(title_options) {
+        if title_options.sync_session_titles
+            && let Some(generation) = title_options.session_title_sync_generation
+        {
             body["sessionTitleSyncGeneration"] = Value::from(generation);
         }
         if page == 0 {
@@ -1512,7 +1517,8 @@ impl SyncUploader {
         let daily = ack.is_some_and(|ack| daily_session_ranges_requested(ack, summary));
         let key = json_stringify(&serde_json::json!([
             summary.get("updatedAt").cloned().unwrap_or(Value::Null),
-            valid_title_generation(title_options)
+            title_options
+                .session_title_sync_generation
                 .map(Value::from)
                 .unwrap_or(Value::Null),
             summary.get("projectsEnabled").and_then(Value::as_bool) != Some(false),
@@ -1797,6 +1803,78 @@ mod tests {
             .map(|row| row[0].as_str().unwrap().to_string())
             .collect();
         assert_eq!(legacy_row_order, ["yesterday", "week", "last7", "last30"]);
+    }
+
+    #[test]
+    fn fixed_range_titled_rows_sort_paginate_and_enforce_the_page_budget() {
+        let session = |session_id: &str, title: &str| {
+            serde_json::json!({
+                "client":"claude","sessionId":session_id,"totalTokens":1,"costUsd":0,"model":"m","date":"2026-10-31",
+                "title":title,"firstUserMessage":"private prompt","padding":"x".repeat(180)
+            })
+        };
+        let mut sessions = serde_json::Map::new();
+        sessions.insert(String::from("claude:z"), session("z", "  zed   catalog  "));
+        sessions.insert(String::from("claude:a"), session("a", ""));
+        sessions.insert(
+            String::from("codex:m"),
+            serde_json::json!({
+                "client":"codex","sessionId":"m","totalTokens":1,"costUsd":0,"model":"m","date":"2026-10-31",
+                "title":"codex catalog","firstUserMessage":"private prompt","padding":"x".repeat(180)
+            }),
+        );
+        let encoded = fixedrangesync_rs::port::encode_fixed_range_snapshot(Some(vec![
+            serde_json::json!({
+                "projectsEnabled": true,
+                "nativeRangeWindows":{"week":{"start":"2026-10-26","end":"2026-10-31"}},
+                "nativeRanges":{"week":{"totalTokens":3,"clients":{},"projects":{"aaa":{"label":"aaa","tokens":1,"costUsd":0}},"sessions":Value::Object(sessions)}}
+            }),
+            serde_json::json!({"maxPageBytes":700,"preserveSessionTitles":true}),
+        ]))
+        .unwrap();
+        let pages = encoded["pages"].as_array().unwrap();
+        assert!(
+            pages.len() > 1,
+            "the bounded page budget must paginate titled rows"
+        );
+        let keys: Vec<(&str, &str)> = pages
+            .iter()
+            .flat_map(|page| page.as_array().unwrap().iter())
+            .map(|row| (row[1].as_str().unwrap(), row[2].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("sessions", "claude:a"),
+                ("sessions", "claude:z"),
+                ("sessions", "codex:m"),
+                ("projects", "aaa")
+            ]
+        );
+        let wire = jssemantics::stringify(&encoded);
+        assert!(wire.contains("zed catalog"));
+        assert!(wire.contains("codex catalog"));
+        assert!(!wire.contains("private prompt"));
+        let empty_title_row = pages
+            .iter()
+            .flat_map(|page| page.as_array().unwrap().iter())
+            .find(|row| row[2] == "claude:a")
+            .unwrap();
+        assert_eq!(empty_title_row[3]["title"], "");
+
+        let oversized = fixedrangesync_rs::port::encode_fixed_range_snapshot(Some(vec![
+            serde_json::json!({
+                "nativeRangeWindows":{"week":{"start":"2026-10-26","end":"2026-10-31"}},
+                "nativeRanges":{"week":{"totalTokens":1,"clients":{},"projects":{},"sessions":{"claude:long":{
+                    "client":"claude","sessionId":"long","totalTokens":1,"title":"x".repeat(256)
+                }}}}
+            }),
+            serde_json::json!({"maxPageBytes":128,"preserveSessionTitles":true}),
+        ]));
+        assert_eq!(
+            oversized.unwrap_err(),
+            "fixed range detail row exceeds page budget"
+        );
     }
 
     #[test]
@@ -3097,7 +3175,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_ingest_never_leaks_titles_for_invalid_generation() {
+    async fn compact_ingest_keeps_consent_titles_without_invalid_generation() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -3153,11 +3231,18 @@ mod tests {
                 "/api/ingest/compact"
             ]
         );
-        for request in requests {
-            assert!(!request.body.contains("sessionTitleSyncGeneration"));
-            assert!(!request.body.contains("compact private title"));
+        for request in &requests {
             assert!(!request.body.contains("compact private prompt"));
         }
+        assert!(!requests[0].body.contains("sessionTitleSyncGeneration"));
+        assert!(!requests[2].body.contains("sessionTitleSyncGeneration"));
+        assert!(requests[0].body.contains("compact private title"));
+        assert!(!requests[2].body.contains("compact private title"));
+        assert!(
+            requests[1]
+                .body
+                .contains("\"sessionTitleSyncGeneration\":0")
+        );
     }
 
     #[tokio::test]
@@ -3407,7 +3492,7 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_payload_preserves_canonical_title_only_with_valid_generation() {
+    fn ordinary_payload_follows_js_consent_and_generation_boundary() {
         let summary = title_wire_summary();
         let enabled = build_sync_payload(
             &summary,
@@ -3448,11 +3533,12 @@ mod tests {
             .unwrap();
             let wire = jssemantics::stringify(&payload);
             assert!(payload.get("sessionTitleSyncGeneration").is_none());
-            assert!(
-                !wire.contains("agreed title"),
-                "generation {generation:?} leaked a title"
+            assert_eq!(
+                payload["today"]["sessions"]["claude:s"]["title"], "agreed title",
+                "generation {generation:?} must not alter title consent"
             );
             assert!(!wire.contains("private prompt"));
+            assert!(!wire.contains("private custom"));
         }
 
         let disabled = build_upload_payload(&summary).unwrap();
@@ -3493,9 +3579,15 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-            let invalid_wire = jssemantics::stringify(&Value::Array(invalid));
-            assert!(!invalid_wire.contains("sessionTitleSyncGeneration"));
-            assert!(!invalid_wire.contains("fixed title"));
+            match generation {
+                None => assert!(
+                    invalid[0].get("sessionTitleSyncGeneration").is_none(),
+                    "an absent JS generation serializes as an omitted page property"
+                ),
+                Some(value) => assert_eq!(invalid[0]["sessionTitleSyncGeneration"], value),
+            }
+            let invalid_wire = jssemantics::stringify(&Value::Array(invalid.clone()));
+            assert!(invalid_wire.contains("fixed title"));
             assert!(!invalid_wire.contains("private prompt"));
         }
 
@@ -3508,6 +3600,23 @@ mod tests {
         );
         let same = fixed_range_delta_pages(&enabled, &enabled).unwrap();
         assert!(same[0].get("delta").is_some() || same[0].get("rows").is_some());
+
+        let zero_options = TitleSyncOptions {
+            sync_session_titles: true,
+            session_title_sync_generation: Some(0),
+        };
+        let zero = fixed_range_full_pages(&record, zero_options)
+            .unwrap()
+            .unwrap();
+        let zero_delta = fixed_range_delta_pages(&zero, &zero).unwrap();
+        assert!(zero_delta[0].get("delta").is_some() || zero_delta[0].get("rows").is_some());
+        let mut missing = zero.clone();
+        missing[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("sessionTitleSyncGeneration");
+        let missing_delta = fixed_range_delta_pages(&zero, &missing).unwrap();
+        assert!(missing_delta[0].get("delta").is_none());
     }
 
     #[tokio::test]
@@ -3572,6 +3681,105 @@ mod tests {
         assert!(second.get("rows").is_some());
         assert!(second.get("delta").is_none());
         assert!(second.get("indexDelta").is_none());
+    }
+
+    #[tokio::test]
+    async fn fixed_range_key_uses_the_raw_generation_null_bit_like_js() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..6 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_http_request_full(&mut stream);
+                let response = if request.path.starts_with("/api/fixed-ranges") {
+                    "{\"complete\":true}"
+                } else {
+                    "{\"ok\":true,\"deviceId\":\"d\",\"fixedRanges\":1}"
+                };
+                requests.push(request);
+                write_test_response(&mut stream, "200 OK", response);
+            }
+            requests
+        });
+        let summary = serde_json::json!({
+            "deviceId":"d",
+            "updatedAt":"2026-11-28T00:00:00.000Z",
+            "today":{"totalTokens":2,"sessions":{}},
+            "month":{"totalTokens":2,"sessions":{}},
+            "allTime":{"totalTokens":2,"sessions":{}},
+            "nativeRangeWindows":{"week":{"start":"2026-11-23","end":"2026-11-28"}},
+            "nativeRanges":{"week":{"totalTokens":2,"clients":{},"projects":{},"sessions":{"claude:s":{
+                "client":"claude","sessionId":"s","totalTokens":2,"costUsd":0,"model":"m","date":"2026-11-28","title":"fixed title"
+            }}}}
+        });
+        let hub = format!("http://{address}");
+        let mut uploader = SyncUploader::default();
+        uploader
+            .post_usage_with_titles(&hub, "", &summary, TitleSyncOptions::disabled())
+            .await
+            .unwrap();
+        uploader
+            .post_usage_with_titles(
+                &hub,
+                "",
+                &summary,
+                TitleSyncOptions {
+                    sync_session_titles: true,
+                    session_title_sync_generation: None,
+                },
+            )
+            .await
+            .unwrap();
+        uploader
+            .post_usage_with_titles(
+                &hub,
+                "",
+                &summary,
+                TitleSyncOptions {
+                    sync_session_titles: true,
+                    session_title_sync_generation: Some(0),
+                },
+            )
+            .await
+            .unwrap();
+        uploader
+            .post_usage_with_titles(
+                &hub,
+                "",
+                &summary,
+                TitleSyncOptions {
+                    sync_session_titles: true,
+                    session_title_sync_generation: Some(0),
+                },
+            )
+            .await
+            .unwrap();
+        let requests = server.join().unwrap();
+        let paths: Vec<&str> = requests
+            .iter()
+            .map(|request| request.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/api/ingest",
+                "/api/fixed-ranges?deviceId=d",
+                "/api/ingest",
+                "/api/ingest",
+                "/api/fixed-ranges?deviceId=d",
+                "/api/ingest"
+            ]
+        );
+        assert!(
+            !requests[1].body.contains("sessionTitleSyncGeneration"),
+            "the missing generation shares the JSON null key bit and must not republish"
+        );
+        assert!(
+            requests[4]
+                .body
+                .contains("\"sessionTitleSyncGeneration\":0")
+        );
     }
 
     #[tokio::test]

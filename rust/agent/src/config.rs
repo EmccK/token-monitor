@@ -436,6 +436,29 @@ mod tests {
         );
     }
     #[test]
+    fn sync_session_titles_default_cli_and_env_match_headless_consent() {
+        assert!(!config_from(&[], &HashMap::new(), "host").sync_session_titles);
+        let env = env(&[("TOKEN_MONITOR_SYNC_SESSION_TITLES", "true")]);
+        assert!(config_from(&[], &env, "host").sync_session_titles);
+        assert!(
+            !config_from(&["--sync-session-titles=false".into()], &env, "host").sync_session_titles
+        );
+        assert!(!config_from(&["--syncSessionTitles=0".into()], &env, "host").sync_session_titles);
+        assert!(
+            config_from(&["--sync-session-titles".into()], &HashMap::new(), "host")
+                .sync_session_titles
+        );
+        assert!(
+            config_from(
+                &["--syncSessionTitles=true".into()],
+                &HashMap::new(),
+                "host"
+            )
+            .sync_session_titles
+        );
+    }
+
+    #[test]
     fn all_time_timeout_defaults_to_five_minutes() {
         let env = HashMap::new();
         let config = config_from(&[], &env, "host");
