@@ -265,6 +265,7 @@ pub struct SessionTitleCache {
     devin: DevinTitleCache,
     zcode: ZcodeTitleCache,
     dsh: crate::dshsession::DshSessionCache,
+    catpaw: crate::catpawcontext::CatPawContextCache,
 }
 
 impl SessionTitleCache {
@@ -7490,7 +7491,8 @@ fn insert_transcript_evidence_into_row(
         );
     }
     if let Some((tokens, window)) = answer.context
-        && should_read_claude_context(claude_row_last_used_ms(row), metadata_now_ms)
+        && (client == "catpaw"
+            || should_read_claude_context(claude_row_last_used_ms(row), metadata_now_ms))
     {
         let valid = tokens > 0.0 && window > 0.0;
         row.insert(
@@ -7780,6 +7782,11 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
         .filter(|(client, _)| client == "dsh")
         .map(|(_, id)| id.clone())
         .collect::<Vec<_>>();
+    let catpaw_ids = refs
+        .iter()
+        .filter(|(client, _)| client == "catpaw")
+        .map(|(_, id)| id.clone())
+        .collect::<Vec<_>>();
     let antigravity_ids = refs
         .iter()
         .filter(|(client, _)| client == "antigravity")
@@ -7849,6 +7856,23 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
         resolve_dsh_titles(&dsh_ids, home, env, &mut title_cache.dsh, project_context)
     {
         answers.insert(format!("dsh:{key}"), answer);
+    }
+    for (session_id, context) in crate::catpawcontext::resolve_catpaw_session_contexts(
+        &catpaw_ids,
+        home,
+        env,
+        crate::pricing::host_platform(),
+        periods,
+        metadata_now_ms,
+        &mut title_cache.catpaw,
+    ) {
+        answers.insert(
+            format!("catpaw:{session_id}"),
+            TitleAnswer {
+                context: Some((context.context_tokens, context.context_window)),
+                ..TitleAnswer::default()
+            },
+        );
     }
     for (key, answer) in resolve_antigravity_titles(
         &antigravity_ids,
@@ -17052,5 +17076,199 @@ mod tests {
         assert_eq!(second["sessions"]["dsh:s"]["totalTokens"], 7);
         assert!(second["sessions"]["dsh:s"].get("turnEnded").is_none());
         assert!(second["sessions"]["dsh:s"].get("contextTokens").is_none());
+    }
+
+    fn write_catpaw_context_db(path: &Path, payloads: &[&str]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let db = Connection::open(path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE ui_sdk_messages (conversation_id TEXT, seq INTEGER, role TEXT, payload)",
+        )
+        .unwrap();
+        for (index, payload) in payloads.iter().enumerate() {
+            db.execute(
+                "INSERT INTO ui_sdk_messages VALUES ('conv', ?, 'assistant', ?)",
+                rusqlite::params![index as i64 + 1, payload],
+            )
+            .unwrap();
+        }
+    }
+
+    fn catpaw_fixture(root: &Path, payloads: &[&str]) -> (PathBuf, String) {
+        let db_path = root.join("Library/Application Support/catpaw-moon/catpaw-memory-work.db");
+        write_catpaw_context_db(&db_path, payloads);
+        let key = crate::catpawcontext::catpaw_db_key_for_path(&db_path.to_string_lossy()).unwrap();
+        (db_path, format!("catpaw:{key}:conv"))
+    }
+
+    fn apply_catpaw_row_at(root: &Path, row: Value, now_ms: i64) -> (Value, SessionTitleState) {
+        let session_id = row["sessionId"].as_str().unwrap().to_string();
+        let key = format!("catpaw:{session_id}");
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions": {key.clone(): row}}),
+        );
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let env = HashMap::new();
+        apply_session_title_metadata_with_cache_projects_and_now(
+            &mut periods,
+            root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+            CatalogProjectContext {
+                resolve_projects: true,
+                data_dir: root,
+                windows_file_urls: false,
+            },
+            now_ms,
+        );
+        (periods["today"]["sessions"][key].clone(), state)
+    }
+
+    #[test]
+    fn catpaw_context_application_writes_only_occupancy_and_preserves_private_data() {
+        let root = temp_root("catpaw-apply");
+        let valid = serde_json::json!({
+            "title":"payload title must not be used",
+            "text":"private assistant content",
+            "extra":{"contextInfo":{"contextWindowTokens":200,"usage":{
+                "promptTokens":100.5,"cacheReadTokens":20.5,"cacheWriteTokens":2,
+                "completionTokens":999,"totalTokens":999
+            }}}
+        })
+        .to_string();
+        let (_db_path, session_id) = catpaw_fixture(&root, &[&valid]);
+        let now = 1_800_000_000_000_i64;
+        let row = serde_json::json!({
+            "client":"catpaw","sessionId":session_id,"title":"Scan title",
+            "projectId":"scan-project","projectLabel":"Scan",
+            "startedAt":"2026-01-01T00:00:00.000Z","lastUsedAt":crate::archivehelpers::iso_string(now),
+            "totalTokens":10,"costUsd":0.5
+        });
+        let (row, state) = apply_catpaw_row_at(&root, row, now);
+        assert_eq!(row["contextTokens"], 124);
+        assert_eq!(row["contextWindow"], 200);
+        assert_eq!(row["title"], "Scan title");
+        assert_eq!(row["projectId"], "scan-project");
+        assert_eq!(row["startedAt"], "2026-01-01T00:00:00.000Z");
+        assert_eq!(row["lastUsedAt"], crate::archivehelpers::iso_string(now));
+        assert_eq!(row["totalTokens"], 10);
+        assert_eq!(row["costUsd"], 0.5);
+        for absent in [
+            "turnEnded",
+            "latestModel",
+            "parentSessionId",
+            "nativeSessions",
+            "sessionKind",
+        ] {
+            assert!(row.get(absent).is_none(), "{absent}");
+        }
+        let metadata = serde_json::to_string(&state.metadata_cache).unwrap();
+        assert!(metadata.contains("contextTokens"));
+        assert!(!metadata.contains("private assistant content"));
+        assert!(!metadata.contains("payload title must not be used"));
+        assert!(!metadata.contains("catpaw-memory-work.db"));
+        assert!(!metadata.contains("Library/Application Support"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn catpaw_no_answer_does_not_clear_or_invent_fields_and_started_at_can_gate_live() {
+        let root = temp_root("catpaw-no-answer");
+        let (_db_path, session_id) = catpaw_fixture(&root, &["{broken"]);
+        let now = 1_800_000_000_000_i64;
+        let row = serde_json::json!({
+            "client":"catpaw","sessionId":session_id,"title":"Keep",
+            "projectId":"keep-project","startedAt":crate::archivehelpers::iso_string(now),
+            "lastUsedAt":"","totalTokens":7,"costUsd":0.25,
+            "contextTokens":55,"contextWindow":100
+        });
+        let (row, state) = apply_catpaw_row_at(&root, row, now);
+        assert_eq!(
+            row["contextTokens"], 55,
+            "a missing answer is not a zero reading"
+        );
+        assert_eq!(row["contextWindow"], 100);
+        assert_eq!(row["title"], "Keep");
+        assert_eq!(row["projectId"], "keep-project");
+        assert_eq!(row["totalTokens"], 7);
+        assert!(row.get("turnEnded").is_none());
+        assert!(row.get("latestModel").is_none());
+        assert!(
+            !serde_json::to_string(&state.metadata_cache)
+                .unwrap()
+                .contains("conv")
+        );
+
+        let valid = serde_json::json!({"extra":{"contextInfo":{"contextWindowTokens":90,"usage":{"promptTokens":4}}}}).to_string();
+        let root = temp_root("catpaw-started-live");
+        let (_db_path, session_id) = catpaw_fixture(&root, &[&valid]);
+        let row = serde_json::json!({
+            "client":"catpaw","sessionId":session_id,
+            "startedAt":crate::archivehelpers::iso_string(now),
+            "lastUsedAt":"","totalTokens":7
+        });
+        let (row, _) = apply_catpaw_row_at(&root, row, now);
+        assert_eq!(
+            row["contextTokens"], 4,
+            "startedAt is the JS live-gate fallback"
+        );
+        assert_eq!(row["contextWindow"], 90);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn catpaw_live_answer_is_not_regated_row_by_row() {
+        let root = temp_root("catpaw-any-period-live");
+        let valid = serde_json::json!({"extra":{"contextInfo":{"contextWindowTokens":120,"usage":{"promptTokens":9}}}}).to_string();
+        let (_db_path, session_id) = catpaw_fixture(&root, &[&valid]);
+        let now = 1_800_000_000_000_i64;
+        let key = format!("catpaw:{session_id}");
+        let stale = crate::archivehelpers::iso_string(now - 3_600_000);
+        let live = crate::archivehelpers::iso_string(now);
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions":{key.clone():{
+                "client":"catpaw","sessionId":session_id,"lastUsedAt":stale
+            }}}),
+        );
+        periods.insert(
+            String::from("month"),
+            serde_json::json!({"sessions":{key.clone():{
+                "client":"catpaw","sessionId":session_id,"lastUsedAt":live
+            }}}),
+        );
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let env = HashMap::new();
+        apply_session_title_metadata_with_cache_projects_and_now(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+            CatalogProjectContext {
+                resolve_projects: true,
+                data_dir: &root,
+                windows_file_urls: false,
+            },
+            now,
+        );
+        for period in ["today", "month"] {
+            assert_eq!(
+                periods[period]["sessions"][&key]["contextTokens"], 9,
+                "{period}: the resolver-level any-period live decision is not row-regated"
+            );
+            assert_eq!(periods[period]["sessions"][&key]["contextWindow"], 120);
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 }

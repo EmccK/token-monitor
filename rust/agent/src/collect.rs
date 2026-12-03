@@ -7331,4 +7331,214 @@ else:
         assert!(!fixture.data_dir.join("daily-history-archive.json").exists());
         let _ = std::fs::remove_dir_all(&fixture.root);
     }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn watch_applies_catpaw_context_without_usage_or_private_data_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-catpaw-context-watch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let collected_ms = collection_clock_ms();
+        let today_key = local_today_key(collected_ms).unwrap();
+        let db_path = home.join("Library/Application Support/catpaw-moon/catpaw-memory-private.db");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let db_key =
+            crate::catpawcontext::catpaw_db_key_for_path(&db_path.to_string_lossy()).unwrap();
+        let conversation_id = "conv:with:colons";
+        let session_id = format!("catpaw:{db_key}:{conversation_id}");
+        let row_key = format!("catpaw:{session_id}");
+        let last_used = crate::runtime::iso_from_ms(collected_ms);
+        let started = crate::runtime::iso_from_ms(collected_ms - 60_000);
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+row = {
+    'client': 'catpaw', 'sessionId': '__SESSION_ID__', 'totalTokens': 10,
+    'inputTokens': 6, 'outputTokens': 4, 'cacheReadTokens': 0, 'cacheCreationTokens': 0,
+    'costUsd': 0.5, 'messageCount': 1, 'model': 'scan-model',
+    'date': '__TODAY__', 'startedAt': '__STARTED__', 'lastUsedAt': '__LAST_USED__'
+}
+if '--help' in args or '-h' in args:
+    print('Usage: tokscale [options] [command]\n--client <clients> [possible values: catpaw]')
+elif '--window' in args:
+    windows = {}
+    index = 0
+    while index < len(args):
+        if args[index] == '--window' and index + 1 < len(args):
+            windows[args[index + 1].split(':', 1)[0]] = {'entries': [dict(row)]}
+            index += 2
+        else:
+            index += 1
+    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+else:
+    print(json.dumps({'entries': [dict(row)]}))
+"#
+        .replace("__SESSION_ID__", &session_id)
+        .replace("__TODAY__", &today_key)
+        .replace("__STARTED__", &started)
+        .replace("__LAST_USED__", &last_used);
+        let command = fake_tokscale(&script, "catpaw-context-watch-test");
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let config = crate::config::config_from(
+            &[
+                String::from("--clients"),
+                String::from("catpaw"),
+                String::from("--projects"),
+                String::from("1"),
+                String::from("--history"),
+                String::from("0"),
+            ],
+            &env,
+            "catpaw-context-watch-test",
+        );
+
+        let write_db = |prompt: i64, read: i64, write: i64, window: i64, seq: i64| {
+            let recreate = !db_path.exists();
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            if recreate {
+                db.execute_batch("CREATE TABLE ui_sdk_messages (conversation_id TEXT, seq INTEGER, role TEXT, payload)").unwrap();
+                db.execute(
+                    "INSERT INTO ui_sdk_messages VALUES (?, ?, 'user', ?)",
+                    rusqlite::params![
+                        conversation_id,
+                        seq - 1,
+                        "{\"text\":\"private user prompt\"}"
+                    ],
+                )
+                .unwrap();
+            }
+            let payload = serde_json::json!({
+                "title":"private payload title",
+                "text":"private assistant content",
+                "extra":{"contextInfo":{"contextWindowTokens":window,"usage":{
+                    "promptTokens":prompt,"cacheReadTokens":read,"cacheWriteTokens":write,
+                    "completionTokens":999,"totalTokens":999
+                }}}
+            })
+            .to_string();
+            db.execute(
+                "INSERT INTO ui_sdk_messages VALUES (?, ?, 'assistant', ?)",
+                rusqlite::params![conversation_id, seq, payload],
+            )
+            .unwrap();
+        };
+        write_db(100, 20, 2, 200, 1);
+
+        let mut state = CollectionState::default();
+        macro_rules! collect_once {
+            ($mode:expr, $at:expr) => {
+                collect_usage_once_with_command(
+                    &config,
+                    &env,
+                    &data_dir,
+                    "catpaw-context-host",
+                    $mode,
+                    &mut state,
+                    None,
+                    &command,
+                    $at,
+                    Some("UTC"),
+                )
+                .await
+                .unwrap()
+            };
+        }
+        let initial = collect_once!(
+            CollectionMode::Full {
+                force_history: false,
+            },
+            collected_ms
+        );
+        for period in ["today", "month", "allTime"] {
+            let row = &initial.summary[period]["sessions"][&row_key];
+            assert_eq!(row["contextTokens"], 122, "{period}");
+            assert_eq!(row["contextWindow"], 200, "{period}");
+            assert_eq!(row["totalTokens"], 10, "{period}");
+            assert_eq!(row["inputTokens"], 6, "{period}");
+            assert_eq!(row["outputTokens"], 4, "{period}");
+            assert_eq!(row["costUsd"], 0.5, "{period}");
+            assert_eq!(row["messageCount"], 1, "{period}");
+            assert_eq!(row["startedAt"], started, "{period}");
+            assert_eq!(row["lastUsedAt"], last_used, "{period}");
+            assert_ne!(row["title"], "private payload title", "{period}");
+            assert!(row.get("turnEnded").is_none(), "{period}");
+            assert!(row.get("latestModel").is_none(), "{period}");
+            assert!(row.get("parentSessionId").is_none(), "{period}");
+            assert!(row.get("nativeSessions").is_none(), "{period}");
+        }
+
+        write_db(140, 30, 4, 300, 2);
+        let watched = collect_once!(
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            collected_ms + 1_000
+        );
+        for period in ["today", "month", "allTime"] {
+            let row = &watched.summary[period]["sessions"][&row_key];
+            let before = &initial.summary[period]["sessions"][&row_key];
+            assert_eq!(
+                row["contextTokens"], 174,
+                "{period}: watch propagates fresh context"
+            );
+            assert_eq!(row["contextWindow"], 300, "{period}");
+            assert_eq!(row["totalTokens"], before["totalTokens"], "{period}");
+            assert_eq!(row["inputTokens"], before["inputTokens"], "{period}");
+            assert_eq!(row["outputTokens"], before["outputTokens"], "{period}");
+            assert_eq!(
+                row["cacheReadTokens"], before["cacheReadTokens"],
+                "{period}"
+            );
+            assert_eq!(
+                row["cacheWriteTokens"], before["cacheWriteTokens"],
+                "{period}"
+            );
+            assert_eq!(row["costUsd"], before["costUsd"], "{period}");
+            assert_eq!(row.get("turnEnded"), before.get("turnEnded"), "{period}");
+            assert_eq!(
+                row.get("nativeSessions"),
+                before.get("nativeSessions"),
+                "{period}"
+            );
+            assert_eq!(
+                row.get("latestModel"),
+                before.get("latestModel"),
+                "{period}"
+            );
+        }
+
+        let upload = crate::upload::build_upload_payload(&watched.summary).unwrap();
+        let serialized = format!(
+            "{}{}{}",
+            serde_json::to_string(&watched.summary).unwrap(),
+            serde_json::to_string(&upload).unwrap(),
+            serde_json::to_string(&state.usage_anchor.as_ref().map(|anchor| {
+                serde_json::json!({
+                    "today": anchor.today,
+                    "month": anchor.month,
+                    "allTime": anchor.all_time,
+                    "catalogProjects": anchor.catalog_projects,
+                })
+            }))
+            .unwrap()
+        );
+        for private in [
+            db_path.to_string_lossy().as_ref(),
+            "Library/Application Support/catpaw-moon",
+            "catpaw-memory-private.db",
+            "private user prompt",
+            "private assistant content",
+            "private payload title",
+        ] {
+            assert!(!serialized.contains(private), "{private}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

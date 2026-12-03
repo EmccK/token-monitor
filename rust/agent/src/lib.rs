@@ -66,6 +66,7 @@ pub mod testprobe {
 
 pub mod archivehelpers;
 pub mod cancellation;
+pub mod catpawcontext;
 pub mod clienthealth;
 pub mod codexidentity;
 pub mod collect;

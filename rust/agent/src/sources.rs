@@ -886,60 +886,440 @@ fn qodercn_projects_dir(ts_home: &str, env: &HashMap<String, String>) -> String 
     }
 }
 
-fn catpaw_sources(
-    home: &str,
-    tokscale_home: &str,
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CatpawWindowsFolders {
+    pub profile: Option<String>,
+    pub roaming: Option<String>,
+}
+
+#[cfg(target_os = "windows")]
+fn native_windows_folders() -> CatpawWindowsFolders {
+    type VoidPtr = *mut core::ffi::c_void;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const u8,
+            flags: u32,
+            token: VoidPtr,
+            out: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(pointer: VoidPtr);
+        fn CoInitializeEx(reserved: VoidPtr, coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    fn folder(guid: &[u8; 16]) -> Option<String> {
+        // The GUID bytes are already in the little-endian in-memory layout that
+        // SHGetKnownFolderPath expects (the same layout the JS koffi caller passes).
+        let mut pointer: *mut u16 = std::ptr::null_mut();
+        let result =
+            unsafe { SHGetKnownFolderPath(guid.as_ptr(), 0, std::ptr::null_mut(), &mut pointer) };
+        let decoded = if result == 0 && !pointer.is_null() {
+            let mut length = 0usize;
+            // SAFETY: a successful call returns a null-terminated UTF-16 string.
+            while unsafe { *pointer.add(length) } != 0 {
+                length += 1;
+            }
+            // SAFETY: `length` bytes were just bounded by the terminator walk.
+            let text =
+                String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(pointer, length) });
+            (!text.is_empty()).then_some(text)
+        } else {
+            None
+        };
+        if !pointer.is_null() {
+            // SAFETY: successful and failed outputs that are non-null are owned
+            // shell allocations and must be released with CoTaskMemFree.
+            unsafe { CoTaskMemFree(pointer.cast()) };
+        }
+        decoded
+    }
+
+    let initialized = unsafe { CoInitializeEx(std::ptr::null_mut(), 2) };
+    let folders = CatpawWindowsFolders {
+        profile: folder(&[
+            0x8f, 0x85, 0x6c, 0x5e, 0x22, 0x0e, 0x60, 0x47, 0x9a, 0xfe, 0xea, 0x33, 0x17, 0xb6,
+            0x71, 0x73,
+        ]),
+        roaming: folder(&[
+            0xdb, 0x85, 0xb6, 0x3e, 0xf9, 0x65, 0xf6, 0x4c, 0xa0, 0x3a, 0xe3, 0xef, 0x65, 0x72,
+            0x9f, 0x3d,
+        ]),
+    };
+    if initialized >= 0 {
+        unsafe { CoUninitialize() };
+    }
+    folders
+}
+
+#[cfg(not(target_os = "windows"))]
+fn native_windows_folders() -> CatpawWindowsFolders {
+    CatpawWindowsFolders::default()
+}
+
+fn process_home_dir(platform: &str) -> String {
+    let non_empty = |key: &str| std::env::var(key).ok().filter(|value| !value.is_empty());
+    if platform == "win32" {
+        if let Some(value) = non_empty("USERPROFILE").or_else(|| non_empty("HOME")) {
+            return value;
+        }
+        match (non_empty("HOMEDRIVE"), non_empty("HOMEPATH")) {
+            (Some(drive), Some(path)) => format!("{drive}{path}"),
+            _ => String::new(),
+        }
+    } else {
+        non_empty("HOME").unwrap_or_default()
+    }
+}
+
+fn windows_native_absolute_path(value: &str) -> bool {
+    let raw = jssemantics::js_trim(value);
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+    {
+        return true;
+    }
+    if bytes.len() < 5 || !matches!(bytes[0], b'/' | b'\\') || !matches!(bytes[1], b'/' | b'\\') {
+        return false;
+    }
+    let mut index = 2;
+    let server_start = index;
+    while index < bytes.len() && !matches!(bytes[index], b'/' | b'\\') {
+        index += 1;
+    }
+    if index == server_start || index == bytes.len() {
+        return false;
+    }
+    index += 1;
+    let share_start = index;
+    while index < bytes.len() && !matches!(bytes[index], b'/' | b'\\') {
+        index += 1;
+    }
+    index > share_start
+}
+
+fn catpaw_home(env: &HashMap<String, String>, requested_home: &str, platform: &str) -> String {
+    if platform == "win32"
+        && env
+            .get("HOME")
+            .is_some_and(|value| windows_native_absolute_path(value))
+    {
+        return jssemantics::js_trim(env.get("HOME").expect("checked")).to_string();
+    }
+    requested_home.to_string()
+}
+
+fn win32_root_len(value: &str) -> usize {
+    let bytes = value.as_bytes();
+    let len = bytes.len();
+    let separator = |byte: u8| matches!(byte, b'/' | b'\\');
+    if len == 1 {
+        return usize::from(separator(bytes[0]));
+    }
+    if len >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return if len >= 3 && separator(bytes[2]) {
+            3
+        } else {
+            2
+        };
+    }
+    if len < 2 || !separator(bytes[0]) {
+        return 0;
+    }
+    let mut root_end = 1;
+    if separator(bytes[1]) {
+        let mut index = 2;
+        let mut last = index;
+        while index < len && !separator(bytes[index]) {
+            index += 1;
+        }
+        if index < len && index != last {
+            last = index;
+            while index < len && separator(bytes[index]) {
+                index += 1;
+            }
+            if index < len && index != last {
+                last = index;
+                while index < len && !separator(bytes[index]) {
+                    index += 1;
+                }
+                if index == len {
+                    root_end = index;
+                } else if index != last {
+                    root_end = index + 1;
+                }
+            }
+        }
+    }
+    root_end
+}
+
+fn windows_components_key(value: &str) -> Vec<String> {
+    let root_len = win32_root_len(value);
+    let root = &value[..root_len];
+    let mut prefix = root.replace('/', "\\");
+    if prefix.len() >= 2
+        && prefix.as_bytes()[0].is_ascii_alphabetic()
+        && prefix.as_bytes()[1] == b':'
+    {
+        prefix.replace_range(..1, &prefix[..1].to_ascii_uppercase());
+    }
+    let parts = value[root_len..]
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .map(str::to_string);
+    std::iter::once(prefix).chain(parts).collect()
+}
+
+fn same_windows_directory(a: &str, b: &str) -> bool {
+    let real = |value: &str| {
+        std::fs::canonicalize(value)
+            .ok()
+            .map(|path| path.to_string_lossy().into_owned())
+    };
+    match (real(a), real(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => windows_components_key(a) == windows_components_key(b),
+    }
+}
+
+fn normalize_posix_joined(path: &str) -> String {
+    if path.is_empty() {
+        return String::from(".");
+    }
+    let absolute = path.starts_with('/');
+    let trailing = path.ends_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| *last != "..") {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push(part);
+                }
+            }
+            _ => parts.push(part),
+        }
+    }
+    let mut out = String::new();
+    if absolute {
+        out.push('/');
+    }
+    out.push_str(&parts.join("/"));
+    if out.is_empty() {
+        out.push('.');
+    }
+    if trailing && out != "/" && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
+}
+
+fn normalize_win32_joined(path: &str) -> String {
+    if path.is_empty() {
+        return String::from(".");
+    }
+    let separator = |byte: u8| matches!(byte, b'/' | b'\\');
+    let bytes = path.as_bytes();
+    let len = bytes.len();
+    if len == 1 {
+        return if separator(bytes[0]) {
+            String::from("\\")
+        } else {
+            path.to_string()
+        };
+    }
+
+    let mut root_end = 0usize;
+    let mut device: Option<String> = None;
+    let mut absolute = false;
+    if separator(bytes[0]) {
+        absolute = true;
+        if len > 1 && separator(bytes[1]) {
+            let mut index = 2;
+            let mut last = index;
+            while index < len && !separator(bytes[index]) {
+                index += 1;
+            }
+            if index < len && index != last {
+                let first_part = &path[2..index];
+                last = index;
+                while index < len && separator(bytes[index]) {
+                    index += 1;
+                }
+                if index < len && index != last {
+                    last = index;
+                    while index < len && !separator(bytes[index]) {
+                        index += 1;
+                    }
+                    if index == len {
+                        return format!("\\\\{first_part}\\{}\\", &path[last..index]);
+                    }
+                    if index != last {
+                        device = Some(format!("\\\\{first_part}\\{}", &path[last..index]));
+                        root_end = index;
+                    }
+                }
+            }
+        } else {
+            root_end = 1;
+        }
+    } else if len >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        device = Some(path[..2].to_string());
+        root_end = 2;
+        if len > 2 && separator(bytes[2]) {
+            absolute = true;
+            root_end = 3;
+        }
+    }
+
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path[root_end..].split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| *last != "..") {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push(part);
+                }
+            }
+            _ => parts.push(part),
+        }
+    }
+    let mut tail = parts.join("\\");
+    if tail.is_empty() && !absolute {
+        tail.push('.');
+    }
+    if !tail.is_empty() && separator(bytes[len - 1]) && !tail.ends_with('\\') {
+        tail.push('\\');
+    }
+    if let Some(device) = device {
+        if absolute {
+            format!("{device}\\{tail}")
+        } else {
+            format!("{device}{tail}")
+        }
+    } else if absolute {
+        format!("\\{tail}")
+    } else {
+        tail
+    }
+}
+
+fn catpaw_path_join(base: &str, parts: &[&str], platform: &str) -> String {
+    let mut values = vec![base];
+    values.extend(parts.iter().copied());
+    let values = values
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    if values.is_empty() {
+        return String::from(".");
+    }
+    if platform == "win32" {
+        normalize_win32_joined(&values.join("\\"))
+    } else {
+        normalize_posix_joined(&values.join("/"))
+    }
+}
+
+fn catpaw_database_file_name(name: &str) -> bool {
+    let Some(scope) = name
+        .strip_prefix("catpaw-memory-")
+        .and_then(|rest| rest.strip_suffix(".db"))
+    else {
+        return false;
+    };
+    !scope.is_empty()
+        && scope != "anon"
+        && scope
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+pub(crate) fn catpaw_data_sources_with_options(
+    home_dir: &str,
     platform: &str,
     env: &HashMap<String, String>,
+    use_env_roots: bool,
+    windows_folders: Option<CatpawWindowsFolders>,
 ) -> (Vec<String>, Vec<String>) {
     if platform != "darwin" && platform != "win32" {
         return (vec![], vec![]);
     }
-    let effective_home = if platform == "win32" {
-        tokscale_home
+    let native = if platform == "win32" && use_env_roots {
+        windows_folders.unwrap_or_else(native_windows_folders)
     } else {
-        home
+        CatpawWindowsFolders::default()
     };
-    let roaming = nonblank_path(
-        env,
-        "APPDATA",
-        join(effective_home, &["AppData", "Roaming"]),
-    );
+    let profile = native
+        .profile
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| process_home_dir(platform));
+    let requested_home = if home_dir.is_empty() {
+        profile.clone()
+    } else {
+        home_dir.to_string()
+    };
+    let home = if use_env_roots {
+        catpaw_home(env, &requested_home, platform)
+    } else {
+        requested_home
+    };
+    let roaming = if use_env_roots
+        && same_windows_directory(&home, &profile)
+        && native
+            .roaming
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+    {
+        native.roaming.expect("checked")
+    } else {
+        catpaw_path_join(&home, &["AppData", "Roaming"], platform)
+    };
     let support = if platform == "darwin" {
-        join(effective_home, &["Library", "Application Support"])
+        catpaw_path_join(&home, &["Library", "Application Support"], platform)
     } else {
         roaming
     };
     let roots = vec![
-        join(&support, &["catpaw-moon"]),
-        join(&support, &["catpaw-overseas"]),
+        catpaw_path_join(&support, &["catpaw-moon"], platform),
+        catpaw_path_join(&support, &["catpaw-overseas"], platform),
     ];
     let mut db_paths = Vec::new();
     for root in &roots {
         if let Ok(entries) = std::fs::read_dir(root) {
-            let mut names = entries
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .filter(|name| {
-                    if let Some(scope) = name
-                        .strip_prefix("catpaw-memory-")
-                        .and_then(|rest| rest.strip_suffix(".db"))
-                    {
-                        !scope.is_empty()
-                            && scope != "anon"
-                            && scope.bytes().all(|byte| {
-                                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
-                            })
-                    } else {
-                        false
-                    }
-                })
-                .collect::<Vec<_>>();
-            names.sort();
-            db_paths.extend(names.into_iter().map(|name| join(root, &[&name])));
+            db_paths.extend(
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| catpaw_database_file_name(name))
+                    .map(|name| catpaw_path_join(root, &[&name], platform)),
+            );
         }
     }
+    db_paths.sort_by(|a, b| jssemantics::utf16_cmp(a, b));
     (roots, db_paths)
+}
+
+fn catpaw_sources(
+    home: &str,
+    platform: &str,
+    env: &HashMap<String, String>,
+) -> (Vec<String>, Vec<String>) {
+    catpaw_data_sources_with_options(home, platform, env, true, None)
 }
 
 pub(crate) fn scan_source_fingerprint(
@@ -972,9 +1352,7 @@ pub(crate) fn scan_source_fingerprint(
         ));
     }
     if enabled.contains("catpaw") {
-        let ts_home = ts_home.as_deref().unwrap_or_default();
-        let (roots, mut db_paths) = catpaw_sources(home, ts_home, platform, env);
-        db_paths.sort();
+        let (roots, db_paths) = catpaw_sources(home, platform, env);
         out.push_str("|catpaw:");
         out.push_str(
             &serde_json::to_string(&serde_json::json!({
@@ -1490,7 +1868,7 @@ pub fn client_source_roots(
         add_root(&mut by_client, &enabled, "proma", roots);
     }
     if enabled.contains("catpaw") {
-        let (dirs, db_paths) = catpaw_sources(home, &ts_home, platform, env);
+        let (dirs, db_paths) = catpaw_sources(home, platform, env);
         let mut roots = dirs
             .into_iter()
             .map(|dir| SourceRoot::new("catpaw-data", dir))
@@ -2451,6 +2829,144 @@ mod tests {
             .unwrap();
         assert!(!root_exists(state));
         let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn catpaw_discovery_filters_direct_account_databases_and_sorts_paths() {
+        let root = std::env::temp_dir().join(format!("tm-catpaw-sources-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let moon = home.join("Library/Application Support/catpaw-moon");
+        let overseas = home.join("Library/Application Support/catpaw-overseas");
+        std::fs::create_dir_all(&moon).unwrap();
+        std::fs::create_dir_all(&overseas).unwrap();
+        let valid_a = moon.join("catpaw-memory-z.db");
+        let valid_b = overseas.join("catpaw-memory-a_1.db");
+        std::fs::write(&valid_a, "").unwrap();
+        std::fs::write(&valid_b, "").unwrap();
+        for name in [
+            "catpaw-memory-anon.db",
+            "catpaw-memory-.db",
+            "catpaw-memory-has space.db",
+            "catpaw-memory-nonascii-é.db",
+            "catpaw-memory-work.db-wal",
+            "auth.db",
+        ] {
+            std::fs::write(moon.join(name), "").unwrap();
+        }
+        std::fs::create_dir_all(moon.join("logs")).unwrap();
+        std::fs::write(moon.join("logs/catpaw-memory-nested.db"), "").unwrap();
+        let home_text = home.to_string_lossy().into_owned();
+        let env = HashMap::new();
+        let (roots, db_paths) =
+            catpaw_data_sources_with_options(&home_text, "darwin", &env, true, None);
+        assert_eq!(roots.len(), 2);
+        let mut expected = vec![
+            valid_a.to_string_lossy().into_owned(),
+            valid_b.to_string_lossy().into_owned(),
+        ];
+        expected.sort_by(|a, b| jssemantics::utf16_cmp(a, b));
+        assert_eq!(db_paths, expected);
+        assert!(
+            catpaw_data_sources_with_options(&home_text, "linux", &env, true, None)
+                .0
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn catpaw_windows_home_roaming_scoped_env_and_case_semantics_match_js() {
+        let folders = || {
+            Some(CatpawWindowsFolders {
+                profile: Some(String::from("C:/Users/profile")),
+                roaming: Some(String::from("D:/Roaming")),
+            })
+        };
+        let env = HashMap::from([(String::from("APPDATA"), String::from("Z:/wrong"))]);
+        let (roots, _) =
+            catpaw_data_sources_with_options("C:/Users/profile", "win32", &env, true, folders());
+        assert_eq!(roots[0], "D:\\Roaming\\catpaw-moon");
+
+        let redirected_env = HashMap::from([(String::from("HOME"), String::from("E:/CatPawHome"))]);
+        let (roots, _) = catpaw_data_sources_with_options(
+            "C:/Users/profile",
+            "win32",
+            &redirected_env,
+            true,
+            folders(),
+        );
+        assert_eq!(roots[0], "E:\\CatPawHome\\AppData\\Roaming\\catpaw-moon");
+        let (roots, _) = catpaw_data_sources_with_options(
+            "C:/Users/profile",
+            "win32",
+            &redirected_env,
+            false,
+            folders(),
+        );
+        assert_eq!(
+            roots[0], "C:\\Users\\profile\\AppData\\Roaming\\catpaw-moon",
+            "scoped homes ignore HOME and native folders"
+        );
+
+        let case_options = |home: &str| {
+            let env = HashMap::from([(String::from("HOME"), String::from(home))]);
+            catpaw_data_sources_with_options(
+                "Z:/tm-missing/Alice",
+                "win32",
+                &env,
+                true,
+                Some(CatpawWindowsFolders {
+                    profile: Some(String::from("Z:/tm-missing/Alice")),
+                    roaming: Some(String::from("Y:/Roaming")),
+                }),
+            )
+        };
+        assert_eq!(
+            case_options("Z:/TM-MISSING/ALICE").0[0],
+            "Z:\\TM-MISSING\\ALICE\\AppData\\Roaming\\catpaw-moon"
+        );
+        assert_eq!(
+            case_options("Z:/tm-missing/Alice/absent/..").0[0],
+            "Z:\\tm-missing\\Alice\\AppData\\Roaming\\catpaw-moon",
+            "path.join normalizes parent components before hashing"
+        );
+        assert_eq!(
+            case_options("z:\\tm-missing\\.\\Alice\\").0[0],
+            "Y:\\Roaming\\catpaw-moon"
+        );
+
+        for (path, root_len) in [
+            ("C:/a", 3),
+            ("C:a", 2),
+            ("/a", 1),
+            ("//server", 1),
+            ("//server/", 1),
+            ("//server/share", 14),
+            ("//server/share/", 15),
+            ("//server/share//more", 15),
+            ("//server//share", 15),
+            ("//server///share", 16),
+            ("//?/UNC/server/share", 8),
+        ] {
+            assert_eq!(win32_root_len(path), root_len, "{path}");
+        }
+
+        let no_native_roaming = Some(CatpawWindowsFolders {
+            profile: Some(String::from("C:/Users/profile")),
+            roaming: None,
+        });
+        let (roots, _) = catpaw_data_sources_with_options(
+            "C:/Users/profile",
+            "win32",
+            &env,
+            true,
+            no_native_roaming,
+        );
+        assert_eq!(
+            roots[0], "C:\\Users\\profile\\AppData\\Roaming\\catpaw-moon",
+            "APPDATA never relocates CatPaw"
+        );
     }
 
     #[test]
