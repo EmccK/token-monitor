@@ -317,12 +317,12 @@ pub(crate) fn dsh_session_files(root: &Path) -> Vec<PathBuf> {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ZstdFrame {
-    start: usize,
-    end: usize,
+pub(crate) struct ZstdFrame {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
 }
 
-fn scan_zstd_frames(buffer: &[u8], max_frames: usize) -> Vec<ZstdFrame> {
+pub(crate) fn scan_zstd_frames(buffer: &[u8], max_frames: usize) -> Vec<ZstdFrame> {
     let mut frames = Vec::new();
     let mut offset = 0usize;
     while offset < buffer.len() {

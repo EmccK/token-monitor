@@ -2197,6 +2197,29 @@ fn scan_codex_plain_transcript(
     Ok(())
 }
 
+fn scan_codex_compressed_transcript(bytes: &[u8], index: &mut CodexTranscriptIndex) {
+    let length = bytes.len() as u64;
+    let start = length.saturating_sub(CODEX_TURN_READ_MAX_BYTES);
+    let context_start = length.saturating_sub(CODEX_CONTEXT_READ_BYTES);
+    index.dropping_line = start > 0;
+    let mut position = start;
+    while position < length {
+        let end = (position + CODEX_APPEND_READ_CHUNK_BYTES as u64).min(length);
+        consume_codex_metadata_bytes(
+            index,
+            &bytes[position as usize..end as usize],
+            position,
+            context_start,
+        );
+        position = end;
+    }
+    if !index.dropping_line && !index.trailing.is_empty() {
+        let trailing = index.trailing.clone();
+        let trailing_position = length.saturating_sub(trailing.len() as u64);
+        apply_codex_metadata_line(index, &trailing, trailing_position, context_start);
+    }
+}
+
 fn codex_evidence(index: &CodexTranscriptIndex) -> CodexTranscriptEvidence {
     CodexTranscriptEvidence {
         latest_model: index.latest_model.clone(),
@@ -2213,9 +2236,7 @@ fn scan_codex_transcript_evidence(
     path: &Path,
     cache: &mut CodexTitleCache,
 ) -> Option<CodexTranscriptEvidence> {
-    if path.extension().and_then(|extension| extension.to_str()) == Some("zst") {
-        return None;
-    }
+    let compressed = crate::codextranscript::is_compressed_codex_transcript(path);
     let Ok(stat) = std::fs::metadata(path) else {
         return None;
     };
@@ -2228,10 +2249,11 @@ fn scan_codex_transcript_evidence(
     {
         return Some(codex_evidence(&cached.index));
     }
-    let append_only = cache
-        .transcripts
-        .get(path)
-        .is_some_and(|cached| cached.identity == identity && stat.len() > cached.size);
+    let append_only = !compressed
+        && cache
+            .transcripts
+            .get(path)
+            .is_some_and(|cached| cached.identity == identity && stat.len() > cached.size);
     let cached_index = if append_only {
         cache
             .transcripts
@@ -2247,13 +2269,20 @@ fn scan_codex_transcript_evidence(
     };
     #[cfg(test)]
     crate::testprobe::record("codex-transcript-opened");
-    let cached_entry = if append_only {
-        cache.transcripts.get(path)
+    if compressed {
+        let Ok(bytes) = crate::codextranscript::read_compressed_codex_transcript(path) else {
+            return None;
+        };
+        scan_codex_compressed_transcript(&bytes, &mut index);
     } else {
-        None
-    };
-    if scan_codex_plain_transcript(&mut file, stat.len(), cached_entry, &mut index).is_err() {
-        return None;
+        let cached_entry = if append_only {
+            cache.transcripts.get(path)
+        } else {
+            None
+        };
+        if scan_codex_plain_transcript(&mut file, stat.len(), cached_entry, &mut index).is_err() {
+            return None;
+        }
     }
     let evidence = codex_evidence(&index);
     if cache.transcripts.len() >= 512
@@ -5639,9 +5668,7 @@ fn resolve_codex_titles(
         let Some(path) = files.get(session_id) else {
             continue;
         };
-        if path.extension().and_then(|extension| extension.to_str()) == Some("zst")
-            || !codex_row_is_recent(periods, session_id, metadata_now_ms)
-        {
+        if !codex_row_is_recent(periods, session_id, metadata_now_ms) {
             continue;
         }
         if let Some(evidence) = scan_codex_transcript_evidence(path, cache) {
@@ -5678,13 +5705,10 @@ fn resolve_codex_titles(
         }
 
         let path = files.get(session_id);
-        let compressed = path.is_some_and(|path| {
-            path.extension().and_then(|extension| extension.to_str()) == Some("zst")
-        });
         let recent = codex_row_is_recent(periods, session_id, metadata_now_ms);
         let scan = scans.get(session_id);
         let retained = cache.evidence_by_session.get(session_id);
-        let use_retained = path.is_none() || compressed || (recent && scan.is_none());
+        let use_retained = path.is_none() || (recent && scan.is_none());
         // Transcript evidence wins even when it is authoritative null. When the
         // transcript cannot currently be read, retained transcript evidence wins
         // over the persistent catalog setting for the same reason.
@@ -5730,8 +5754,7 @@ fn resolve_codex_titles(
         } else {
             None
         };
-        answer.turn_state_authoritative =
-            path.is_some() && !compressed && (scan.is_some() || !recent);
+        answer.turn_state_authoritative = path.is_some() && (scan.is_some() || !recent);
         if answer.turn_state_authoritative {
             answer.turn_last_used_at = codex_row_last_used_at(periods, session_id);
         }
@@ -9931,6 +9954,166 @@ mod tests {
             crate::codexidentity::resolve_session_identities(&[id], &root, &env).len(),
             0
         );
+    }
+
+    fn zstd_frame(bytes: &[u8]) -> Vec<u8> {
+        zstd::stream::encode_all(bytes, 1).unwrap()
+    }
+
+    fn write_codex_compressed_transcript(root: &Path, session_id: &str, bytes: &[u8]) -> PathBuf {
+        let dir = root.join(".codex/sessions/2026/01/02");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{session_id}.jsonl.zst"));
+        std::fs::write(&file, bytes).unwrap();
+        file
+    }
+
+    #[test]
+    fn codex_compressed_transcript_recovers_metadata_across_frames_without_text_leak() {
+        let root = temp_root("codex-compressed-positive");
+        let id = codex_fixture_id();
+        let native = "123e4567-e89b-42d3-a456-426614174000";
+        let header = format!(
+            "{}\n",
+            serde_json::json!({"type":"session_meta","payload":{"id":native,"cwd":"/private/project"}})
+        );
+        let first = zstd_frame(header.as_bytes());
+        let middle = zstd_frame(concat!(
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
+            "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.1-codex\",\"effort\":\"high\",\"instructions\":\"private instructions\"}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"output\":\"private tool output\"}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"text\":\"private user prompt\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"text\":\"private assistant content\"}]}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"total_tokens\":60},\"model_context_window\":100}}}\n"
+        ).as_bytes());
+        let end =
+            zstd_frame(b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n");
+        let mut compressed = first.clone();
+        compressed.extend_from_slice(&middle);
+        compressed.extend_from_slice(&end);
+        let file = write_codex_compressed_transcript(&root, &id, &compressed);
+        let mut cache = SessionTitleCache::default();
+        let evidence = scan_codex_transcript_evidence(&file, &mut cache.codex).unwrap();
+        assert_eq!(
+            evidence.latest_model,
+            Some(Value::String(String::from("gpt-5.1-codex")))
+        );
+        assert_eq!(
+            evidence.reasoning_effort,
+            Some(Value::String(String::from("high")))
+        );
+        assert_eq!(evidence.turn_ended, Some(true));
+        assert!(evidence.context_observed);
+        assert_eq!(
+            (evidence.context_tokens, evidence.context_window),
+            (60.0, 100.0)
+        );
+
+        crate::testprobe::clear();
+        assert!(scan_codex_transcript_evidence(&file, &mut cache.codex).is_some());
+        assert!(
+            !crate::testprobe::snapshot().contains(&"codex-transcript-opened"),
+            "unchanged compressed metadata uses the existing stat cache"
+        );
+
+        let now = jssemantics::parse_lenient_date_ms("2026-01-02T03:04:06.000Z").unwrap();
+        let mut periods = Map::new();
+        periods.insert(String::from("today"), serde_json::json!({"sessions": {
+            format!("codex:{id}"): {"client":"codex","sessionId":id,"totalTokens":7,"costUsd":0.25,"lastUsedAt":"2026-01-02T03:04:06.000Z"}
+        }}));
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        apply_session_title_metadata_with_cache_projects_and_now(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+            CatalogProjectContext {
+                resolve_projects: false,
+                data_dir: &root,
+                windows_file_urls: false,
+            },
+            now,
+        );
+        let row = &periods["today"]["sessions"][format!("codex:{id}")];
+        assert_eq!(row["latestModel"], "gpt-5.1-codex");
+        assert_eq!(row["reasoningEffort"], "high");
+        assert_eq!(row["turnEnded"], true);
+        assert_eq!(row["contextTokens"], 60);
+        assert_eq!(row["contextWindow"], 100);
+        assert_eq!(row["promptCache"], Value::Null);
+        assert_eq!(row["totalTokens"], 7);
+        assert_eq!(row["costUsd"], 0.25);
+        let serialized = serde_json::to_string(&periods).unwrap()
+            + &serde_json::to_string(&state.metadata_cache).unwrap();
+        assert!(!serialized.contains("private instructions"));
+        assert!(!serialized.contains("private tool output"));
+        assert!(!serialized.contains("private user prompt"));
+        assert!(!serialized.contains("private assistant content"));
+        assert!(!serialized.contains("/private/project"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn codex_compressed_cache_invalidates_on_replacement_and_delete() {
+        let root = temp_root("codex-compressed-cache");
+        let id = codex_fixture_id();
+        let open = zstd_frame(concat!(
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
+            "{\"type\":\"turn_context\",\"payload\":{\"model\":\"older\",\"effort\":\"high\"}}\n"
+        ).as_bytes());
+        let file = write_codex_compressed_transcript(&root, &id, &open);
+        let mut cache = CodexTitleCache::default();
+        let evidence = scan_codex_transcript_evidence(&file, &mut cache).unwrap();
+        assert_eq!(evidence.turn_ended, Some(false));
+        assert_eq!(
+            evidence.latest_model,
+            Some(Value::String(String::from("older")))
+        );
+
+        let replacement = root.join("replacement.zst");
+        let replaced = zstd_frame(
+            concat!(
+                "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n",
+                "{\"type\":\"turn_context\",\"payload\":{\"model\":\"newer\",\"effort\":\"low\"}}\n"
+            )
+            .as_bytes(),
+        );
+        std::fs::write(&replacement, replaced).unwrap();
+        std::fs::rename(&replacement, &file).unwrap();
+        let evidence = scan_codex_transcript_evidence(&file, &mut cache).unwrap();
+        assert_eq!(evidence.turn_ended, Some(true));
+        assert_eq!(
+            evidence.latest_model,
+            Some(Value::String(String::from("newer")))
+        );
+        assert_eq!(
+            evidence.reasoning_effort,
+            Some(Value::String(String::from("low")))
+        );
+
+        std::fs::remove_file(&file).unwrap();
+        assert!(scan_codex_transcript_evidence(&file, &mut cache).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn codex_compressed_corrupt_transcript_supplies_no_partial_metadata() {
+        let root = temp_root("codex-compressed-corrupt");
+        let id = codex_fixture_id();
+        let good = zstd_frame(b"{\"type\":\"turn_context\",\"payload\":{\"model\":\"partial\",\"effort\":\"high\"}}\n");
+        let mut torn = good.clone();
+        torn.extend_from_slice(&good[..good.len() - 1]);
+        let file = write_codex_compressed_transcript(&root, &id, &torn);
+        let mut cache = CodexTitleCache::default();
+        assert!(scan_codex_transcript_evidence(&file, &mut cache).is_none());
+        let mut trailing = good.clone();
+        trailing.extend_from_slice(b"corrupt tail");
+        std::fs::write(&file, trailing).unwrap();
+        assert!(scan_codex_transcript_evidence(&file, &mut cache).is_none());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

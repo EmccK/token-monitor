@@ -7672,4 +7672,133 @@ else:
         }
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collector_applies_compressed_codex_metadata_without_usage_or_privacy_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-codex-compressed-collect-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let collected_ms = collection_clock_ms();
+        let today_key = local_today_key(collected_ms).unwrap();
+        let native_id = "123e4567-e89b-42d3-a456-426614174000";
+        let session_id = "rollout-2026-01-02T03-04-05-123e4567-e89b-42d3-a456-426614174000";
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+today = '__TODAY__'
+row = {
+    'client': 'codex', 'sessionId': '__SESSION_ID__', 'totalTokens': 10,
+    'inputTokens': 6, 'outputTokens': 4, 'cacheReadTokens': 0, 'cacheCreationTokens': 0,
+    'costUsd': 0.5, 'messageCount': 1, 'model': 'scan-model',
+    'sessionTitle': 'Scan label', 'date': today, 'lastUsedAt': '__LAST_USED__'
+}
+if '--help' in args or '-h' in args:
+    print('Usage: tokscale [options] [command]\n--client <clients> [possible values: codex]')
+elif '--window' in args:
+    windows = {}
+    index = 0
+    while index < len(args):
+        if args[index] == '--window' and index + 1 < len(args):
+            windows[args[index + 1].split(':', 1)[0]] = {'entries': [dict(row)]}
+            index += 2
+        else:
+            index += 1
+    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+else:
+    print(json.dumps({'entries': [row]}))
+"#
+        .replace("__TODAY__", &today_key)
+        .replace("__SESSION_ID__", session_id)
+        .replace("__LAST_USED__", &crate::runtime::iso_from_ms(collected_ms));
+        let command = fake_tokscale(&script, "codex-compressed-collect-test");
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let argv = vec![
+            String::from("--clients"),
+            String::from("codex"),
+            String::from("--projects"),
+            String::from("0"),
+            String::from("--history"),
+            String::from("0"),
+        ];
+        let config = crate::config::config_from(&argv, &env, "codex-compressed-collect-test");
+        let transcript = home.join(format!(".codex/sessions/2026/01/02/{session_id}.jsonl.zst"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let plain = concat!(
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"123e4567-e89b-42d3-a456-426614174000\",\"cwd\":\"/private/project\"}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
+            "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.1-codex\",\"effort\":\"high\",\"instructions\":\"private instructions\"}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"output\":\"private tool output\"}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"text\":\"private user prompt\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"text\":\"private assistant content\"}]}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"total_tokens\":60},\"model_context_window\":100}}}\n"
+        );
+        std::fs::write(
+            &transcript,
+            zstd::stream::encode_all(plain.as_bytes(), 1).unwrap(),
+        )
+        .unwrap();
+
+        let mut state = CollectionState::default();
+        let result = collect_usage_once_with_command(
+            &config,
+            &env,
+            &data_dir,
+            "codex-compressed-host",
+            CollectionMode::Full {
+                force_history: false,
+            },
+            &mut state,
+            None,
+            &command,
+            collected_ms,
+            Some("UTC"),
+        )
+        .await
+        .unwrap();
+        for period in ["today", "month", "allTime"] {
+            let row = &result.summary[period]["sessions"][format!("codex:{session_id}")];
+            assert_eq!(row["nativeSessionId"], native_id, "{period}");
+            assert_eq!(row["latestModel"], "gpt-5.1-codex", "{period}");
+            assert_eq!(row["reasoningEffort"], "high", "{period}");
+            assert_eq!(row["turnEnded"], false, "{period}");
+            assert_eq!(row["contextTokens"], 60, "{period}");
+            assert_eq!(row["contextWindow"], 100, "{period}");
+            assert_eq!(row["promptCache"], Value::Null, "{period}");
+            assert_eq!(row["totalTokens"], 10, "{period}: token usage is unchanged");
+            assert_eq!(row["costUsd"], 0.5, "{period}: cost usage is unchanged");
+        }
+        let upload = crate::upload::build_upload_payload(&result.summary).unwrap();
+        let serialized = format!(
+            "{}{}{}",
+            serde_json::to_string(&result.summary).unwrap(),
+            serde_json::to_string(&upload).unwrap(),
+            serde_json::to_string(&state.usage_anchor.as_ref().map(|anchor| {
+                serde_json::json!({
+                    "today": anchor.today,
+                    "month": anchor.month,
+                    "allTime": anchor.all_time,
+                    "catalogProjects": anchor.catalog_projects,
+                })
+            }))
+            .unwrap()
+        );
+        for private in [
+            "private instructions",
+            "private tool output",
+            "private user prompt",
+            "private assistant content",
+            "/private/project",
+            transcript.to_string_lossy().as_ref(),
+        ] {
+            assert!(!serialized.contains(private), "{private}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

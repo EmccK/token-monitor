@@ -5,6 +5,64 @@ use std::path::{Path, PathBuf};
 
 const MAX_HEADER_BYTES: usize = 8 * 1024 * 1024;
 
+#[derive(Clone, Debug)]
+struct NativeIdentityCacheEntry {
+    fingerprint: String,
+    id: String,
+}
+
+fn native_identity_cache() -> &'static std::sync::Mutex<HashMap<PathBuf, NativeIdentityCacheEntry>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<PathBuf, NativeIdentityCacheEntry>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+#[cfg(unix)]
+fn native_identity_fingerprint(metadata: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        metadata.dev(),
+        metadata.ino(),
+        metadata.size(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec()
+    )
+}
+
+#[cfg(windows)]
+fn native_identity_fingerprint(metadata: &std::fs::Metadata) -> String {
+    use std::os::windows::fs::MetadataExt;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{}:{}:{}:{}",
+        metadata.volume_serial_number().unwrap_or(0),
+        metadata.file_index().unwrap_or(0),
+        metadata.len(),
+        modified
+    )
+}
+
+#[cfg(not(any(unix, windows)))]
+fn native_identity_fingerprint(metadata: &std::fs::Metadata) -> String {
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{}:{}", metadata.len(), modified)
+}
+
 pub(crate) fn is_safe_session_id(session_id: &str) -> bool {
     !session_id.is_empty()
         && session_id != "."
@@ -179,10 +237,13 @@ pub(crate) fn find_session_files(
 }
 
 fn read_first_line(path: &Path) -> Option<Vec<u8>> {
-    if path.extension().and_then(|extension| extension.to_str()) == Some("zst") {
-        // zstd decoding is intentionally absent from this no-new-dependency
-        // slice. The identity must fail closed rather than guessing.
-        return None;
+    if crate::codextranscript::is_compressed_codex_transcript(path) {
+        let bytes = crate::codextranscript::read_compressed_codex_transcript(path).ok()?;
+        let end = bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .unwrap_or(bytes.len());
+        return (end <= MAX_HEADER_BYTES).then(|| bytes[..end].to_vec());
     }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -217,8 +278,17 @@ fn read_first_line(path: &Path) -> Option<Vec<u8>> {
 
 pub fn native_id_for_file(path: &Path) -> String {
     let metadata = std::fs::symlink_metadata(path).ok();
-    if !metadata.is_some_and(|metadata| metadata.is_file()) {
+    let Some(metadata) = metadata.filter(|metadata| metadata.is_file()) else {
         return String::new();
+    };
+    let fingerprint = native_identity_fingerprint(&metadata);
+    if let Some(cached) = native_identity_cache()
+        .lock()
+        .expect("native identity cache mutex poisoned")
+        .get(path)
+        && cached.fingerprint == fingerprint
+    {
+        return cached.id.clone();
     }
     let Some(first) = read_first_line(path) else {
         return String::new();
@@ -226,15 +296,27 @@ pub fn native_id_for_file(path: &Path) -> String {
     let Ok(value) = serde_json::from_slice::<Value>(&first) else {
         return String::new();
     };
-    if value.get("type").and_then(Value::as_str) != Some("session_meta") {
-        return String::new();
-    }
-    value
-        .get("payload")
-        .and_then(|payload| payload.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string()
+    let id = if value.get("type").and_then(Value::as_str) == Some("session_meta") {
+        value
+            .get("payload")
+            .and_then(|payload| payload.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    } else {
+        String::new()
+    };
+    native_identity_cache()
+        .lock()
+        .expect("native identity cache mutex poisoned")
+        .insert(
+            path.to_path_buf(),
+            NativeIdentityCacheEntry {
+                fingerprint,
+                id: id.clone(),
+            },
+        );
+    id
 }
 
 /// Resolve the accounting-native Codex conversation id only from a verified
@@ -326,5 +408,129 @@ mod tests {
         .unwrap();
         let env = HashMap::new();
         assert!(resolve_session_identities(&[session.to_string()], &root, &env).is_empty());
+    }
+
+    fn zstd(bytes: &[u8]) -> Vec<u8> {
+        zstd::stream::encode_all(bytes, 1).unwrap()
+    }
+
+    fn compressed_identity_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "tm-codex-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn compressed_identity_reads_verified_header_across_frames() {
+        let root = compressed_identity_root("zst-positive");
+        let dir = root.join(".codex/sessions/2026/10/11");
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let session = "rollout-2026-10-11T10-00-00-zst";
+        let header = serde_json::json!({"type":"session_meta","payload":{"id":id}}).to_string();
+        let first = zstd(format!("{header}\n").as_bytes());
+        let second = zstd(b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n");
+        let mut bytes = first;
+        bytes.extend_from_slice(&second);
+        std::fs::write(dir.join(format!("{session}.jsonl.zst")), bytes).unwrap();
+        let env = HashMap::new();
+        assert_eq!(
+            resolve_session_identities(&[session.to_string()], &root, &env).get(session),
+            Some(&id.to_string())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn compressed_identity_keeps_exact_8mib_header_and_rejects_one_byte_beyond() {
+        let root = compressed_identity_root("zst-header-boundary");
+        let file = root.join("session.jsonl.zst");
+        let id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let header = |padding: &str| {
+            serde_json::json!({"type":"session_meta","payload":{"id":id,"padding":padding}})
+                .to_string()
+        };
+        let padding_len = MAX_HEADER_BYTES - header("").len();
+        let exact = header(&"x".repeat(padding_len));
+        assert_eq!(exact.len(), MAX_HEADER_BYTES);
+        std::fs::write(&file, zstd(exact.as_bytes())).unwrap();
+        assert_eq!(native_id_for_file(&file), id);
+        let beyond = header(&"x".repeat(padding_len + 1));
+        assert_eq!(beyond.len(), MAX_HEADER_BYTES + 1);
+        std::fs::write(&file, zstd(beyond.as_bytes())).unwrap();
+        assert_eq!(native_id_for_file(&file), "");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plain_archived_transcript_outranks_compressed_live_candidate() {
+        let root = compressed_identity_root("zst-priority");
+        let codex_home = root.join(".codex");
+        let live = codex_home.join("sessions/2026/10/11");
+        let archived = codex_home.join("archived_sessions/2026/10/11");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&archived).unwrap();
+        let session = "rollout-2026-10-11T10-00-00-priority";
+        let compressed_live = live.join(format!("{session}.jsonl.zst"));
+        let plain_archived = archived.join(format!("{session}.jsonl"));
+        std::fs::write(&compressed_live, zstd(b"{}\n")).unwrap();
+        assert_eq!(
+            codex_session_file(&codex_home, session),
+            Some(compressed_live.clone())
+        );
+        std::fs::write(&plain_archived, "{}\n").unwrap();
+        assert_eq!(
+            codex_session_file(&codex_home, session),
+            Some(plain_archived.clone())
+        );
+        let wanted = std::collections::HashSet::from([session.to_string()]);
+        assert_eq!(
+            find_session_files(&codex_home, &wanted).get(session),
+            Some(&plain_archived)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn compressed_identity_cache_revalidates_replacement_delete_and_directory_substitution() {
+        let root = compressed_identity_root("zst-cache-invalidation");
+        let file = root.join("session.jsonl.zst");
+        let first_id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+        let second_id = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+        let write = |id: &str| {
+            let header = serde_json::json!({"type":"session_meta","payload":{"id":id}}).to_string();
+            std::fs::write(&file, zstd(format!("{header}\n").as_bytes())).unwrap();
+        };
+        write(first_id);
+        assert_eq!(native_id_for_file(&file), first_id);
+        assert_eq!(native_id_for_file(&file), first_id);
+        write(second_id);
+        assert_eq!(native_id_for_file(&file), second_id);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(native_id_for_file(&file), "");
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(native_id_for_file(&file), "");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compressed_identity_does_not_follow_symlinks() {
+        let root = compressed_identity_root("zst-symlink");
+        let id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let target = root.join("target.jsonl.zst");
+        let link = root.join("link.jsonl.zst");
+        let header = serde_json::json!({"type":"session_meta","payload":{"id":id}}).to_string();
+        std::fs::write(&target, zstd(format!("{header}\n").as_bytes())).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(native_id_for_file(&link), "");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

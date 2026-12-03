@@ -69,6 +69,7 @@ pub mod cancellation;
 pub mod catpawcontext;
 pub mod clienthealth;
 pub mod codexidentity;
+pub mod codextranscript;
 pub mod collect;
 pub mod config;
 pub mod continuous;
