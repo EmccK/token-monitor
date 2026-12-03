@@ -190,6 +190,12 @@ struct CodexTranscriptCacheEntry {
     index: CodexTranscriptIndex,
 }
 
+#[derive(Clone, Debug)]
+struct CodexFileMetadataCacheEntry {
+    fingerprint: String,
+    value: String,
+}
+
 #[derive(Clone, Debug, Default)]
 struct CodexTranscriptEvidence {
     latest_model: Option<Value>,
@@ -205,6 +211,8 @@ struct CodexTranscriptEvidence {
 pub struct CodexTitleCache {
     transcripts: HashMap<PathBuf, CodexTranscriptCacheEntry>,
     evidence_by_session: HashMap<String, CodexTranscriptEvidence>,
+    timestamps: HashMap<PathBuf, CodexFileMetadataCacheEntry>,
+    project_paths: HashMap<PathBuf, CodexFileMetadataCacheEntry>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2220,6 +2228,191 @@ fn scan_codex_compressed_transcript(bytes: &[u8], index: &mut CodexTranscriptInd
     }
 }
 
+const CODEX_FILE_TIMESTAMP_TAIL_BYTES: usize = 64 * 1024;
+const CODEX_FILE_PROJECT_HEAD_BYTES: usize = 256 * 1024;
+
+fn codex_system_time_ms(time: std::time::SystemTime) -> f64 {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => {
+            duration.as_secs() as f64 * 1000.0 + f64::from(duration.subsec_nanos()) / 1e6
+        }
+        Err(error) => {
+            let duration = error.duration();
+            -(duration.as_secs() as f64 * 1000.0 + f64::from(duration.subsec_nanos()) / 1e6)
+        }
+    }
+}
+
+fn codex_file_fingerprint(metadata: &std::fs::Metadata) -> String {
+    let mtime_ms = metadata.modified().map(codex_system_time_ms).unwrap_or(0.0);
+    format!(
+        "{}:{}",
+        metadata.len(),
+        jssemantics::number_to_string(mtime_ms)
+    )
+}
+
+fn read_codex_metadata_range(path: &Path, cap: usize, tail: bool, probe: &'static str) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(size) = file.metadata().map(|metadata| metadata.len()) else {
+        return Vec::new();
+    };
+    let length = size.min(cap as u64);
+    let start = if tail { size - length } else { 0 };
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut bytes = vec![0u8; length as usize];
+    let read = match file.read(&mut bytes) {
+        Ok(read) => read,
+        Err(_) => return Vec::new(),
+    };
+    bytes.truncate(read);
+    #[cfg(not(test))]
+    let _ = probe;
+    #[cfg(test)]
+    crate::testprobe::record_bytes(probe, read as u64);
+    bytes
+}
+
+fn codex_file_tail_bytes(path: &Path) -> Vec<u8> {
+    if crate::codextranscript::is_compressed_codex_transcript(path) {
+        let Ok(decoded) = crate::codextranscript::read_compressed_codex_transcript(path) else {
+            return Vec::new();
+        };
+        let start = decoded
+            .len()
+            .saturating_sub(CODEX_FILE_TIMESTAMP_TAIL_BYTES);
+        let bytes = decoded[start..].to_vec();
+        #[cfg(test)]
+        crate::testprobe::record_bytes("codex-file-tail-bytes", bytes.len() as u64);
+        return bytes;
+    }
+    read_codex_metadata_range(
+        path,
+        CODEX_FILE_TIMESTAMP_TAIL_BYTES,
+        true,
+        "codex-file-tail-bytes",
+    )
+}
+
+fn codex_file_head_bytes(path: &Path) -> Vec<u8> {
+    if crate::codextranscript::is_compressed_codex_transcript(path) {
+        let Ok(decoded) = crate::codextranscript::read_compressed_codex_transcript(path) else {
+            return Vec::new();
+        };
+        let end = decoded.len().min(CODEX_FILE_PROJECT_HEAD_BYTES);
+        let bytes = decoded[..end].to_vec();
+        #[cfg(test)]
+        crate::testprobe::record_bytes("codex-project-head-bytes", bytes.len() as u64);
+        return bytes;
+    }
+    read_codex_metadata_range(
+        path,
+        CODEX_FILE_PROJECT_HEAD_BYTES,
+        false,
+        "codex-project-head-bytes",
+    )
+}
+
+fn codex_last_jsonl_timestamp(path: &Path, cache: &mut CodexTitleCache) -> String {
+    let compressed = crate::codextranscript::is_compressed_codex_transcript(path);
+    let Ok(stat) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    let fingerprint = codex_file_fingerprint(&stat);
+    if let Some(cached) = cache.timestamps.get(path)
+        && cached.fingerprint == fingerprint
+    {
+        return cached.value.clone();
+    }
+    let tail = codex_file_tail_bytes(path);
+    // The JS compressed branch fail-closes on any empty tail, including a valid
+    // frame whose decoded output is empty; this case is retried rather than cached.
+    if compressed && tail.is_empty() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&tail);
+    let mut value = String::new();
+    for line in text.split('\n').rev() {
+        value = jsonl_activity_timestamp_from_json_line(line);
+        if !value.is_empty() {
+            break;
+        }
+    }
+    if value.is_empty() {
+        value = stat.modified().map(system_time_iso).unwrap_or_default();
+    }
+    cache.timestamps.insert(
+        path.to_path_buf(),
+        CodexFileMetadataCacheEntry {
+            fingerprint,
+            value: value.clone(),
+        },
+    );
+    value
+}
+
+fn codex_project_path_from_jsonl(path: &Path, cache: &mut CodexTitleCache) -> String {
+    let Ok(stat) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    let fingerprint = codex_file_fingerprint(&stat);
+    if let Some(cached) = cache.project_paths.get(path)
+        && cached.fingerprint == fingerprint
+    {
+        return cached.value.clone();
+    }
+    let head = codex_file_head_bytes(path);
+    let value = jsonl_project_path_from_head(&head);
+    cache.project_paths.insert(
+        path.to_path_buf(),
+        CodexFileMetadataCacheEntry {
+            fingerprint,
+            value: value.clone(),
+        },
+    );
+    value
+}
+
+#[derive(Clone, Debug, Default)]
+struct CodexFileMetadata {
+    started_at: String,
+    last_used_at: String,
+    project: Option<(String, String)>,
+}
+
+fn codex_file_metadata(
+    session_id: &str,
+    path: &Path,
+    cache: &mut CodexTitleCache,
+    resolve_project: bool,
+    data_dir: &Path,
+) -> CodexFileMetadata {
+    let started_at = timestamp_from_session_id(session_id);
+    let file_last_used_at = codex_last_jsonl_timestamp(path, cache);
+    let last_used_at = if file_last_used_at.is_empty() {
+        started_at.clone()
+    } else {
+        file_last_used_at
+    };
+    let project = if resolve_project {
+        path_project_identity(&codex_project_path_from_jsonl(path, cache), data_dir)
+    } else {
+        None
+    };
+    CodexFileMetadata {
+        started_at,
+        last_used_at,
+        project,
+    }
+}
+
 fn codex_evidence(index: &CodexTranscriptIndex) -> CodexTranscriptEvidence {
     CodexTranscriptEvidence {
         latest_model: index.latest_model.clone(),
@@ -2333,22 +2526,9 @@ fn codex_files_for_session_ids(
     files
 }
 
-fn codex_row_is_recent(
-    periods: &Map<String, Value>,
-    session_id: &str,
-    metadata_now_ms: i64,
-) -> bool {
-    let key = format!("codex:{session_id}");
-    periods.values().any(|period| {
-        period
-            .get("sessions")
-            .and_then(Value::as_object)
-            .and_then(|sessions| sessions.get(&key))
-            .and_then(|session| session.get("lastUsedAt"))
-            .and_then(Value::as_str)
-            .and_then(jssemantics::parse_lenient_date_ms)
-            .is_some_and(|last| last >= metadata_now_ms - 30 * 60 * 1000)
-    })
+fn codex_file_metadata_is_recent(metadata: &CodexFileMetadata, metadata_now_ms: i64) -> bool {
+    jssemantics::parse_lenient_date_ms(&metadata.last_used_at)
+        .is_some_and(|last| last >= metadata_now_ms - 30 * 60 * 1000)
 }
 
 fn claude_config_dir(home: &Path, env: &HashMap<String, String>) -> PathBuf {
@@ -2737,7 +2917,7 @@ fn scan_buddy_range(
     Ok(())
 }
 
-fn buddy_project_path_from_head(head: &[u8]) -> String {
+fn jsonl_project_path_from_head(head: &[u8]) -> String {
     let text = String::from_utf8_lossy(head);
     for raw_line in text.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -2784,7 +2964,7 @@ fn buddy_project_path_from_head(head: &[u8]) -> String {
     String::new()
 }
 
-fn buddy_timestamp_from_json_line(line: &str) -> String {
+fn jsonl_activity_timestamp_from_json_line(line: &str) -> String {
     let Ok(obj) = serde_json::from_str::<Value>(line) else {
         return String::new();
     };
@@ -2815,7 +2995,7 @@ fn buddy_tail_timestamp(tail: &[u8]) -> String {
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>();
     for line in lines.iter().rev() {
-        let timestamp = buddy_timestamp_from_json_line(line);
+        let timestamp = jsonl_activity_timestamp_from_json_line(line);
         if !timestamp.is_empty() {
             return timestamp;
         }
@@ -2917,7 +3097,7 @@ fn scan_buddy_transcript_evidence_with_project(
     } else {
         Some(state.status == "completed")
     };
-    let project_path = buddy_project_path_from_head(&state.head);
+    let project_path = jsonl_project_path_from_head(&state.head);
     let mut last_used_at = buddy_tail_timestamp(&state.tail);
     if last_used_at.is_empty() {
         last_used_at = modified.map(system_time_iso).unwrap_or_default();
@@ -3108,7 +3288,7 @@ fn timestamp_from_session_id(session_id: &str) -> String {
         .unwrap_or_default()
 }
 
-fn buddy_sessions_with_project(periods: &Map<String, Value>, client: &str) -> HashSet<String> {
+fn sessions_with_project(periods: &Map<String, Value>, client: &str) -> HashSet<String> {
     let mut out = HashSet::new();
     for period in periods.values() {
         let Some(sessions) = period.get("sessions").and_then(Value::as_object) else {
@@ -3116,10 +3296,7 @@ fn buddy_sessions_with_project(periods: &Map<String, Value>, client: &str) -> Ha
         };
         for session in sessions.values() {
             if session.get("client").and_then(Value::as_str) == Some(client)
-                && session
-                    .get("projectId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|project| !project.is_empty())
+                && session.get("projectId").is_some_and(jssemantics::truthy)
                 && let Some(session_id) = session.get("sessionId").and_then(Value::as_str)
             {
                 out.insert(session_id.to_string());
@@ -3138,7 +3315,7 @@ fn resolve_buddy_titles(
     project_context: CatalogProjectContext<'_>,
 ) -> HashMap<String, TitleAnswer> {
     let files = find_buddy_session_files(&buddy_projects_roots(client, home), session_ids);
-    let attributed = buddy_sessions_with_project(periods, client);
+    let attributed = sessions_with_project(periods, client);
     let mut scans = HashMap::new();
     for (session_id, path) in &files {
         let evidence = scan_buddy_transcript_evidence_with_project(
@@ -5630,29 +5807,6 @@ fn read_codex_catalog(
     out
 }
 
-fn codex_row_last_used_at(periods: &Map<String, Value>, session_id: &str) -> Option<String> {
-    let key = format!("codex:{session_id}");
-    let mut newest: Option<(i64, String)> = None;
-    for period in periods.values() {
-        let Some(value) = period
-            .get("sessions")
-            .and_then(Value::as_object)
-            .and_then(|sessions| sessions.get(&key))
-            .and_then(|session| session.get("lastUsedAt"))
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
-        let Some(ms) = jssemantics::parse_lenient_date_ms(value) else {
-            continue;
-        };
-        if newest.as_ref().is_none_or(|(old, _)| ms > *old) {
-            newest = Some((ms, value.to_string()));
-        }
-    }
-    newest.map(|(_, value)| value)
-}
-
 fn resolve_codex_titles(
     session_ids: &[String],
     home: &Path,
@@ -5660,15 +5814,37 @@ fn resolve_codex_titles(
     cache: &mut CodexTitleCache,
     periods: &Map<String, Value>,
     metadata_now_ms: i64,
+    project_context: CatalogProjectContext<'_>,
 ) -> HashMap<String, TitleAnswer> {
     let catalog = read_codex_catalog(session_ids, home, env);
     let files = codex_files_for_session_ids(session_ids, home, env);
+    let attributed = sessions_with_project(periods, "codex");
+    let mut file_metadata = HashMap::new();
+    for session_id in session_ids {
+        let Some(path) = files.get(session_id) else {
+            continue;
+        };
+        let resolve_project = project_context.resolve_projects && !attributed.contains(session_id);
+        file_metadata.insert(
+            session_id.clone(),
+            codex_file_metadata(
+                session_id,
+                path,
+                cache,
+                resolve_project,
+                project_context.data_dir,
+            ),
+        );
+    }
     let mut scans = HashMap::<String, CodexTranscriptEvidence>::new();
     for session_id in session_ids {
         let Some(path) = files.get(session_id) else {
             continue;
         };
-        if !codex_row_is_recent(periods, session_id, metadata_now_ms) {
+        let Some(metadata) = file_metadata.get(session_id) else {
+            continue;
+        };
+        if !codex_file_metadata_is_recent(metadata, metadata_now_ms) {
             continue;
         }
         if let Some(evidence) = scan_codex_transcript_evidence(path, cache) {
@@ -5705,7 +5881,10 @@ fn resolve_codex_titles(
         }
 
         let path = files.get(session_id);
-        let recent = codex_row_is_recent(periods, session_id, metadata_now_ms);
+        let file_meta = file_metadata.get(session_id);
+        let recent = file_meta
+            .map(|metadata| codex_file_metadata_is_recent(metadata, metadata_now_ms))
+            .unwrap_or(false);
         let scan = scans.get(session_id);
         let retained = cache.evidence_by_session.get(session_id);
         let use_retained = path.is_none() || (recent && scan.is_none());
@@ -5754,9 +5933,22 @@ fn resolve_codex_titles(
         } else {
             None
         };
+        if let Some(metadata) = file_meta {
+            if !metadata.started_at.is_empty() {
+                answer.started_at = Some(metadata.started_at.clone());
+            }
+            if !metadata.last_used_at.is_empty() {
+                answer.last_used_at = Some(metadata.last_used_at.clone());
+            }
+            if let Some(project) = &metadata.project {
+                answer.project = Some(project.clone());
+            }
+        }
         answer.turn_state_authoritative = path.is_some() && (scan.is_some() || !recent);
         if answer.turn_state_authoritative {
-            answer.turn_last_used_at = codex_row_last_used_at(periods, session_id);
+            answer.turn_last_used_at = file_meta
+                .map(|metadata| metadata.last_used_at.clone())
+                .filter(|last_used_at| !last_used_at.is_empty());
         }
         if answer.title.is_some()
             || answer.latest_model.is_some()
@@ -5765,6 +5957,9 @@ fn resolve_codex_titles(
             || answer.context.is_some()
             || answer.turn_state_authoritative
             || answer.turn_ended.is_some()
+            || answer.project.is_some()
+            || answer.started_at.is_some()
+            || answer.last_used_at.is_some()
         {
             out.insert(session_id.clone(), answer);
         }
@@ -7828,6 +8023,7 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
         &mut title_cache.codex,
         periods,
         metadata_now_ms,
+        project_context,
     ) {
         answers.insert(format!("codex:{key}"), answer);
     }
@@ -9178,6 +9374,149 @@ mod tests {
         )
     }
 
+    fn apply_codex_row_with_cache(
+        root: &Path,
+        state: &mut SessionTitleState,
+        cache: &mut SessionTitleCache,
+        session_id: &str,
+        mut row: Value,
+    ) -> Value {
+        let env = HashMap::new();
+        row["client"] = Value::String(String::from("codex"));
+        row["sessionId"] = Value::String(String::from(session_id));
+        let key = format!("codex:{session_id}");
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions": {key: row}}),
+        );
+        apply_session_title_metadata_with_cache(&mut periods, root, &env, state, true, cache);
+        periods["today"]["sessions"][format!("codex:{session_id}")].clone()
+    }
+
+    #[test]
+    fn codex_file_metadata_plain_project_timestamps_scan_priority_and_privacy() {
+        let root = temp_root("codex-file-metadata-plain");
+        let session_id = codex_fixture_id();
+        let project_path = "/workspace/private-project";
+        write_codex_transcript(
+            &root,
+            &session_id,
+            format!(
+                "not json\n{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"123e4567-e89b-42d3-a456-426614174000\",\"cwd\":\"{project_path}\",\"instructions\":\"private instructions\"}}}}\n{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"content\":\"private prompt\"}},\"timestamp\":\"2026-01-02T03:04:06.500Z\"}}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\"}},\"timestamp\":\"2026-01-02T03:04:08Z\"}}\n"
+            )
+            .as_bytes(),
+        );
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        let row = apply_codex_row_with_cache(
+            &root,
+            &mut state,
+            &mut cache,
+            &session_id,
+            serde_json::json!({"totalTokens":7,"cost":0.25}),
+        );
+        let expected = crate::sessionmeta::project_identity(project_path, &root);
+        assert_eq!(row["projectId"], expected["projectId"]);
+        assert_eq!(row["projectLabel"], "private-project");
+        assert_eq!(row["lastUsedAt"], "2026-01-02T03:04:08.000Z");
+        assert!(
+            row["startedAt"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty()),
+            "rollout-id fallback supplies the start boundary"
+        );
+        assert_eq!(row["totalTokens"], 7);
+        assert_eq!(row["cost"], 0.25);
+        let serialized = format!(
+            "{}{}",
+            serde_json::to_string(&row).unwrap(),
+            serde_json::to_string(&state.metadata_cache).unwrap()
+        );
+        for private in [project_path, "private instructions", "private prompt"] {
+            assert!(!serialized.contains(private), "{private}");
+        }
+
+        let scan_root = temp_root("codex-file-scan-priority");
+        let scan_session_id = "rollout-2026-01-02T03-04-05-123e4567-e89b-42d3-a456-426614174005";
+        write_codex_transcript(
+            &scan_root,
+            scan_session_id,
+            br#"{"type":"session_meta","payload":{"cwd":"/workspace/file-project"}}
+{"type":"event_msg","payload":{"type":"task_complete"},"timestamp":"2026-01-02T03:04:08Z"}
+"#,
+        );
+        let mut scan_state = SessionTitleState::default();
+        let mut scan_cache = SessionTitleCache::default();
+        crate::testprobe::clear();
+        let row = apply_codex_row_with_cache(
+            &scan_root,
+            &mut scan_state,
+            &mut scan_cache,
+            scan_session_id,
+            serde_json::json!({"totalTokens":7,"projectId":"scan-project","projectLabel":"Scan","lastUsedAt":"2027-01-01T00:00:00.000Z"}),
+        );
+        assert_eq!(
+            row["projectId"], "scan-project",
+            "scan-native project identity wins over transcript cwd"
+        );
+        assert_eq!(
+            row["lastUsedAt"], "2027-01-01T00:00:00.000Z",
+            "older transcript tail timestamps do not regress newer scan activity"
+        );
+        assert_eq!(
+            crate::testprobe::byte_count("codex-project-head-bytes"),
+            0,
+            "scan-attributed sessions skip the project head read"
+        );
+        assert!(
+            crate::testprobe::byte_count("codex-file-tail-bytes") > 0,
+            "timestamps are still read when project attribution is skipped"
+        );
+    }
+
+    #[test]
+    fn codex_file_metadata_projects_disabled_still_reads_timestamps() {
+        let root = temp_root("codex-file-metadata-projects-off");
+        let session_id = codex_fixture_id();
+        write_codex_transcript(
+            &root,
+            &session_id,
+            br#"{"type":"session_meta","payload":{"cwd":"/workspace/disabled-project"}}
+{"type":"event_msg","payload":{"type":"task_complete"},"timestamp":"2026-01-02T03:04:08Z"}
+"#,
+        );
+        let now = jssemantics::parse_lenient_date_ms("2026-01-02T03:04:08.000Z").unwrap();
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions": {
+                format!("codex:{session_id}"): {"client":"codex","sessionId":session_id,"totalTokens":1}
+            }}),
+        );
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        apply_session_title_metadata_with_cache_projects_and_now(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+            CatalogProjectContext {
+                resolve_projects: false,
+                data_dir: &root,
+                windows_file_urls: false,
+            },
+            now,
+        );
+        let row = &periods["today"]["sessions"][format!("codex:{session_id}")];
+        assert_eq!(row["lastUsedAt"], "2026-01-02T03:04:08.000Z");
+        assert!(row.get("projectId").is_none());
+        assert!(row.get("projectLabel").is_none());
+    }
+
     #[test]
     fn codex_transcript_metadata_tracks_model_effort_context_and_turn_events() {
         let root = temp_root("codex-metadata");
@@ -9749,9 +10088,12 @@ mod tests {
         drop(db);
         let now = jssemantics::parse_lenient_date_ms("2026-01-02T03:04:06.000Z").unwrap();
         let mut periods = Map::new();
-        periods.insert(String::from("today"), serde_json::json!({"sessions": {
-            format!("codex:{id}"): {"client":"codex","sessionId":id,"totalTokens":1,"lastUsedAt":"2026-01-02T03:04:06.000Z"}
-        }}));
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions": {
+                format!("codex:{id}"): {"client":"codex","sessionId":id,"totalTokens":1,"lastUsedAt":"2026-01-02T03:04:06.000Z"}
+            }}),
+        );
         let env = HashMap::new();
         let mut state = SessionTitleState::default();
         let mut cache = SessionTitleCache::default();
@@ -9926,9 +10268,12 @@ mod tests {
         .unwrap();
         let now = jssemantics::parse_lenient_date_ms("2026-01-02T03:04:06.000Z").unwrap();
         let mut periods = Map::new();
-        periods.insert(String::from("today"), serde_json::json!({"sessions": {
-            format!("codex:{id}"): {"client":"codex","sessionId":id,"totalTokens":1,"lastUsedAt":"2026-01-02T03:04:06.000Z"}
-        }}));
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions": {
+                format!("codex:{id}"): {"client":"codex","sessionId":id,"totalTokens":1}
+            }}),
+        );
         let env = HashMap::new();
         let mut state = SessionTitleState::default();
         let mut cache = SessionTitleCache::default();
@@ -9950,6 +10295,17 @@ mod tests {
         assert_eq!(row["promptCache"], Value::Null);
         assert!(row.get("latestModel").is_none());
         assert!(row.get("turnEnded").is_none());
+        assert!(
+            row["startedAt"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty()),
+            "the rollout id still supplies the start boundary when decode fails"
+        );
+        assert_eq!(
+            row["lastUsedAt"], row["startedAt"],
+            "corrupt compressed input falls back only to the rollout timestamp, never mtime"
+        );
+        assert!(row.get("projectId").is_none());
         assert_eq!(
             crate::codexidentity::resolve_session_identities(&[id], &root, &env).len(),
             0
@@ -9966,6 +10322,312 @@ mod tests {
         let file = dir.join(format!("{session_id}.jsonl.zst"));
         std::fs::write(&file, bytes).unwrap();
         file
+    }
+
+    #[test]
+    fn codex_file_metadata_key_precedence_shadowing_and_head_tail_budgets() {
+        assert_eq!(
+            jsonl_project_path_from_head(
+                br#"{"payload":{"cwd":"","project_path":"/workspace/fallback"}}
+"#
+            ),
+            "/workspace/fallback",
+            "empty strings are falsy and fall through the key chain"
+        );
+        assert_eq!(
+            jsonl_project_path_from_head(
+                br#"{"payload":{"cwd":1,"project_path":"/workspace/shadowed"}}
+"#
+            ),
+            "",
+            "a truthy non-string key shadows later valid keys on the same line"
+        );
+        assert_eq!(
+            jsonl_project_path_from_head(
+                br#"not json
+{"payload":["array"],"cwd":"/workspace/array-payload"}
+{"payload":{"working_directory":"/workspace/working"}}
+"#
+            ),
+            "/workspace/working",
+            "malformed lines and array payloads are skipped"
+        );
+        assert_eq!(
+            jsonl_activity_timestamp_from_json_line(
+                r#"{"timestamp":1,"updatedAt":"2026-01-02T03:04:08Z"}"#
+            ),
+            "1970-01-01T00:00:00.001Z",
+            "a truthy numeric timestamp shadows lower-precedence keys and uses Date semantics"
+        );
+        assert_eq!(
+            jsonl_activity_timestamp_from_json_line(
+                r#"{"timestamp":{},"updatedAt":"2026-01-02T03:04:08Z"}"#
+            ),
+            "",
+            "a truthy invalid timestamp object shadows lower-precedence keys"
+        );
+        assert_eq!(
+            jsonl_activity_timestamp_from_json_line(
+                r#"{"timestamp":"","updatedAt":"2026-01-02T03:04:08Z"}"#
+            ),
+            "2026-01-02T03:04:08.000Z",
+            "empty strings are falsy and fall through to updatedAt"
+        );
+        assert_eq!(
+            jsonl_activity_timestamp_from_json_line(
+                r#"{"payload":{"timestamp":"2026-01-02T03:04:08Z"}}"#
+            ),
+            "",
+            "payload.timestamp is not file-activity evidence in the JS contract"
+        );
+
+        let root = temp_root("codex-file-budgets");
+        let filler_line = format!("{{\"type\":\"noise\",\"pad\":\"{}\"}}\n", "n".repeat(1024));
+        let mut capped = String::new();
+        while capped.len() <= CODEX_FILE_PROJECT_HEAD_BYTES {
+            capped.push_str(&filler_line);
+        }
+        capped.push_str(
+            "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"/workspace/after-cap\"}}\n",
+        );
+        let capped_file = write_codex_transcript(&root, &codex_fixture_id(), capped.as_bytes());
+        assert_eq!(
+            jsonl_project_path_from_head(&codex_file_head_bytes(&capped_file)),
+            "",
+            "cwd first seen after the 256 KiB head cap is not project evidence"
+        );
+
+        let tail_id = "rollout-2026-01-02T03-04-05-123e4567-e89b-42d3-a456-426614174001";
+        let filler = filler_line.repeat((CODEX_FILE_TIMESTAMP_TAIL_BYTES / filler_line.len()) + 2);
+        let tail_file = write_codex_transcript(
+            &root,
+            tail_id,
+            format!("{{\"timestamp\":\"2020-01-01T00:00:00Z\"}}\n{filler}").as_bytes(),
+        );
+        let mut cache = CodexTitleCache::default();
+        let mtime = std::fs::metadata(&tail_file).unwrap().modified().unwrap();
+        assert_eq!(
+            codex_last_jsonl_timestamp(&tail_file, &mut cache),
+            system_time_iso(mtime),
+            "a timestamp outside the 64 KiB tail falls back to file mtime"
+        );
+        crate::testprobe::clear();
+        assert_eq!(
+            codex_last_jsonl_timestamp(&tail_file, &mut cache),
+            system_time_iso(mtime)
+        );
+        assert_eq!(
+            crate::testprobe::byte_count("codex-file-tail-bytes"),
+            0,
+            "unchanged size:mtime uses the timestamp cache"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        append_file(
+            &tail_file,
+            br#"{"timestamp":"2021-02-03T04:05:06Z"}
+"#,
+        );
+        assert_eq!(
+            codex_last_jsonl_timestamp(&tail_file, &mut cache),
+            "2021-02-03T04:05:06.000Z",
+            "size:mtime invalidation rereads the tail"
+        );
+    }
+
+    #[test]
+    fn codex_file_metadata_project_cache_invalidates_on_size_or_mtime_change() {
+        let root = temp_root("codex-project-cache");
+        let session_id = codex_fixture_id();
+        let file = write_codex_transcript(
+            &root,
+            &session_id,
+            br#"{"type":"session_meta","payload":{"cwd":"/workspace/first-project"}}
+"#,
+        );
+        let mut cache = CodexTitleCache::default();
+        assert_eq!(
+            codex_project_path_from_jsonl(&file, &mut cache),
+            "/workspace/first-project"
+        );
+        crate::testprobe::clear();
+        assert_eq!(
+            codex_project_path_from_jsonl(&file, &mut cache),
+            "/workspace/first-project"
+        );
+        assert_eq!(
+            crate::testprobe::byte_count("codex-project-head-bytes"),
+            0,
+            "unchanged size:mtime uses the project cache"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::write(
+            &file,
+            br#"{"type":"session_meta","payload":{"cwd":"/workspace/second-project","pad":"x"}}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            codex_project_path_from_jsonl(&file, &mut cache),
+            "/workspace/second-project",
+            "size:mtime invalidation rereads the head"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::write(
+            &file,
+            br#"{"type":"session_meta","payload":{"cwd":"/workspace/thirds-project","pad":"x"}}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            codex_project_path_from_jsonl(&file, &mut cache),
+            "/workspace/thirds-project",
+            "an mtime-only change invalidates the same-length cache entry"
+        );
+    }
+
+    #[test]
+    fn codex_file_metadata_compressed_multiframe_and_empty_fallback_rules() {
+        let root = temp_root("codex-file-compressed");
+        let session_id = codex_fixture_id();
+        let first = zstd_frame(
+            br#"{"type":"session_meta","payload":{"cwd":"/workspace/compressed-project"}}
+"#,
+        );
+        let end = zstd_frame(
+            br#"{"type":"event_msg","payload":{"type":"task_complete"},"timestamp":"2026-01-02T03:04:08Z"}
+"#,
+        );
+        let mut compressed = first;
+        compressed.extend_from_slice(&end);
+        let file = write_codex_compressed_transcript(&root, &session_id, &compressed);
+        let mut cache = CodexTitleCache::default();
+        let metadata = codex_file_metadata(&session_id, &file, &mut cache, true, &root);
+        let expected = crate::sessionmeta::project_identity("/workspace/compressed-project", &root);
+        assert_eq!(
+            metadata.project.as_ref().map(|project| project.0.as_str()),
+            expected["projectId"].as_str()
+        );
+        assert_eq!(
+            metadata.project.as_ref().map(|project| project.1.as_str()),
+            Some("compressed-project")
+        );
+        assert_eq!(metadata.last_used_at, "2026-01-02T03:04:08.000Z");
+
+        let no_timestamp_id = "rollout-2026-01-02T03-04-05-123e4567-e89b-42d3-a456-426614174002";
+        let no_timestamp = write_codex_compressed_transcript(
+            &root,
+            no_timestamp_id,
+            &zstd_frame(
+                b"{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"/workspace/no-time\"}}\n",
+            ),
+        );
+        let metadata = codex_file_metadata(no_timestamp_id, &no_timestamp, &mut cache, true, &root);
+        let mtime = std::fs::metadata(&no_timestamp)
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(
+            metadata.last_used_at,
+            system_time_iso(mtime),
+            "a valid compressed transcript without timestamps uses mtime"
+        );
+
+        let corrupt_id = "rollout-2026-01-02T03-04-05-123e4567-e89b-42d3-a456-426614174003";
+        let corrupt = write_codex_compressed_transcript(&root, corrupt_id, b"torn zstd bytes");
+        let metadata = codex_file_metadata(corrupt_id, &corrupt, &mut cache, true, &root);
+        assert_eq!(
+            metadata.last_used_at, metadata.started_at,
+            "corrupt compressed input fails closed to the rollout-id fallback"
+        );
+        assert!(metadata.project.is_none());
+
+        let empty_id = "rollout-2026-01-02T03-04-05-123e4567-e89b-42d3-a456-426614174004";
+        let empty = write_codex_compressed_transcript(&root, empty_id, &zstd_frame(b""));
+        let metadata = codex_file_metadata(empty_id, &empty, &mut cache, true, &root);
+        assert_eq!(
+            metadata.last_used_at, metadata.started_at,
+            "strict JS semantics treat a valid empty decoded tail as unreadable rather than using mtime"
+        );
+        assert!(!metadata.started_at.is_empty());
+    }
+
+    fn write_codex_archived_transcript(
+        root: &Path,
+        session_id: &str,
+        bytes: &[u8],
+        compressed: bool,
+    ) -> PathBuf {
+        let dir = root.join(".codex/archived_sessions/2026/01/02");
+        std::fs::create_dir_all(&dir).unwrap();
+        let extension = if compressed { "jsonl.zst" } else { "jsonl" };
+        let file = dir.join(format!("{session_id}.{extension}"));
+        std::fs::write(&file, bytes).unwrap();
+        file
+    }
+
+    #[test]
+    fn codex_file_metadata_reads_plain_and_compressed_live_and_archived_rollouts() {
+        let root = temp_root("codex-file-live-archive");
+        let cases = [
+            ("plain-live", false, false, "2026-01-02T03:04:10Z"),
+            ("compressed-live", true, false, "2026-01-02T03:04:11Z"),
+            ("plain-archived", false, true, "2026-01-02T03:04:12Z"),
+            ("compressed-archived", true, true, "2026-01-02T03:04:13Z"),
+        ];
+        let mut sessions = Map::new();
+        let mut ids = Vec::new();
+        for (index, (label, compressed, archived, timestamp)) in cases.iter().enumerate() {
+            let session_id =
+                format!("rollout-2026-01-02T03-04-05-123e4567-e89b-42d3-a456-4266141741{index:02}");
+            let plain = format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":\"/workspace/{label}-project\"}}}}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\"}},\"timestamp\":\"{timestamp}\"}}\n"
+            );
+            let bytes = if *compressed {
+                zstd_frame(plain.as_bytes())
+            } else {
+                plain.into_bytes()
+            };
+            if *archived {
+                write_codex_archived_transcript(&root, &session_id, &bytes, *compressed);
+            } else if *compressed {
+                write_codex_compressed_transcript(&root, &session_id, &bytes);
+            } else {
+                write_codex_transcript(&root, &session_id, &bytes);
+            }
+            sessions.insert(
+                format!("codex:{session_id}"),
+                serde_json::json!({"client":"codex","sessionId":session_id,"totalTokens":1}),
+            );
+            ids.push((session_id, label, timestamp));
+        }
+        let mut period = Map::new();
+        period.insert(String::from("sessions"), Value::Object(sessions));
+        let mut periods = Map::new();
+        periods.insert(String::from("today"), Value::Object(period));
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        let mut cache = SessionTitleCache::default();
+        apply_session_title_metadata_with_cache(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+        );
+        for (session_id, label, timestamp) in ids {
+            let row = &periods["today"]["sessions"][format!("codex:{session_id}")];
+            let expected_last = jssemantics::parse_lenient_date_ms(timestamp)
+                .map(crate::runtime::iso_from_ms)
+                .unwrap();
+            assert_eq!(row["lastUsedAt"], expected_last, "{label}");
+            assert_eq!(row["projectLabel"], format!("{label}-project"), "{label}");
+            assert_eq!(row["totalTokens"], 1, "{label}: usage is unchanged");
+        }
+        let serialized = serde_json::to_string(&periods).unwrap();
+        for (label, _, _, _) in cases {
+            assert!(!serialized.contains(&format!("/workspace/{label}-project")));
+        }
     }
 
     #[test]

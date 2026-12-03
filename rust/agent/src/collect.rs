@@ -6604,7 +6604,7 @@ row = {
     'client': 'codex', 'sessionId': '__SESSION_ID__', 'totalTokens': 10,
     'inputTokens': 6, 'outputTokens': 4, 'cacheReadTokens': 0, 'cacheCreationTokens': 0,
     'costUsd': 0.5, 'messageCount': 1, 'model': 'scan-model',
-    'sessionTitle': 'Scan label', 'date': today, 'lastUsedAt': '__LAST_USED__'
+    'sessionTitle': 'Scan label', 'date': today, 'lastUsedAt': '__SCAN_LAST_USED__'
 }
 if '--help' in args or '-h' in args:
     print('Usage: tokscale [options] [command]\n--client <clients> [possible values: codex]')
@@ -6623,14 +6623,17 @@ else:
 "#
         .replace("__TODAY__", &today_key)
         .replace("__SESSION_ID__", session_id)
-        .replace("__LAST_USED__", &crate::runtime::iso_from_ms(collected_ms));
+        .replace(
+            "__SCAN_LAST_USED__",
+            &crate::runtime::iso_from_ms(collected_ms - 1_000),
+        );
         let command = fake_tokscale(&script, "codex-metadata-watch-test");
         let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
         let argv = vec![
             String::from("--clients"),
             String::from("codex"),
             String::from("--projects"),
-            String::from("0"),
+            String::from("1"),
             String::from("--history"),
             String::from("0"),
         ];
@@ -6641,11 +6644,14 @@ else:
             std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
             std::fs::write(&transcript, bytes).unwrap();
         };
-        write_transcript(concat!(
+        let initial_activity = crate::runtime::iso_from_ms(collected_ms);
+        let initial_transcript = concat!(
+            "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"/workspace/codex-watch-project\"}}\n",
             "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
             "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.1-codex\",\"effort\":\"high\",\"instructions\":\"private instructions\"}}\n",
-            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"total_tokens\":60},\"model_context_window\":100}}}\n"
-        ));
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"total_tokens\":60},\"model_context_window\":100}},\"timestamp\":\"__ACTIVITY__\"}\n"
+        ).replace("__ACTIVITY__", &initial_activity);
+        write_transcript(&initial_transcript);
 
         macro_rules! collect_once {
             ($mode:expr, $at:expr) => {
@@ -6703,15 +6709,28 @@ else:
                 serde_json::Value::Null,
                 "{period}: Codex cache is authoritative null"
             );
+            assert_eq!(
+                row["lastUsedAt"], initial_activity,
+                "{period}: transcript tail supplies file activity"
+            );
+            assert!(
+                row["startedAt"]
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty())
+            );
+            assert_eq!(row["projectLabel"], "codex-watch-project", "{period}");
         }
         let wire = serde_json::to_string(&initial.summary).unwrap();
         assert!(!wire.contains("private instructions"));
+        assert!(!wire.contains("/workspace/codex-watch-project"));
 
         std::fs::OpenOptions::new()
             .append(true)
             .open(&transcript)
             .unwrap()
-            .write_all(b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n")
+            .write_all(
+                format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\"}},\"timestamp\":\"{}\"}}\n", crate::runtime::iso_from_ms(collected_ms + 1_000)).as_bytes(),
+            )
             .unwrap();
         let ended = collect_once!(
             CollectionMode::Watch {
@@ -6721,11 +6740,17 @@ else:
             collected_ms + 1_000
         );
         for period in ["today", "month", "allTime"] {
+            let row = &ended.summary[period]["sessions"][format!("codex:{session_id}")];
             assert_eq!(
-                ended.summary[period]["sessions"][format!("codex:{session_id}")]["turnEnded"],
-                true,
+                row["turnEnded"], true,
                 "{period}: task_complete reaches wider periods on a watch tick"
             );
+            assert_eq!(
+                row["lastUsedAt"],
+                crate::runtime::iso_from_ms(collected_ms + 1_000),
+                "{period}: file timestamps propagate on a watch tick"
+            );
+            assert_eq!(row["projectLabel"], "codex-watch-project", "{period}");
         }
         assert_usage_unchanged!(ended.summary);
 
@@ -7697,7 +7722,7 @@ row = {
     'client': 'codex', 'sessionId': '__SESSION_ID__', 'totalTokens': 10,
     'inputTokens': 6, 'outputTokens': 4, 'cacheReadTokens': 0, 'cacheCreationTokens': 0,
     'costUsd': 0.5, 'messageCount': 1, 'model': 'scan-model',
-    'sessionTitle': 'Scan label', 'date': today, 'lastUsedAt': '__LAST_USED__'
+    'sessionTitle': 'Scan label', 'date': today
 }
 if '--help' in args or '-h' in args:
     print('Usage: tokscale [options] [command]\n--client <clients> [possible values: codex]')
@@ -7715,21 +7740,21 @@ else:
     print(json.dumps({'entries': [row]}))
 "#
         .replace("__TODAY__", &today_key)
-        .replace("__SESSION_ID__", session_id)
-        .replace("__LAST_USED__", &crate::runtime::iso_from_ms(collected_ms));
+        .replace("__SESSION_ID__", session_id);
         let command = fake_tokscale(&script, "codex-compressed-collect-test");
         let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
         let argv = vec![
             String::from("--clients"),
             String::from("codex"),
             String::from("--projects"),
-            String::from("0"),
+            String::from("1"),
             String::from("--history"),
             String::from("0"),
         ];
         let config = crate::config::config_from(&argv, &env, "codex-compressed-collect-test");
         let transcript = home.join(format!(".codex/sessions/2026/01/02/{session_id}.jsonl.zst"));
         std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let compressed_activity = crate::runtime::iso_from_ms(collected_ms);
         let plain = concat!(
             "{\"type\":\"session_meta\",\"payload\":{\"id\":\"123e4567-e89b-42d3-a456-426614174000\",\"cwd\":\"/private/project\"}}\n",
             "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
@@ -7737,8 +7762,8 @@ else:
             "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"output\":\"private tool output\"}}\n",
             "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"text\":\"private user prompt\"}]}}\n",
             "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"text\":\"private assistant content\"}]}}\n",
-            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"total_tokens\":60},\"model_context_window\":100}}}\n"
-        );
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"total_tokens\":60},\"model_context_window\":100}},\"timestamp\":\"__ACTIVITY__\"}\n"
+        ).replace("__ACTIVITY__", &compressed_activity);
         std::fs::write(
             &transcript,
             zstd::stream::encode_all(plain.as_bytes(), 1).unwrap(),
@@ -7771,6 +7796,13 @@ else:
             assert_eq!(row["contextTokens"], 60, "{period}");
             assert_eq!(row["contextWindow"], 100, "{period}");
             assert_eq!(row["promptCache"], Value::Null, "{period}");
+            assert_eq!(row["lastUsedAt"], compressed_activity, "{period}");
+            assert!(
+                row["startedAt"]
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty())
+            );
+            assert_eq!(row["projectLabel"], "project", "{period}");
             assert_eq!(row["totalTokens"], 10, "{period}: token usage is unchanged");
             assert_eq!(row["costUsd"], 0.5, "{period}: cost usage is unchanged");
         }
