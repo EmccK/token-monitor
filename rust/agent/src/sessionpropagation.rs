@@ -577,6 +577,34 @@ mod tests {
     }
 
     #[test]
+    fn codex_waiting_for_input_propagates_only_explicit_booleans() {
+        let key = "codex:s";
+        let mut periods = periods(json!({"month": {"sessions": {key: {
+            "client": "codex", "waitingForInput": true
+        }}}}));
+        let mut metadata = PropagationMetadata::default();
+        let absent = json!({"sessions": {key: {"client": "codex"}}});
+        propagate_today_projects(&absent, &mut periods, &mut metadata);
+        assert_eq!(
+            periods["month"]["sessions"][key]["waitingForInput"], true,
+            "absent today evidence does not clear the retained value"
+        );
+
+        let resolved = json!({"sessions": {key: {"client": "codex", "waitingForInput": false}}});
+        propagate_today_projects(&resolved, &mut periods, &mut metadata);
+        assert_eq!(periods["month"]["sessions"][key]["waitingForInput"], false);
+
+        let waiting = json!({"sessions": {key: {"client": "codex", "waitingForInput": true}}});
+        propagate_today_projects(&waiting, &mut periods, &mut metadata);
+        assert_eq!(periods["month"]["sessions"][key]["waitingForInput"], true);
+
+        let non_codex =
+            json!({"sessions": {"claude:s": {"client": "claude", "waitingForInput": false}}});
+        propagate_today_projects(&non_codex, &mut periods, &mut metadata);
+        assert!(periods["month"]["sessions"].get("claude:s").is_none());
+    }
+
+    #[test]
     fn closed_day_identity_does_not_copy_context_or_times() {
         let source = json!({"sessions": {"claude:s": {
             "client": "claude", "projectId": "p2", "title": "New title",

@@ -62,6 +62,7 @@ struct TitleAnswer {
     catalog_project_resolved: bool,
     parent_session_id: Option<String>,
     turn_ended: Option<bool>,
+    waiting_for_input: Option<bool>,
     turn_last_used_at: Option<String>,
     turn_state_authoritative: bool,
     started_at: Option<String>,
@@ -175,6 +176,7 @@ struct CodexTranscriptIndex {
     latest_model: Option<Value>,
     reasoning_effort: Option<Value>,
     turn_ended: Option<bool>,
+    pending_input_calls: HashSet<String>,
     context_observed: bool,
     context_tokens: f64,
     context_window: f64,
@@ -201,6 +203,7 @@ struct CodexTranscriptEvidence {
     latest_model: Option<Value>,
     reasoning_effort: Option<Value>,
     turn_ended: Option<bool>,
+    waiting_for_input: Option<bool>,
     prompt_cache_observed: bool,
     context_observed: bool,
     context_tokens: f64,
@@ -359,6 +362,9 @@ impl SessionTitleCache {
                 if let Some(ended) = session.get("turnEnded").and_then(Value::as_bool) {
                     evidence.turn_ended = Some(ended);
                 }
+                if let Some(waiting) = session.get("waitingForInput").and_then(Value::as_bool) {
+                    evidence.waiting_for_input = Some(waiting);
+                }
                 if let Some(model) = session.get("latestModel")
                     && (model.is_null() || model.is_string())
                 {
@@ -385,6 +391,7 @@ impl SessionTitleCache {
                 evidence.prompt_cache_observed =
                     session.get("promptCache").is_some_and(Value::is_null);
                 let seeded = evidence.turn_ended.is_some()
+                    || evidence.waiting_for_input.is_some()
                     || evidence.latest_model.is_some()
                     || evidence.reasoning_effort.is_some()
                     || evidence.context_observed
@@ -1861,6 +1868,7 @@ const CODEX_APPEND_READ_CHUNK_BYTES: usize = 256 * 1024;
 const CODEX_CONTEXT_READ_BYTES: u64 = 1024 * 1024;
 const CODEX_TURN_READ_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const CODEX_MAX_METADATA_LINE_BYTES: usize = 64 * 1024;
+const CODEX_MAX_PENDING_INPUT_CALLS: usize = 32;
 
 fn json_type_value_is(text: &[u8], expected: &str) -> bool {
     let mut from = 0;
@@ -2015,6 +2023,13 @@ fn codex_normalize_reasoning_effort(value: Option<&Value>) -> Value {
         .expect("reasoning effort normalization is total")
 }
 
+fn codex_payload(entry: &Value) -> &Value {
+    match entry.get("payload") {
+        Some(value) if value.is_object() || value.is_array() => value,
+        _ => entry,
+    }
+}
+
 fn apply_codex_metadata_line(
     index: &mut CodexTranscriptIndex,
     line: &[u8],
@@ -2038,11 +2053,7 @@ fn apply_codex_metadata_line(
     if !entry.is_object() {
         return;
     }
-    let payload = if entry.get("payload").is_some_and(Value::is_object) {
-        entry.get("payload").unwrap_or(&Value::Null)
-    } else {
-        &entry
-    };
+    let payload = codex_payload(&entry);
     if entry.get("type").and_then(Value::as_str) == Some("turn_context")
         && position >= context_start
     {
@@ -2073,15 +2084,33 @@ fn apply_codex_metadata_line(
         index.context_tokens = tokens;
         index.context_window = window;
     }
-    match payload.get("type").and_then(Value::as_str) {
+    let payload_type = payload.get("type").and_then(Value::as_str);
+    match payload_type {
         Some("task_complete") | Some("turn_aborted") => {
             index.turn_ended = Some(true);
+            index.pending_input_calls.clear();
         }
         Some("task_started") => {
             index.reasoning_effort = Some(Value::Null);
             index.turn_ended = Some(false);
+            index.pending_input_calls.clear();
         }
         _ => {}
+    }
+    let call_id = payload
+        .get("call_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty() && jssemantics::utf16_len(id) <= 256)
+        .unwrap_or("");
+    if !call_id.is_empty()
+        && payload_type == Some("function_call")
+        && payload.get("name").and_then(Value::as_str) == Some("request_user_input")
+    {
+        if index.pending_input_calls.len() < CODEX_MAX_PENDING_INPUT_CALLS {
+            index.pending_input_calls.insert(call_id.to_string());
+        }
+    } else if !call_id.is_empty() && payload_type == Some("function_call_output") {
+        index.pending_input_calls.remove(call_id);
     }
 }
 
@@ -2418,6 +2447,9 @@ fn codex_evidence(index: &CodexTranscriptIndex) -> CodexTranscriptEvidence {
         latest_model: index.latest_model.clone(),
         reasoning_effort: index.reasoning_effort.clone(),
         turn_ended: index.turn_ended,
+        waiting_for_input: Some(
+            index.turn_ended != Some(true) && !index.pending_input_calls.is_empty(),
+        ),
         prompt_cache_observed: true,
         context_observed: index.context_observed,
         context_tokens: index.context_tokens,
@@ -5913,6 +5945,15 @@ fn resolve_codex_titles(
                 None
             }
         });
+        answer.waiting_for_input = scan
+            .and_then(|evidence| evidence.waiting_for_input)
+            .or_else(|| {
+                if use_retained {
+                    retained.and_then(|evidence| evidence.waiting_for_input)
+                } else {
+                    None
+                }
+            });
         let context = scan
             .filter(|evidence| evidence.context_observed)
             .map(|evidence| (evidence.context_tokens, evidence.context_window))
@@ -5957,6 +5998,7 @@ fn resolve_codex_titles(
             || answer.context.is_some()
             || answer.turn_state_authoritative
             || answer.turn_ended.is_some()
+            || answer.waiting_for_input.is_some()
             || answer.project.is_some()
             || answer.started_at.is_some()
             || answer.last_used_at.is_some()
@@ -7708,6 +7750,11 @@ fn insert_transcript_evidence_into_row(
             normalized_claude_prompt_cache(cache),
         );
     }
+    if client == "codex"
+        && let Some(waiting) = answer.waiting_for_input
+    {
+        row.insert(String::from("waitingForInput"), Value::Bool(waiting));
+    }
     if let Some((tokens, window)) = answer.context
         && (client == "catpaw"
             || should_read_claude_context(claude_row_last_used_ms(row), metadata_now_ms))
@@ -7737,6 +7784,9 @@ fn insert_turn_metadata(meta: &mut Map<String, Value>, answer: &TitleAnswer) {
     if let Some((tokens, window)) = answer.context {
         meta.insert(String::from("contextTokens"), json_scalar_number(tokens));
         meta.insert(String::from("contextWindow"), json_scalar_number(window));
+    }
+    if let Some(waiting) = answer.waiting_for_input {
+        meta.insert(String::from("waitingForInput"), Value::Bool(waiting));
     }
     if !answer.turn_state_authoritative {
         return;
@@ -9577,6 +9627,228 @@ mod tests {
     }
 
     #[test]
+    fn codex_waiting_for_input_tracks_js_request_answer_and_turn_boundaries() {
+        let root = temp_root("codex-waiting-transitions");
+        let id = codex_fixture_id();
+        let question = |call_id: &str| {
+            codex_line(
+                "response_item",
+                &format!(
+                    "{{\"type\":\"function_call\",\"name\":\"request_user_input\",\"call_id\":\"{call_id}\",\"arguments\":\"{{\\\"prompt\\\":\\\"private input request\\\"}}\"}}"
+                ),
+            )
+        };
+        let output = |call_id: &str, output_field: &str| {
+            codex_line(
+                "response_item",
+                &format!(
+                    "{{\"type\":\"function_call_output\",\"call_id\":\"{call_id}\"{output_field}}}"
+                ),
+            )
+        };
+        let file = write_codex_transcript(
+            &root,
+            &id,
+            format!(
+                "{}{}",
+                codex_line("event_msg", "{\"type\":\"task_started\"}"),
+                question("call-1")
+            )
+            .as_bytes(),
+        );
+        let mut cache = CodexTitleCache::default();
+        let waiting = |cache: &mut CodexTitleCache, file: &Path| {
+            scan_codex_transcript_evidence(file, cache)
+                .unwrap()
+                .waiting_for_input
+        };
+        assert_eq!(waiting(&mut cache, &file), Some(true));
+        let append = |bytes: String| {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .unwrap()
+                .write_all(bytes.as_bytes())
+                .unwrap();
+        };
+        append(output("unrelated", ",\"output\":\"done\""));
+        assert_eq!(waiting(&mut cache, &file), Some(true));
+        append(output("call-1", ""));
+        assert_eq!(
+            waiting(&mut cache, &file),
+            Some(false),
+            "any function_call_output with the matching call_id is an answer"
+        );
+        append(output("call-1", ",\"output\":null"));
+        assert_eq!(waiting(&mut cache, &file), Some(false));
+        append(question("call-2"));
+        assert_eq!(waiting(&mut cache, &file), Some(true));
+        append(codex_line("event_msg", "{\"type\":\"turn_aborted\"}"));
+        assert_eq!(waiting(&mut cache, &file), Some(false));
+        append(codex_line("event_msg", "{\"type\":\"task_started\"}"));
+        append(question("call-3"));
+        assert_eq!(waiting(&mut cache, &file), Some(true));
+        append(codex_line("event_msg", "{\"type\":\"task_complete\"}"));
+        assert_eq!(waiting(&mut cache, &file), Some(false));
+        append(codex_line("event_msg", "{\"type\":\"task_started\"}"));
+        append(question("truncate-reset"));
+        assert_eq!(waiting(&mut cache, &file), Some(true));
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(
+            waiting(&mut cache, &file),
+            Some(false),
+            "truncation resets the incremental pending-call set"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn codex_waiting_for_input_matches_js_payload_and_call_id_shapes() {
+        let root = temp_root("codex-waiting-shapes");
+        let id = codex_fixture_id();
+        let file = root.join(format!("shape-{id}.jsonl"));
+        let scan = |bytes: String| {
+            std::fs::write(&file, bytes).unwrap();
+            let mut cache = CodexTitleCache::default();
+            scan_codex_transcript_evidence(&file, &mut cache)
+                .unwrap()
+                .waiting_for_input
+        };
+        let enveloped = codex_line(
+            "response_item",
+            "{\"type\":\"function_call\",\"name\":\"request_user_input\",\"call_id\":\"call\"}",
+        );
+        assert_eq!(scan(enveloped), Some(true));
+        assert_eq!(
+            scan(String::from(
+                "{\"type\":\"function_call\",\"name\":\"request_user_input\",\"call_id\":\"bare\"}\n"
+            )),
+            Some(true),
+            "bare records use the root object as payload"
+        );
+        for (label, line) in [
+            (
+                "custom_tool_call",
+                String::from(
+                    "{\"type\":\"custom_tool_call\",\"name\":\"request_user_input\",\"call_id\":\"custom\"}\n",
+                ),
+            ),
+            (
+                "deeply nested",
+                String::from(
+                    "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"content\":[{\"type\":\"function_call\",\"name\":\"request_user_input\",\"call_id\":\"nested\"}]}}\n",
+                ),
+            ),
+            (
+                "payload without type",
+                String::from(
+                    "{\"type\":\"response_item\",\"payload\":{\"name\":\"request_user_input\",\"call_id\":\"missing-type\"}}\n",
+                ),
+            ),
+            (
+                "array payload",
+                String::from(
+                    "{\"type\":\"function_call\",\"name\":\"request_user_input\",\"call_id\":\"array\",\"payload\":[]}\n",
+                ),
+            ),
+            (
+                "camel callId",
+                String::from(
+                    "{\"type\":\"function_call\",\"name\":\"request_user_input\",\"callId\":\"camel\"}\n",
+                ),
+            ),
+        ] {
+            assert_eq!(scan(line), Some(false), "{label}");
+        }
+        assert_eq!(
+            scan(String::from(
+                "{\"type\":\"function_call\",\"name\":\"request_user_input\",\"call_id\":\"null-payload\",\"payload\":null}\n"
+            )),
+            Some(true),
+            "null payload falls back to the root record"
+        );
+        let id256 = "x".repeat(256);
+        let id257 = "x".repeat(257);
+        assert_eq!(
+            scan(format!(
+                "{{\"type\":\"function_call\",\"name\":\"request_user_input\",\"call_id\":\"{id256}\"}}\n"
+            )),
+            Some(true)
+        );
+        assert_eq!(
+            scan(format!(
+                "{{\"type\":\"function_call\",\"name\":\"request_user_input\",\"call_id\":\"{id257}\"}}\n"
+            )),
+            Some(false)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn codex_waiting_for_input_bounds_pending_calls_and_ignores_oversized_records() {
+        let root = temp_root("codex-waiting-bounds");
+        let id = codex_fixture_id();
+        let mut transcript = codex_line("event_msg", "{\"type\":\"task_started\"}");
+        for index in 0..33 {
+            transcript.push_str(&codex_line(
+                "response_item",
+                &format!(
+                    "{{\"type\":\"function_call\",\"name\":\"request_user_input\",\"call_id\":\"call-{index}\"}}"
+                ),
+            ));
+        }
+        for index in 0..32 {
+            transcript.push_str(&codex_line(
+                "response_item",
+                &format!(
+                    "{{\"type\":\"function_call_output\",\"call_id\":\"call-{index}\",\"output\":null}}"
+                ),
+            ));
+        }
+        let file = write_codex_transcript(&root, &id, transcript.as_bytes());
+        let mut cache = CodexTitleCache::default();
+        assert_eq!(
+            scan_codex_transcript_evidence(&file, &mut cache)
+                .unwrap()
+                .waiting_for_input,
+            Some(false),
+            "the 33rd pending call is outside the JS cap and cannot remain after the first 32 resolve"
+        );
+
+        let padding = "x".repeat(70_000);
+        let oversized_question = format!(
+            "{{\"type\":\"function_call\",\"name\":\"request_user_input\",\"call_id\":\"oversized-question\",\"arguments\":\"{padding}\"}}\n"
+        );
+        assert!(oversized_question.len() > CODEX_MAX_METADATA_LINE_BYTES);
+        std::fs::write(&file, &oversized_question).unwrap();
+        let mut fresh = CodexTitleCache::default();
+        assert_eq!(
+            scan_codex_transcript_evidence(&file, &mut fresh)
+                .unwrap()
+                .waiting_for_input,
+            Some(false),
+            "an oversized question is not evidence"
+        );
+        let mut transcript = codex_line(
+            "response_item",
+            "{\"type\":\"function_call\",\"name\":\"request_user_input\",\"call_id\":\"pending\"}",
+        );
+        transcript.push_str(&format!(
+            "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"pending\",\"output\":\"{padding}\"}}}}\n"
+        ));
+        std::fs::write(&file, transcript).unwrap();
+        let mut fresh = CodexTitleCache::default();
+        assert_eq!(
+            scan_codex_transcript_evidence(&file, &mut fresh)
+                .unwrap()
+                .waiting_for_input,
+            Some(true),
+            "an oversized answer line is skipped whole, so it does not clear the pending call"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn codex_effort_normalization_legacy_fallback_and_nested_rejection() {
         let root = temp_root("codex-effort-normalization");
         let id = codex_fixture_id();
@@ -9942,6 +10214,110 @@ mod tests {
     }
 
     #[test]
+    fn codex_waiting_for_input_row_lifecycle_retention_and_recency_gate() {
+        crate::testprobe::clear();
+        let root = temp_root("codex-waiting-row-lifecycle");
+        let id = codex_fixture_id();
+        let question = codex_line(
+            "response_item",
+            "{\"type\":\"function_call\",\"name\":\"request_user_input\",\"call_id\":\"lifecycle\"}",
+        );
+        let file = write_codex_transcript(
+            &root,
+            &id,
+            format!(
+                "{}{}",
+                codex_line("event_msg", "{\"type\":\"task_started\"}"),
+                question
+            )
+            .as_bytes(),
+        );
+        let last_used = "2026-01-02T03:04:06.000Z";
+        let last_ms = jssemantics::parse_lenient_date_ms(last_used).unwrap();
+        let mut periods = Map::new();
+        periods.insert(String::from("today"), serde_json::json!({"sessions": {
+            format!("codex:{id}"): {"client":"codex","sessionId":id,"totalTokens":1,"costUsd":0.25,"lastUsedAt":last_used}
+        }}));
+        let env = HashMap::new();
+        let mut cache = SessionTitleCache::default();
+        let mut state = SessionTitleState::default();
+        let apply_at = |periods: &mut Map<String, Value>,
+                        cache: &mut SessionTitleCache,
+                        state: &mut SessionTitleState,
+                        now: i64| {
+            apply_session_title_metadata_with_cache_projects_and_now(
+                periods,
+                &root,
+                &env,
+                state,
+                true,
+                cache,
+                CatalogProjectContext {
+                    resolve_projects: false,
+                    data_dir: &root,
+                    windows_file_urls: false,
+                },
+                now,
+            );
+        };
+        let key = format!("codex:{id}");
+        apply_at(&mut periods, &mut cache, &mut state, last_ms + 1_800_000);
+        let row = &periods["today"]["sessions"][&key];
+        assert_eq!(row["waitingForInput"], true);
+        assert_eq!(row["totalTokens"], 1);
+        assert_eq!(row["costUsd"], 0.25);
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(
+                codex_line(
+                    "response_item",
+                    "{\"type\":\"function_call_output\",\"call_id\":\"lifecycle\",\"output\":null}",
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        apply_at(&mut periods, &mut cache, &mut state, last_ms + 1_800_000);
+        assert_eq!(
+            periods["today"]["sessions"][&key]["waitingForInput"], false,
+            "a successful false reading explicitly overrides the previous true"
+        );
+
+        std::fs::remove_file(&file).unwrap();
+        apply_at(&mut periods, &mut cache, &mut state, last_ms + 1_800_000);
+        assert_eq!(
+            periods["today"]["sessions"][&key]["waitingForInput"], false,
+            "missing transcripts retain the last successful boolean across ticks"
+        );
+
+        write_codex_transcript(
+            &root,
+            &id,
+            codex_line(
+                "response_item",
+                "{\"type\":\"message\",\"text\":\"unrelated\"}",
+            )
+            .as_bytes(),
+        );
+        periods["today"]["sessions"][&key]["waitingForInput"] = Value::Bool(true);
+        crate::testprobe::clear();
+        apply_at(&mut periods, &mut cache, &mut state, last_ms + 1_800_001);
+        assert_eq!(
+            periods["today"]["sessions"][&key]["waitingForInput"], true,
+            "outside the recency gate an absent reading never clears the row"
+        );
+        assert!(!crate::testprobe::snapshot().contains(&"codex-transcript-opened"));
+        assert_eq!(periods["today"]["sessions"][&key]["totalTokens"], 1);
+        assert_eq!(periods["today"]["sessions"][&key]["costUsd"], 0.25);
+        let serialized = serde_json::to_string(&periods).unwrap()
+            + &serde_json::to_string(&state.metadata_cache).unwrap();
+        assert!(!serialized.contains("unrelated"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn codex_latest_model_oversized_envelopes_and_token_count_cannot_restore() {
         for envelope in ["type-first", "timestamp-first", "paginated"] {
             let root = temp_root(&format!("codex-oversized-{envelope}"));
@@ -10215,6 +10591,43 @@ mod tests {
         assert_eq!(row["promptCache"], Value::Null);
         assert_eq!(row["cacheReadTokens"], 900);
         assert!(!crate::testprobe::snapshot().contains(&"codex-transcript-opened"));
+    }
+
+    #[test]
+    fn codex_waiting_for_input_anchor_seed_survives_missing_transcript_without_other_evidence() {
+        let root = temp_root("codex-waiting-anchor-seed");
+        let id = codex_fixture_id();
+        let now = jssemantics::parse_lenient_date_ms("2026-01-02T03:04:06.000Z").unwrap();
+        let anchor = serde_json::json!({"sessions": {
+            format!("codex:{id}"): {"client":"codex","sessionId":id,"waitingForInput":true}
+        }});
+        let mut cache = SessionTitleCache::default();
+        cache.seed_codex_transcript_fallbacks(&[&anchor]);
+        let mut periods = Map::new();
+        periods.insert(String::from("today"), serde_json::json!({"sessions": {
+            format!("codex:{id}"): {"client":"codex","sessionId":id,"totalTokens":1,"lastUsedAt":"2026-01-02T03:04:06.000Z"}
+        }}));
+        let env = HashMap::new();
+        let mut state = SessionTitleState::default();
+        apply_session_title_metadata_with_cache_projects_and_now(
+            &mut periods,
+            &root,
+            &env,
+            &mut state,
+            true,
+            &mut cache,
+            CatalogProjectContext {
+                resolve_projects: false,
+                data_dir: &root,
+                windows_file_urls: false,
+            },
+            now,
+        );
+        assert_eq!(
+            periods["today"]["sessions"][format!("codex:{id}")]["waitingForInput"],
+            true
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -10715,6 +11128,56 @@ mod tests {
         assert!(!serialized.contains("private user prompt"));
         assert!(!serialized.contains("private assistant content"));
         assert!(!serialized.contains("/private/project"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn codex_waiting_for_input_compressed_frames_and_fail_closed() {
+        let root = temp_root("codex-waiting-compressed");
+        let id = codex_fixture_id();
+        let question = zstd_frame(
+            b"{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"request_user_input\",\"call_id\":\"compressed\"}}\n",
+        );
+        let mut open =
+            zstd_frame(b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n");
+        open.extend_from_slice(&question);
+        let file = write_codex_compressed_transcript(&root, &id, &open);
+        let mut cache = CodexTitleCache::default();
+        assert_eq!(
+            scan_codex_transcript_evidence(&file, &mut cache)
+                .unwrap()
+                .waiting_for_input,
+            Some(true)
+        );
+
+        let mut resolved = open.clone();
+        resolved.extend_from_slice(&zstd_frame(
+            b"{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"compressed\",\"output\":null}}\n",
+        ));
+        std::fs::write(&file, resolved).unwrap();
+        let mut cache = CodexTitleCache::default();
+        assert_eq!(
+            scan_codex_transcript_evidence(&file, &mut cache)
+                .unwrap()
+                .waiting_for_input,
+            Some(false)
+        );
+
+        std::fs::write(&file, zstd_frame(b"")).unwrap();
+        let mut cache = CodexTitleCache::default();
+        assert_eq!(
+            scan_codex_transcript_evidence(&file, &mut cache)
+                .unwrap()
+                .waiting_for_input,
+            Some(false),
+            "a valid empty compressed frame is a successful empty scan, not invented input"
+        );
+        std::fs::write(&file, b"torn zstd bytes").unwrap();
+        let mut cache = CodexTitleCache::default();
+        assert!(
+            scan_codex_transcript_evidence(&file, &mut cache).is_none(),
+            "corrupt compressed input fails closed with no partial waiting evidence"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -6648,6 +6648,7 @@ else:
         let initial_transcript = concat!(
             "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"/workspace/codex-watch-project\"}}\n",
             "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"request_user_input\",\"call_id\":\"watch-input\",\"arguments\":\"private input request\"}}\n",
             "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.1-codex\",\"effort\":\"high\",\"instructions\":\"private instructions\"}}\n",
             "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"total_tokens\":60},\"model_context_window\":100}},\"timestamp\":\"__ACTIVITY__\"}\n"
         ).replace("__ACTIVITY__", &initial_activity);
@@ -6695,6 +6696,10 @@ else:
                 "{period}: task_started is an open turn"
             );
             assert_eq!(
+                row["waitingForInput"], true,
+                "{period}: unresolved input request propagates"
+            );
+            assert_eq!(
                 row["latestModel"], "gpt-5.1-codex",
                 "{period}: model propagates"
             );
@@ -6722,6 +6727,8 @@ else:
         }
         let wire = serde_json::to_string(&initial.summary).unwrap();
         assert!(!wire.contains("private instructions"));
+        assert!(!wire.contains("private input request"));
+        assert!(!wire.contains("watch-input"));
         assert!(!wire.contains("/workspace/codex-watch-project"));
 
         std::fs::OpenOptions::new()
@@ -6744,6 +6751,10 @@ else:
             assert_eq!(
                 row["turnEnded"], true,
                 "{period}: task_complete reaches wider periods on a watch tick"
+            );
+            assert_eq!(
+                row["waitingForInput"], false,
+                "{period}: the turn boundary explicitly clears waiting input"
             );
             assert_eq!(
                 row["lastUsedAt"],
@@ -6769,6 +6780,10 @@ else:
                 "{period}: missing transcript retains evidence"
             );
             assert_eq!(row["latestModel"], "gpt-5.1-codex");
+            assert_eq!(
+                row["waitingForInput"], false,
+                "{period}: missing transcript retains waiting evidence"
+            );
             assert_eq!(row["reasoningEffort"], "high");
             assert_eq!(row["contextTokens"], 60);
             assert_eq!(row["promptCache"], serde_json::Value::Null);
@@ -6803,6 +6818,10 @@ else:
                 "{period}: anchor rows seed the cold missing-transcript fallback"
             );
             assert_eq!(cold_row["latestModel"], "gpt-5.1-codex");
+            assert_eq!(
+                cold_row["waitingForInput"], false,
+                "{period}: anchor rows seed waiting evidence"
+            );
             assert_eq!(cold_row["reasoningEffort"], "high");
             assert_eq!(cold_row["promptCache"], serde_json::Value::Null);
             assert_eq!(cold_row["contextTokens"], 60);
@@ -7758,6 +7777,7 @@ else:
         let plain = concat!(
             "{\"type\":\"session_meta\",\"payload\":{\"id\":\"123e4567-e89b-42d3-a456-426614174000\",\"cwd\":\"/private/project\"}}\n",
             "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"request_user_input\",\"call_id\":\"compressed-input\",\"arguments\":\"private compressed input request\"}}\n",
             "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.1-codex\",\"effort\":\"high\",\"instructions\":\"private instructions\"}}\n",
             "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"output\":\"private tool output\"}}\n",
             "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"text\":\"private user prompt\"}]}}\n",
@@ -7793,6 +7813,7 @@ else:
             assert_eq!(row["latestModel"], "gpt-5.1-codex", "{period}");
             assert_eq!(row["reasoningEffort"], "high", "{period}");
             assert_eq!(row["turnEnded"], false, "{period}");
+            assert_eq!(row["waitingForInput"], true, "{period}");
             assert_eq!(row["contextTokens"], 60, "{period}");
             assert_eq!(row["contextWindow"], 100, "{period}");
             assert_eq!(row["promptCache"], Value::Null, "{period}");
@@ -7823,6 +7844,8 @@ else:
         );
         for private in [
             "private instructions",
+            "private compressed input request",
+            "compressed-input",
             "private tool output",
             "private user prompt",
             "private assistant content",
