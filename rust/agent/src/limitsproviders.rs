@@ -53,6 +53,9 @@ const MISTRAL_ADMIN_ORIGIN: &str = "https://admin.mistral.ai";
 const MISTRAL_VIBE_URL: &str = "https://console.mistral.ai/api-ui/trpc/billing.vibeUsage?batch=1&input=%7B%220%22%3A%7B%22json%22%3Anull%2C%22meta%22%3A%7B%22values%22%3A%5B%22undefined%22%5D%2C%22v%22%3A1%7D%7D%7D";
 const MISTRAL_FETCH_TIMEOUT_MS: u64 = 15_000;
 const MISTRAL_REQUEST_TIMEOUT_MS: u64 = 4_000;
+const QODER_GLOBAL_ORIGIN: &str = "https://qoder.com";
+const QODER_CN_ORIGIN: &str = "https://qoder.com.cn";
+const QODER_FETCH_TIMEOUT_MS: u64 = 12_000;
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
 pub fn production_registry() -> LimitsFetcherRegistry {
@@ -90,9 +93,14 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
         String::from(STEPFUN_REFRESH_URL),
     );
     let mistral = mistral_registry(
-        env,
+        env.clone(),
         String::from(MISTRAL_ADMIN_ORIGIN),
         String::from(MISTRAL_VIBE_URL),
+    );
+    let qoder = qoder_registry(
+        env,
+        String::from(QODER_GLOBAL_ORIGIN),
+        String::from(QODER_CN_ORIGIN),
     );
     Arc::new(move |provider| {
         openrouter(provider)
@@ -104,6 +112,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| commandcode(provider))
             .or_else(|| stepfun(provider))
             .or_else(|| mistral(provider))
+            .or_else(|| qoder(provider))
     })
 }
 
@@ -456,6 +465,787 @@ pub fn mistral_registry_with_timeouts(
     registry_from_fetchers(vec![("mistral", fetcher)])
 }
 
+/// Endpoint-injectable construction used by the local HTTP fixture tests.
+/// Production uses the constant origins above; this is not a user-facing override.
+pub fn qoder_registry(
+    env: HashMap<String, String>,
+    global_origin: String,
+    cn_origin: String,
+) -> LimitsFetcherRegistry {
+    qoder_registry_with_timeout(env, global_origin, cn_origin, QODER_FETCH_TIMEOUT_MS)
+}
+
+pub fn qoder_registry_with_timeout(
+    env: HashMap<String, String>,
+    global_origin: String,
+    cn_origin: String,
+    fetch_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_follow_redirect();
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let global_origin = global_origin.clone();
+        let cn_origin = cn_origin.clone();
+        Box::pin(async move {
+            fetch_qoder(
+                request,
+                context,
+                env,
+                http,
+                QoderProbeConfig {
+                    global_origin,
+                    cn_origin,
+                    fetch_timeout_ms,
+                },
+            )
+            .await
+        })
+    });
+    registry_from_fetchers(vec![("qoder", fetcher)])
+}
+
+struct QoderProbeConfig {
+    global_origin: String,
+    cn_origin: String,
+    fetch_timeout_ms: u64,
+}
+
+struct QoderIdentity {
+    account_key: String,
+    portable: bool,
+    aliases: Vec<String>,
+}
+
+#[derive(Clone)]
+struct QoderSummary {
+    used: f64,
+    total: f64,
+    remaining: f64,
+    usage_percentage: f64,
+}
+
+struct QoderHttpResult {
+    status: u16,
+    body: Option<Value>,
+}
+
+fn qoder_cookie(env: &HashMap<String, String>, explicit: Option<&str>) -> Option<String> {
+    clean_secret(explicit)
+        .or_else(|| clean_secret(env.get("QODER_COOKIE").map(String::as_str)))
+        .or_else(|| clean_secret(env.get("TOKEN_MONITOR_QODER_COOKIE").map(String::as_str)))
+}
+
+fn qoder_site(config: &Value, env: &HashMap<String, String>) -> String {
+    let explicit = config.get("qoderSite").cloned();
+    let site = env
+        .get("QODER_SITE")
+        .map(|value| Value::String(value.clone()));
+    let monitored = env
+        .get("TOKEN_MONITOR_QODER_SITE")
+        .map(|value| Value::String(value.clone()));
+    let mut selected = Value::Null;
+    for candidate in [explicit, site, monitored] {
+        if let Some(value) = candidate.filter(jssemantics::truthy) {
+            selected = value;
+            break;
+        }
+    }
+    let value = trim_js(&jssemantics::string_convert(&selected)).to_lowercase();
+    if value == "cn" || value == "china" || value.contains("qoder.com.cn") {
+        String::from("cn")
+    } else {
+        String::from("global")
+    }
+}
+
+fn qoder_origin<'a>(config: &'a QoderProbeConfig, site: &str) -> &'a str {
+    if site == "cn" {
+        &config.cn_origin
+    } else {
+        &config.global_origin
+    }
+}
+
+fn qoder_read<'a>(object: Option<&'a Value>, camel: &str, snake: &str) -> Option<&'a Value> {
+    let object = object?;
+    let direct = object.get(camel);
+    if direct.is_some_and(|value| !value.is_null()) {
+        direct
+    } else {
+        object.get(snake)
+    }
+}
+
+fn qoder_payload(body: Option<&Value>) -> Option<&Value> {
+    let body = body?;
+    let data = body.get("data");
+    if data.is_some_and(|value| value.is_object() || value.is_array()) {
+        data
+    } else {
+        Some(body)
+    }
+}
+
+fn qoder_payload_user_id(body: Option<&Value>) -> String {
+    let payload = qoder_payload(body);
+    trim_js(&js_string_or_empty(qoder_read(
+        payload, "userId", "user_id",
+    )))
+    .to_string()
+}
+
+fn qoder_decode_uri_component(text: &str) -> Option<String> {
+    let input = text.as_bytes();
+    let mut output = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        if input[index] != b'%' {
+            output.push(input[index]);
+            index += 1;
+            continue;
+        }
+        if index + 2 >= input.len() {
+            return None;
+        }
+        let hex = std::str::from_utf8(&input[index + 1..index + 3]).ok()?;
+        let byte = u8::from_str_radix(hex, 16).ok()?;
+        output.push(byte);
+        index += 3;
+    }
+    String::from_utf8(output).ok()
+}
+
+fn qoder_cookie_user_id(cookie: &str) -> String {
+    for part in cookie.split(';') {
+        let Some(index) = part.find('=') else {
+            continue;
+        };
+        if trim_js(&part[..index]) != "qoderuid" {
+            continue;
+        }
+        let raw = trim_js(&part[index + 1..]);
+        return qoder_decode_uri_component(raw).unwrap_or_else(|| String::from(raw));
+    }
+    String::new()
+}
+
+fn qoder_account_identity(
+    body: Option<&Value>,
+    shared_body: Option<&Value>,
+    cookie: &str,
+    site: &str,
+) -> QoderIdentity {
+    let cookie_key = hash_key(&["qoder", cookie]);
+    let user_id = {
+        let payload_id = qoder_payload_user_id(body);
+        if !payload_id.is_empty() {
+            payload_id
+        } else {
+            let shared_id = qoder_payload_user_id(shared_body);
+            if !shared_id.is_empty() {
+                shared_id
+            } else {
+                qoder_cookie_user_id(cookie)
+            }
+        }
+    };
+    if user_id.is_empty() {
+        return QoderIdentity {
+            account_key: cookie_key,
+            portable: false,
+            aliases: Vec::new(),
+        };
+    }
+    let account_key = hash_key(&["qoder", site, &format!("user:{user_id}")]);
+    let aliases = if account_key == cookie_key {
+        Vec::new()
+    } else {
+        vec![cookie_key]
+    };
+    QoderIdentity {
+        account_key,
+        portable: true,
+        aliases,
+    }
+}
+
+fn replace_character_runs(text: &str, replacement: char, matches: fn(char) -> bool) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut in_run = false;
+    for char in text.chars() {
+        if matches(char) {
+            if !in_run {
+                output.push(replacement);
+                in_run = true;
+            }
+        } else {
+            output.push(char);
+            in_run = false;
+        }
+    }
+    output
+}
+
+fn strip_ascii_prefix_case_insensitive<'a>(text: &'a str, prefix: &str) -> &'a str {
+    if text.len() >= prefix.len() && text[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        &text[prefix.len()..]
+    } else {
+        text
+    }
+}
+
+fn ascii_at(text: &str, index: usize, needle: &str) -> bool {
+    text.as_bytes()
+        .get(index..index + needle.len())
+        .is_some_and(|bytes| bytes.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn replace_pro_plus(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let matched = js_ascii_boundary(bytes, cursor) && ascii_at(text, cursor, "pro") && {
+            let mut end = cursor + 3;
+            let mut spaces = 0;
+            while let Some(char) = text.get(end..).and_then(|rest| rest.chars().next()) {
+                if !js_whitespace(char) {
+                    break;
+                }
+                spaces += 1;
+                end += char.len_utf8();
+            }
+            spaces > 0 && ascii_at(text, end, "plus") && js_ascii_boundary(bytes, end + 4) && {
+                end += 4;
+                output.push_str("Pro+");
+                cursor = end;
+                true
+            }
+        };
+        if matched {
+            continue;
+        }
+        let char = text[cursor..].chars().next().expect("cursor in bounds");
+        output.push(char);
+        cursor += char.len_utf8();
+    }
+    output
+}
+
+fn qoder_plan_text(value: Option<&Value>) -> String {
+    let converted = js_string_or_empty(value);
+    let raw = trim_js(&converted);
+    if raw.is_empty() {
+        return String::new();
+    }
+    let without_organization = if raw.len() >= "ORGANIZATION_PLAN_TIER_".len()
+        && raw[.."ORGANIZATION_PLAN_TIER_".len()].eq_ignore_ascii_case("ORGANIZATION_PLAN_TIER_")
+    {
+        format!("PLAN_TIER_{}", &raw["ORGANIZATION_PLAN_TIER_".len()..])
+    } else {
+        String::from(raw)
+    };
+    let without_tier = strip_ascii_prefix_case_insensitive(&without_organization, "PLAN_TIER_");
+    let flattened = replace_character_runs(without_tier, ' ', |char| char == '_' || char == '-');
+    let collapsed = replace_character_runs(&flattened, ' ', js_whitespace);
+    let normalized = trim_js(&collapsed).to_lowercase();
+    let known = match normalized.as_str() {
+        "free" | "community" | "communityedition" | "community edition" => {
+            Some("Community Edition")
+        }
+        "protrial" | "pro trial" => Some("Pro Trial"),
+        "pro" => Some("Pro"),
+        "proplus" | "pro plus" | "pro+" => Some("Pro+"),
+        "ultra" => Some("Ultra"),
+        "team" | "teams" => Some("Teams"),
+        "enterprise" => Some("Enterprise"),
+        _ => None,
+    };
+    if let Some(label) = known {
+        return String::from(label);
+    }
+    let flattened = replace_character_runs(raw, ' ', |char| char == '_' || char == '-');
+    let collapsed = replace_character_runs(&flattened, ' ', js_whitespace);
+    capitalize_ascii_word_boundaries(&replace_pro_plus(&collapsed))
+}
+
+fn qoder_objectish(value: Option<&Value>) -> Option<&Value> {
+    value.filter(|value| value.is_object() || value.is_array())
+}
+
+fn qoder_first_plan_label(source: Option<&Value>) -> String {
+    if qoder_objectish(source).is_none() {
+        return String::new();
+    }
+    for field in [
+        "plan_tier",
+        "planTier",
+        "plan",
+        "tier",
+        "name",
+        "product_name",
+        "productName",
+        "subscription_type",
+        "subscriptionType",
+    ] {
+        let label = qoder_plan_text(source.and_then(|value| value.get(field)));
+        if !label.is_empty() {
+            return label;
+        }
+    }
+    String::new()
+}
+
+fn qoder_first_truthy<'a>(
+    values: impl IntoIterator<Item = Option<&'a Value>>,
+) -> Option<&'a Value> {
+    values
+        .into_iter()
+        .flatten()
+        .find(|value| jssemantics::truthy(value))
+}
+
+fn qoder_parse_plan_label(body: Option<&Value>) -> String {
+    let direct = qoder_first_plan_label(body);
+    if !direct.is_empty() {
+        return direct;
+    }
+    let data = body.and_then(|body| body.get("data"));
+    let data_label = qoder_first_plan_label(data);
+    if !data_label.is_empty() {
+        return data_label;
+    }
+    let subscription = qoder_first_truthy([
+        data.and_then(|data| data.get("subscription")),
+        body.and_then(|body| body.get("subscription")),
+    ]);
+    let subscription_label = qoder_first_plan_label(subscription);
+    if !subscription_label.is_empty() {
+        return subscription_label;
+    }
+    let current = qoder_first_truthy([
+        data.and_then(|data| data.get("current")),
+        data.and_then(|data| data.get("currentPlan")),
+        data.and_then(|data| data.get("current_plan")),
+        body.and_then(|body| body.get("current")),
+        body.and_then(|body| body.get("currentPlan")),
+        body.and_then(|body| body.get("current_plan")),
+    ]);
+    qoder_first_plan_label(current)
+}
+
+fn qoder_parse_plan_reset_at(body: Option<&Value>) -> Option<String> {
+    let payload = qoder_payload(body);
+    zai_to_iso(qoder_read(payload, "nextRefreshDate", "next_refresh_date"))
+}
+
+fn qoder_quota_summary(container: Option<&Value>) -> Option<&Value> {
+    qoder_read(container, "quotaSummary", "quota_summary")
+        .filter(|value| jssemantics::truthy(value))
+}
+
+fn qoder_parse_summary(summary: Option<&Value>) -> Option<QoderSummary> {
+    let summary = summary?;
+    let used = zai_number_or_null(qoder_read(Some(summary), "usedValue", "used_value"))?;
+    let total = zai_number_or_null(qoder_read(Some(summary), "limitValue", "limit_value"))?;
+    let explicit_remaining = zai_number_or_null(qoder_read(
+        Some(summary),
+        "remainingValue",
+        "remaining_value",
+    ));
+    if used < 0.0 || total < 0.0 {
+        return None;
+    }
+    let remaining = explicit_remaining
+        .map(|value| value.max(0.0))
+        .unwrap_or((total - used).max(0.0));
+    let explicit_percentage = zai_number_or_null(qoder_read(
+        Some(summary),
+        "usagePercentage",
+        "usage_percentage",
+    ));
+    let usage_percentage = match explicit_percentage {
+        None if total > 0.0 => used / total * 100.0,
+        Some(value) => value,
+        None => {
+            if total == 0.0 {
+                100.0
+            } else {
+                0.0
+            }
+        }
+    }
+    .clamp(0.0, 100.0);
+    Some(QoderSummary {
+        used,
+        total,
+        remaining,
+        usage_percentage,
+    })
+}
+
+fn qoder_reset_at_of(payload: Option<&Value>) -> Option<String> {
+    let raw = qoder_read(payload, "nextResetAt", "next_reset_at");
+    if raw
+        .and_then(Value::as_f64)
+        .is_some_and(|value| value <= 0.0)
+    {
+        return None;
+    }
+    zai_to_iso(raw)
+}
+
+fn qoder_credit_window(label: &str, summary: &QoderSummary, resets_at: Option<String>) -> Value {
+    let usage_percentage = if summary.total > 0.0 {
+        summary.used / summary.total * 100.0
+    } else {
+        summary.usage_percentage
+    };
+    json!({
+        "kind": "billing",
+        "label": label,
+        "used": number_json(summary.used),
+        "limit": number_json(summary.total),
+        "remaining": number_json(summary.remaining),
+        "usedPercent": number_json(usage_percentage),
+        "remainingPercent": number_json((100.0 - usage_percentage).clamp(0.0, 100.0)),
+        "resetsAt": resets_at.map_or(Value::Null, Value::String),
+        "showMeter": true
+    })
+}
+
+fn qoder_parse_usage_windows(
+    body: Option<&Value>,
+    shared_body: Option<&Value>,
+    plan_resets_at: Option<String>,
+    allow_inline_shared: bool,
+) -> Result<Vec<Value>, ()> {
+    let payload = qoder_payload(body);
+    let shared_payload = qoder_payload(shared_body);
+    let personal = qoder_parse_summary(qoder_quota_summary(qoder_read(
+        payload,
+        "totalQuota",
+        "total_quota",
+    )))
+    .ok_or(())?;
+    let shared_summary_source = if shared_body.is_none() && allow_inline_shared {
+        qoder_read(payload, "sharedQuota", "shared_quota")
+    } else {
+        qoder_read(shared_payload, "sharedQuota", "shared_quota")
+    };
+    let shared = qoder_parse_summary(qoder_quota_summary(shared_summary_source));
+    if shared_body.is_some() && shared.is_none() {
+        return Err(());
+    }
+    let mut windows = Vec::new();
+    if personal.total > 0.0 {
+        windows.push(qoder_credit_window(
+            "Credits",
+            &personal,
+            qoder_reset_at_of(payload),
+        ));
+    }
+    if let Some(shared) = shared
+        && shared.total > 0.0
+    {
+        windows.push(qoder_credit_window(
+            "Team credits",
+            &shared,
+            qoder_reset_at_of(shared_payload).or(plan_resets_at),
+        ));
+    }
+    Ok(windows)
+}
+
+fn qoder_headers(cookie: &str, origin: &str) -> Option<Vec<(&'static str, Vec<u8>)>> {
+    Some(vec![
+        ("cookie", js_byte_string(cookie)?),
+        ("accept", b"application/json, text/plain, */*".to_vec()),
+        ("accept-language", b"en-US,en;q=0.9".to_vec()),
+        ("user-agent", BROWSER_USER_AGENT.as_bytes().to_vec()),
+        ("origin", js_byte_string(origin)?),
+        (
+            "referer",
+            js_byte_string(&format!("{origin}/account/usage"))?,
+        ),
+        ("x-requested-with", b"XMLHttpRequest".to_vec()),
+        ("bx-v", b"2.5.35".to_vec()),
+    ])
+}
+
+async fn qoder_get_json(
+    http: &ProbeHttp,
+    url: &str,
+    headers: &[(&str, Vec<u8>)],
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<QoderHttpResult, HttpFailure> {
+    if context.cancel.is_cancelled() {
+        return Err(HttpFailure::transport("cancelled"));
+    }
+    let task = async {
+        let response = http.send_get_byte_headers(url, headers, context).await?;
+        let status = response.status().as_u16();
+        let body = if response.status().is_success() {
+            Some(ProbeHttp::read_json(response, context).await?)
+        } else {
+            None
+        };
+        Ok(QoderHttpResult { status, body })
+    };
+    tokio::time::timeout(tokio::time::Duration::from_millis(timeout_ms), task)
+        .await
+        .map_err(|_| HttpFailure::transport("qoder deadline"))?
+}
+
+fn normalized_qoder_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed qoder row must normalize")
+}
+
+fn finish_qoder_row(mut row: Value) -> Value {
+    if let Some(windows) = row.get_mut("windows").and_then(Value::as_array_mut) {
+        for window in windows {
+            if let Some(object) = window.as_object_mut()
+                && !object.contains_key("productId")
+            {
+                object.insert(String::from("productId"), json!("qoder"));
+            }
+        }
+    }
+    row
+}
+
+fn qoder_region(site: &str) -> &'static str {
+    if site == "cn" { "cn" } else { "global" }
+}
+
+fn qoder_error_row(status: &str, updated_at: &str, site: &str) -> Value {
+    finish_qoder_row(normalized_qoder_row(json!({
+        "provider": "qoder",
+        "source": "web",
+        "status": status,
+        "updatedAt": updated_at,
+        "windows": [],
+        "region": qoder_region(site)
+    })))
+}
+
+fn qoder_usage_error_status(status: u16) -> &'static str {
+    match status {
+        401 | 403 => "unauthorized",
+        429 => "sourceRateLimited",
+        _ => "unavailable",
+    }
+}
+
+fn qoder_personal_has_credits(body: Option<&Value>) -> bool {
+    let payload = qoder_payload(body);
+    qoder_parse_summary(qoder_quota_summary(qoder_read(
+        payload,
+        "totalQuota",
+        "total_quota",
+    )))
+    .is_some_and(|summary| summary.total > 0.0)
+}
+
+fn qoder_reports_key(row: &Value, key: &str) -> bool {
+    row.get("accountKey").and_then(Value::as_str) == Some(key)
+        || row
+            .get("accountKeyAliases")
+            .and_then(Value::as_array)
+            .is_some_and(|aliases| aliases.iter().any(|alias| alias.as_str() == Some(key)))
+}
+
+struct QoderScopeCheck {
+    key: String,
+    keyless: bool,
+}
+
+fn qoder_scope_check(config: &Value) -> Option<QoderScopeCheck> {
+    let scope = config.get("limitRefreshScope")?;
+    if scope.get("provider") != Some(&Value::String(String::from("qoder"))) {
+        return None;
+    }
+    let key_value = scope.get("accountKey")?;
+    if !jssemantics::truthy(key_value) {
+        return None;
+    }
+    let key = jssemantics::string_convert(key_value);
+    let keyless = config
+        .get("previousLimits")
+        .and_then(|previous| previous.get("providers"))
+        .and_then(Value::as_array)
+        .is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row.get("provider").and_then(Value::as_str) == Some("qoder")
+                    && qoder_reports_key(row, &key)
+            })
+        });
+    Some(QoderScopeCheck { key, keyless })
+}
+
+fn qoder_answers_scope(row: &Value, check: &QoderScopeCheck) -> bool {
+    if row.get("accountKey").is_some_and(jssemantics::truthy) {
+        qoder_reports_key(row, &check.key)
+    } else {
+        check.keyless
+    }
+}
+
+fn qoder_apply_scope(rows: Vec<Value>, config: &Value) -> Vec<Value> {
+    let Some(check) = qoder_scope_check(config) else {
+        return rows;
+    };
+    rows.into_iter()
+        .filter(|row| qoder_answers_scope(row, &check))
+        .collect()
+}
+
+fn qoder_probe_row(row: Value, config: &Value) -> ProbeOutcome {
+    ProbeOutcome::Rows(qoder_apply_scope(vec![row], config))
+}
+
+async fn fetch_qoder(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    config: QoderProbeConfig,
+) -> ProbeOutcome {
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    let explicit = request.config.get("qoderCookie").and_then(Value::as_str);
+    let site = qoder_site(&request.config, &env);
+    let Some(cookie) = qoder_cookie(&env, explicit) else {
+        return qoder_probe_row(
+            qoder_error_row("notConfigured", &updated_at, &site),
+            &request.config,
+        );
+    };
+    let origin = String::from(qoder_origin(&config, &site));
+    let Some(headers) = qoder_headers(&cookie, &origin) else {
+        return qoder_probe_row(
+            qoder_error_row("unavailable", &updated_at, &site),
+            &request.config,
+        );
+    };
+    let usage_url = format!("{origin}/api/v2/me/usages/big_model_credits");
+    let usage = match qoder_get_json(
+        &http,
+        &usage_url,
+        &headers,
+        &context,
+        config.fetch_timeout_ms,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            return qoder_probe_row(
+                qoder_error_row("unavailable", &updated_at, &site),
+                &request.config,
+            );
+        }
+    };
+    if !(200..=299).contains(&usage.status) {
+        return qoder_probe_row(
+            qoder_error_row(qoder_usage_error_status(usage.status), &updated_at, &site),
+            &request.config,
+        );
+    }
+    let usage_body = usage.body.as_ref();
+    let shared_url = format!("{origin}/api/v1/me/organization-shared-usages/big_model_credits");
+    let shared = match qoder_get_json(
+        &http,
+        &shared_url,
+        &headers,
+        &context,
+        config.fetch_timeout_ms,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            return qoder_probe_row(
+                qoder_error_row("unavailable", &updated_at, &site),
+                &request.config,
+            );
+        }
+    };
+    let shared_ok = (200..=299).contains(&shared.status);
+    if !shared_ok && shared.status != 403 && shared.status != 404 {
+        let has_personal_credits = qoder_personal_has_credits(usage_body);
+        if !(shared.status == 401 && has_personal_credits) {
+            return qoder_probe_row(
+                qoder_error_row(
+                    if shared.status == 429 {
+                        "sourceRateLimited"
+                    } else {
+                        "unavailable"
+                    },
+                    &updated_at,
+                    &site,
+                ),
+                &request.config,
+            );
+        }
+    }
+
+    let mut account_label = String::new();
+    let mut plan_resets_at = None;
+    let plan_url = format!("{origin}/api/v1/me/userplan");
+    if let Ok(plan) = qoder_get_json(
+        &http,
+        &plan_url,
+        &headers,
+        &context,
+        config.fetch_timeout_ms,
+    )
+    .await
+        && (200..=299).contains(&plan.status)
+        && let Some(plan_body) = plan.body.as_ref()
+    {
+        account_label = qoder_parse_plan_label(Some(plan_body));
+        plan_resets_at = qoder_parse_plan_reset_at(Some(plan_body));
+    }
+
+    let shared_body = if shared_ok {
+        shared.body.as_ref()
+    } else {
+        None
+    };
+    let Ok(windows) = qoder_parse_usage_windows(usage_body, shared_body, plan_resets_at, shared_ok)
+    else {
+        return qoder_probe_row(
+            qoder_error_row("unavailable", &updated_at, &site),
+            &request.config,
+        );
+    };
+    let identity = qoder_account_identity(usage_body, shared_body, &cookie, &site);
+    let mut input = Map::new();
+    input.insert(String::from("provider"), json!("qoder"));
+    input.insert(String::from("accountKey"), json!(identity.account_key));
+    if identity.portable {
+        input.insert(String::from("accountKeyPortable"), json!(true));
+    }
+    input.insert(String::from("accountKeyAliases"), json!(identity.aliases));
+    input.insert(String::from("accountLabel"), json!(account_label));
+    input.insert(String::from("source"), json!("web"));
+    input.insert(String::from("status"), json!("ok"));
+    input.insert(String::from("updatedAt"), json!(updated_at));
+    input.insert(String::from("windows"), Value::Array(windows));
+    input.insert(String::from("region"), json!(qoder_region(&site)));
+    let mut row = finish_qoder_row(normalized_qoder_row(Value::Object(input)));
+    if shared.status == 401
+        && let Some(object) = row.as_object_mut()
+    {
+        object.insert(String::from("invalidateCachedWindowLabels"), json!([]));
+    }
+    qoder_probe_row(row, &request.config)
+}
+
 fn clean_secret(value: Option<&str>) -> Option<String> {
     let mut text = trim_js(value?).to_string();
     if !text.is_empty() {
@@ -573,8 +1363,10 @@ impl ProbeHttp {
         Self {
             client: reqwest::Client::builder()
                 // Global undici fetch does not read proxy env in this headless
-                // lane; its default redirect mode is follow, capped at 20.
+                // lane; its default redirect mode is follow, capped at 20. It
+                // also does not synthesize or rewrite Referer while following.
                 .no_proxy()
+                .referer(false)
                 .redirect(reqwest::redirect::Policy::limited(20))
                 .build()
                 .map_err(|error| Arc::new(error.to_string())),
@@ -594,6 +1386,40 @@ impl ProbeHttp {
             .clone();
         let mut request = client.get(url);
         for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let response = tokio::select! {
+            () = context.cancel.cancelled() => return Err(HttpFailure::transport("cancelled")),
+            result = request.send() => result.map_err(|error| HttpFailure::transport(&error.to_string()))?,
+        };
+        let status = response.status().as_u16();
+        if status >= 400
+            && let Some(raw) = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+            && let Some(delay_ms) = parse_retry_after_header(raw, wall_now_ms())
+        {
+            (context.report_retry_after)(delay_ms);
+        }
+        Ok(response)
+    }
+
+    async fn send_get_byte_headers(
+        &self,
+        url: &str,
+        headers: &[(&str, Vec<u8>)],
+        context: &ProbeContext,
+    ) -> Result<reqwest::Response, HttpFailure> {
+        let client = self
+            .client
+            .as_ref()
+            .map_err(|error| HttpFailure::transport(error.as_str()))?
+            .clone();
+        let mut request = client.get(url);
+        for (name, value) in headers {
+            let value = reqwest::header::HeaderValue::from_bytes(value)
+                .map_err(|error| HttpFailure::transport(&error.to_string()))?;
             request = request.header(*name, value);
         }
         let response = tokio::select! {
@@ -4887,7 +5713,7 @@ fn combine_stepfun_token(
     }
 }
 
-fn stepfun_byte_string(text: &str) -> Option<Vec<u8>> {
+fn js_byte_string(text: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(text.len());
     for char in text.chars() {
         let code = char as u32;
@@ -4900,8 +5726,8 @@ fn stepfun_byte_string(text: &str) -> Option<Vec<u8>> {
 }
 
 fn stepfun_headers(token: &str, webid: &str) -> Option<Vec<(&'static str, Vec<u8>)>> {
-    let cookie = stepfun_byte_string(&format!("Oasis-Token={token}; Oasis-Webid={webid}"))?;
-    let webid = stepfun_byte_string(webid)?;
+    let cookie = js_byte_string(&format!("Oasis-Token={token}; Oasis-Webid={webid}"))?;
+    let webid = js_byte_string(webid)?;
     Some(vec![
         ("content-type", b"application/json".to_vec()),
         ("accept", b"application/json".to_vec()),
@@ -6062,6 +6888,8 @@ mod tests {
         assert!(registry("trae").is_some());
         assert!(registry("commandcode").is_some());
         assert!(registry("stepfun").is_some());
+        assert!(registry("mistral").is_some());
+        assert!(registry("qoder").is_some());
         assert!(registry("claude").is_none());
     }
 }

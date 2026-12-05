@@ -871,7 +871,8 @@ async fn mistral_dispatch_registry_regression_and_unported_ids_stay_not_configur
     ] {
         assert!(production(provider).is_some(), "{provider}");
     }
-    for provider in ["copilot", "qoder", "kimi", "devin", "typesafe"] {
+    assert!(production("qoder").is_some());
+    for provider in ["copilot", "kimi", "devin", "typesafe"] {
         assert!(production(provider).is_none(), "{provider}");
     }
 
