@@ -7,7 +7,7 @@ use crate::devicestate::{
     DevicePublication, DeviceState, DeviceStateOptions, DeviceUpdate, UpdateMeta,
 };
 use crate::hostmeta;
-use crate::limitsdriver::{self, LimitsFetcher, LimitsUpdateObserver};
+use crate::limitsdriver::{self, LimitsFetcherRegistry, LimitsUpdateObserver};
 use crate::limitsruntime::LimitsRuntimeConfig;
 use crate::ordered_sink::OrderedSink;
 use serde_json::{Map, Value};
@@ -108,14 +108,17 @@ impl DeviceRuntime {
         limits_config: Option<LimitsRuntimeConfig>,
         sink: Option<OrderedSink>,
     ) -> Self {
-        Self::start_with_fetcher(envelope, limits_config, sink, None)
+        let fetchers = limits_config
+            .as_ref()
+            .map(|_| crate::limitsproviders::production_registry());
+        Self::start_with_fetcher_registry(envelope, limits_config, sink, fetchers)
     }
 
-    pub fn start_with_fetcher(
+    pub fn start_with_fetcher_registry(
         envelope: Map<String, Value>,
         limits_config: Option<LimitsRuntimeConfig>,
         sink: Option<OrderedSink>,
-        fetcher: Option<LimitsFetcher>,
+        fetchers: Option<LimitsFetcherRegistry>,
     ) -> Self {
         let publisher = DevicePublisher::new(1, envelope, sink);
         let limits = limits_config.map(|config| {
@@ -125,7 +128,7 @@ impl DeviceRuntime {
             });
             limitsdriver::spawn_limits_runtime_with_observer(
                 config,
-                fetcher.clone(),
+                fetchers.clone(),
                 Some(observer),
             )
         });
@@ -173,6 +176,7 @@ pub fn headless_envelope(config: &crate::config::AgentConfig) -> Map<String, Val
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limitsdriver::LimitsFetcher;
     use crate::limitsruntime::ProbeOutcome;
     use crate::ordered_sink::{OrderedSink, SendFn};
     use serde_json::json;
@@ -265,11 +269,13 @@ mod tests {
         let calls = Arc::new(StdMutex::new(Vec::new()));
         let fetcher = blocking_fetcher(started_tx, release.clone(), calls.clone());
         let (sink, posts, notify) = recording_sink();
-        let runtime = DeviceRuntime::start_with_fetcher(
+        let runtime = DeviceRuntime::start_with_fetcher_registry(
             envelope(),
             Some(limits_config()),
             Some(sink),
-            Some(fetcher),
+            Some(limitsdriver::registry_from_fetchers(vec![(
+                "claude", fetcher,
+            )])),
         );
         let publisher = runtime.publisher();
 
@@ -319,11 +325,13 @@ mod tests {
         let calls = Arc::new(StdMutex::new(Vec::new()));
         let fetcher = blocking_fetcher(started_tx, release.clone(), calls.clone());
         let (sink, posts, notify) = recording_sink();
-        let runtime = DeviceRuntime::start_with_fetcher(
+        let runtime = DeviceRuntime::start_with_fetcher_registry(
             envelope(),
             Some(limits_config()),
             Some(sink),
-            Some(fetcher),
+            Some(limitsdriver::registry_from_fetchers(vec![(
+                "claude", fetcher,
+            )])),
         );
         // This synchronous queueing is the Rust equivalent of runAgentOnce
         // calling refreshLimits before the runtime's first microtask pump.
@@ -359,7 +367,8 @@ mod tests {
     async fn when_limits_settle_before_usage_once_publishes_only_the_final_first_record() {
         let config = limits_config();
         let (sink, posts, _notify) = recording_sink();
-        let runtime = DeviceRuntime::start_with_fetcher(envelope(), Some(config), Some(sink), None);
+        let runtime =
+            DeviceRuntime::start_with_fetcher_registry(envelope(), Some(config), Some(sink), None);
         let startup_once = runtime
             .queue_startup_once_refresh()
             .expect("limits runtime");

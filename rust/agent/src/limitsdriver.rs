@@ -8,15 +8,13 @@
 //! effects rewrite the deadline table and the loop sleeps until the earliest
 //! one, which makes cancellation exact without fencing tokens.
 //!
-//! The production probe seam is deliberately empty in this slice: no provider
-//! fetchers are ported yet, so every probe resolves the same way the JS
-//! collector resolves a provider without a fetcher — a single `notConfigured`
-//! row. The seam itself is the async, cancellable model the provider wave
-//! plugs into: a fetcher builds a future instead of blocking a thread, so
-//! dropping it at the hard deadline actually cancels in-flight IO, and the
-//! cancellation token mirrors the JS probe signal for cooperative unwinding
-//! of resources plain future-drop cannot reclaim (child processes). The seam
-//! accepts injected fetchers for tests.
+//! Provider fetchers are resolved through an id-keyed registry: a missing
+//! entry keeps the JS collector's missing-fetcher result — a single
+//! `notConfigured` row — while a registered provider owns only its own probe.
+//! The seam itself is async and cancellable: a fetcher builds a future instead
+//! of blocking a thread, so dropping it at the hard deadline actually cancels
+//! in-flight IO, and the cancellation token mirrors the JS probe signal for
+//! cooperative unwinding of resources plain future-drop cannot reclaim.
 
 use crate::cancellation::CancellationToken;
 use crate::limitsruntime::{
@@ -47,6 +45,9 @@ pub struct ProbeContext {
 }
 
 pub type LimitsFetcher = Arc<dyn Fn(DispatchRequest, ProbeContext) -> ProbeFuture + Send + Sync>;
+/// Fetcher lookup by provider id. A missing entry is the JS missing-fetcher
+/// path; a present entry owns that provider's probe without affecting others.
+pub type LimitsFetcherRegistry = Arc<dyn Fn(&str) -> Option<LimitsFetcher> + Send + Sync>;
 pub type LimitsUpdateObserver = Arc<dyn Fn(Value) + Send + Sync>;
 
 enum Command {
@@ -118,7 +119,7 @@ fn js_random_unit() -> f64 {
     (bits as f64) / ((1u64 << 53) as f64)
 }
 
-fn wall_now_ms() -> f64 {
+pub(crate) fn wall_now_ms() -> f64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -147,11 +148,22 @@ fn default_probe_rows(provider: &str) -> Vec<Value> {
     })]
 }
 
+/// Build an id-dispatching registry from explicit entries. Tests and the
+/// production provider wave use the same shape; cloning the Arc fetcher is
+/// cheap and keeps the lookup itself synchronous like JS object indexing.
+pub fn registry_from_fetchers(entries: Vec<(&str, LimitsFetcher)>) -> LimitsFetcherRegistry {
+    let entries: HashMap<String, LimitsFetcher> = entries
+        .into_iter()
+        .map(|(provider, fetcher)| (String::from(provider), fetcher))
+        .collect();
+    Arc::new(move |provider| entries.get(provider).cloned())
+}
+
 struct EffectDriver {
     commands: mpsc::UnboundedSender<Command>,
     snapshots: watch::Sender<Value>,
     joins: Vec<(HashSet<u64>, oneshot::Sender<()>)>,
-    fetcher: Option<LimitsFetcher>,
+    fetchers: Option<LimitsFetcherRegistry>,
     on_update: Option<LimitsUpdateObserver>,
 }
 
@@ -202,7 +214,12 @@ impl EffectDriver {
                     deadlines.remove(&TimerSlot::Retry(slot_key(&provider)));
                 }
                 Effect::Dispatch(request) => {
-                    spawn_probe(request, probe_cancel, &self.commands, self.fetcher.as_ref());
+                    spawn_probe(
+                        request,
+                        probe_cancel,
+                        &self.commands,
+                        self.fetchers.as_ref(),
+                    );
                 }
                 Effect::CancelProbe { dispatch_id } => {
                     // Cancellation is cooperative: the token mirrors the JS
@@ -275,17 +292,17 @@ impl EffectDriver {
 
 pub fn spawn_limits_runtime(
     config: LimitsRuntimeConfig,
-    fetcher: Option<LimitsFetcher>,
+    fetchers: Option<LimitsFetcherRegistry>,
 ) -> LimitsRuntimeHandle {
-    spawn_limits_runtime_with_observer(config, fetcher, None)
+    spawn_limits_runtime_with_observer(config, fetchers, None)
 }
 
 pub fn spawn_limits_runtime_with_observer(
     config: LimitsRuntimeConfig,
-    fetcher: Option<LimitsFetcher>,
+    fetchers: Option<LimitsFetcherRegistry>,
     on_update: Option<LimitsUpdateObserver>,
 ) -> LimitsRuntimeHandle {
-    spawn_limits_runtime_inner(config, fetcher, on_update, None)
+    spawn_limits_runtime_inner(config, fetchers, on_update, None)
 }
 
 /// `probe_bounds` mirrors the JS `providerPhysicalBoundMs`/`cleanupGraceMs`
@@ -293,7 +310,7 @@ pub fn spawn_limits_runtime_with_observer(
 /// observe the timeout path without a two-minute wait.
 fn spawn_limits_runtime_inner(
     config: LimitsRuntimeConfig,
-    fetcher: Option<LimitsFetcher>,
+    fetchers: Option<LimitsFetcherRegistry>,
     on_update: Option<LimitsUpdateObserver>,
     probe_bounds: Option<(f64, f64)>,
 ) -> LimitsRuntimeHandle {
@@ -322,7 +339,7 @@ fn spawn_limits_runtime_inner(
             commands: commands_for_probes,
             snapshots,
             joins: Vec::new(),
-            fetcher,
+            fetchers,
             on_update,
         };
         // `start()` queues a startup refresh, but JS does not pump it until a
@@ -422,12 +439,12 @@ fn spawn_probe(
     request: DispatchRequest,
     probe_cancel: &mut HashMap<u64, CancellationToken>,
     commands: &mpsc::UnboundedSender<Command>,
-    fetcher: Option<&LimitsFetcher>,
+    fetcher: Option<&LimitsFetcherRegistry>,
 ) {
     let dispatch_id = request.dispatch_id;
     let cancel = CancellationToken::default();
     probe_cancel.insert(dispatch_id, cancel.clone());
-    let fetcher = fetcher.cloned();
+    let fetcher = fetcher.and_then(|registry| registry(&request.provider));
     let commands = commands.clone();
     tokio::spawn(async move {
         let run = run_probe(request, fetcher, cancel).await;
@@ -571,6 +588,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn registry(fetcher: LimitsFetcher) -> Option<LimitsFetcherRegistry> {
+        Some(registry_from_fetchers(vec![("claude", fetcher)]))
+    }
+
     #[test]
     fn parse_limit_providers_defaults_to_catalog_and_filters_unknowns() {
         let catalog = limitproviders_rs::port::catalog_ids();
@@ -629,7 +650,7 @@ mod tests {
             String::from("opencodeCookie"),
             json!("sk-secret-cookie-value"),
         );
-        let handle = spawn_limits_runtime(config, Some(fetcher));
+        let handle = spawn_limits_runtime(config, registry(fetcher));
         handle.refresh(json!({}), "startup-once").await;
         let requests = captured.lock().unwrap();
         assert!(!requests.is_empty());
@@ -670,7 +691,7 @@ mod tests {
             })
         });
         let config = config_from_agent(true, "claude", "fixed", 300_000.0).expect("config");
-        let handle = spawn_limits_runtime(config, Some(fetcher));
+        let handle = spawn_limits_runtime(config, registry(fetcher));
         handle.refresh(json!({}), "startup-once").await;
         let snapshot = handle.current_snapshot();
         assert_eq!(snapshot["providers"][0]["status"], json!("rateLimited"));
@@ -714,7 +735,7 @@ mod tests {
             })
         });
         let config = config_from_agent(true, "claude", "fixed", 300_000.0).expect("config");
-        let handle = spawn_limits_runtime(config, Some(fetcher));
+        let handle = spawn_limits_runtime(config, registry(fetcher));
         handle.refresh(json!({}), "startup-once").await;
         let snapshot = handle.current_snapshot();
         assert_eq!(snapshot["providers"][0]["status"], json!("ok"));
@@ -740,7 +761,7 @@ mod tests {
             })
         });
         let config = config_from_agent(true, "claude", "fixed", 300_000.0).expect("config");
-        let handle = spawn_limits_runtime(config, Some(fetcher));
+        let handle = spawn_limits_runtime(config, registry(fetcher));
         handle.refresh(json!({}), "startup-once").await;
         let snapshot = handle.current_snapshot();
         assert_eq!(snapshot["providers"][0]["status"], json!("unavailable"));
@@ -800,7 +821,7 @@ mod tests {
             Arc::new(move |snapshot| published.lock().unwrap().push(snapshot.to_string()))
         };
         let config = config_from_agent(true, "claude", "fixed", 300_000.0).expect("config");
-        let handle = spawn_limits_runtime_with_observer(config, Some(fetcher), Some(observer));
+        let handle = spawn_limits_runtime_with_observer(config, registry(fetcher), Some(observer));
         tokio::time::timeout(std::time::Duration::from_secs(2), first_started.notified())
             .await
             .expect("first probe started");
@@ -886,7 +907,7 @@ mod tests {
             })
         };
         let config = config_from_agent(true, "claude", "fixed", 300_000.0).expect("config");
-        let handle = spawn_limits_runtime(config, Some(fetcher));
+        let handle = spawn_limits_runtime(config, registry(fetcher));
         wait_until(|| *calls.lock().unwrap() == 1, "first probe started").await;
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -933,7 +954,8 @@ mod tests {
         };
         // physical 50ms + grace 20ms: the hard deadline fires at 70ms.
         let config = config_from_agent(true, "claude", "fixed", 300_000.0).expect("config");
-        let handle = spawn_limits_runtime_inner(config, Some(fetcher), None, Some((50.0, 20.0)));
+        let handle =
+            spawn_limits_runtime_inner(config, registry(fetcher), None, Some((50.0, 20.0)));
         wait_until(
             || handle.current_snapshot()["providers"][0]["status"] == json!("error"),
             "timeout publishes as error",
@@ -965,7 +987,7 @@ mod tests {
             })
         });
         let config = config_from_agent(true, "claude", "fixed", 300_000.0).expect("config");
-        let handle = spawn_limits_runtime(config, Some(fetcher));
+        let handle = spawn_limits_runtime(config, registry(fetcher));
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
             handle.refresh(json!({}), "startup-once"),
@@ -1045,7 +1067,7 @@ mod tests {
             })
         };
         let config = config_from_agent(true, "claude", "fixed", 300_000.0).expect("config");
-        let handle = spawn_limits_runtime(config, Some(fetcher));
+        let handle = spawn_limits_runtime(config, registry(fetcher));
         wait_until(
             || stamps.lock().unwrap().len() >= 2,
             "retry probe dispatched",

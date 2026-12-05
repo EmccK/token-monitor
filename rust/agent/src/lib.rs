@@ -91,6 +91,7 @@ pub mod dshsession;
 pub mod hostmeta;
 pub mod limitsburn;
 pub mod limitsdriver;
+pub mod limitsproviders;
 pub mod limitsretry;
 pub mod limitsruntime;
 pub mod limitsscope;
