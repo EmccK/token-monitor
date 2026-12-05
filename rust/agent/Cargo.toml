@@ -31,6 +31,7 @@ history-rs = { path = "../history-rs" }
 selfsynccore-rs = { path = "../selfsynccore-rs" }
 limitscore-rs = { path = "../limitscore-rs" }
 limitproviders-rs = { path = "../limitproviders-rs" }
+limitsresetboundary-rs = { path = "../limitsresetboundary-rs" }
 reasonixsessionguard-rs = { path = "../reasonixsessionguard-rs" }
 hubdelta-rs = { path = "../hubdelta-rs" }
 fixedrangesync-rs = { path = "../fixedrangesync-rs" }

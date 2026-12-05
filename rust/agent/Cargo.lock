@@ -942,6 +942,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "limitsresetboundary-rs"
+version = "0.1.0"
+dependencies = [
+ "jssemantics",
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "link-section"
 version = "0.19.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1669,6 +1681,7 @@ dependencies = [
  "libc",
  "limitproviders-rs",
  "limitscore-rs",
+ "limitsresetboundary-rs",
  "notify",
  "reasonixpaths-rs",
  "reasonixsessionguard-rs",

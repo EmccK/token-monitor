@@ -26,6 +26,22 @@ async fn collect_and_post(
     include_history: bool,
     state: &mut token_monitor_agent::collect::CollectionState,
 ) -> Result<(), String> {
+    // runAgentOnce: the startup-once limits refresh runs concurrently with
+    // usage collection and is awaited before the record posts; its failure
+    // never fails the run.
+    let limits = token_monitor_agent::limitsdriver::config_from_agent(
+        config.limits_enabled,
+        &config.limit_providers,
+        &config.limits_refresh_mode,
+        config.limits_refresh_ms,
+    )
+    .map(token_monitor_agent::limitsdriver::spawn_limits_runtime_with_defaults);
+    let limits_refresh = limits.as_ref().map(|handle| {
+        let handle = handle.clone();
+        tokio::spawn(async move {
+            handle.refresh(serde_json::json!({}), "startup-once").await;
+        })
+    });
     let summary = token_monitor_agent::collect::collect_raw_usage_once(
         config,
         env,
@@ -39,9 +55,17 @@ async fn collect_and_post(
         .session_archive
         .as_ref()
         .ok_or_else(|| String::from("session archive runtime is unavailable"))?;
-    let summary =
+    let mut summary =
         archive.transform_summary(summary, token_monitor_agent::scan::collection_clock_ms())?;
     token_monitor_agent::collect::capture_transformed_daily_live(config, data_dir, state, &summary);
+    if let (Some(handle), Some(refresh)) = (&limits, limits_refresh) {
+        let _ = refresh.await;
+        token_monitor_agent::limitsdriver::merge_limits_into_summary(
+            &mut summary,
+            &handle.current_snapshot(),
+        );
+        handle.stop();
+    }
     let device_id = summary
         .get("deviceId")
         .and_then(Value::as_str)
@@ -172,6 +196,19 @@ async fn main() {
                     &config, &data_dir, &env, &home, platform, None,
                 );
             collection_state.session_archive = Some(archive_runtime.clone());
+            let limits = token_monitor_agent::limitsdriver::config_from_agent(
+                config.limits_enabled,
+                &config.limit_providers,
+                &config.limits_refresh_mode,
+                config.limits_refresh_ms,
+            )
+            .map(token_monitor_agent::limitsdriver::spawn_limits_runtime_with_defaults);
+            let limits_refresh = limits.as_ref().map(|handle| {
+                let handle = handle.clone();
+                tokio::spawn(async move {
+                    handle.refresh(serde_json::json!({}), "startup-once").await;
+                })
+            });
             let result = token_monitor_agent::collect::collect_raw_usage_once(
                 &config,
                 &env,
@@ -193,6 +230,20 @@ async fn main() {
                         );
                     })
             });
+            let result = match (result, limits_refresh) {
+                (Ok(mut summary), Some(refresh)) => {
+                    if let Some(handle) = &limits {
+                        let _ = refresh.await;
+                        token_monitor_agent::limitsdriver::merge_limits_into_summary(
+                            &mut summary,
+                            &handle.current_snapshot(),
+                        );
+                        handle.stop();
+                    }
+                    Ok(summary)
+                }
+                (other, _) => other,
+            };
             let close_result = archive_runtime.close();
             match (result, close_result) {
                 (Ok(summary), Ok(())) => {

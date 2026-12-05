@@ -77,6 +77,7 @@ struct RuntimeContext<'a> {
     hostname: &'a str,
     home: &'a str,
     platform: &'a str,
+    limits: Option<crate::limitsdriver::LimitsRuntimeHandle>,
 }
 
 fn plan_watch(ctx: &RuntimeContext<'_>, preferred_polling: bool) -> WatchPlan {
@@ -321,6 +322,19 @@ fn post_log(config: &AgentConfig, summary: &Value) {
             .and_then(|value| value.as_f64())
             .unwrap_or(0.0),
     );
+}
+
+/// `deviceState` wiring: the published record carries the latest committed
+/// limits snapshot as its final key. Without a runtime (disabled) the summary
+/// is posted untouched, preserving the pre-limits wire shape exactly.
+fn merge_limits_for_post(
+    mut summary: serde_json::Value,
+    limits: Option<&crate::limitsdriver::LimitsRuntimeHandle>,
+) -> serde_json::Value {
+    if let Some(handle) = limits {
+        crate::limitsdriver::merge_limits_into_summary(&mut summary, &handle.current_snapshot());
+    }
+    summary
 }
 
 async fn post_summary(
@@ -719,6 +733,7 @@ async fn scan_once_and_post(
         .expect("session archive runtime initialized above")
         .transform_summary(run.summary, now_ms())?;
     crate::collect::capture_transformed_daily_live(ctx.config, ctx.data_dir, state, &summary);
+    let summary = merge_limits_for_post(summary, ctx.limits.as_ref());
     post_summary(&ctx.title_sync, ctx.config, uploader, summary).await?;
     if let Some(revision) = revision {
         state.cursor_integration.publish(revision);
@@ -778,6 +793,7 @@ struct OwnedRuntimeContext {
     hostname: String,
     home: String,
     platform: String,
+    limits: Option<crate::limitsdriver::LimitsRuntimeHandle>,
 }
 
 impl OwnedRuntimeContext {
@@ -790,6 +806,7 @@ impl OwnedRuntimeContext {
             hostname: &self.hostname,
             home: &self.home,
             platform: &self.platform,
+            limits: self.limits.clone(),
         }
     }
 }
@@ -1138,6 +1155,18 @@ pub async fn run_continuous(
             )
             .await;
     }
+    let limits = crate::limitsdriver::config_from_agent(
+        config.limits_enabled,
+        &config.limit_providers,
+        &config.limits_refresh_mode,
+        config.limits_refresh_ms,
+    )
+    .map(|runtime_config| {
+        let handle = crate::limitsdriver::spawn_limits_runtime(runtime_config, None);
+        // Mirrors createDeviceRuntime: construction starts the runtime, which
+        // fires the startup refresh immediately and concurrently with usage.
+        handle.clone()
+    });
     let ctx = RuntimeContext {
         title_sync: Some(title_sync.clone()),
         config,
@@ -1146,6 +1175,7 @@ pub async fn run_continuous(
         hostname,
         home,
         platform,
+        limits,
     };
     let (mut watch, mut watched_directory_key, mut preferred_polling) = start_watch(&ctx).await;
     let startup_now_ms = now_ms();
@@ -1215,6 +1245,7 @@ pub async fn run_continuous(
         hostname: hostname.to_string(),
         home: home.to_string(),
         platform: platform.to_string(),
+        limits: ctx.limits.clone(),
     };
     let mut worker = spawn_tick_worker(
         owned,
@@ -1505,6 +1536,7 @@ mod tests {
         platform: &'a str,
     ) -> RuntimeContext<'a> {
         RuntimeContext {
+            limits: None,
             title_sync: None,
             config,
             env,
