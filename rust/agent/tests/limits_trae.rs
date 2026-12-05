@@ -11,7 +11,7 @@ use token_monitor_agent::limitsdriver::{
     LimitsFetcherRegistry, ProbeContext, config_from_agent, spawn_limits_runtime,
 };
 use token_monitor_agent::limitsproviders::{
-    notion_registry, opendesign_registry, openrouter_registry, trae_registry,
+    commandcode_registry, notion_registry, opendesign_registry, openrouter_registry, trae_registry,
     trae_registry_with_timeout, zaiteam_registry, zed_registry,
 };
 use token_monitor_agent::limitsruntime::{DispatchRequest, ProbeOutcome};
@@ -655,13 +655,14 @@ fn simple_fixture(path_body: Vec<(&'static str, &'static str)>) -> Fixture {
     })
 }
 
-fn combined6(
+fn combined7(
     openrouter: LimitsFetcherRegistry,
     opendesign: LimitsFetcherRegistry,
     zaiteam: LimitsFetcherRegistry,
     zed: LimitsFetcherRegistry,
     notion: LimitsFetcherRegistry,
     trae: LimitsFetcherRegistry,
+    commandcode: LimitsFetcherRegistry,
 ) -> LimitsFetcherRegistry {
     Arc::new(move |provider| {
         openrouter(provider)
@@ -670,11 +671,12 @@ fn combined6(
             .or_else(|| zed(provider))
             .or_else(|| notion(provider))
             .or_else(|| trae(provider))
+            .or_else(|| commandcode(provider))
     })
 }
 
 #[tokio::test]
-async fn six_ported_providers_dispatch_by_id_and_unported_stays_not_configured() {
+async fn seven_ported_providers_dispatch_by_id_and_unported_stays_not_configured() {
     let openrouter = simple_fixture(vec![
         (
             "/api/v1/key",
@@ -723,8 +725,12 @@ async fn six_ported_providers_dispatch_by_id_and_unported_stays_not_configured()
         json!({"Result":{"Token":"jwt"}}).to_string(),
         web_usage_body(100.0, 10.0),
     );
+    let commandcode = simple_fixture(vec![(
+        "/internal/billing/credits",
+        r#"{"credits":{"monthlyCredits":8,"purchasedCredits":0}}"#,
+    )]);
 
-    let registry = combined6(
+    let registry = combined7(
         openrouter_registry(
             HashMap::from([(
                 String::from("OPENROUTER_API_KEY"),
@@ -780,10 +786,18 @@ async fn six_ported_providers_dispatch_by_id_and_unported_stays_not_configured()
             HashMap::from([(String::from("TRAE_COOKIE"), String::from("trae-secret"))]),
             trae.base.clone(),
         ),
+        commandcode_registry(
+            HashMap::from([(
+                String::from("COMMANDCODE_COOKIE"),
+                String::from("commandcode_prod_.session_token=commandcode-secret"),
+            )]),
+            format!("{}/internal/billing/credits", commandcode.base),
+            format!("{}/internal/billing/subscriptions", commandcode.base),
+        ),
     );
     let config = config_from_agent(
         true,
-        "openrouter,opendesign,zaiteam,zed,notion,trae,claude",
+        "openrouter,opendesign,zaiteam,zed,notion,trae,commandcode,claude",
         "fixed",
         300_000.0,
     )
@@ -794,7 +808,7 @@ async fn six_ported_providers_dispatch_by_id_and_unported_stays_not_configured()
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(rows.len(), 7);
+    assert_eq!(rows.len(), 8);
     for provider in [
         "openrouter",
         "opendesign",
@@ -802,6 +816,7 @@ async fn six_ported_providers_dispatch_by_id_and_unported_stays_not_configured()
         "zed",
         "notion",
         "trae",
+        "commandcode",
     ] {
         assert_eq!(
             rows.iter()
@@ -827,6 +842,7 @@ async fn six_ported_providers_dispatch_by_id_and_unported_stays_not_configured()
         "zed-secret",
         "notion-secret",
         "trae-secret",
+        "commandcode-secret",
         "jwt",
     ] {
         assert!(!wire.contains(secret), "secret leaked: {secret}");

@@ -34,6 +34,12 @@ const NOTION_FETCH_TIMEOUT_MS: u64 = 12_000;
 const TRAE_API_ORIGIN: &str = "https://api.trae.cn";
 const TRAE_ENT_USAGE_PATH: &str = "/trae/api/v2/pay/ide_user_ent_usage";
 const TRAE_FETCH_TIMEOUT_MS: u64 = 12_000;
+const COMMANDCODE_CREDITS_URL: &str = "https://api.commandcode.ai/internal/billing/credits";
+const COMMANDCODE_SUBSCRIPTIONS_URL: &str =
+    "https://api.commandcode.ai/internal/billing/subscriptions";
+const COMMANDCODE_WEB_ORIGIN: &str = "https://commandcode.ai";
+const COMMANDCODE_FETCH_TIMEOUT_MS: u64 = 12_000;
+const COMMANDCODE_SUBSCRIPTION_TIMEOUT_MS: u64 = 6_000;
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
 pub fn production_registry() -> LimitsFetcherRegistry {
@@ -58,7 +64,12 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
         String::from(NOTION_SPACES_URL),
         String::from(NOTION_ALLOWANCE_URL),
     );
-    let trae = trae_registry(env, String::from(TRAE_API_ORIGIN));
+    let trae = trae_registry(env.clone(), String::from(TRAE_API_ORIGIN));
+    let commandcode = commandcode_registry(
+        env,
+        String::from(COMMANDCODE_CREDITS_URL),
+        String::from(COMMANDCODE_SUBSCRIPTIONS_URL),
+    );
     Arc::new(move |provider| {
         openrouter(provider)
             .or_else(|| opendesign(provider))
@@ -66,6 +77,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| zed(provider))
             .or_else(|| notion(provider))
             .or_else(|| trae(provider))
+            .or_else(|| commandcode(provider))
     })
 }
 
@@ -263,6 +275,56 @@ pub fn trae_registry_with_timeout(
         })
     });
     registry_from_fetchers(vec![("trae", fetcher)])
+}
+
+/// Endpoint-injectable construction used by the local HTTP fixture tests.
+/// Production uses the constants above; this is not a user-facing override.
+pub fn commandcode_registry(
+    env: HashMap<String, String>,
+    credits_url: String,
+    subscriptions_url: String,
+) -> LimitsFetcherRegistry {
+    commandcode_registry_with_timeouts(
+        env,
+        credits_url,
+        subscriptions_url,
+        COMMANDCODE_FETCH_TIMEOUT_MS,
+        COMMANDCODE_SUBSCRIPTION_TIMEOUT_MS,
+    )
+}
+
+pub fn commandcode_registry_with_timeouts(
+    env: HashMap<String, String>,
+    credits_url: String,
+    subscriptions_url: String,
+    fetch_timeout_ms: u64,
+    subscription_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_follow_redirect();
+    let subscription_timeout_ms = subscription_timeout_ms.min(fetch_timeout_ms);
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let credits_url = credits_url.clone();
+        let subscriptions_url = subscriptions_url.clone();
+        Box::pin(async move {
+            fetch_commandcode(
+                request,
+                context,
+                env,
+                http,
+                CommandcodeProbeConfig {
+                    credits_url,
+                    subscriptions_url,
+                    fetch_timeout_ms,
+                    subscription_timeout_ms,
+                },
+            )
+            .await
+        })
+    });
+    registry_from_fetchers(vec![("commandcode", fetcher)])
 }
 
 fn clean_secret(value: Option<&str>) -> Option<String> {
@@ -3466,6 +3528,801 @@ async fn fetch_trae(
     }
 }
 
+// ----- Command Code -----
+
+fn commandcode_session_cookie_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "__secure-commandcode_prod_.session_token"
+            | "__host-commandcode_prod_.session_token"
+            | "commandcode_prod_.session_token"
+    )
+}
+
+fn commandcode_forwarded_cookie_name(name: &str) -> bool {
+    commandcode_session_cookie_name(name)
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "__secure-commandcode_prod_.session_data"
+                | "__host-commandcode_prod_.session_data"
+                | "commandcode_prod_.session_data"
+        )
+}
+
+fn commandcode_control_character(text: &str) -> bool {
+    text.chars()
+        .any(|char| (char as u32) < 0x20 || char as u32 == 0x7f)
+}
+
+fn commandcode_clean_secret(value: Option<&Value>) -> String {
+    let Some(text) = value.and_then(Value::as_str) else {
+        return String::new();
+    };
+    let mut raw = trim_js(text).to_string();
+    if !raw.is_empty() {
+        let bytes = raw.as_bytes();
+        let first = bytes[0];
+        if (first == b'\'' || first == b'"') && first == bytes[bytes.len() - 1] {
+            raw = if raw.len() == 1 {
+                String::new()
+            } else {
+                trim_js(&raw[1..raw.len() - 1]).to_string()
+            };
+        }
+    }
+    raw
+}
+
+fn strip_commandcode_cookie_prefix(text: &str) -> &str {
+    if !text
+        .get(..6)
+        .is_some_and(|head| head.eq_ignore_ascii_case("cookie"))
+    {
+        return text;
+    }
+    let mut index = 6;
+    while let Some(char) = text[index..].chars().next() {
+        if !js_whitespace(char) {
+            break;
+        }
+        index += char.len_utf8();
+    }
+    if text[index..].starts_with(':') {
+        &text[index + 1..]
+    } else {
+        text
+    }
+}
+
+fn commandcode_cookie_pairs(value: &str) -> Vec<(String, String)> {
+    let header = trim_js(strip_commandcode_cookie_prefix(trim_js(value)));
+    if header.is_empty() {
+        return Vec::new();
+    }
+    header
+        .split(';')
+        .filter_map(|part| {
+            let separator = part.find('=')?;
+            if separator == 0 {
+                return None;
+            }
+            let name = trim_js(&part[..separator]);
+            let cookie_value = trim_js(&part[separator + 1..]);
+            if name.is_empty()
+                || !name.chars().all(cookie_name_char)
+                || cookie_value.is_empty()
+                || commandcode_control_character(cookie_value)
+            {
+                return None;
+            }
+            Some((String::from(name), String::from(cookie_value)))
+        })
+        .collect()
+}
+
+fn commandcode_looks_like_curl(raw: &str) -> bool {
+    let text = raw.trim_start_matches(js_whitespace);
+    let lower = text.to_ascii_lowercase();
+    ["curl.exe", "curl"].iter().any(|command| {
+        lower
+            .strip_prefix(command)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(js_whitespace)
+    })
+}
+
+fn commandcode_curl_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < raw.len() {
+        while let Some(char) = raw[index..].chars().next() {
+            if !js_whitespace(char) {
+                break;
+            }
+            index += char.len_utf8();
+        }
+        if index >= raw.len() {
+            break;
+        }
+        match raw.as_bytes()[index] {
+            b'\'' => {
+                let start = index + 1;
+                let end = raw[start..].find('\'').map_or(raw.len(), |at| start + at);
+                tokens.push(String::from(&raw[start..end]));
+                index = end + usize::from(end < raw.len());
+            }
+            b'"' => {
+                let start = index + 1;
+                let mut end = start;
+                let mut escaped = false;
+                while end < raw.len() {
+                    let byte = raw.as_bytes()[end];
+                    if escaped {
+                        escaped = false;
+                    } else if byte == b'\\' {
+                        escaped = true;
+                    } else if byte == b'"' {
+                        break;
+                    }
+                    end += raw[end..].chars().next().expect("in bounds").len_utf8();
+                }
+                tokens.push(String::from(&raw[start..end]));
+                index = end + usize::from(end < raw.len());
+            }
+            _ => {
+                let end = raw[index..]
+                    .find(js_whitespace)
+                    .map_or(raw.len(), |at| index + at);
+                tokens.push(String::from(&raw[index..end]));
+                index = end;
+            }
+        }
+    }
+    tokens
+}
+
+fn commandcode_curl_host(raw: &str) -> Option<String> {
+    for token in commandcode_curl_tokens(raw) {
+        let scheme = token
+            .get(..8)
+            .is_some_and(|head| head.eq_ignore_ascii_case("https://"))
+            || token
+                .get(..7)
+                .is_some_and(|head| head.eq_ignore_ascii_case("http://"));
+        if !scheme {
+            continue;
+        }
+        let url = reqwest::Url::parse(&token).ok()?;
+        return url.host_str().map(str::to_ascii_lowercase);
+    }
+    None
+}
+
+fn commandcode_shell_word(raw: &str, start: usize) -> Option<(String, usize)> {
+    if start >= raw.len() {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    if bytes[start] == b'\'' {
+        let content_start = start + 1;
+        let end = raw[content_start..]
+            .find('\'')
+            .map(|at| content_start + at)?;
+        return Some((String::from(&raw[content_start..end]), end + 1));
+    }
+    if bytes[start] == b'"' {
+        let mut value = String::new();
+        let mut index = start + 1;
+        while index < raw.len() {
+            match bytes[index] {
+                b'"' => return Some((value, index + 1)),
+                b'\\' if index + 1 < raw.len() => {
+                    index += 1;
+                    let char = raw[index..].chars().next()?;
+                    value.push(char);
+                    index += char.len_utf8();
+                }
+                _ => {
+                    let char = raw[index..].chars().next()?;
+                    value.push(char);
+                    index += char.len_utf8();
+                }
+            }
+        }
+        return None;
+    }
+    let end = raw[start..]
+        .find(js_whitespace)
+        .map_or(raw.len(), |at| start + at);
+    (end > start).then(|| (String::from(&raw[start..end]), end))
+}
+
+fn commandcode_curl_header_match_at(raw: &str, index: usize) -> Option<(String, String, usize)> {
+    let boundary = index == 0 || raw[..index].chars().next_back().is_some_and(js_whitespace);
+    if !boundary {
+        return None;
+    }
+    let (flag, mut cursor) = ["--header", "--cookie", "-H", "-b"]
+        .iter()
+        .find_map(|flag| {
+            raw[index..]
+                .strip_prefix(flag)
+                .map(|_| (*flag, index + flag.len()))
+        })?;
+    if raw[cursor..].starts_with('=') {
+        cursor += 1;
+    } else {
+        let before = cursor;
+        while let Some(char) = raw[cursor..].chars().next() {
+            if !js_whitespace(char) {
+                break;
+            }
+            cursor += char.len_utf8();
+        }
+        if cursor == before {
+            return None;
+        }
+    }
+    if raw.as_bytes().get(cursor) == Some(&b'$') {
+        cursor += 1;
+    }
+    let (value, end) = commandcode_shell_word(raw, cursor)?;
+    Some((String::from(flag), value, end))
+}
+
+fn commandcode_curl_header_arguments(raw: &str) -> Vec<(String, String)> {
+    let mut arguments = Vec::new();
+    let mut search = 0;
+    while search < raw.len() {
+        let mut index = search;
+        let mut found = None;
+        while index < raw.len() {
+            if let Some(result) = commandcode_curl_header_match_at(raw, index) {
+                found = Some(result);
+                break;
+            }
+            index += raw[index..].chars().next().expect("in bounds").len_utf8();
+        }
+        let Some((flag, value, end)) = found else {
+            break;
+        };
+        arguments.push((flag, value));
+        search = end.max(index + 1);
+    }
+    arguments
+}
+
+fn commandcode_cookie_header_from_curl(raw: &str) -> String {
+    let Some(host) = commandcode_curl_host(raw) else {
+        return String::new();
+    };
+    if !matches!(
+        host.as_str(),
+        "commandcode.ai" | "www.commandcode.ai" | "api.commandcode.ai"
+    ) {
+        return String::new();
+    }
+    for (flag, value) in commandcode_curl_header_arguments(raw) {
+        if value.is_empty() {
+            continue;
+        }
+        if flag == "-b" || flag == "--cookie" {
+            return trim_js(&value).to_string();
+        }
+        let Some(separator) = value.find(':') else {
+            continue;
+        };
+        if separator == 0 || !trim_js(&value[..separator]).eq_ignore_ascii_case("cookie") {
+            continue;
+        }
+        let header = trim_js(&value[separator + 1..]);
+        if !header.is_empty() {
+            return String::from(header);
+        }
+    }
+    String::new()
+}
+
+fn normalize_commandcode_cookie_header(value: Option<&Value>) -> String {
+    let raw = commandcode_clean_secret(value);
+    if raw.is_empty() {
+        return String::new();
+    }
+    let source = if commandcode_looks_like_curl(&raw) {
+        commandcode_cookie_header_from_curl(&raw)
+    } else {
+        raw
+    };
+    let pairs = commandcode_cookie_pairs(&source);
+    if !pairs
+        .iter()
+        .any(|(name, _)| commandcode_session_cookie_name(name))
+    {
+        return String::new();
+    }
+    pairs
+        .into_iter()
+        .filter(|(name, _)| commandcode_forwarded_cookie_name(name))
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn commandcode_cookie(env: &HashMap<String, String>, config: &Value) -> String {
+    let explicit = normalize_commandcode_cookie_header(config.get("commandcodeCookie"));
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    for name in ["COMMANDCODE_COOKIE", "TOKEN_MONITOR_COMMANDCODE_COOKIE"] {
+        let value = env.get(name).map(|text| Value::String(text.clone()));
+        let header = normalize_commandcode_cookie_header(value.as_ref());
+        if !header.is_empty() {
+            return header;
+        }
+    }
+    String::new()
+}
+
+fn commandcode_account_seed(cookie_header: &str) -> String {
+    commandcode_cookie_pairs(cookie_header)
+        .into_iter()
+        .find(|(name, _)| commandcode_session_cookie_name(name))
+        .map(|(_, value)| value)
+        .unwrap_or_else(|| String::from(cookie_header))
+}
+
+fn commandcode_number_or_null(value: Option<&Value>) -> Option<f64> {
+    match value? {
+        Value::Number(_) => {
+            let number = jssemantics::to_number(value?);
+            number.is_finite().then_some(number)
+        }
+        Value::String(text) if !trim_js(text).is_empty() => {
+            let number = jssemantics::string_to_number(text);
+            number.is_finite().then_some(number)
+        }
+        _ => None,
+    }
+}
+
+fn commandcode_to_iso(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    if let Some(numeric) = commandcode_number_or_null(Some(value)) {
+        if numeric <= 0.0 {
+            return None;
+        }
+        let milliseconds = if numeric > 20_000_000_000.0 {
+            numeric
+        } else {
+            numeric * 1000.0
+        };
+        return notion_reset_iso(milliseconds.trunc()).ok();
+    }
+    if !jssemantics::truthy(value) {
+        return None;
+    }
+    let converted = jssemantics::string_convert(value);
+    let raw = trim_js(&converted);
+    if raw.is_empty() {
+        return None;
+    }
+    let milliseconds = jssemantics::parse_lenient_date_ms(raw)?;
+    notion_reset_iso(milliseconds as f64).ok()
+}
+
+fn commandcode_nullish_field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    value.get(key).filter(|item| !item.is_null())
+}
+
+fn commandcode_nullish2<'a>(value: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> {
+    commandcode_nullish_field(value, camel).or_else(|| commandcode_nullish_field(value, snake))
+}
+
+fn commandcode_rolling_window(kind: &str, raw: Option<&Value>, minutes: f64) -> Option<Value> {
+    let raw = raw.filter(|value| value.is_object())?;
+    let cap =
+        commandcode_nullish_field(raw, "cap").or_else(|| commandcode_nullish_field(raw, "limit"));
+    let limit = commandcode_number_or_null(cap)?;
+    if limit <= 0.0 {
+        return None;
+    }
+    let used = commandcode_number_or_null(commandcode_nullish_field(raw, "used"))
+        .unwrap_or(0.0)
+        .max(0.0);
+    let reset_at = commandcode_to_iso(
+        commandcode_nullish_field(raw, "resetAt")
+            .or_else(|| commandcode_nullish_field(raw, "reset_at")),
+    );
+    Some(json!({
+        "kind": kind,
+        "used": number_json(used),
+        "limit": number_json(limit),
+        "remaining": number_json((limit - used).max(0.0)),
+        "usedPercent": number_json((used / limit * 100.0).clamp(0.0, 100.0)),
+        "resetsAt": reset_at.map_or(Value::Null, Value::String),
+        "windowMinutes": number_json(minutes),
+        "showMeter": true
+    }))
+}
+
+struct CommandcodeCredits {
+    monthly_remaining: f64,
+    purchased_credits: f64,
+    five_hour: Option<Value>,
+    weekly: Option<Value>,
+}
+
+fn parse_commandcode_credits(body: &Value) -> Result<CommandcodeCredits, ()> {
+    let credits = body
+        .get("credits")
+        .filter(|value| value.is_object())
+        .ok_or(())?;
+    let monthly_remaining = commandcode_number_or_null(commandcode_nullish2(
+        credits,
+        "monthlyCredits",
+        "monthly_credits",
+    ))
+    .ok_or(())?;
+    let nested = commandcode_nullish2(credits, "windowLimits", "window_limits");
+    let root = commandcode_nullish2(body, "windowLimits", "window_limits");
+    let window_limits = if nested.is_some_and(jssemantics::truthy) {
+        nested
+    } else if root.is_some_and(jssemantics::truthy) {
+        root
+    } else {
+        None
+    };
+    let purchased = commandcode_number_or_null(commandcode_nullish2(
+        credits,
+        "purchasedCredits",
+        "purchased_credits",
+    ))
+    .unwrap_or(0.0)
+    .max(0.0);
+    Ok(CommandcodeCredits {
+        monthly_remaining,
+        purchased_credits: purchased,
+        five_hour: commandcode_rolling_window(
+            "session",
+            window_limits.and_then(|value| commandcode_nullish2(value, "fiveHour", "five_hour")),
+            300.0,
+        ),
+        weekly: commandcode_rolling_window(
+            "weekly",
+            window_limits.and_then(|value| commandcode_nullish_field(value, "weekly")),
+            10_080.0,
+        ),
+    })
+}
+
+struct CommandcodeSubscription {
+    plan_id: String,
+    account_id: String,
+    period_start: Option<String>,
+    period_end: Option<String>,
+}
+
+fn commandcode_text(value: Option<&Value>) -> String {
+    value.map(jssemantics::string_convert).unwrap_or_default()
+}
+
+fn parse_commandcode_subscription(body: &Value) -> Result<Option<CommandcodeSubscription>, ()> {
+    let object = body.as_object().ok_or(())?;
+    if body.get("success") != Some(&Value::Bool(true)) || !object.contains_key("data") {
+        return Err(());
+    }
+    let data_value = &object["data"];
+    if data_value.is_null() {
+        return Ok(None);
+    }
+    let data = data_value.as_object().ok_or(())?;
+    let plan_id = trim_js(&commandcode_text(commandcode_nullish2(
+        data_value, "planId", "plan_id",
+    )))
+    .to_string();
+    if plan_id.is_empty() {
+        return Err(());
+    }
+    let metadata_id = data
+        .get("metadata")
+        .and_then(|metadata| metadata.get("commandCodeUserId"))
+        .filter(|value| !value.is_null());
+    let account_id = trim_js(&commandcode_text(
+        commandcode_nullish2(data_value, "userId", "user_id")
+            .or(metadata_id)
+            .or_else(|| data_value.get("id").filter(|value| !value.is_null())),
+    ))
+    .to_string();
+    Ok(Some(CommandcodeSubscription {
+        plan_id,
+        account_id,
+        period_start: commandcode_to_iso(commandcode_nullish2(
+            data_value,
+            "currentPeriodStart",
+            "current_period_start",
+        )),
+        period_end: commandcode_to_iso(commandcode_nullish2(
+            data_value,
+            "currentPeriodEnd",
+            "current_period_end",
+        )),
+    }))
+}
+
+fn commandcode_plan(plan_id: &str) -> Option<(&'static str, f64, f64, f64)> {
+    match trim_js(plan_id).to_ascii_lowercase().as_str() {
+        "individual-go" => Some(("Go", 10.0, 3.0, 6.0)),
+        "individual-goat" => Some(("GOAT", 70.0, 14.0, 35.0)),
+        "individual-pro" => Some(("Pro", 80.0, 16.0, 40.0)),
+        "individual-max" => Some(("Max 10x", 150.0, 45.0, 90.0)),
+        "individual-ultra" => Some(("Max 20x", 300.0, 90.0, 180.0)),
+        _ => None,
+    }
+}
+
+fn commandcode_trusted_allowance(
+    plan: Option<(&'static str, f64, f64, f64)>,
+    monthly_remaining: f64,
+    five_hour_cap: Option<f64>,
+    weekly_cap: Option<f64>,
+) -> Option<f64> {
+    let (_, allowance, plan_five_hour, plan_weekly) = plan?;
+    (allowance > 0.0
+        && monthly_remaining <= allowance
+        && five_hour_cap == Some(plan_five_hour)
+        && weekly_cap == Some(plan_weekly))
+    .then_some(allowance)
+}
+
+fn commandcode_billing_windows(
+    monthly_remaining: f64,
+    purchased_credits: f64,
+    limit: Option<f64>,
+    period_start: Option<&str>,
+    period_end: Option<&str>,
+) -> Vec<Value> {
+    let start = period_start.and_then(jssemantics::parse_lenient_date_ms);
+    let end = period_end.and_then(jssemantics::parse_lenient_date_ms);
+    let duration = match (start, end) {
+        (Some(start), Some(end)) if end > start => Some((end - start) as f64 / 60_000.0),
+        _ => None,
+    };
+    let mut monthly = Map::new();
+    monthly.insert(String::from("kind"), json!("billing"));
+    monthly.insert(String::from("metric"), json!("credits"));
+    monthly.insert(String::from("label"), json!("Monthly"));
+    monthly.insert(String::from("remaining"), number_json(monthly_remaining));
+    if let Some(limit) = limit {
+        monthly.insert(String::from("limit"), number_json(limit));
+        monthly.insert(
+            String::from("used"),
+            number_json((limit - monthly_remaining).clamp(0.0, limit)),
+        );
+    }
+    monthly.insert(String::from("currency"), json!("USD"));
+    monthly.insert(
+        String::from("resetsAt"),
+        period_end.map_or(Value::Null, |value| json!(value)),
+    );
+    if let Some(minutes) = duration {
+        monthly.insert(String::from("windowMinutes"), number_json(minutes));
+    }
+    monthly.insert(String::from("showMeter"), json!(limit.is_some()));
+    let mut windows = vec![Value::Object(monthly)];
+    if purchased_credits > 0.0 {
+        windows.push(json!({
+            "kind":"billing","metric":"credits","label":"Top-up",
+            "remaining":number_json(purchased_credits),"currency":"USD","showMeter":false
+        }));
+    }
+    windows
+}
+
+struct CommandcodeProbeConfig {
+    credits_url: String,
+    subscriptions_url: String,
+    fetch_timeout_ms: u64,
+    subscription_timeout_ms: u64,
+}
+
+fn commandcode_headers(cookie: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("cookie", String::from(cookie)),
+        ("accept", String::from("application/json, text/plain, */*")),
+        ("accept-language", String::from("en-US,en;q=0.9")),
+        ("user-agent", String::from(BROWSER_USER_AGENT)),
+        ("origin", String::from(COMMANDCODE_WEB_ORIGIN)),
+        ("referer", format!("{COMMANDCODE_WEB_ORIGIN}/")),
+    ]
+}
+
+async fn commandcode_get_json(
+    http: &ProbeHttp,
+    url: &str,
+    headers: &[(&str, String)],
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<Value, HttpFailure> {
+    if context.cancel.is_cancelled() {
+        return Err(HttpFailure::transport("cancelled"));
+    }
+    let result = tokio::time::timeout(
+        tokio::time::Duration::from_millis(timeout_ms),
+        http.get_json(url, headers, context),
+    )
+    .await
+    .map_err(|_| HttpFailure::transport("commandcode deadline"))?;
+    if context.cancel.is_cancelled() {
+        return Err(HttpFailure::transport("cancelled"));
+    }
+    result
+}
+
+fn finish_commandcode_row(mut row: Value) -> Value {
+    if let Some(windows) = row.get_mut("windows").and_then(Value::as_array_mut) {
+        for window in windows {
+            if let Some(object) = window.as_object_mut()
+                && !object.contains_key("productId")
+            {
+                object.insert(String::from("productId"), json!("commandcode"));
+            }
+        }
+    }
+    row
+}
+
+fn commandcode_row(
+    status: &str,
+    updated_at: &str,
+    account_key: Option<String>,
+    account_label: Option<String>,
+    windows: Vec<Value>,
+) -> Value {
+    let mut input = Map::new();
+    input.insert(String::from("provider"), json!("commandcode"));
+    if let Some(account_key) = account_key {
+        input.insert(String::from("accountKey"), json!(account_key));
+    }
+    if let Some(account_label) = account_label {
+        input.insert(String::from("accountLabel"), json!(account_label));
+    }
+    input.insert(String::from("source"), json!("web"));
+    input.insert(String::from("status"), json!(status));
+    input.insert(String::from("updatedAt"), json!(updated_at));
+    input.insert(String::from("windows"), Value::Array(windows));
+    let normalized = limitscore_rs::port::normalize_limit_provider(Value::Object(input))
+        .expect("internally constructed commandcode row must normalize");
+    finish_commandcode_row(normalized)
+}
+
+fn commandcode_error_row(status: &str, updated_at: &str) -> Value {
+    commandcode_row(status, updated_at, None, None, Vec::new())
+}
+
+fn commandcode_error_status(error: &HttpFailure) -> &'static str {
+    match error {
+        HttpFailure::Status(401) | HttpFailure::Status(403) => "unauthorized",
+        HttpFailure::Status(429) => "sourceRateLimited",
+        _ => "unavailable",
+    }
+}
+
+async fn fetch_commandcode(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    config: CommandcodeProbeConfig,
+) -> ProbeOutcome {
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    let cookie = commandcode_cookie(&env, &request.config);
+    if cookie.is_empty() {
+        return ProbeOutcome::Rows(vec![commandcode_error_row("notConfigured", &updated_at)]);
+    }
+    let headers = commandcode_headers(&cookie);
+
+    let subscription_cancel = context.cancel.linked_child();
+    let subscription_context = ProbeContext {
+        report_retry_after: context.report_retry_after.clone(),
+        cancel: subscription_cancel.clone(),
+    };
+    let subscription_http = http.clone();
+    let subscription_url = config.subscriptions_url.clone();
+    let subscription_headers = headers.clone();
+    let subscription_timeout_ms = config.subscription_timeout_ms;
+    let subscription_task = tokio::spawn(async move {
+        match commandcode_get_json(
+            &subscription_http,
+            &subscription_url,
+            &subscription_headers,
+            &subscription_context,
+            subscription_timeout_ms,
+        )
+        .await
+        {
+            Ok(body) => parse_commandcode_subscription(&body).ok().flatten(),
+            Err(_) => None,
+        }
+    });
+
+    let credits_result = commandcode_get_json(
+        &http,
+        &config.credits_url,
+        &headers,
+        &context,
+        config.fetch_timeout_ms,
+    )
+    .await;
+    let credits_body = match credits_result {
+        Ok(body) => body,
+        Err(error) => {
+            subscription_cancel.cancel();
+            return ProbeOutcome::Rows(vec![commandcode_error_row(
+                commandcode_error_status(&error),
+                &updated_at,
+            )]);
+        }
+    };
+    let subscription = subscription_task.await.unwrap_or(None);
+    let credits = match parse_commandcode_credits(&credits_body) {
+        Ok(credits) => credits,
+        Err(()) => {
+            subscription_cancel.cancel();
+            return ProbeOutcome::Rows(vec![commandcode_error_row("unavailable", &updated_at)]);
+        }
+    };
+    let plan = subscription
+        .as_ref()
+        .and_then(|subscription| commandcode_plan(&subscription.plan_id));
+    let allowance = commandcode_trusted_allowance(
+        plan,
+        credits.monthly_remaining,
+        credits
+            .five_hour
+            .as_ref()
+            .and_then(|window| window.get("limit"))
+            .and_then(Value::as_f64),
+        credits
+            .weekly
+            .as_ref()
+            .and_then(|window| window.get("limit"))
+            .and_then(Value::as_f64),
+    );
+    let mut windows = Vec::new();
+    if let Some(window) = credits.five_hour {
+        windows.push(window);
+    }
+    if let Some(window) = credits.weekly {
+        windows.push(window);
+    }
+    windows.extend(commandcode_billing_windows(
+        credits.monthly_remaining,
+        credits.purchased_credits,
+        allowance,
+        subscription
+            .as_ref()
+            .and_then(|value| value.period_start.as_deref()),
+        subscription
+            .as_ref()
+            .and_then(|value| value.period_end.as_deref()),
+    ));
+    let seed = subscription
+        .as_ref()
+        .map(|value| value.account_id.clone())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| commandcode_account_seed(&cookie));
+    ProbeOutcome::Rows(vec![commandcode_row(
+        "ok",
+        &updated_at,
+        Some(hash_key(&["commandcode", &seed])),
+        Some(
+            plan.map(|(label, _, _, _)| String::from(label))
+                .unwrap_or_default(),
+        ),
+        windows,
+    )])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3671,6 +4528,7 @@ mod tests {
         assert!(registry("zed").is_some());
         assert!(registry("notion").is_some());
         assert!(registry("trae").is_some());
+        assert!(registry("commandcode").is_some());
         assert!(registry("claude").is_none());
     }
 }
