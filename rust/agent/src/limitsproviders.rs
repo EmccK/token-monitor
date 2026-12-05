@@ -40,6 +40,15 @@ const COMMANDCODE_SUBSCRIPTIONS_URL: &str =
 const COMMANDCODE_WEB_ORIGIN: &str = "https://commandcode.ai";
 const COMMANDCODE_FETCH_TIMEOUT_MS: u64 = 12_000;
 const COMMANDCODE_SUBSCRIPTION_TIMEOUT_MS: u64 = 6_000;
+const STEPFUN_RATE_URL: &str =
+    "https://platform.stepfun.com/api/step.openapi.devcenter.Dashboard/QueryStepPlanRateLimit";
+const STEPFUN_PLAN_URL: &str =
+    "https://platform.stepfun.com/api/step.openapi.devcenter.Dashboard/GetStepPlanStatus";
+const STEPFUN_REFRESH_URL: &str =
+    "https://platform.stepfun.com/passport/proto.api.passport.v1.PassportService/RefreshToken";
+const STEPFUN_FETCH_TIMEOUT_MS: u64 = 15_000;
+const STEPFUN_PLAN_TIMEOUT_MS: u64 = 1_500;
+const STEPFUN_DEFAULT_WEBID: &str = "c8a1002d2c457e758785a9979832217c7c0b884c";
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
 pub fn production_registry() -> LimitsFetcherRegistry {
@@ -66,9 +75,15 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
     );
     let trae = trae_registry(env.clone(), String::from(TRAE_API_ORIGIN));
     let commandcode = commandcode_registry(
-        env,
+        env.clone(),
         String::from(COMMANDCODE_CREDITS_URL),
         String::from(COMMANDCODE_SUBSCRIPTIONS_URL),
+    );
+    let stepfun = stepfun_registry(
+        env,
+        String::from(STEPFUN_RATE_URL),
+        String::from(STEPFUN_PLAN_URL),
+        String::from(STEPFUN_REFRESH_URL),
     );
     Arc::new(move |provider| {
         openrouter(provider)
@@ -78,6 +93,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| notion(provider))
             .or_else(|| trae(provider))
             .or_else(|| commandcode(provider))
+            .or_else(|| stepfun(provider))
     })
 }
 
@@ -327,6 +343,60 @@ pub fn commandcode_registry_with_timeouts(
     registry_from_fetchers(vec![("commandcode", fetcher)])
 }
 
+/// Endpoint-injectable construction used by the local HTTP fixture tests.
+/// Production uses the constants above; this is not a user-facing override.
+pub fn stepfun_registry(
+    env: HashMap<String, String>,
+    rate_url: String,
+    plan_url: String,
+    refresh_url: String,
+) -> LimitsFetcherRegistry {
+    stepfun_registry_with_timeouts(
+        env,
+        rate_url,
+        plan_url,
+        refresh_url,
+        STEPFUN_FETCH_TIMEOUT_MS,
+        STEPFUN_PLAN_TIMEOUT_MS,
+    )
+}
+
+pub fn stepfun_registry_with_timeouts(
+    env: HashMap<String, String>,
+    rate_url: String,
+    plan_url: String,
+    refresh_url: String,
+    fetch_timeout_ms: u64,
+    plan_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_no_redirect();
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let rate_url = rate_url.clone();
+        let plan_url = plan_url.clone();
+        let refresh_url = refresh_url.clone();
+        Box::pin(async move {
+            fetch_stepfun(
+                request,
+                context,
+                env,
+                http,
+                StepfunProbeConfig {
+                    rate_url,
+                    plan_url,
+                    refresh_url,
+                    fetch_timeout_ms,
+                    plan_timeout_ms,
+                },
+            )
+            .await
+        })
+    });
+    registry_from_fetchers(vec![("stepfun", fetcher)])
+}
+
 fn clean_secret(value: Option<&str>) -> Option<String> {
     let mut text = trim_js(value?).to_string();
     if !text.is_empty() {
@@ -509,6 +579,41 @@ impl ProbeHttp {
             .clone();
         let mut request = client.post(url).body(body);
         for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let response = tokio::select! {
+            () = context.cancel.cancelled() => return Err(HttpFailure::transport("cancelled")),
+            result = request.send() => result.map_err(|error| HttpFailure::transport(&error.to_string()))?,
+        };
+        let status = response.status().as_u16();
+        if status >= 400
+            && let Some(raw) = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+            && let Some(delay_ms) = parse_retry_after_header(raw, wall_now_ms())
+        {
+            (context.report_retry_after)(delay_ms);
+        }
+        Ok(response)
+    }
+
+    async fn send_post_json_byte_headers(
+        &self,
+        url: &str,
+        headers: &[(&str, Vec<u8>)],
+        body: String,
+        context: &ProbeContext,
+    ) -> Result<reqwest::Response, HttpFailure> {
+        let client = self
+            .client
+            .as_ref()
+            .map_err(|error| HttpFailure::transport(error.as_str()))?
+            .clone();
+        let mut request = client.post(url).body(body);
+        for (name, value) in headers {
+            let value = reqwest::header::HeaderValue::from_bytes(value)
+                .map_err(|error| HttpFailure::transport(&error.to_string()))?;
             request = request.header(*name, value);
         }
         let response = tokio::select! {
@@ -4323,6 +4428,619 @@ async fn fetch_commandcode(
     )])
 }
 
+struct StepfunProbeConfig {
+    rate_url: String,
+    plan_url: String,
+    refresh_url: String,
+    fetch_timeout_ms: u64,
+    plan_timeout_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepfunFailure {
+    Unauthorized,
+    SourceRateLimited,
+    Unavailable,
+}
+
+impl StepfunFailure {
+    fn status(self) -> &'static str {
+        match self {
+            Self::Unauthorized => "unauthorized",
+            Self::SourceRateLimited => "sourceRateLimited",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+fn stepfun_status_for_http(status: u16) -> StepfunFailure {
+    match status {
+        401 | 403 => StepfunFailure::Unauthorized,
+        429 => StepfunFailure::SourceRateLimited,
+        _ => StepfunFailure::Unavailable,
+    }
+}
+
+fn stepfun_cookie_value(input: &str) -> Option<&str> {
+    let mut starts = vec![0usize];
+    starts.extend(
+        input
+            .char_indices()
+            .filter_map(|(index, char)| (char == ';').then_some(index + 1)),
+    );
+    for start in starts {
+        let mut cursor = start;
+        while let Some(char) = input[cursor..].chars().next() {
+            if !js_whitespace(char) {
+                break;
+            }
+            cursor += char.len_utf8();
+        }
+        let rest = &input[cursor..];
+        if rest
+            .get(.."Oasis-Token=".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Oasis-Token="))
+        {
+            let value_start = cursor + "Oasis-Token=".len();
+            let value_end = input[value_start..]
+                .find(';')
+                .map(|offset| value_start + offset)
+                .unwrap_or(input.len());
+            if value_end > value_start {
+                return Some(&input[value_start..value_end]);
+            }
+        }
+    }
+    None
+}
+
+fn strip_stepfun_token_prefix(text: &str) -> &str {
+    const PREFIX: &str = "Oasis-Token";
+    if !text
+        .get(..PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+    {
+        return text;
+    }
+    let mut cursor = PREFIX.len();
+    while let Some(char) = text[cursor..].chars().next() {
+        if !js_whitespace(char) {
+            break;
+        }
+        cursor += char.len_utf8();
+    }
+    if !text[cursor..].starts_with(':') {
+        return text;
+    }
+    cursor += 1;
+    while let Some(char) = text[cursor..].chars().next() {
+        if !js_whitespace(char) {
+            break;
+        }
+        cursor += char.len_utf8();
+    }
+    &text[cursor..]
+}
+
+fn stepfun_token(env: &HashMap<String, String>, config: &Value) -> String {
+    let input = if let Some(value) = config
+        .get("stepfunToken")
+        .filter(|value| jssemantics::truthy(value))
+    {
+        trim_js(&jssemantics::string_convert(value)).to_string()
+    } else if let Some(value) = env
+        .get("TOKEN_MONITOR_STEPFUN_TOKEN")
+        .filter(|value| !value.is_empty())
+    {
+        trim_js(value).to_string()
+    } else if let Some(value) = env.get("STEPFUN_TOKEN").filter(|value| !value.is_empty()) {
+        trim_js(value).to_string()
+    } else {
+        String::new()
+    };
+    let selected = stepfun_cookie_value(&input).unwrap_or(input.as_str());
+    let raw = trim_js(strip_stepfun_token_prefix(selected));
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|char| char == ';' || matches!(char as u32, 0x0..=0x1f | 0x7f))
+    {
+        return String::new();
+    }
+    String::from(raw)
+}
+
+fn stepfun_base64url_value(char: u8) -> Option<u32> {
+    match char {
+        b'A'..=b'Z' => Some(u32::from(char - b'A')),
+        b'a'..=b'z' => Some(u32::from(char - b'a' + 26)),
+        b'0'..=b'9' => Some(u32::from(char - b'0' + 52)),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn stepfun_base64url_decode(text: &str) -> Option<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut accumulator = 0u32;
+    let mut bits = 0u32;
+    for byte in text.bytes() {
+        let value = stepfun_base64url_value(byte)?;
+        accumulator = (accumulator << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            output.push((accumulator >> bits) as u8);
+            accumulator &= (1u32 << bits) - 1;
+        }
+    }
+    Some(output)
+}
+
+fn stepfun_device_id(token: &str) -> String {
+    let parts: Vec<&str> = token.split("...").collect();
+    for jwt in parts.iter().rev() {
+        let Some(part) = jwt.split('.').nth(1) else {
+            continue;
+        };
+        if part.is_empty()
+            || !part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        {
+            continue;
+        }
+        let Some(decoded) = stepfun_base64url_decode(part) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&decoded);
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let Some(id) = value.get("device_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if (1..=128).contains(&id.len())
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        {
+            return String::from(id);
+        }
+    }
+    String::from(STEPFUN_DEFAULT_WEBID)
+}
+
+fn stepfun_number_or_null(value: Option<&Value>) -> Option<f64> {
+    match value? {
+        Value::Number(_) => {
+            let number = jssemantics::to_number(value?);
+            number.is_finite().then_some(number)
+        }
+        Value::String(text) if !trim_js(text).is_empty() => {
+            let number = jssemantics::string_to_number(text);
+            number.is_finite().then_some(number)
+        }
+        _ => None,
+    }
+}
+
+fn stepfun_fraction(value: Option<&Value>) -> Option<f64> {
+    stepfun_number_or_null(value).filter(|number| *number >= 0.0 && *number <= 1.0)
+}
+
+fn stepfun_used_percent(left: f64) -> f64 {
+    ((1.0 - left) * 100_000.0).round() / 1_000.0
+}
+
+fn stepfun_reset_at(value: Option<&Value>) -> Option<String> {
+    let seconds = stepfun_number_or_null(value)?;
+    if seconds <= 0.0 || seconds.fract() != 0.0 || seconds.abs() > 9_007_199_254_740_991.0 {
+        return None;
+    }
+    notion_reset_iso(seconds * 1000.0).ok()
+}
+
+fn stepfun_template_field(body: &Value, key: &str) -> String {
+    body.get(key)
+        .filter(|value| jssemantics::truthy(value))
+        .map(jssemantics::string_convert)
+        .unwrap_or_default()
+}
+
+fn stepfun_invalid_body_status(body: &Value) -> StepfunFailure {
+    let message = format!(
+        "{} {}",
+        stepfun_template_field(body, "message"),
+        stepfun_template_field(body, "desc")
+    )
+    .to_lowercase();
+    if body.get("status").and_then(Value::as_f64) == Some(0.0)
+        && (message.contains("auth")
+            || message.contains("token")
+            || message.contains("login")
+            || message.contains("登录"))
+    {
+        StepfunFailure::Unauthorized
+    } else {
+        StepfunFailure::Unavailable
+    }
+}
+
+fn stepfun_credit_field<'a>(credit: Option<&'a Value>, key: &str) -> Option<&'a Value> {
+    credit.and_then(|credit| credit.get(key))
+}
+
+fn stepfun_window(
+    kind: &str,
+    label: &str,
+    used_percent: f64,
+    resets_at: Option<String>,
+    window_minutes: Option<f64>,
+) -> Value {
+    let mut window = Map::new();
+    window.insert(String::from("kind"), json!(kind));
+    window.insert(String::from("label"), json!(label));
+    window.insert(String::from("usedPercent"), number_json(used_percent));
+    if let Some(resets_at) = resets_at {
+        window.insert(String::from("resetsAt"), json!(resets_at));
+    }
+    if let Some(window_minutes) = window_minutes {
+        window.insert(String::from("windowMinutes"), number_json(window_minutes));
+    }
+    Value::Object(window)
+}
+
+fn parse_stepfun_usage(body: &Value) -> Result<Vec<Value>, StepfunFailure> {
+    if body.get("status").and_then(Value::as_f64) != Some(1.0) {
+        return Err(stepfun_invalid_body_status(body));
+    }
+    let credit = body.get("plan_credit_rate_limit");
+    let session_reset = stepfun_reset_at(body.get("five_hour_usage_reset_time"));
+    let weekly_reset = stepfun_reset_at(body.get("weekly_usage_reset_time"));
+    let credit_left_present = ["subscription_credit_left_rate", "topup_credit_left_rate"]
+        .iter()
+        .any(|key| stepfun_credit_field(credit, key).is_some_and(|value| !value.is_null()));
+    let has_buckets = stepfun_credit_field(credit, "credit_buckets")
+        .and_then(Value::as_array)
+        .is_some_and(|buckets| !buckets.is_empty());
+    let is_credit = session_reset.is_none()
+        && weekly_reset.is_none()
+        && (credit_left_present
+            || has_buckets
+            || stepfun_number_or_null(body.get("plan_family")) == Some(2.0));
+    if is_credit {
+        let mut left = None;
+        if let Some(buckets) = stepfun_credit_field(credit, "credit_buckets")
+            .and_then(Value::as_array)
+            .filter(|buckets| !buckets.is_empty())
+        {
+            let mut total = 0.0;
+            let mut remaining = 0.0;
+            let mut valid = true;
+            for bucket in buckets {
+                let limit = stepfun_number_or_null(bucket.get("credit_total"));
+                let residual = stepfun_number_or_null(bucket.get("credit_residual"));
+                let valid_bucket = match (limit, residual) {
+                    (Some(limit), Some(residual)) => {
+                        limit > 0.0 && residual >= 0.0 && residual <= limit
+                    }
+                    _ => false,
+                };
+                if !valid_bucket {
+                    valid = false;
+                    break;
+                }
+                total += limit.unwrap_or(0.0);
+                remaining += residual.unwrap_or(0.0);
+            }
+            if !valid || !total.is_finite() || !remaining.is_finite() {
+                return Err(StepfunFailure::Unavailable);
+            }
+            left = Some(remaining / total);
+        }
+        if left.is_none() {
+            left = stepfun_fraction(stepfun_credit_field(
+                credit,
+                "subscription_credit_left_rate",
+            ))
+            .or_else(|| stepfun_fraction(stepfun_credit_field(credit, "topup_credit_left_rate")));
+        }
+        let Some(left) = left else {
+            return Err(StepfunFailure::Unavailable);
+        };
+        let reset = stepfun_reset_at(stepfun_credit_field(
+            credit,
+            "subscription_credit_reset_time",
+        ));
+        return Ok(vec![stepfun_window(
+            "billing",
+            "Credit",
+            stepfun_used_percent(left),
+            reset.clone(),
+            reset.map(|_| 30.0 * 24.0 * 60.0),
+        )]);
+    }
+    let session_left = stepfun_fraction(body.get("five_hour_usage_left_rate"));
+    let weekly_left = stepfun_fraction(body.get("weekly_usage_left_rate"));
+    let (Some(session_left), Some(weekly_left), Some(session_reset), Some(weekly_reset)) =
+        (session_left, weekly_left, session_reset, weekly_reset)
+    else {
+        return Err(StepfunFailure::Unavailable);
+    };
+    Ok(vec![
+        stepfun_window(
+            "session",
+            "5-hour",
+            stepfun_used_percent(session_left),
+            Some(session_reset),
+            Some(300.0),
+        ),
+        stepfun_window(
+            "weekly",
+            "Weekly",
+            stepfun_used_percent(weekly_left),
+            Some(weekly_reset),
+            Some(10_080.0),
+        ),
+    ])
+}
+
+fn stepfun_account_token_identity(token: &str) -> String {
+    let parts: Vec<&str> = token.split("...").collect();
+    if parts.len() > 1 {
+        parts[1..].join("...")
+    } else {
+        String::from(token)
+    }
+}
+
+fn stepfun_truthy_trimmed_string(value: Option<&Value>) -> String {
+    value
+        .filter(|value| jssemantics::truthy(value))
+        .map(|value| trim_js(&jssemantics::string_convert(value)).to_string())
+        .unwrap_or_default()
+}
+
+fn combine_stepfun_token(
+    access_token_raw: Option<&Value>,
+    refresh_token_raw: Option<&Value>,
+    previous_token: &str,
+) -> String {
+    let access = stepfun_truthy_trimmed_string(access_token_raw);
+    if access.is_empty() || access.contains(';') {
+        return String::new();
+    }
+    let mut refresh = stepfun_truthy_trimmed_string(refresh_token_raw);
+    if refresh.is_empty() {
+        let parts: Vec<&str> = previous_token.split("...").collect();
+        refresh = if parts.len() > 1 {
+            parts[1..].join("...")
+        } else {
+            String::new()
+        };
+    }
+    if refresh.is_empty() {
+        access
+    } else {
+        format!("{access}...{refresh}")
+    }
+}
+
+fn stepfun_byte_string(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(text.len());
+    for char in text.chars() {
+        let code = char as u32;
+        if code > 0xff {
+            return None;
+        }
+        bytes.push(code as u8);
+    }
+    Some(bytes)
+}
+
+fn stepfun_headers(token: &str, webid: &str) -> Option<Vec<(&'static str, Vec<u8>)>> {
+    let cookie = stepfun_byte_string(&format!("Oasis-Token={token}; Oasis-Webid={webid}"))?;
+    let webid = stepfun_byte_string(webid)?;
+    Some(vec![
+        ("content-type", b"application/json".to_vec()),
+        ("accept", b"application/json".to_vec()),
+        ("user-agent", BROWSER_USER_AGENT.as_bytes().to_vec()),
+        ("oasis-appid", b"10300".to_vec()),
+        ("oasis-platform", b"web".to_vec()),
+        ("oasis-webid", webid),
+        ("cookie", cookie),
+    ])
+}
+
+async fn stepfun_post_json(
+    http: &ProbeHttp,
+    url: &str,
+    token: &str,
+    context: &ProbeContext,
+) -> Result<Value, StepfunFailure> {
+    let webid = stepfun_device_id(token);
+    let Some(headers) = stepfun_headers(token, &webid) else {
+        return Err(StepfunFailure::Unavailable);
+    };
+    let response = http
+        .send_post_json_byte_headers(url, &headers, String::from("{}"), context)
+        .await
+        .map_err(|_| StepfunFailure::Unavailable)?;
+    if !response.status().is_success() {
+        return Err(stepfun_status_for_http(response.status().as_u16()));
+    }
+    ProbeHttp::read_json(response, context)
+        .await
+        .map_err(|_| StepfunFailure::Unavailable)
+}
+
+async fn refresh_stepfun_token(
+    http: &ProbeHttp,
+    refresh_url: &str,
+    token: &str,
+    context: &ProbeContext,
+) -> Result<Option<String>, StepfunFailure> {
+    let body = match stepfun_post_json(http, refresh_url, token, context).await {
+        Ok(body) => body,
+        Err(StepfunFailure::Unauthorized) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let renewed = combine_stepfun_token(
+        body.get("accessToken").and_then(|value| value.get("raw")),
+        body.get("refreshToken").and_then(|value| value.get("raw")),
+        token,
+    );
+    if renewed.is_empty() {
+        return Err(StepfunFailure::Unavailable);
+    }
+    Ok(Some(renewed))
+}
+
+async fn query_stepfun_rate_limit(
+    http: &ProbeHttp,
+    rate_url: &str,
+    refresh_url: &str,
+    token: &str,
+    context: &ProbeContext,
+) -> Result<(Vec<Value>, String), StepfunFailure> {
+    let attempt = async |token_value: &str| {
+        let body = stepfun_post_json(http, rate_url, token_value, context).await?;
+        parse_stepfun_usage(&body)
+    };
+    match attempt(token).await {
+        Ok(windows) => Ok((windows, String::from(token))),
+        Err(first_error) => {
+            if first_error != StepfunFailure::Unauthorized {
+                return Err(first_error);
+            }
+            let Some(renewed) = refresh_stepfun_token(http, refresh_url, token, context).await?
+            else {
+                return Err(first_error);
+            };
+            let windows = attempt(&renewed).await?;
+            Ok((windows, renewed))
+        }
+    }
+}
+
+fn finish_stepfun_row(mut row: Value) -> Value {
+    if let Some(windows) = row.get_mut("windows").and_then(Value::as_array_mut) {
+        for window in windows {
+            if let Some(object) = window.as_object_mut()
+                && !object.contains_key("productId")
+            {
+                object.insert(String::from("productId"), json!("stepfun"));
+            }
+        }
+    }
+    row
+}
+
+fn stepfun_row(
+    status: &str,
+    updated_at: &str,
+    account_key: Option<String>,
+    account_label: Option<String>,
+    windows: Vec<Value>,
+) -> Value {
+    let mut input = Map::new();
+    input.insert(String::from("provider"), json!("stepfun"));
+    if let Some(account_key) = account_key {
+        input.insert(String::from("accountKey"), json!(account_key));
+    }
+    input.insert(String::from("source"), json!("web"));
+    input.insert(String::from("status"), json!(status));
+    input.insert(String::from("updatedAt"), json!(updated_at));
+    input.insert(String::from("windows"), Value::Array(windows));
+    if let Some(account_label) = account_label {
+        input.insert(String::from("accountLabel"), json!(account_label));
+    }
+    let normalized = limitscore_rs::port::normalize_limit_provider(Value::Object(input))
+        .expect("internally constructed stepfun row must normalize");
+    finish_stepfun_row(normalized)
+}
+
+fn stepfun_error_row(status: &str, updated_at: &str) -> Value {
+    stepfun_row(status, updated_at, None, None, Vec::new())
+}
+
+async fn fetch_stepfun(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    config: StepfunProbeConfig,
+) -> ProbeOutcome {
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    let token = stepfun_token(&env, &request.config);
+    if token.is_empty() {
+        return ProbeOutcome::Rows(vec![stepfun_error_row("notConfigured", &updated_at)]);
+    }
+
+    let query = query_stepfun_rate_limit(
+        &http,
+        &config.rate_url,
+        &config.refresh_url,
+        &token,
+        &context,
+    );
+    let query = tokio::time::timeout(
+        tokio::time::Duration::from_millis(config.fetch_timeout_ms),
+        query,
+    )
+    .await;
+    let (windows, effective_token) = match query {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => {
+            return ProbeOutcome::Rows(vec![stepfun_error_row(error.status(), &updated_at)]);
+        }
+        Err(_) => {
+            return ProbeOutcome::Rows(vec![stepfun_error_row("unavailable", &updated_at)]);
+        }
+    };
+
+    let mut account_label = String::new();
+    let plan = tokio::time::timeout(
+        tokio::time::Duration::from_millis(config.plan_timeout_ms),
+        stepfun_post_json(&http, &config.plan_url, &effective_token, &context),
+    )
+    .await;
+    match plan {
+        Ok(Ok(plan)) => {
+            let status_missing_or_one = match plan.get("status") {
+                None => true,
+                Some(Value::Null) => true,
+                Some(value) => value.as_f64() == Some(1.0),
+            };
+            if status_missing_or_one
+                && let Some(name) = plan
+                    .get("subscription")
+                    .and_then(|subscription| subscription.get("name"))
+                    .and_then(Value::as_str)
+            {
+                account_label = String::from(name);
+            }
+        }
+        _ if context.cancel.is_cancelled() => {
+            return ProbeOutcome::Rows(vec![stepfun_error_row("unavailable", &updated_at)]);
+        }
+        _ => {}
+    }
+
+    ProbeOutcome::Rows(vec![stepfun_row(
+        "ok",
+        &updated_at,
+        Some(hash_key(&[
+            "stepfun",
+            &stepfun_account_token_identity(&effective_token),
+        ])),
+        Some(account_label),
+        windows,
+    )])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4520,6 +5238,120 @@ mod tests {
     }
 
     #[test]
+    fn stepfun_token_matches_js_truthiness_extraction_and_validation() {
+        let env = env(&[
+            ("TOKEN_MONITOR_STEPFUN_TOKEN", " monitor-secret "),
+            ("STEPFUN_TOKEN", "generic-secret"),
+        ]);
+        assert_eq!(stepfun_token(&env, &json!({})), "monitor-secret");
+        assert_eq!(
+            stepfun_token(&env, &json!({"stepfunToken":"  explicit-secret\u{feff}"})),
+            "explicit-secret"
+        );
+        assert_eq!(
+            stepfun_token(&env, &json!({"stepfunToken":null})),
+            "monitor-secret"
+        );
+        assert_eq!(stepfun_token(&env, &json!({"stepfunToken":"  "})), "");
+        assert_eq!(
+            stepfun_token(
+                &env,
+                &json!({"stepfunToken":"other=1; Oasis-Token=access...refresh; x=2"})
+            ),
+            "access...refresh"
+        );
+        assert_eq!(
+            stepfun_token(
+                &env,
+                &json!({"stepfunToken":"Oasis-Token : access...refresh"})
+            ),
+            "access...refresh"
+        );
+        assert_eq!(
+            stepfun_token(&env, &json!({"stepfunToken":"ééééééééééééé"})),
+            "ééééééééééééé"
+        );
+        assert_eq!(
+            stepfun_token(&env, &json!({"stepfunToken":"bad;token"})),
+            ""
+        );
+        assert_eq!(
+            stepfun_token(&env, &json!({"stepfunToken":"bad\ntoken"})),
+            ""
+        );
+    }
+
+    #[test]
+    fn stepfun_device_id_reads_last_valid_jwt_payload_only() {
+        assert_eq!(
+            stepfun_device_id("head.eyJkZXZpY2VfaWQiOiJmaXh0dXJlLWRldmljZSJ9.sig...refresh"),
+            "fixture-device"
+        );
+        assert_eq!(
+            stepfun_device_id("bad...head.eyJkZXZpY2VfaWQiOiJmaXh0dXJlLWRldmljZSJ9.sig"),
+            "fixture-device"
+        );
+        assert_eq!(stepfun_device_id("not-a-jwt"), STEPFUN_DEFAULT_WEBID);
+    }
+
+    #[test]
+    fn stepfun_refresh_combination_preserves_previous_refresh_half() {
+        assert_eq!(
+            combine_stepfun_token(
+                Some(&json!(" new-access ")),
+                Some(&json!(" new-refresh ")),
+                "old-access...old-refresh"
+            ),
+            "new-access...new-refresh"
+        );
+        assert_eq!(
+            combine_stepfun_token(Some(&json!("new-access")), None, "old-access...old-refresh"),
+            "new-access...old-refresh"
+        );
+        assert_eq!(
+            combine_stepfun_token(Some(&json!("new-access")), None, "old-access"),
+            "new-access"
+        );
+        assert_eq!(
+            combine_stepfun_token(
+                Some(&json!("new-access;bad")),
+                None,
+                "old-access...old-refresh"
+            ),
+            ""
+        );
+    }
+
+    #[test]
+    fn stepfun_usage_parser_matches_strict_status_and_bucket_failure_rules() {
+        assert_eq!(
+            parse_stepfun_usage(&json!({"status":"1"})).unwrap_err(),
+            StepfunFailure::Unavailable
+        );
+        assert_eq!(
+            parse_stepfun_usage(&json!({"status":0,"message":"TOKEN_EXPIRED"})).unwrap_err(),
+            StepfunFailure::Unauthorized
+        );
+        assert_eq!(
+            parse_stepfun_usage(&json!({
+                "status":1,
+                "plan_credit_rate_limit":{"credit_buckets":[{"credit_total":100,"credit_residual":101}]}
+            }))
+            .unwrap_err(),
+            StepfunFailure::Unavailable
+        );
+        let windows = parse_stepfun_usage(&json!({
+            "status":1,
+            "plan_family":"2",
+            "plan_credit_rate_limit":{"topup_credit_left_rate":"0.5"}
+        }))
+        .unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0]["usedPercent"], json!(50));
+        assert!(windows[0].get("resetsAt").is_none());
+    }
+
+    #[test]
     fn production_shape_registry_dispatches_only_ported_providers() {
         let registry = registry_from_env(HashMap::new());
         assert!(registry("openrouter").is_some());
@@ -4529,6 +5361,7 @@ mod tests {
         assert!(registry("notion").is_some());
         assert!(registry("trae").is_some());
         assert!(registry("commandcode").is_some());
+        assert!(registry("stepfun").is_some());
         assert!(registry("claude").is_none());
     }
 }
