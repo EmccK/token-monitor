@@ -97,6 +97,7 @@ pub mod runtime;
 pub mod scan;
 pub mod seed;
 pub mod selfsync;
+pub mod sessionactivity;
 pub mod sessionarchive;
 pub mod sessionarchiveruntime;
 pub mod sessionarchivestore;

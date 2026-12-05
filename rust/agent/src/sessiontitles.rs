@@ -199,15 +199,15 @@ struct CodexFileMetadataCacheEntry {
 }
 
 #[derive(Clone, Debug, Default)]
-struct CodexTranscriptEvidence {
-    latest_model: Option<Value>,
-    reasoning_effort: Option<Value>,
-    turn_ended: Option<bool>,
-    waiting_for_input: Option<bool>,
-    prompt_cache_observed: bool,
-    context_observed: bool,
-    context_tokens: f64,
-    context_window: f64,
+pub(crate) struct CodexTranscriptEvidence {
+    pub(crate) latest_model: Option<Value>,
+    pub(crate) reasoning_effort: Option<Value>,
+    pub(crate) turn_ended: Option<bool>,
+    pub(crate) waiting_for_input: Option<bool>,
+    pub(crate) prompt_cache_observed: bool,
+    pub(crate) context_observed: bool,
+    pub(crate) context_tokens: f64,
+    pub(crate) context_window: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -280,6 +280,13 @@ pub struct SessionTitleCache {
 }
 
 impl SessionTitleCache {
+    pub(crate) fn scan_codex_activity_state(
+        &mut self,
+        path: &Path,
+    ) -> Option<CodexTranscriptEvidence> {
+        scan_codex_transcript_evidence(path, &mut self.codex)
+    }
+
     pub fn seed_claude_turn_fallbacks(&mut self, periods: &[&Value]) {
         for period in periods {
             let Some(sessions) = period.get("sessions").and_then(Value::as_object) else {
@@ -538,7 +545,7 @@ pub(crate) fn discover_t3_db_paths(home: &Path, env: &HashMap<String, String>) -
     out
 }
 
-fn open_readonly(path: &Path) -> Option<Connection> {
+pub(crate) fn open_readonly(path: &Path) -> Option<Connection> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     db.busy_timeout(std::time::Duration::from_millis(250))
         .ok()?;
@@ -757,7 +764,7 @@ pub(crate) fn thread_id_candidates(session_id: &str) -> Vec<String> {
     out
 }
 
-fn read_t3_session_meta(
+pub(crate) fn read_t3_session_meta(
     session_ids: &[String],
     driver: &str,
     home: &Path,
@@ -2457,7 +2464,7 @@ fn codex_evidence(index: &CodexTranscriptIndex) -> CodexTranscriptEvidence {
     }
 }
 
-fn scan_codex_transcript_evidence(
+pub(crate) fn scan_codex_transcript_evidence(
     path: &Path,
     cache: &mut CodexTitleCache,
 ) -> Option<CodexTranscriptEvidence> {
@@ -2528,7 +2535,7 @@ fn scan_codex_transcript_evidence(
     Some(evidence)
 }
 
-fn codex_files_for_session_ids(
+pub(crate) fn codex_files_for_session_ids(
     session_ids: &[String],
     home: &Path,
     env: &HashMap<String, String>,
@@ -5689,7 +5696,7 @@ fn codex_homes(home: &Path, env: &HashMap<String, String>) -> Vec<PathBuf> {
     homes
 }
 
-fn codex_db_paths(home: &Path, env: &HashMap<String, String>) -> Vec<PathBuf> {
+pub(crate) fn codex_db_paths(home: &Path, env: &HashMap<String, String>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for root in codex_homes(home, env) {
         for path in versioned_db_files(&root)
@@ -5705,14 +5712,14 @@ fn codex_db_paths(home: &Path, env: &HashMap<String, String>) -> Vec<PathBuf> {
 }
 
 #[derive(Default, Clone)]
-struct CodexCatalogRow {
-    title: String,
-    generated: bool,
-    latest_model: Option<Value>,
-    reasoning_effort: Option<Value>,
+pub(crate) struct CodexCatalogRow {
+    pub(crate) title: String,
+    pub(crate) generated: bool,
+    pub(crate) latest_model: Option<Value>,
+    pub(crate) reasoning_effort: Option<Value>,
 }
 
-fn read_codex_catalog(
+pub(crate) fn read_codex_catalog(
     session_ids: &[String],
     home: &Path,
     env: &HashMap<String, String>,

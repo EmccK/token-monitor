@@ -2128,6 +2128,19 @@ async fn collect_usage_once_with_command(
             summary.insert(String::from("dailySessionPeriods"), daily_periods);
         }
     }
+    if clients.split(',').any(|client| client.trim() == "codex") {
+        let before_activity = Value::Object(summary.clone());
+        let activity_now = crate::sessionactivity::current_time_ms();
+        let refreshed = crate::sessionactivity::refresh_codex_session_activity(
+            &before_activity,
+            Path::new(&home),
+            env,
+            &mut state.session_title_cache,
+            activity_now,
+            &crate::sessionactivity::ActivityOptions::default(),
+        );
+        summary = refreshed.as_object().cloned().unwrap_or(summary);
+    }
     if summary.contains_key("nativeSessions") {
         crate::t3parents::enrich_native_sessions_with_t3_parents(
             &mut summary,
@@ -7711,6 +7724,164 @@ else:
             "private user prompt",
             "private assistant content",
             "private payload title",
+        ] {
+            assert!(!serialized.contains(private), "{private}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collector_discovers_native_question_before_tokens_and_keeps_anchor_clean() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-codex-activity-collect-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let collected_ms = collection_clock_ms();
+        let native_id = "223e4567-e89b-42d3-a456-426614174000";
+        // The activity scan reads the wall clock, so the fixture lives in the
+        // current real local date folder rather than a fixed calendar day.
+        let zoned = jiff::Timestamp::from_millisecond(collected_ms)
+            .unwrap()
+            .to_zoned(jiff::tz::TimeZone::system());
+        let date = zoned.date();
+        let session_id = format!(
+            "rollout-{:04}-{:02}-{:02}T12-00-00-{native_id}",
+            date.year(),
+            date.month(),
+            date.day()
+        );
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if '--help' in args or '-h' in args:
+    print('Usage: tokscale [options] [command]\n--client <clients> [possible values: codex]')
+elif '--window' in args:
+    windows = {}
+    index = 0
+    while index < len(args):
+        if args[index] == '--window' and index + 1 < len(args):
+            windows[args[index + 1].split(':', 1)[0]] = {'entries': []}
+            index += 2
+        else:
+            index += 1
+    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+else:
+    print(json.dumps({'entries': []}))
+"#;
+        let command = fake_tokscale(script, "codex-activity-collect-test");
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let argv = vec![
+            String::from("--clients"),
+            String::from("codex"),
+            String::from("--projects"),
+            String::from("1"),
+            String::from("--history"),
+            String::from("0"),
+        ];
+        let config = crate::config::config_from(&argv, &env, "codex-activity-collect-test");
+        let transcript = home.join(format!(
+            ".codex/sessions/{:04}/{:02}/{:02}/{session_id}.jsonl",
+            date.year(),
+            date.month(),
+            date.day()
+        ));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript,
+            concat!(
+                "{\"type\":\"session_meta\",\"payload\":{\"id\":\"223e4567-e89b-42d3-a456-426614174000\",\"cwd\":\"/private/activity-project\"}}\n",
+                "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"request_user_input\",\"call_id\":\"activity-input\",\"arguments\":\"private activity input request\"}}\n"
+            ),
+        )
+        .unwrap();
+        let mut state = CollectionState::default();
+        let initial = collect_usage_once_with_command(
+            &config,
+            &env,
+            &data_dir,
+            "codex-activity-host",
+            CollectionMode::Full {
+                force_history: false,
+            },
+            &mut state,
+            None,
+            &command,
+            collected_ms,
+            Some("UTC"),
+        )
+        .await
+        .unwrap();
+        let key = format!("codex:{session_id}");
+        for period in ["today", "month", "allTime"] {
+            assert_eq!(
+                initial.summary[period]["totalTokens"],
+                serde_json::Value::from(0),
+                "{period}: a pre-token question never invents usage"
+            );
+            assert_eq!(
+                initial.summary[period]["sessions"]
+                    .as_object()
+                    .unwrap()
+                    .len(),
+                0,
+                "{period}: no accounting rows exist before the first token"
+            );
+        }
+        let native = &initial.summary["nativeSessions"]["today"][&key];
+        assert_eq!(native["waitingForInput"], serde_json::Value::Bool(true));
+        assert_eq!(native["native"], serde_json::Value::Bool(true));
+        assert_eq!(native["totalTokens"], serde_json::Value::from(0));
+        assert_eq!(
+            native["tokenDataUnavailable"],
+            serde_json::Value::Bool(true)
+        );
+        assert!(
+            initial.summary["nativeSessions"]["month"]
+                .as_object()
+                .unwrap()
+                .contains_key(&key),
+            "the resumed question projects onto every accounting period it precedes"
+        );
+        // The scan anchor is captured before activity enrichment: it never
+        // carries native rows or their live overlays.
+        let anchor = state.usage_anchor.as_ref().expect("full scan anchors");
+        for windows in [&anchor.today, &anchor.month, &anchor.all_time] {
+            let serialized = serde_json::to_string(windows).unwrap();
+            assert!(
+                !serialized.contains(&session_id),
+                "anchor stays native-free"
+            );
+            assert!(!serialized.contains("nativeSessions"));
+        }
+        // The upload strips the local-only native view entirely.
+        let upload = crate::upload::build_upload_payload(&initial.summary).unwrap();
+        let upload_text = serde_json::to_string(&upload).unwrap();
+        assert!(!upload_text.contains("nativeSessions"));
+        assert!(!upload_text.contains(&session_id));
+        // Neither the question text nor the project path leaves the process in
+        // any summary, upload or anchor surface.
+        let serialized = format!(
+            "{}{}{}",
+            serde_json::to_string(&initial.summary).unwrap(),
+            upload_text,
+            serde_json::to_string(&serde_json::json!({
+                "today": anchor.today,
+                "month": anchor.month,
+                "allTime": anchor.all_time,
+            }))
+            .unwrap()
+        );
+        for private in [
+            "private activity input request",
+            "/private/activity-project",
+            transcript.to_string_lossy().as_ref(),
         ] {
             assert!(!serialized.contains(private), "{private}");
         }
