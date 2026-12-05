@@ -22,6 +22,8 @@ const OPENROUTER_REFERER: &str = "https://github.com/Javis603/token-monitor";
 const OPENROUTER_TITLE: &str = "Token Monitor";
 const OPENDESIGN_API: &str = "https://amr-api.open-design.ai/api/v1/workspaces/";
 const OPENDESIGN_FETCH_TIMEOUT_MS: u64 = 12_000;
+const ZAITEAM_QUOTA_URL: &str = "https://open.bigmodel.cn/api/monitor/usage/quota/limit?type=2";
+const ZAITEAM_FETCH_TIMEOUT_MS: u64 = 12_000;
 
 pub fn production_registry() -> LimitsFetcherRegistry {
     registry_from_env(std::env::vars().collect())
@@ -33,8 +35,13 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
         String::from(OPENROUTER_KEY_URL),
         String::from(OPENROUTER_CREDITS_URL),
     );
-    let opendesign = opendesign_registry(env, String::from(OPENDESIGN_API));
-    Arc::new(move |provider| openrouter(provider).or_else(|| opendesign(provider)))
+    let opendesign = opendesign_registry(env.clone(), String::from(OPENDESIGN_API));
+    let zaiteam = zaiteam_registry(env, String::from(ZAITEAM_QUOTA_URL));
+    Arc::new(move |provider| {
+        openrouter(provider)
+            .or_else(|| opendesign(provider))
+            .or_else(|| zaiteam(provider))
+    })
 }
 
 /// Endpoint-injectable construction used by the local HTTP fixture tests.
@@ -85,14 +92,42 @@ pub fn opendesign_registry_with_timeout(
     registry_from_fetchers(vec![("opendesign", fetcher)])
 }
 
+/// Endpoint-injectable construction used by the local HTTP fixture tests.
+/// Production uses the constant above; this is not a user-facing override.
+pub fn zaiteam_registry(env: HashMap<String, String>, quota_url: String) -> LimitsFetcherRegistry {
+    zaiteam_registry_with_timeout(env, quota_url, ZAITEAM_FETCH_TIMEOUT_MS)
+}
+
+pub fn zaiteam_registry_with_timeout(
+    env: HashMap<String, String>,
+    quota_url: String,
+    fetch_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_follow_redirect();
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let quota_url = quota_url.clone();
+        Box::pin(async move {
+            fetch_zaiteam(request, context, env, http, quota_url, fetch_timeout_ms).await
+        })
+    });
+    registry_from_fetchers(vec![("zaiteam", fetcher)])
+}
+
 fn clean_secret(value: Option<&str>) -> Option<String> {
-    let mut text = value?.trim().to_string();
-    if text.len() >= 2 {
+    let mut text = trim_js(value?).to_string();
+    if !text.is_empty() {
         let bytes = text.as_bytes();
         let first = bytes[0];
         let last = bytes[bytes.len() - 1];
         if (first == b'\'' || first == b'"') && first == last {
-            text = text[1..text.len() - 1].trim().to_string();
+            text = if text.len() == 1 {
+                String::new()
+            } else {
+                trim_js(&text[1..text.len() - 1]).to_string()
+            };
         }
     }
     (!text.is_empty()).then_some(text)
@@ -189,6 +224,18 @@ impl ProbeHttp {
                 // and redirect: 'error' means no redirect is followed.
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|error| Arc::new(error.to_string())),
+        }
+    }
+
+    fn direct_follow_redirect() -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                // Global undici fetch does not read proxy env in this headless
+                // lane; its default redirect mode is follow, capped at 20.
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::limited(20))
                 .build()
                 .map_err(|error| Arc::new(error.to_string())),
         }
@@ -563,6 +610,514 @@ async fn fetch_openrouter(
     ProbeOutcome::Rows(vec![finish_openrouter_row(normalized_openrouter_row(
         Value::Object(input),
     ))])
+}
+
+fn zai_number_or_null(value: Option<&Value>) -> Option<f64> {
+    match value {
+        Some(Value::Number(_)) => {
+            let number = jssemantics::to_number(value?);
+            number.is_finite().then_some(number)
+        }
+        Some(Value::String(text)) if !trim_js(text).is_empty() => {
+            let number = jssemantics::to_number(value?);
+            number.is_finite().then_some(number)
+        }
+        _ => None,
+    }
+}
+
+fn zai_nullish(value: Option<&Value>) -> bool {
+    value.is_none_or(|value| value.is_null())
+}
+
+fn zai_field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    value.as_object().and_then(|object| object.get(key))
+}
+
+fn zai_current_value(value: &Value) -> Option<&Value> {
+    let direct = zai_field(value, "currentValue");
+    if zai_nullish(direct) {
+        zai_field(value, "current_value")
+    } else {
+        direct
+    }
+}
+
+fn zai_next_reset(value: &Value) -> Option<&Value> {
+    let direct = zai_field(value, "nextResetTime");
+    if zai_nullish(direct) {
+        zai_field(value, "next_reset_time")
+    } else {
+        direct
+    }
+}
+
+fn zai_string_or_empty(value: Option<&Value>) -> String {
+    value
+        .filter(|value| jssemantics::truthy(value))
+        .map(jssemantics::string_convert)
+        .unwrap_or_default()
+}
+
+fn js_ascii_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn js_ascii_boundary(bytes: &[u8], index: usize) -> bool {
+    let before = index
+        .checked_sub(1)
+        .is_some_and(|previous| js_ascii_word(bytes[previous]));
+    let after = index < bytes.len() && js_ascii_word(bytes[index]);
+    before != after
+}
+
+fn replace_ascii_word_case_insensitive(text: &str, needle: &str, replacement: &str) -> String {
+    let lowercase = text.to_ascii_lowercase();
+    let needle = needle.to_ascii_lowercase();
+    let bytes = lowercase.as_bytes();
+    let mut output = String::new();
+    let mut cursor = 0;
+    while let Some(relative) = lowercase[cursor..].find(&needle) {
+        let start = cursor + relative;
+        let end = start + needle.len();
+        if js_ascii_boundary(bytes, start) && js_ascii_boundary(bytes, end) {
+            output.push_str(&text[cursor..start]);
+            output.push_str(replacement);
+            cursor = end;
+        } else {
+            output.push_str(&text[cursor..end]);
+            cursor = end;
+        }
+    }
+    output.push_str(&text[cursor..]);
+    output
+}
+
+fn replace_ascii_word(text: &str, needle: &str, replacement: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut output = String::new();
+    let mut cursor = 0;
+    while let Some(relative) = text[cursor..].find(needle) {
+        let start = cursor + relative;
+        let end = start + needle.len();
+        if js_ascii_boundary(bytes, start) && js_ascii_boundary(bytes, end) {
+            output.push_str(&text[cursor..start]);
+            output.push_str(replacement);
+        } else {
+            output.push_str(&text[cursor..end]);
+        }
+        cursor = end;
+    }
+    output.push_str(&text[cursor..]);
+    output
+}
+
+fn collapse_js_whitespace(text: &str) -> String {
+    text.split(js_whitespace)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn capitalize_ascii_word_boundaries(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut output = String::with_capacity(text.len());
+    for (index, char) in text.char_indices() {
+        if char.is_ascii() && js_ascii_word(bytes[index]) && js_ascii_boundary(bytes, index) {
+            output.extend(char.to_uppercase());
+        } else {
+            output.push(char);
+        }
+    }
+    output
+}
+
+fn zai_display_plan_text(value: Option<&Value>) -> String {
+    let converted = zai_string_or_empty(value);
+    let raw = trim_js(&converted);
+    if raw.is_empty() {
+        return String::new();
+    }
+    let flattened = collapse_js_whitespace(&raw.replace(['_', '-'], " "));
+    let glm = replace_ascii_word_case_insensitive(&flattened, "glm", "GLM");
+    let zai = replace_ascii_word_case_insensitive(&glm, "z.ai", "Z.ai");
+    let zai = replace_ascii_word_case_insensitive(&zai, "zai", "Z.ai");
+    replace_ascii_word(&capitalize_ascii_word_boundaries(&zai), "Z.Ai", "Z.ai")
+}
+
+fn zai_first_text_field(value: Option<&Value>, fields: &[&str]) -> String {
+    let Some(object) = value.filter(|value| value.is_object()) else {
+        return String::new();
+    };
+    for field in fields {
+        let raw = zai_string_or_empty(zai_field(object, field));
+        if !trim_js(&raw).is_empty() {
+            return zai_display_plan_text(Some(&Value::String(raw)));
+        }
+    }
+    String::new()
+}
+
+fn zai_plan_from_quota(quota: &Value) -> String {
+    zai_first_text_field(
+        zai_field(quota, "data"),
+        &[
+            "planName",
+            "plan_name",
+            "packageName",
+            "package_name",
+            "plan",
+            "plan_type",
+            "planType",
+            "level",
+        ],
+    )
+}
+
+fn zai_window_minutes(unit: Option<&Value>, number: Option<&Value>) -> Option<f64> {
+    let unit = zai_number_or_null(unit)?;
+    let number = zai_number_or_null(number)?;
+    if !unit.is_finite() || !number.is_finite() || number <= 0.0 {
+        return None;
+    }
+    match unit {
+        5.0 => Some(number),
+        3.0 => Some(number * 60.0),
+        1.0 => Some(number * 24.0 * 60.0),
+        6.0 => Some(number * 7.0 * 24.0 * 60.0),
+        _ => None,
+    }
+}
+
+fn clamp_percent(value: Option<f64>) -> Option<f64> {
+    value.map(|value| value.clamp(0.0, 100.0))
+}
+
+fn zai_used_percent(limit: &Value) -> Option<f64> {
+    let total = zai_number_or_null(zai_field(limit, "usage"));
+    let remaining = zai_number_or_null(zai_field(limit, "remaining"));
+    let current_value = zai_number_or_null(zai_current_value(limit));
+    if let Some(total) = total.filter(|total| *total > 0.0) {
+        let used_raw = if let Some(remaining) = remaining {
+            let from_remaining = total - remaining;
+            Some(current_value.map_or(from_remaining, |current| from_remaining.max(current)))
+        } else {
+            current_value
+        };
+        if let Some(used_raw) = used_raw {
+            let used = used_raw.clamp(0.0, total);
+            return Some((used / total * 100.0).clamp(0.0, 100.0));
+        }
+    }
+    clamp_percent(zai_number_or_null(
+        zai_field(limit, "percentage")
+            .filter(|value| !value.is_null())
+            .or_else(|| zai_field(limit, "usedPercent"))
+            .filter(|value| !value.is_null())
+            .or_else(|| zai_field(limit, "used_percent")),
+    ))
+}
+
+fn zai_to_iso(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    if value.is_null() || value.as_str() == Some("") {
+        return None;
+    }
+    let milliseconds = if let Some(number) = value.as_f64().filter(|number| number.is_finite()) {
+        let milliseconds = if number < 20_000_000_000.0 {
+            number * 1000.0
+        } else {
+            number
+        };
+        if !milliseconds.is_finite() || milliseconds.abs() > 8_640_000_000_000_000.0 {
+            return None;
+        }
+        milliseconds.trunc() as i64
+    } else {
+        let text = if let Some(text) = value.as_str() {
+            String::from(text)
+        } else {
+            jssemantics::string_convert(value)
+        };
+        jssemantics::parse_lenient_date_ms(&text)?
+    };
+    Some(crate::runtime::iso_from_ms(milliseconds))
+}
+
+fn zai_window(
+    limit: &Value,
+    kind: &str,
+    label: &str,
+    fallback_reset_at: Option<String>,
+    include_window_minutes: bool,
+    reset_description: Option<&str>,
+) -> Option<Value> {
+    let used_percent = zai_used_percent(limit)?;
+    let window_minutes = zai_window_minutes(zai_field(limit, "unit"), zai_field(limit, "number"));
+    let resets_at = zai_to_iso(zai_next_reset(limit)).or(fallback_reset_at);
+    let mut window = Map::new();
+    window.insert(String::from("kind"), json!(kind));
+    window.insert(String::from("label"), json!(label));
+    window.insert(String::from("usedPercent"), number_json(used_percent));
+    window.insert(
+        String::from("remainingPercent"),
+        number_json((100.0 - used_percent).clamp(0.0, 100.0)),
+    );
+    window.insert(String::from("showMeter"), json!(true));
+    if include_window_minutes && let Some(minutes) = window_minutes {
+        window.insert(String::from("windowMinutes"), number_json(minutes));
+    }
+    if let Some(resets_at) = resets_at {
+        window.insert(String::from("resetsAt"), json!(resets_at));
+    }
+    if let Some(reset_description) = reset_description {
+        window.insert(String::from("resetDescription"), json!(reset_description));
+    }
+    Some(Value::Object(window))
+}
+
+fn zai_limit_type(limit: &Value) -> String {
+    let raw = zai_field(limit, "type")
+        .filter(|value| jssemantics::truthy(value))
+        .or_else(|| zai_field(limit, "limit_type"));
+    trim_js(&zai_string_or_empty(raw)).to_uppercase()
+}
+
+fn parse_zai_usage(quota: &Value) -> (String, Vec<Value>) {
+    let plan = zai_plan_from_quota(quota);
+    let empty: Vec<Value> = Vec::new();
+    let limits = zai_field(quota, "data")
+        .and_then(|data| zai_field(data, "limits"))
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    let mut token_limits = Vec::new();
+    let mut time_limit = None;
+    for limit in limits {
+        if !limit.is_object() {
+            continue;
+        }
+        let limit_type = zai_limit_type(limit);
+        if (limit_type == "TOKENS_LIMIT" || limit_type == "CREDIT_LIMIT")
+            && zai_used_percent(limit).is_some()
+        {
+            token_limits.push(limit);
+        } else if limit_type == "TIME_LIMIT" && zai_used_percent(limit).is_some() {
+            time_limit = Some(limit);
+        }
+    }
+    token_limits.sort_by(|left, right| {
+        let left_minutes = zai_window_minutes(zai_field(left, "unit"), zai_field(left, "number"))
+            .unwrap_or(9_007_199_254_740_991.0);
+        let right_minutes =
+            zai_window_minutes(zai_field(right, "unit"), zai_field(right, "number"))
+                .unwrap_or(9_007_199_254_740_991.0);
+        left_minutes.total_cmp(&right_minutes)
+    });
+    let only = token_limits.first().copied();
+    let session_token_limit = if token_limits.len() >= 2 {
+        token_limits.first().copied()
+    } else if only.is_some_and(|limit| {
+        zai_window_minutes(zai_field(limit, "unit"), zai_field(limit, "number"))
+            .is_some_and(|minutes| minutes <= 6.0 * 60.0)
+    }) {
+        only
+    } else {
+        None
+    };
+    let token_limit = if token_limits.len() >= 2 {
+        token_limits.last().copied()
+    } else if session_token_limit.is_some() {
+        None
+    } else {
+        only
+    };
+    let mut windows = Vec::new();
+    if let Some(limit) = session_token_limit
+        && let Some(window) = zai_window(limit, "session", "5-hour", None, true, None)
+    {
+        windows.push(window);
+    }
+    if let Some(limit) = token_limit
+        && let Some(window) = zai_window(limit, "weekly", "Weekly", None, true, None)
+    {
+        windows.push(window);
+    }
+    if let Some(limit) = time_limit
+        && let Some(mut window) = zai_window(limit, "billing", "MCP", None, false, Some("Monthly"))
+    {
+        if let Some(remaining) = zai_number_or_null(zai_field(limit, "remaining"))
+            && let Some(object) = window.as_object_mut()
+        {
+            object.insert(String::from("remaining"), number_json(remaining));
+        }
+        windows.push(window);
+    }
+    (plan, windows)
+}
+
+fn zaiteam_token(env: &HashMap<String, String>, explicit: Option<&str>) -> Option<String> {
+    clean_secret(explicit)
+        .or_else(|| clean_secret(env.get("ZAI_TEAM_API_KEY").map(String::as_str)))
+        .or_else(|| clean_secret(env.get("BIGMODEL_TEAM_API_KEY").map(String::as_str)))
+}
+
+fn zaiteam_selector(
+    config: &Value,
+    env: &HashMap<String, String>,
+    key: &str,
+    env_key: &str,
+) -> Option<String> {
+    let configured = config.get(key).filter(|value| jssemantics::truthy(value));
+    let inherited = env.get(env_key).map(|value| Value::String(value.clone()));
+    let selected = configured.cloned().or(inherited);
+    selected
+        .as_ref()
+        .and_then(Value::as_str)
+        .and_then(|value| clean_secret(Some(value)))
+}
+
+fn normalized_zaiteam_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed zaiteam row must normalize")
+}
+
+fn finish_zaiteam_row(mut row: Value) -> Value {
+    if let Some(windows) = row.get_mut("windows").and_then(Value::as_array_mut) {
+        for window in windows {
+            if let Some(object) = window.as_object_mut()
+                && !object.contains_key("productId")
+            {
+                object.insert(String::from("productId"), json!("zaiteam"));
+            }
+        }
+    }
+    row
+}
+
+fn zaiteam_row(
+    status: &str,
+    updated_at: &str,
+    account_key: Option<&str>,
+    account_label: Option<&str>,
+    windows: Vec<Value>,
+) -> Value {
+    let mut input = Map::new();
+    input.insert(String::from("provider"), json!("zaiteam"));
+    if let Some(account_key) = account_key {
+        input.insert(String::from("accountKey"), json!(account_key));
+    }
+    if let Some(account_label) = account_label {
+        input.insert(String::from("accountLabel"), json!(account_label));
+    }
+    input.insert(String::from("source"), json!("api"));
+    input.insert(String::from("status"), json!(status));
+    input.insert(String::from("updatedAt"), json!(updated_at));
+    input.insert(String::from("windows"), Value::Array(windows));
+    input.insert(String::from("region"), json!("bigmodel-cn"));
+    finish_zaiteam_row(normalized_zaiteam_row(Value::Object(input)))
+}
+
+async fn zaiteam_get(
+    http: &ProbeHttp,
+    url: &str,
+    headers: &[(&str, String)],
+    context: &ProbeContext,
+    deadline: tokio::time::Instant,
+) -> Result<Value, HttpFailure> {
+    if context.cancel.is_cancelled() {
+        return Err(HttpFailure::transport("cancelled"));
+    }
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(HttpFailure::transport("zaiteam deadline"));
+    }
+    let result = tokio::time::timeout(remaining, http.get_json(url, headers, context))
+        .await
+        .map_err(|_| HttpFailure::transport("zaiteam deadline"))?;
+    if context.cancel.is_cancelled() {
+        return Err(HttpFailure::transport("cancelled"));
+    }
+    let body = result?;
+    match body.get("code").and_then(Value::as_f64) {
+        Some(401.0) | Some(403.0) => Err(HttpFailure::Status(401)),
+        _ => Ok(body),
+    }
+}
+
+fn zaiteam_error_status(error: &HttpFailure) -> &'static str {
+    match error {
+        HttpFailure::Status(401) | HttpFailure::Status(403) => "unauthorized",
+        HttpFailure::Status(429) => "sourceRateLimited",
+        _ => "unavailable",
+    }
+}
+
+async fn fetch_zaiteam(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    quota_url: String,
+    fetch_timeout_ms: u64,
+) -> ProbeOutcome {
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    let key = zaiteam_token(
+        &env,
+        request.config.get("zaiTeamApiKey").and_then(Value::as_str),
+    );
+    let organization = zaiteam_selector(
+        &request.config,
+        &env,
+        "zaiTeamOrganizationId",
+        "ZAI_TEAM_ORGANIZATION_ID",
+    );
+    let project = zaiteam_selector(
+        &request.config,
+        &env,
+        "zaiTeamProjectId",
+        "ZAI_TEAM_PROJECT_ID",
+    );
+    let (Some(key), Some(organization), Some(project)) = (key, organization, project) else {
+        return ProbeOutcome::Rows(vec![zaiteam_row(
+            "notConfigured",
+            &updated_at,
+            None,
+            None,
+            Vec::new(),
+        )]);
+    };
+    let headers = [
+        ("authorization", format!("Bearer {key}")),
+        ("bigmodel-organization", organization.clone()),
+        ("bigmodel-project", project.clone()),
+        ("accept", String::from("application/json")),
+    ];
+    let deadline =
+        tokio::time::Instant::now() + tokio::time::Duration::from_millis(fetch_timeout_ms);
+    match zaiteam_get(&http, &quota_url, &headers, &context, deadline).await {
+        Ok(body) => {
+            let (plan, windows) = parse_zai_usage(&body);
+            let account_key = hash_key(&["zaiteam", &organization, &project]);
+            ProbeOutcome::Rows(vec![zaiteam_row(
+                if windows.is_empty() {
+                    "unavailable"
+                } else {
+                    "ok"
+                },
+                &updated_at,
+                Some(&account_key),
+                Some(if plan.is_empty() { "Team" } else { &plan }),
+                windows,
+            )])
+        }
+        Err(error) => ProbeOutcome::Rows(vec![zaiteam_row(
+            zaiteam_error_status(&error),
+            &updated_at,
+            None,
+            None,
+            Vec::new(),
+        )]),
+    }
 }
 
 fn opendesign_cookie_raw(config: &Value, env: &HashMap<String, String>) -> Option<Value> {
