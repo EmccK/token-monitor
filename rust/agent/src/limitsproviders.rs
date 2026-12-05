@@ -24,6 +24,11 @@ const OPENDESIGN_API: &str = "https://amr-api.open-design.ai/api/v1/workspaces/"
 const OPENDESIGN_FETCH_TIMEOUT_MS: u64 = 12_000;
 const ZAITEAM_QUOTA_URL: &str = "https://open.bigmodel.cn/api/monitor/usage/quota/limit?type=2";
 const ZAITEAM_FETCH_TIMEOUT_MS: u64 = 12_000;
+const ZED_BILLING_USAGE_URL: &str = "https://zed.dev/api/billing/usage";
+const ZED_BILLING_SUBSCRIPTION_URL: &str = "https://zed.dev/api/billing/subscription";
+const ZED_BILLING_USAGE_TIMEOUT_MS: u64 = 12_000;
+const ZED_BILLING_SUBSCRIPTION_TIMEOUT_MS: u64 = 6_000;
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
 pub fn production_registry() -> LimitsFetcherRegistry {
     registry_from_env(std::env::vars().collect())
@@ -36,11 +41,17 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
         String::from(OPENROUTER_CREDITS_URL),
     );
     let opendesign = opendesign_registry(env.clone(), String::from(OPENDESIGN_API));
-    let zaiteam = zaiteam_registry(env, String::from(ZAITEAM_QUOTA_URL));
+    let zaiteam = zaiteam_registry(env.clone(), String::from(ZAITEAM_QUOTA_URL));
+    let zed = zed_registry(
+        env,
+        String::from(ZED_BILLING_USAGE_URL),
+        String::from(ZED_BILLING_SUBSCRIPTION_URL),
+    );
     Arc::new(move |provider| {
         openrouter(provider)
             .or_else(|| opendesign(provider))
             .or_else(|| zaiteam(provider))
+            .or_else(|| zed(provider))
     })
 }
 
@@ -114,6 +125,55 @@ pub fn zaiteam_registry_with_timeout(
         })
     });
     registry_from_fetchers(vec![("zaiteam", fetcher)])
+}
+
+/// Endpoint-injectable construction used by the local HTTP fixture tests.
+/// Production uses the constants above; this is not a user-facing override.
+pub fn zed_registry(
+    env: HashMap<String, String>,
+    usage_url: String,
+    subscription_url: String,
+) -> LimitsFetcherRegistry {
+    zed_registry_with_timeouts(
+        env,
+        usage_url,
+        subscription_url,
+        ZED_BILLING_USAGE_TIMEOUT_MS,
+        ZED_BILLING_SUBSCRIPTION_TIMEOUT_MS,
+    )
+}
+
+pub fn zed_registry_with_timeouts(
+    env: HashMap<String, String>,
+    usage_url: String,
+    subscription_url: String,
+    usage_timeout_ms: u64,
+    subscription_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_no_redirect();
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let usage_url = usage_url.clone();
+        let subscription_url = subscription_url.clone();
+        Box::pin(async move {
+            fetch_zed(
+                request,
+                context,
+                env,
+                http,
+                ZedProbeConfig {
+                    usage_url,
+                    subscription_url,
+                    usage_timeout_ms,
+                    subscription_timeout_ms,
+                },
+            )
+            .await
+        })
+    });
+    registry_from_fetchers(vec![("zed", fetcher)])
 }
 
 fn clean_secret(value: Option<&str>) -> Option<String> {
@@ -1655,6 +1715,439 @@ async fn fetch_opendesign(
     }
 }
 
+fn zed_cookie_control(char: char) -> bool {
+    char <= '\u{1f}' || char == '\u{7f}'
+}
+
+fn zed_cookie_pairs(value: Option<&Value>) -> Vec<(String, String)> {
+    let Some(text) = value.and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let Some(cleaned) = clean_secret(Some(text)) else {
+        return Vec::new();
+    };
+    let header = trim_js(strip_cookie_prefix(&cleaned));
+    if header.is_empty() || header.chars().any(zed_cookie_control) {
+        return Vec::new();
+    }
+    let mut pairs = Vec::new();
+    for part in header.split(';') {
+        let Some(separator) = part.find('=') else {
+            continue;
+        };
+        let name = trim_js(&part[..separator]);
+        let cookie_value = trim_js(&part[separator + 1..]);
+        if !name.is_empty()
+            && name.chars().all(cookie_name_char)
+            && !cookie_value.is_empty()
+            && !cookie_value.chars().any(zed_cookie_control)
+        {
+            pairs.push((String::from(name), String::from(cookie_value)));
+        }
+    }
+    pairs
+}
+
+fn normalize_zed_cookie_header(value: &Value) -> String {
+    let pairs = zed_cookie_pairs(Some(value));
+    if !pairs
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("zed.session"))
+    {
+        return String::new();
+    }
+    pairs
+        .into_iter()
+        .filter(|(name, _)| {
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "zed.session" | "c15t" | "__cf_bm" | "cf_clearance"
+            )
+        })
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn zed_cookie(env: &HashMap<String, String>, explicit: Option<&Value>) -> Option<String> {
+    if let Some(value) = explicit {
+        let normalized = normalize_zed_cookie_header(value);
+        if !normalized.is_empty() {
+            return Some(normalized);
+        }
+    }
+    for name in ["TOKEN_MONITOR_ZED_COOKIE", "ZED_COOKIE"] {
+        if let Some(raw) = env.get(name) {
+            let normalized = normalize_zed_cookie_header(&Value::String(raw.clone()));
+            if !normalized.is_empty() {
+                return Some(normalized);
+            }
+        }
+    }
+    None
+}
+
+fn zed_number_or_null(value: Option<&Value>) -> Option<f64> {
+    match value {
+        Some(Value::Number(_)) => {
+            let number = jssemantics::to_number(value?);
+            (number.is_finite() && number >= 0.0).then_some(number)
+        }
+        Some(Value::String(text)) if !trim_js(text).is_empty() => {
+            let number = jssemantics::to_number(value?);
+            (number.is_finite() && number >= 0.0).then_some(number)
+        }
+        _ => None,
+    }
+}
+
+fn zed_to_iso(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    if value.is_null() || value.as_str() == Some("") {
+        return None;
+    }
+    let milliseconds = if value.is_number() {
+        let milliseconds = jssemantics::to_number(value);
+        if !milliseconds.is_finite() || milliseconds.abs() > 8_640_000_000_000_000.0 {
+            return None;
+        }
+        milliseconds.trunc() as i64
+    } else {
+        jssemantics::parse_lenient_date_ms(&jssemantics::string_convert(value))?
+    };
+    Some(crate::runtime::iso_from_ms(milliseconds))
+}
+
+fn capitalize_unicode_letters_at_ascii_word_boundaries(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut output = String::with_capacity(text.len());
+    for (index, char) in text.char_indices() {
+        if char.is_alphabetic() && js_ascii_boundary(bytes, index) {
+            output.extend(char.to_uppercase());
+        } else {
+            output.push(char);
+        }
+    }
+    output
+}
+
+fn utf16_prefix(text: &str, units: usize) -> String {
+    let mut count = 0;
+    let mut end = 0;
+    for (index, char) in text.char_indices() {
+        let width = char.len_utf16();
+        if count + width > units {
+            break;
+        }
+        count += width;
+        end = index + char.len_utf8();
+    }
+    String::from(&text[..end])
+}
+
+fn zed_format_plan_label(value: Option<&Value>) -> String {
+    let converted = js_string_or_empty(value);
+    let raw = trim_js(&converted);
+    if raw.is_empty() {
+        return String::new();
+    }
+    let without_prefix = if raw
+        .get(..12)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("token_based_"))
+    {
+        &raw[12..]
+    } else {
+        raw
+    };
+    let separated: String = without_prefix
+        .chars()
+        .map(|char| {
+            if char == '_' || char == '-' {
+                ' '
+            } else {
+                char
+            }
+        })
+        .collect();
+    let collapsed = collapse_js_whitespace(&separated);
+    let cleaned = trim_js(&collapsed);
+    utf16_prefix(
+        &capitalize_unicode_letters_at_ascii_word_boundaries(cleaned),
+        32,
+    )
+}
+
+struct ZedSubscription {
+    plan_label: String,
+    resets_at: Option<String>,
+}
+
+fn parse_zed_subscription(body: Option<&Value>) -> Option<ZedSubscription> {
+    let subscription = body?.as_object()?.get("subscription")?.as_object()?;
+    let resets_at = subscription
+        .get("period")
+        .and_then(Value::as_object)
+        .and_then(|period| zed_to_iso(period.get("end_at")));
+    Some(ZedSubscription {
+        plan_label: zed_format_plan_label(subscription.get("name")),
+        resets_at,
+    })
+}
+
+fn parse_zed_edit_predictions_window(current_usage: &Map<String, Value>) -> Option<Value> {
+    let input = current_usage.get("edit_predictions")?.as_object()?;
+    if !input.contains_key("limit") {
+        return None;
+    }
+    if input.get("limit").is_some_and(Value::is_null) {
+        return Some(json!({
+            "kind": "billing",
+            "limitId": "zed.edit-predictions",
+            "label": "Edit Predictions",
+            "resetDescription": "",
+            "detail": "Unlimited",
+            "showMeter": false
+        }));
+    }
+    let used = zed_number_or_null(input.get("used"))?;
+    let limit = zed_number_or_null(input.get("limit"))?;
+    if limit <= 0.0 {
+        return None;
+    }
+    let remaining =
+        zed_number_or_null(input.get("remaining")).unwrap_or_else(|| (limit - used).max(0.0));
+    let used_percent = (used / limit * 100.0).min(100.0);
+    Some(json!({
+        "kind": "billing",
+        "limitId": "zed.edit-predictions",
+        "label": "Edit Predictions",
+        "used": number_json(used),
+        "limit": number_json(limit),
+        "remaining": number_json(remaining),
+        "usedPercent": number_json(used_percent),
+        "remainingPercent": number_json(100.0 - used_percent),
+        "resetDescription": "",
+        "showMeter": true
+    }))
+}
+
+fn parse_zed_billing_usage(
+    body: &Value,
+    subscription_body: Option<&Value>,
+) -> Result<(String, Vec<Value>), ()> {
+    let current_usage = body
+        .as_object()
+        .and_then(|object| object.get("current_usage"))
+        .and_then(Value::as_object)
+        .ok_or(())?;
+    let subscription = parse_zed_subscription(subscription_body);
+    let token_spend = current_usage.get("token_spend").and_then(Value::as_object);
+    let spend_cents = zed_number_or_null(current_usage.get("token_spend_in_cents"))
+        .or_else(|| token_spend.and_then(|spend| zed_number_or_null(spend.get("spend_in_cents"))));
+    let limit_cents = token_spend.and_then(|spend| zed_number_or_null(spend.get("limit_in_cents")));
+    let mut windows = Vec::new();
+    if let (Some(spend_cents), Some(limit_cents)) = (spend_cents, limit_cents)
+        && limit_cents > 0.0
+    {
+        let used = spend_cents / 100.0;
+        let limit = limit_cents / 100.0;
+        let used_percent = (spend_cents / limit_cents * 100.0).min(100.0);
+        let mut window = Map::new();
+        window.insert(String::from("kind"), json!("billing"));
+        window.insert(String::from("limitId"), json!("zed.token-spend"));
+        window.insert(String::from("label"), json!("Token Spend"));
+        window.insert(String::from("used"), number_json(used));
+        window.insert(String::from("limit"), number_json(limit));
+        window.insert(
+            String::from("remaining"),
+            number_json((limit - used).max(0.0)),
+        );
+        window.insert(String::from("usedPercent"), number_json(used_percent));
+        window.insert(
+            String::from("remainingPercent"),
+            number_json(100.0 - used_percent),
+        );
+        window.insert(
+            String::from("resetsAt"),
+            subscription
+                .as_ref()
+                .and_then(|subscription| subscription.resets_at.clone())
+                .map_or(Value::Null, Value::String),
+        );
+        window.insert(String::from("currency"), json!("USD"));
+        window.insert(String::from("showMeter"), json!(true));
+        windows.push(Value::Object(window));
+    }
+    if let Some(window) = parse_zed_edit_predictions_window(current_usage) {
+        windows.push(window);
+    }
+    if windows.is_empty() {
+        return Err(());
+    }
+    let plan_label = subscription
+        .as_ref()
+        .map(|subscription| subscription.plan_label.clone())
+        .filter(|label| jssemantics::truthy(&Value::String(label.clone())))
+        .unwrap_or_else(|| zed_format_plan_label(body.get("plan")));
+    Ok((plan_label, windows))
+}
+
+fn zed_headers(cookie: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("cookie", String::from(cookie)),
+        ("accept", String::from("application/json")),
+        ("accept-language", String::from("en-US,en;q=0.9")),
+        ("user-agent", String::from(BROWSER_USER_AGENT)),
+    ]
+}
+
+fn clone_probe_context(context: &ProbeContext) -> ProbeContext {
+    ProbeContext {
+        report_retry_after: context.report_retry_after.clone(),
+        cancel: context.cancel.clone(),
+    }
+}
+
+async fn zed_get_json(
+    http: &ProbeHttp,
+    url: &str,
+    headers: &[(&str, String)],
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<Value, HttpFailure> {
+    if context.cancel.is_cancelled() {
+        return Err(HttpFailure::transport("cancelled"));
+    }
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(HttpFailure::transport("zed deadline"));
+    }
+    let result = tokio::time::timeout(remaining, http.get_json(url, headers, context))
+        .await
+        .map_err(|_| HttpFailure::transport("zed deadline"))?;
+    if context.cancel.is_cancelled() {
+        return Err(HttpFailure::transport("cancelled"));
+    }
+    result
+}
+
+async fn zed_get_json_owned(
+    http: ProbeHttp,
+    url: String,
+    headers: Vec<(&'static str, String)>,
+    context: ProbeContext,
+    timeout_ms: u64,
+) -> Result<Value, HttpFailure> {
+    zed_get_json(&http, &url, &headers, &context, timeout_ms).await
+}
+
+fn normalized_zed_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed zed row must normalize")
+}
+
+fn finish_zed_row(mut row: Value) -> Value {
+    if let Some(windows) = row.get_mut("windows").and_then(Value::as_array_mut) {
+        for window in windows {
+            if let Some(object) = window.as_object_mut()
+                && !object.contains_key("productId")
+            {
+                object.insert(String::from("productId"), json!("zed"));
+            }
+        }
+    }
+    row
+}
+
+fn zed_error_row(status: &str, updated_at: &str) -> Value {
+    finish_zed_row(normalized_zed_row(json!({
+        "provider": "zed",
+        "source": "web",
+        "status": status,
+        "updatedAt": updated_at,
+        "windows": []
+    })))
+}
+
+fn zed_error_status(error: &HttpFailure) -> &'static str {
+    error.provider_status().unwrap_or("unavailable")
+}
+
+struct ZedProbeConfig {
+    usage_url: String,
+    subscription_url: String,
+    usage_timeout_ms: u64,
+    subscription_timeout_ms: u64,
+}
+
+async fn fetch_zed(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    config: ZedProbeConfig,
+) -> ProbeOutcome {
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    let Some(cookie) = zed_cookie(&env, request.config.get("zedCookie")) else {
+        return ProbeOutcome::Rows(vec![zed_error_row("notConfigured", &updated_at)]);
+    };
+
+    let headers = zed_headers(&cookie);
+    let subscription_task = tokio::spawn(zed_get_json_owned(
+        http.clone(),
+        config.subscription_url,
+        headers.clone(),
+        clone_probe_context(&context),
+        config.subscription_timeout_ms,
+    ));
+    let usage_result = zed_get_json_owned(
+        http,
+        config.usage_url,
+        headers,
+        clone_probe_context(&context),
+        config.usage_timeout_ms,
+    )
+    .await;
+    let usage_body = match usage_result {
+        Ok(body) => body,
+        // Promise.all rejects as soon as the usage read rejects. The already
+        // started subscription read is not awaited on that path in JS either.
+        Err(error) => {
+            drop(subscription_task);
+            return ProbeOutcome::Rows(vec![zed_error_row(zed_error_status(&error), &updated_at)]);
+        }
+    };
+    let subscription_body = match subscription_task.await {
+        Ok(Ok(body)) => Some(body),
+        _ => None,
+    };
+    if context.cancel.is_cancelled() {
+        return ProbeOutcome::Rows(vec![zed_error_row("unavailable", &updated_at)]);
+    }
+    match parse_zed_billing_usage(&usage_body, subscription_body.as_ref()) {
+        Ok((plan_label, windows)) => {
+            let seed = zed_cookie_pairs(Some(&Value::String(cookie.clone())))
+                .into_iter()
+                .find(|(name, _)| name == "zed.session")
+                .map(|(_, value)| value)
+                .unwrap_or(cookie);
+            let mut input = Map::new();
+            input.insert(String::from("provider"), json!("zed"));
+            input.insert(String::from("accountKey"), json!(hash_key(&["zed", &seed])));
+            input.insert(String::from("planLabel"), json!(plan_label));
+            input.insert(String::from("source"), json!("web"));
+            input.insert(String::from("status"), json!("ok"));
+            input.insert(String::from("updatedAt"), json!(updated_at));
+            input.insert(String::from("windows"), Value::Array(windows));
+            ProbeOutcome::Rows(vec![finish_zed_row(normalized_zed_row(Value::Object(
+                input,
+            )))])
+        }
+        Err(()) => ProbeOutcome::Rows(vec![zed_error_row("unavailable", &updated_at)]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1794,10 +2287,51 @@ mod tests {
     }
 
     #[test]
+    fn zed_cookie_normalization_matches_js_whitelist_and_control_rules() {
+        assert_eq!(
+            normalize_zed_cookie_header(&json!(
+                "Cookie: analytics=drop; zed.session=abc=def; c15t=xyz; __cf_bm=cf; other=no"
+            )),
+            "zed.session=abc=def; c15t=xyz; __cf_bm=cf"
+        );
+        assert_eq!(
+            normalize_zed_cookie_header(&json!("\"Cookie:\u{feff}zed.session=abc\u{feff}\"")),
+            "zed.session=abc"
+        );
+        assert_eq!(normalize_zed_cookie_header(&json!("c15t=xyz")), "");
+        assert_eq!(
+            normalize_zed_cookie_header(&json!("zed.session=abc\nInjected: yes")),
+            ""
+        );
+        assert_eq!(normalize_zed_cookie_header(&json!(42)), "");
+    }
+
+    #[test]
+    fn zed_plan_label_matches_js_unicode_boundaries_and_prefix_rules() {
+        for (input, expected) in [
+            ("token_based_zed_student", "Zed Student"),
+            ("zed-pro", "Zed Pro"),
+            ("TOKEN_BASED_ZED_PRO", "ZED PRO"),
+            ("  zed__--pro  ", "Zed Pro"),
+            ("élan", "éLan"),
+            ("a élan", "A éLan"),
+            ("token_based_", ""),
+        ] {
+            assert_eq!(
+                zed_format_plan_label(Some(&Value::String(String::from(input)))),
+                expected,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
     fn production_shape_registry_dispatches_only_ported_providers() {
         let registry = registry_from_env(HashMap::new());
         assert!(registry("openrouter").is_some());
         assert!(registry("opendesign").is_some());
+        assert!(registry("zaiteam").is_some());
+        assert!(registry("zed").is_some());
         assert!(registry("claude").is_none());
     }
 }
