@@ -237,33 +237,33 @@ mod tests {
 
     fn blocking_fetcher(
         started: tokio::sync::mpsc::UnboundedSender<String>,
-        release: Arc<StdMutex<std::sync::mpsc::Receiver<()>>>,
+        release: Arc<Notify>,
         calls: Arc<StdMutex<Vec<String>>>,
     ) -> LimitsFetcher {
-        Arc::new(move |request, _reporter| {
-            calls.lock().unwrap().push(request.reason.clone());
-            let _ = started.send(request.reason.clone());
-            release
-                .lock()
-                .unwrap()
-                .recv()
-                .expect("test release channel open");
-            ProbeOutcome::Rows(vec![json!({
-                "provider": "claude",
-                "status": "ok",
-                "updatedAt": "2026-07-21T00:01:00.000Z",
-                "windows": []
-            })])
+        Arc::new(move |request, _context| {
+            let started = started.clone();
+            let release = release.clone();
+            let calls = calls.clone();
+            Box::pin(async move {
+                calls.lock().unwrap().push(request.reason.clone());
+                let _ = started.send(request.reason.clone());
+                release.notified().await;
+                ProbeOutcome::Rows(vec![json!({
+                    "provider": "claude",
+                    "status": "ok",
+                    "updatedAt": "2026-07-21T00:01:00.000Z",
+                    "windows": []
+                })])
+            })
         })
     }
 
     #[tokio::test]
     async fn continuous_startup_limits_landing_triggers_an_independent_ordered_post() {
         let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let release_rx = Arc::new(StdMutex::new(release_rx));
+        let release = Arc::new(Notify::new());
         let calls = Arc::new(StdMutex::new(Vec::new()));
-        let fetcher = blocking_fetcher(started_tx, release_rx, calls.clone());
+        let fetcher = blocking_fetcher(started_tx, release.clone(), calls.clone());
         let (sink, posts, notify) = recording_sink();
         let runtime = DeviceRuntime::start_with_fetcher(
             envelope(),
@@ -281,7 +281,7 @@ mod tests {
         assert_eq!(posts.lock().unwrap().len(), 1);
         assert_eq!(posts.lock().unwrap()[0].1["limits"]["providers"], json!([]));
 
-        release_tx.send(()).unwrap();
+        release.notify_one();
         wait_for_posts(&posts, &notify, 2).await;
         publisher.flush().await;
         let posts = posts.lock().unwrap();
@@ -315,10 +315,9 @@ mod tests {
     #[tokio::test]
     async fn once_usage_posts_first_and_startup_once_landing_posts_a_second_record() {
         let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let release_rx = Arc::new(StdMutex::new(release_rx));
+        let release = Arc::new(Notify::new());
         let calls = Arc::new(StdMutex::new(Vec::new()));
-        let fetcher = blocking_fetcher(started_tx, release_rx, calls.clone());
+        let fetcher = blocking_fetcher(started_tx, release.clone(), calls.clone());
         let (sink, posts, notify) = recording_sink();
         let runtime = DeviceRuntime::start_with_fetcher(
             envelope(),
@@ -340,7 +339,7 @@ mod tests {
         publisher.flush().await;
         assert_eq!(posts.lock().unwrap().len(), 1);
 
-        release_tx.send(()).unwrap();
+        release.notify_one();
         startup_once.await.expect("startup-once settles");
         publisher.flush().await;
         wait_for_posts(&posts, &notify, 2).await;

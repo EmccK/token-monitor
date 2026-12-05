@@ -11,18 +11,42 @@
 //! The production probe seam is deliberately empty in this slice: no provider
 //! fetchers are ported yet, so every probe resolves the same way the JS
 //! collector resolves a provider without a fetcher — a single `notConfigured`
-//! row. The seam accepts injected fetchers for tests.
+//! row. The seam itself is the async, cancellable model the provider wave
+//! plugs into: a fetcher builds a future instead of blocking a thread, so
+//! dropping it at the hard deadline actually cancels in-flight IO, and the
+//! cancellation token mirrors the JS probe signal for cooperative unwinding
+//! of resources plain future-drop cannot reclaim (child processes). The seam
+//! accepts injected fetchers for tests.
 
+use crate::cancellation::CancellationToken;
 use crate::limitsruntime::{
     DispatchRequest, Effect, LimitsRuntimeConfig, LimitsRuntimeCore, ProbeOutcome, TimerKind,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
-pub type LimitsFetcher =
-    Arc<dyn Fn(DispatchRequest, Arc<dyn Fn(f64) + Send + Sync>) -> ProbeOutcome + Send + Sync>;
+pub type ProbeFuture = Pin<Box<dyn Future<Output = ProbeOutcome> + Send>>;
+
+/// The per-probe channels mirroring the JS probe context. The dispatch
+/// request carries the config snapshot, scope, reason and deadline; these
+/// are the two pieces of plumbing the probe needs while it runs.
+pub struct ProbeContext {
+    /// Mirrors `onRetryAfter`: the driver keeps the maximum positive finite
+    /// value reported during the probe and feeds it to the retry policy.
+    pub report_retry_after: Arc<dyn Fn(f64) + Send + Sync>,
+    /// Mirrors the probe abort signal: fired when the dispatch is superseded
+    /// or the runtime stops, and again when the hard deadline expires. The
+    /// probe future itself is never killed before the deadline, so a fetcher
+    /// can unwind resources plain future-drop cannot reclaim — exactly like
+    /// a JS probe reacting to its signal while the runtime stops listening.
+    pub cancel: CancellationToken,
+}
+
+pub type LimitsFetcher = Arc<dyn Fn(DispatchRequest, ProbeContext) -> ProbeFuture + Send + Sync>;
 pub type LimitsUpdateObserver = Arc<dyn Fn(Value) + Send + Sync>;
 
 enum Command {
@@ -136,7 +160,7 @@ impl EffectDriver {
         &mut self,
         core: &Arc<Mutex<LimitsRuntimeCore>>,
         deadlines: &mut HashMap<TimerSlot, (String, f64)>,
-        probe_cancel: &mut HashMap<u64, tokio::task::AbortHandle>,
+        probe_cancel: &mut HashMap<u64, CancellationToken>,
     ) {
         let effects = {
             let mut core = core.lock().await;
@@ -181,10 +205,13 @@ impl EffectDriver {
                     spawn_probe(request, probe_cancel, &self.commands, self.fetcher.as_ref());
                 }
                 Effect::CancelProbe { dispatch_id } => {
-                    if let Some(handle) = probe_cancel.remove(&dispatch_id) {
-                        handle.abort();
+                    // Cancellation is cooperative: the token mirrors the JS
+                    // controller abort, and the probe task keeps running so the
+                    // fetcher can unwind before the hard deadline drops it.
+                    if let Some(token) = probe_cancel.remove(&dispatch_id) {
+                        token.cancel();
                     }
-                    // An aborted probe still reports back: the completion path is
+                    // A cancelled probe still reports back: the completion path is
                     // the single place executor capacity is released, and the core
                     // fences the commit through its epochs either way.
                     let _ = self.commands.send(Command::ProbeDone {
@@ -230,7 +257,7 @@ impl EffectDriver {
         &mut self,
         core: &Arc<Mutex<LimitsRuntimeCore>>,
         deadlines: &mut HashMap<TimerSlot, (String, f64)>,
-        probe_cancel: &mut HashMap<u64, tokio::task::AbortHandle>,
+        probe_cancel: &mut HashMap<u64, CancellationToken>,
     ) {
         {
             let mut core = core.lock().await;
@@ -258,9 +285,24 @@ pub fn spawn_limits_runtime_with_observer(
     fetcher: Option<LimitsFetcher>,
     on_update: Option<LimitsUpdateObserver>,
 ) -> LimitsRuntimeHandle {
+    spawn_limits_runtime_inner(config, fetcher, on_update, None)
+}
+
+/// `probe_bounds` mirrors the JS `providerPhysicalBoundMs`/`cleanupGraceMs`
+/// deps: production never customizes them, but tests need a short deadline to
+/// observe the timeout path without a two-minute wait.
+fn spawn_limits_runtime_inner(
+    config: LimitsRuntimeConfig,
+    fetcher: Option<LimitsFetcher>,
+    on_update: Option<LimitsUpdateObserver>,
+    probe_bounds: Option<(f64, f64)>,
+) -> LimitsRuntimeHandle {
     let now: Arc<dyn Fn() -> f64 + Send + Sync> = Arc::new(wall_now_ms);
     let random: Arc<dyn Fn() -> f64 + Send + Sync> = Arc::new(js_random_unit);
     let mut core = LimitsRuntimeCore::new(config, now, random);
+    if let Some((physical_ms, cleanup_grace_ms)) = probe_bounds {
+        core = core.with_probe_bounds(physical_ms, cleanup_grace_ms);
+    }
     // The constructor's first rebuild is synchronous in JS. Consume its queued
     // publish here and invoke the observer before start(), while watch
     // subscribers already see the same initial value in the channel itself.
@@ -275,7 +317,7 @@ pub fn spawn_limits_runtime_with_observer(
     tokio::spawn(async move {
         let core = Arc::new(Mutex::new(core));
         let mut deadlines: HashMap<TimerSlot, (String, f64)> = HashMap::new();
-        let mut probe_cancel: HashMap<u64, tokio::task::AbortHandle> = HashMap::new();
+        let mut probe_cancel: HashMap<u64, CancellationToken> = HashMap::new();
         let mut effects = EffectDriver {
             commands: commands_for_probes,
             snapshots,
@@ -378,60 +420,100 @@ pub fn spawn_limits_runtime_with_observer(
 
 fn spawn_probe(
     request: DispatchRequest,
-    probe_cancel: &mut HashMap<u64, tokio::task::AbortHandle>,
+    probe_cancel: &mut HashMap<u64, CancellationToken>,
     commands: &mpsc::UnboundedSender<Command>,
     fetcher: Option<&LimitsFetcher>,
 ) {
     let dispatch_id = request.dispatch_id;
-    let provider = request.provider.clone();
-    let deadline_ms = request.deadline_ms;
+    let cancel = CancellationToken::default();
+    probe_cancel.insert(dispatch_id, cancel.clone());
     let fetcher = fetcher.cloned();
     let commands = commands.clone();
-    let task = tokio::spawn(async move {
-        let reported: Arc<std::sync::Mutex<Option<f64>>> = Arc::new(std::sync::Mutex::new(None));
-        let reporter: Arc<dyn Fn(f64) + Send + Sync> = {
-            let reported = reported.clone();
-            Arc::new(move |value| {
-                if value.is_finite() && value > 0.0 {
-                    let mut guard = reported.lock().expect("reported");
-                    *guard = Some(guard.map_or(value, |current| current.max(value)));
-                }
-            })
-        };
-        let outcome = tokio::select! {
-            result = tokio::task::spawn_blocking({
-                let request = request;
-                let reporter = reporter.clone();
-                move || {
-                    if let Some(fetcher) = fetcher {
-                        fetcher(request, reporter)
-                    } else {
-                        ProbeOutcome::Rows(default_probe_rows(&request.provider))
-                    }
-                }
-            }) => {
-                match result {
-                    Ok(outcome) => outcome,
-                    Err(_) => ProbeOutcome::Error { status: None, code: Some(String::from("ABORT_ERR")), retry_after_ms: None },
-                }
-            }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(deadline_ms as u64)) => {
-                ProbeOutcome::Error {
-                    status: Some(String::from("timeout")),
-                    code: Some(String::from("PROBE_TIMEOUT")),
-                    retry_after_ms: None,
-                }
-            }
-        };
-        let retry_after_ms = reported.lock().expect("reported").to_owned();
-        let _ = provider;
+    tokio::spawn(async move {
+        let run = run_probe(request, fetcher, cancel).await;
         let _ = commands.send(Command::ProbeDone {
             dispatch_id,
-            outcome,
-            retry_after_ms,
+            outcome: run.outcome,
+            retry_after_ms: run.retry_after_ms,
         });
     });
-    probe_cancel.insert(dispatch_id, task.abort_handle());
+}
+
+struct ProbeRun {
+    outcome: ProbeOutcome,
+    retry_after_ms: Option<f64>,
+}
+
+/// Runs one probe under the physical deadline plus cleanup grace. The fetcher
+/// future is spawned as its own task so a panicking fetcher surfaces as a
+/// completion — the completion path is the single place executor capacity is
+/// released, so a panic must never escape as a silent task death. The future
+/// is never killed early: a superseded probe unwinds cooperatively through
+/// the cancellation token, exactly like a JS probe reacting to the controller
+/// abort. At the hard deadline the token fires (the JS signal aborts there
+/// too) and the task is aborted, which drops the future and actually cancels
+/// its in-flight IO — unlike the blocking thread a `spawn_blocking` probe
+/// would have leaked.
+async fn run_probe(
+    request: DispatchRequest,
+    fetcher: Option<LimitsFetcher>,
+    cancel: CancellationToken,
+) -> ProbeRun {
+    let deadline_ms = request.deadline_ms;
+    let reported: Arc<std::sync::Mutex<Option<f64>>> = Arc::new(std::sync::Mutex::new(None));
+    let reporter: Arc<dyn Fn(f64) + Send + Sync> = {
+        let reported = reported.clone();
+        Arc::new(move |value| {
+            if value.is_finite() && value > 0.0 {
+                let mut guard = reported.lock().expect("reported");
+                *guard = Some(guard.map_or(value, |current: f64| current.max(value)));
+            }
+        })
+    };
+    let context = ProbeContext {
+        report_retry_after: reporter,
+        cancel: cancel.clone(),
+    };
+    let mut probe = tokio::spawn(async move {
+        let future = match fetcher {
+            Some(fetcher) => fetcher(request, context),
+            None => {
+                let rows = default_probe_rows(&request.provider);
+                Box::pin(async move { ProbeOutcome::Rows(rows) })
+            }
+        };
+        future.await
+    });
+    let probe_abort = probe.abort_handle();
+    let outcome = tokio::select! {
+        biased;
+        result = &mut probe => {
+            match result {
+                Ok(outcome) => outcome,
+                // The join only fails on a panic: cancellation never aborts the
+                // probe task, and the deadline abort below is not observed.
+                Err(_) => ProbeOutcome::Error {
+                    status: None,
+                    code: Some(String::from("ABORT_ERR")),
+                    retry_after_ms: None,
+                },
+            }
+        }
+        _ = tokio::time::sleep(std::time::Duration::from_millis(deadline_ms as u64)) => {
+            cancel.cancel();
+            probe_abort.abort();
+            ProbeOutcome::Error {
+                status: Some(String::from("timeout")),
+                code: Some(String::from("PROBE_TIMEOUT")),
+                retry_after_ms: None,
+            }
+        }
+    };
+    let retry_after_ms = *reported.lock().expect("reported");
+    ProbeRun {
+        outcome,
+        retry_after_ms,
+    }
 }
 
 /// `parseLimitProviders`: omission keeps the historical default (every
@@ -531,14 +613,16 @@ mod tests {
         // snapshot must never contain it.
         let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
         let captured_clone = captured.clone();
-        let fetcher: LimitsFetcher = Arc::new(move |request, _reporter| {
+        let fetcher: LimitsFetcher = Arc::new(move |request, _context| {
             captured_clone.lock().unwrap().push(request);
-            ProbeOutcome::Rows(vec![json!({
-                "provider": "claude",
-                "status": "ok",
-                "updatedAt": "2026-07-21T00:00:00.000Z",
-                "windows": [{ "kind": "session", "label": "5-hour", "usedPercent": 10.0 }]
-            })])
+            Box::pin(async move {
+                ProbeOutcome::Rows(vec![json!({
+                    "provider": "claude",
+                    "status": "ok",
+                    "updatedAt": "2026-07-21T00:00:00.000Z",
+                    "windows": [{ "kind": "session", "label": "5-hour", "usedPercent": 10.0 }]
+                })])
+            })
         });
         let mut config = config_from_agent(true, "claude", "fixed", 300_000.0).expect("config");
         config.options.as_object_mut().unwrap().insert(
@@ -574,14 +658,16 @@ mod tests {
     async fn rate_limited_probe_enters_cooldown_and_defers_interval_refresh() {
         let calls = Arc::new(std::sync::Mutex::new(0usize));
         let calls_clone = calls.clone();
-        let fetcher: LimitsFetcher = Arc::new(move |_request, reporter| {
+        let fetcher: LimitsFetcher = Arc::new(move |_request, context| {
             *calls_clone.lock().unwrap() += 1;
-            reporter(2_000.0);
-            ProbeOutcome::Error {
-                status: Some(String::from("rateLimited")),
-                code: None,
-                retry_after_ms: None,
-            }
+            (context.report_retry_after)(2_000.0);
+            Box::pin(async move {
+                ProbeOutcome::Error {
+                    status: Some(String::from("rateLimited")),
+                    code: None,
+                    retry_after_ms: None,
+                }
+            })
         });
         let config = config_from_agent(true, "claude", "fixed", 300_000.0).expect("config");
         let handle = spawn_limits_runtime(config, Some(fetcher));
@@ -597,6 +683,381 @@ mod tests {
             *calls.lock().unwrap(),
             probed,
             "cooldown deferral never reaches the probe"
+        );
+        handle.stop();
+    }
+
+    async fn wait_until(mut predicate: impl FnMut() -> bool, what: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !predicate() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+
+    #[tokio::test]
+    async fn async_fetcher_completion_commits_rows() {
+        // The seam is genuinely async: the outcome is produced across yield
+        // points rather than on a blocking thread.
+        let fetcher: LimitsFetcher = Arc::new(move |_request, _context| {
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+                ProbeOutcome::Rows(vec![json!({
+                    "provider": "claude",
+                    "status": "ok",
+                    "updatedAt": "2026-07-21T00:00:00.000Z",
+                    "windows": [{ "kind": "session", "label": "5-hour", "usedPercent": 33.0 }]
+                })])
+            })
+        });
+        let config = config_from_agent(true, "claude", "fixed", 300_000.0).expect("config");
+        let handle = spawn_limits_runtime(config, Some(fetcher));
+        handle.refresh(json!({}), "startup-once").await;
+        let snapshot = handle.current_snapshot();
+        assert_eq!(snapshot["providers"][0]["status"], json!("ok"));
+        assert_eq!(
+            snapshot["providers"][0]["windows"][0]["usedPercent"]
+                .as_f64()
+                .expect("usedPercent"),
+            33.0
+        );
+        handle.stop();
+    }
+
+    #[tokio::test]
+    async fn async_fetcher_error_completion_commits_the_error_status() {
+        let fetcher: LimitsFetcher = Arc::new(move |_request, _context| {
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                ProbeOutcome::Error {
+                    status: Some(String::from("unavailable")),
+                    code: None,
+                    retry_after_ms: None,
+                }
+            })
+        });
+        let config = config_from_agent(true, "claude", "fixed", 300_000.0).expect("config");
+        let handle = spawn_limits_runtime(config, Some(fetcher));
+        handle.refresh(json!({}), "startup-once").await;
+        let snapshot = handle.current_snapshot();
+        assert_eq!(snapshot["providers"][0]["status"], json!("unavailable"));
+        handle.stop();
+    }
+
+    #[tokio::test]
+    async fn superseded_probe_never_commits_its_late_rows() {
+        // The first probe parks on a gate and ignores the cancellation token;
+        // a provider-wide refresh supersedes it. The abort completion must
+        // release executor capacity so the second probe runs while the first
+        // is still parked, and when the first probe finally finishes anyway,
+        // its rows must be fenced out of every published snapshot.
+        let calls = Arc::new(std::sync::Mutex::new(0usize));
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let first_finished = Arc::new(tokio::sync::Notify::new());
+        let fetcher: LimitsFetcher = {
+            let calls = calls.clone();
+            let first_started = first_started.clone();
+            let release_first = release_first.clone();
+            let first_finished = first_finished.clone();
+            Arc::new(move |_request, _context| {
+                let call = {
+                    let mut guard = calls.lock().unwrap();
+                    *guard += 1;
+                    *guard
+                };
+                let first_started = first_started.clone();
+                let release_first = release_first.clone();
+                let first_finished = first_finished.clone();
+                Box::pin(async move {
+                    if call == 1 {
+                        first_started.notify_one();
+                        release_first.notified().await;
+                        first_finished.notify_one();
+                        ProbeOutcome::Rows(vec![json!({
+                            "provider": "claude",
+                            "status": "ok",
+                            "updatedAt": "2026-07-21T00:00:00.000Z",
+                            "windows": [{ "kind": "session", "label": "stale-window", "usedPercent": 11.0 }]
+                        })])
+                    } else {
+                        ProbeOutcome::Rows(vec![json!({
+                            "provider": "claude",
+                            "status": "ok",
+                            "updatedAt": "2026-07-21T00:01:00.000Z",
+                            "windows": [{ "kind": "session", "label": "fresh-window", "usedPercent": 22.0 }]
+                        })])
+                    }
+                })
+            })
+        };
+        let published = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observer: LimitsUpdateObserver = {
+            let published = published.clone();
+            Arc::new(move |snapshot| published.lock().unwrap().push(snapshot.to_string()))
+        };
+        let config = config_from_agent(true, "claude", "fixed", 300_000.0).expect("config");
+        let handle = spawn_limits_runtime_with_observer(config, Some(fetcher), Some(observer));
+        tokio::time::timeout(std::time::Duration::from_secs(2), first_started.notified())
+            .await
+            .expect("first probe started");
+        // The superseding refresh only settles when the second probe commits:
+        // the join resolving at all proves the abort completion released the
+        // executor and unblocked the lane while the first probe was parked.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle.refresh(json!({ "provider": "claude" }), "manual"),
+        )
+        .await
+        .expect("superseding refresh settles");
+        assert_eq!(*calls.lock().unwrap(), 2);
+        release_first.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(2), first_finished.notified())
+            .await
+            .expect("first probe finishes");
+        // Flush the driver inbox: this refresh is enqueued after the late
+        // completion, so its settle guarantees the late outcome was processed
+        // (and fenced) by the core.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle.refresh(json!({ "provider": "claude" }), "manual"),
+        )
+        .await
+        .expect("flush refresh settles");
+        let snapshots = published.lock().unwrap();
+        assert!(
+            snapshots
+                .iter()
+                .any(|snapshot| snapshot.contains("fresh-window")),
+            "the superseding probe committed"
+        );
+        assert!(
+            !snapshots
+                .iter()
+                .any(|snapshot| snapshot.contains("stale-window")),
+            "the cancelled probe's late rows never reached a publication"
+        );
+        drop(snapshots);
+        handle.stop();
+    }
+
+    #[tokio::test]
+    async fn cancellation_token_reaches_the_probe_for_cooperative_unwind() {
+        // The JS contract: the controller abort signals the probe, and a
+        // cooperative provider unwinds on its own. The first probe parks
+        // forever unless its token fires; the token reaching it — without any
+        // gate release — is what lets the fetcher return at all.
+        let calls = Arc::new(std::sync::Mutex::new(0usize));
+        let unwound = Arc::new(tokio::sync::Notify::new());
+        let fetcher: LimitsFetcher = {
+            let calls = calls.clone();
+            let unwound = unwound.clone();
+            Arc::new(move |_request, context| {
+                let call = {
+                    let mut guard = calls.lock().unwrap();
+                    *guard += 1;
+                    *guard
+                };
+                let unwound = unwound.clone();
+                Box::pin(async move {
+                    if call != 1 {
+                        return ProbeOutcome::Rows(vec![json!({
+                            "provider": "claude",
+                            "status": "ok",
+                            "updatedAt": "2026-07-21T00:01:00.000Z",
+                            "windows": []
+                        })]);
+                    }
+                    tokio::select! {
+                        _ = std::future::pending::<()>() => ProbeOutcome::Rows(vec![]),
+                        () = context.cancel.cancelled() => {
+                            unwound.notify_one();
+                            ProbeOutcome::Error {
+                                status: None,
+                                code: Some(String::from("ABORT_ERR")),
+                                retry_after_ms: None,
+                            }
+                        }
+                    }
+                })
+            })
+        };
+        let config = config_from_agent(true, "claude", "fixed", 300_000.0).expect("config");
+        let handle = spawn_limits_runtime(config, Some(fetcher));
+        wait_until(|| *calls.lock().unwrap() == 1, "first probe started").await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle.refresh(json!({ "provider": "claude" }), "manual"),
+        )
+        .await
+        .expect("superseding refresh settles");
+        tokio::time::timeout(std::time::Duration::from_secs(2), unwound.notified())
+            .await
+            .expect("the cancellation token reached the parked probe");
+        handle.stop();
+    }
+
+    #[tokio::test]
+    async fn probe_deadline_times_out_and_drops_the_future() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let cancel_seen = Arc::new(AtomicBool::new(false));
+        let fetcher: LimitsFetcher = {
+            let dropped = dropped.clone();
+            let cancel_seen = cancel_seen.clone();
+            Arc::new(move |_request, context| {
+                let dropped = dropped.clone();
+                let cancel_seen = cancel_seen.clone();
+                Box::pin(async move {
+                    // A detached watchdog mirrors the JS evidence that the
+                    // probe signal is aborted when the deadline expires; it
+                    // outlives the probe future's own drop.
+                    let watchdog = context.cancel.clone();
+                    tokio::spawn(async move {
+                        watchdog.cancelled().await;
+                        cancel_seen.store(true, Ordering::SeqCst);
+                    });
+                    let _guard = DropFlag(dropped);
+                    std::future::pending::<ProbeOutcome>().await
+                })
+            })
+        };
+        // physical 50ms + grace 20ms: the hard deadline fires at 70ms.
+        let config = config_from_agent(true, "claude", "fixed", 300_000.0).expect("config");
+        let handle = spawn_limits_runtime_inner(config, Some(fetcher), None, Some((50.0, 20.0)));
+        wait_until(
+            || handle.current_snapshot()["providers"][0]["status"] == json!("error"),
+            "timeout publishes as error",
+        )
+        .await;
+        // Unlike the spawn_blocking seam, the async probe is actually
+        // cancelled at the deadline: the future is dropped, not detached.
+        wait_until(
+            || dropped.load(Ordering::SeqCst),
+            "probe future dropped at the deadline",
+        )
+        .await;
+        wait_until(
+            || cancel_seen.load(Ordering::SeqCst),
+            "cancellation token fires at the deadline",
+        )
+        .await;
+        handle.stop();
+    }
+
+    #[tokio::test]
+    async fn a_panicking_fetcher_still_completes_and_releases_the_executor() {
+        // A panic inside the probe future must surface as a completion — the
+        // completion path is the only place executor capacity is released, so
+        // a silent task death would wedge the lane for good.
+        let fetcher: LimitsFetcher = Arc::new(move |_request, _context| {
+            Box::pin(async move {
+                panic!("test provider panic");
+            })
+        });
+        let config = config_from_agent(true, "claude", "fixed", 300_000.0).expect("config");
+        let handle = spawn_limits_runtime(config, Some(fetcher));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle.refresh(json!({}), "startup-once"),
+        )
+        .await
+        .expect("panicking probe still settles its intent");
+        let snapshot = handle.current_snapshot();
+        assert_eq!(snapshot["providers"][0]["status"], json!("unavailable"));
+        handle.stop();
+    }
+
+    #[tokio::test]
+    async fn retry_after_reporting_keeps_the_maximum_positive_finite_value() {
+        let fetcher: LimitsFetcher = Arc::new(move |_request, context| {
+            Box::pin(async move {
+                for value in [300.0, 2_000.0, 800.0] {
+                    (context.report_retry_after)(value);
+                }
+                // Non-positive and non-finite reports never register.
+                (context.report_retry_after)(0.0);
+                (context.report_retry_after)(-5.0);
+                (context.report_retry_after)(f64::NAN);
+                (context.report_retry_after)(f64::INFINITY);
+                ProbeOutcome::Error {
+                    status: Some(String::from("rateLimited")),
+                    code: None,
+                    retry_after_ms: None,
+                }
+            })
+        });
+        let request = DispatchRequest {
+            dispatch_id: 1,
+            provider: String::from("claude"),
+            config: json!({}),
+            scope: json!({}),
+            reason: String::from("test"),
+            deadline_ms: 10_000.0,
+        };
+        let run = run_probe(request, Some(fetcher), CancellationToken::default()).await;
+        assert_eq!(run.retry_after_ms, Some(2_000.0));
+    }
+
+    #[tokio::test]
+    async fn reported_retry_after_reaches_the_retry_policy() {
+        // The retry-after channel end to end: multiple reports aggregate as
+        // the maximum (800ms here), and the re-probe fires well before the
+        // 2500ms floor the plain exponential backoff would impose.
+        use std::time::Instant;
+        let stamps = Arc::new(std::sync::Mutex::new(Vec::<Instant>::new()));
+        let fetcher: LimitsFetcher = {
+            let stamps = stamps.clone();
+            Arc::new(move |_request, context| {
+                let call = {
+                    let mut guard = stamps.lock().unwrap();
+                    guard.push(Instant::now());
+                    guard.len()
+                };
+                Box::pin(async move {
+                    if call == 1 {
+                        (context.report_retry_after)(300.0);
+                        (context.report_retry_after)(800.0);
+                        (context.report_retry_after)(100.0);
+                        ProbeOutcome::Error {
+                            status: Some(String::from("rateLimited")),
+                            code: None,
+                            retry_after_ms: None,
+                        }
+                    } else {
+                        ProbeOutcome::Rows(vec![json!({
+                            "provider": "claude",
+                            "status": "ok",
+                            "updatedAt": "2026-07-21T00:00:00.000Z",
+                            "windows": []
+                        })])
+                    }
+                })
+            })
+        };
+        let config = config_from_agent(true, "claude", "fixed", 300_000.0).expect("config");
+        let handle = spawn_limits_runtime(config, Some(fetcher));
+        wait_until(
+            || stamps.lock().unwrap().len() >= 2,
+            "retry probe dispatched",
+        )
+        .await;
+        let delta = {
+            let stamps = stamps.lock().unwrap();
+            stamps[1].saturating_duration_since(stamps[0])
+        };
+        assert!(
+            delta < std::time::Duration::from_millis(2_000),
+            "retry-after 800ms beat the 2500ms backoff floor (delta {delta:?})"
         );
         handle.stop();
     }
