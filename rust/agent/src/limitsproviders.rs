@@ -49,6 +49,10 @@ const STEPFUN_REFRESH_URL: &str =
 const STEPFUN_FETCH_TIMEOUT_MS: u64 = 15_000;
 const STEPFUN_PLAN_TIMEOUT_MS: u64 = 1_500;
 const STEPFUN_DEFAULT_WEBID: &str = "c8a1002d2c457e758785a9979832217c7c0b884c";
+const MISTRAL_ADMIN_ORIGIN: &str = "https://admin.mistral.ai";
+const MISTRAL_VIBE_URL: &str = "https://console.mistral.ai/api-ui/trpc/billing.vibeUsage?batch=1&input=%7B%220%22%3A%7B%22json%22%3Anull%2C%22meta%22%3A%7B%22values%22%3A%5B%22undefined%22%5D%2C%22v%22%3A1%7D%7D%7D";
+const MISTRAL_FETCH_TIMEOUT_MS: u64 = 15_000;
+const MISTRAL_REQUEST_TIMEOUT_MS: u64 = 4_000;
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
 pub fn production_registry() -> LimitsFetcherRegistry {
@@ -80,10 +84,15 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
         String::from(COMMANDCODE_SUBSCRIPTIONS_URL),
     );
     let stepfun = stepfun_registry(
-        env,
+        env.clone(),
         String::from(STEPFUN_RATE_URL),
         String::from(STEPFUN_PLAN_URL),
         String::from(STEPFUN_REFRESH_URL),
+    );
+    let mistral = mistral_registry(
+        env,
+        String::from(MISTRAL_ADMIN_ORIGIN),
+        String::from(MISTRAL_VIBE_URL),
     );
     Arc::new(move |provider| {
         openrouter(provider)
@@ -94,6 +103,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| trae(provider))
             .or_else(|| commandcode(provider))
             .or_else(|| stepfun(provider))
+            .or_else(|| mistral(provider))
     })
 }
 
@@ -395,6 +405,55 @@ pub fn stepfun_registry_with_timeouts(
         })
     });
     registry_from_fetchers(vec![("stepfun", fetcher)])
+}
+
+/// Endpoint-injectable construction used by the local HTTP fixture tests.
+/// Production uses the constants above; this is not a user-facing override.
+pub fn mistral_registry(
+    env: HashMap<String, String>,
+    admin_origin: String,
+    vibe_url: String,
+) -> LimitsFetcherRegistry {
+    mistral_registry_with_timeouts(
+        env,
+        admin_origin,
+        vibe_url,
+        MISTRAL_FETCH_TIMEOUT_MS,
+        MISTRAL_REQUEST_TIMEOUT_MS,
+    )
+}
+
+pub fn mistral_registry_with_timeouts(
+    env: HashMap<String, String>,
+    admin_origin: String,
+    vibe_url: String,
+    fetch_timeout_ms: u64,
+    request_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_no_redirect();
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let admin_origin = admin_origin.clone();
+        let vibe_url = vibe_url.clone();
+        Box::pin(async move {
+            fetch_mistral(
+                request,
+                context,
+                env,
+                http,
+                MistralProbeConfig {
+                    admin_origin,
+                    vibe_url,
+                    fetch_timeout_ms,
+                    request_timeout_ms,
+                },
+            )
+            .await
+        })
+    });
+    registry_from_fetchers(vec![("mistral", fetcher)])
 }
 
 fn clean_secret(value: Option<&str>) -> Option<String> {
@@ -5039,6 +5098,647 @@ async fn fetch_stepfun(
         Some(account_label),
         windows,
     )])
+}
+
+struct MistralProbeConfig {
+    admin_origin: String,
+    vibe_url: String,
+    fetch_timeout_ms: u64,
+    request_timeout_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MistralFailure(&'static str);
+
+impl MistralFailure {
+    fn unavailable() -> Self {
+        Self("unavailable")
+    }
+
+    fn status(self) -> &'static str {
+        self.0
+    }
+}
+
+fn mistral_cookie_raw(config: &Value, env: &HashMap<String, String>) -> Option<Value> {
+    for candidate in [
+        config.get("mistralCookie").cloned(),
+        env.get("TOKEN_MONITOR_MISTRAL_COOKIE")
+            .map(|value| Value::String(value.clone())),
+        env.get("MISTRAL_COOKIE")
+            .map(|value| Value::String(value.clone())),
+    ] {
+        if let Some(value) = candidate.filter(jssemantics::truthy) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn valid_mistral_cookie_pair(pair: &str) -> bool {
+    let Some(separator) = pair.find('=') else {
+        return false;
+    };
+    let name = &pair[..separator];
+    let value = &pair[separator + 1..];
+    !name.is_empty() && name.chars().all(cookie_name_char) && value.chars().all(cookie_value_char)
+}
+
+fn mistral_cookie_letter(char: char, expected: char) -> bool {
+    char.eq_ignore_ascii_case(&expected) || (expected == 'k' && char == '\u{212a}')
+}
+
+fn strip_mistral_cookie_prefix(text: &str) -> &str {
+    let expected = ['c', 'o', 'o', 'k', 'i', 'e'];
+    let mut chars = text.char_indices();
+    let mut index = 0usize;
+    for letter in expected {
+        let Some((offset, char)) = chars.next() else {
+            return text;
+        };
+        if offset != index || !mistral_cookie_letter(char, letter) {
+            return text;
+        }
+        index += char.len_utf8();
+    }
+    while let Some(char) = text[index..].chars().next() {
+        if !js_whitespace(char) {
+            break;
+        }
+        index += char.len_utf8();
+    }
+    if !text[index..].starts_with(':') {
+        return text;
+    }
+    index += 1;
+    while let Some(char) = text[index..].chars().next() {
+        if !js_whitespace(char) {
+            break;
+        }
+        index += char.len_utf8();
+    }
+    &text[index..]
+}
+
+fn normalize_mistral_cookie_header(value: &Value) -> String {
+    let Some(text) = value.as_str() else {
+        return String::new();
+    };
+    if text
+        .chars()
+        .any(|char| char <= '\u{1f}' || char == '\u{7f}')
+    {
+        return String::new();
+    }
+    let trimmed = trim_js(text);
+    let stripped = strip_mistral_cookie_prefix(trimmed);
+    let pairs = stripped.split(';').map(trim_js).collect::<Vec<_>>();
+    if pairs.iter().any(|pair| !valid_mistral_cookie_pair(pair)) {
+        return String::new();
+    }
+    let has_session = pairs.iter().any(|pair| {
+        let Some((name, value)) = pair.split_once('=') else {
+            return false;
+        };
+        name.len() > "ory_session_".len() && name.starts_with("ory_session_") && !value.is_empty()
+    });
+    if !has_session {
+        return String::new();
+    }
+    pairs.join("; ")
+}
+
+fn mistral_cookie(env: &HashMap<String, String>, config: &Value) -> String {
+    mistral_cookie_raw(config, env)
+        .map(|value| normalize_mistral_cookie_header(&value))
+        .unwrap_or_default()
+}
+
+fn mistral_cookie_parts(cookie: &str) -> (String, String) {
+    let mut csrf = String::new();
+    let mut csrf_seen = false;
+    let mut console = Vec::new();
+    for pair in cookie.split("; ") {
+        if let Some((name, value)) = pair.split_once('=') {
+            if name == "csrftoken" {
+                if !csrf_seen {
+                    csrf = String::from(value);
+                    csrf_seen = true;
+                }
+                console.push(pair);
+            } else if name.len() > "ory_session_".len() && name.starts_with("ory_session_") {
+                console.push(pair);
+            }
+        }
+    }
+    (csrf, console.join("; "))
+}
+
+fn mistral_reset_time(value: Option<&Value>) -> Value {
+    value
+        .and_then(Value::as_str)
+        .and_then(jssemantics::parse_lenient_date_ms)
+        .map(|ms| json!(crate::runtime::iso_from_ms(ms)))
+        .unwrap_or(Value::Null)
+}
+
+fn mistral_budget_window(raw: Option<&Value>, label: &str) -> Option<Value> {
+    let raw = raw?.as_object()?;
+    let percentage = strict_json_number(raw.get("usage_percentage"))?;
+    if percentage < 0.0 {
+        return None;
+    }
+    let initial_budget = strict_json_number(raw.get("initial_budget"))?;
+    if initial_budget <= 0.0 {
+        return None;
+    }
+    let currency = raw.get("currency")?.as_str()?;
+    let currency = trim_js(currency).to_uppercase();
+    if currency.chars().count() != 3 || !currency.chars().all(|char| char.is_ascii_uppercase()) {
+        return None;
+    }
+    let used = initial_budget * percentage / 100.0;
+    if !used.is_finite() {
+        return None;
+    }
+    Some(json!({
+        "kind":"monthly",
+        "label":label,
+        "usedPercent":number_json(percentage),
+        "used":number_json(used),
+        "limit":number_json(initial_budget),
+        "remaining":number_json((initial_budget-used).max(0.0)),
+        "currency":currency,
+        "resetsAt":mistral_reset_time(raw.get("reset_at")),
+    }))
+}
+
+fn mistral_json_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if start >= bytes.len() || !matches!(bytes[start], b'[' | b'{') {
+        return None;
+    }
+    let mut stack = vec![bytes[start]];
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut index = start + 1;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if escaped {
+            escaped = false;
+        } else if quoted && byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' {
+            quoted = !quoted;
+        } else if !quoted {
+            if matches!(byte, b'[' | b'{') {
+                stack.push(byte);
+            } else if matches!(byte, b']' | b'}') {
+                let opening = stack.pop()?;
+                if (opening == b'[') != (byte == b']') {
+                    return None;
+                }
+                if stack.is_empty() {
+                    return Some(index + 1);
+                }
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+fn mistral_visit_flight_value(value: &Value, matches: &mut HashMap<String, Vec<Value>>) {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        if let Some(object) = value.as_object() {
+            if let Some(budget) = object
+                .get("budget")
+                .filter(|value| jssemantics::truthy(value))
+            {
+                let windows = [
+                    mistral_budget_window(budget.get("api_budget"), "Included API"),
+                    mistral_budget_window(budget.get("vibe_budget"), "Included Vibe Code"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+                if !windows.is_empty() {
+                    matches.insert(jssemantics::stringify(&json!(windows)), windows);
+                }
+            }
+            pending.extend(object.values());
+        } else if let Some(array) = value.as_array() {
+            pending.extend(array.iter());
+        }
+    }
+}
+
+fn hex_digit_count(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .take_while(|byte| byte.is_ascii_hexdigit())
+        .count()
+}
+
+fn mistral_binary_record_length(line: &str) -> Option<Option<usize>> {
+    let id_len = hex_digit_count(line.as_bytes());
+    if id_len == 0 || line.as_bytes().get(id_len) != Some(&b':') {
+        return None;
+    }
+    let payload = &line[id_len + 1..];
+    let first = payload.as_bytes().first().copied()?;
+    if !matches!(
+        first,
+        b'T' | b'A'
+            | b'O'
+            | b'o'
+            | b'U'
+            | b'S'
+            | b's'
+            | b'L'
+            | b'l'
+            | b'G'
+            | b'g'
+            | b'M'
+            | b'm'
+            | b'V'
+    ) {
+        return None;
+    }
+    let size_start = id_len + 2;
+    let rest = &line.as_bytes()[size_start..];
+    let size_digits = rest
+        .iter()
+        .take_while(|byte| byte.is_ascii_hexdigit())
+        .count();
+    if size_digits == 0 || rest.get(size_digits) != Some(&b',') {
+        return Some(None);
+    }
+    let size_text = std::str::from_utf8(&rest[..size_digits]).ok()?;
+    let Ok(size) = usize::from_str_radix(size_text, 16) else {
+        return Some(None);
+    };
+    if size >= (1usize << 53) {
+        return Some(None);
+    }
+    Some(Some(id_len + 2 + size_digits + 1 + size))
+}
+
+fn parse_mistral_subscription(html: &str) -> Result<Vec<Value>, ()> {
+    const MARKER: &str = "self.__next_f.push(";
+    let mut chunks = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(relative) = html.get(search_from..).and_then(|tail| tail.find(MARKER)) {
+        let mut start = search_from + relative + MARKER.len();
+        while let Some(char) = html.get(start..).and_then(|tail| tail.chars().next()) {
+            if !js_whitespace(char) {
+                break;
+            }
+            start += char.len_utf8();
+        }
+        if html.as_bytes().get(start) != Some(&b'[') {
+            search_from = start;
+            continue;
+        }
+        let Some(end) = mistral_json_end(html, start) else {
+            search_from = start + 1;
+            continue;
+        };
+        let chunk = serde_json::from_str::<Value>(&html[start..end]).map_err(|_| ())?;
+        if let Some(array) = chunk.as_array()
+            && array.first().and_then(Value::as_f64) == Some(1.0)
+            && let Some(text) = array.get(1).and_then(Value::as_str)
+        {
+            chunks.push(String::from(text));
+        }
+        search_from = end;
+    }
+    let stream = chunks.join("");
+    let stream_bytes = stream.as_bytes();
+    let mut matches = HashMap::new();
+    let mut cursor = 0usize;
+    while cursor < stream_bytes.len() {
+        let end = stream_bytes[cursor..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|offset| cursor + offset)
+            .unwrap_or(stream_bytes.len());
+        let line = std::str::from_utf8(&stream_bytes[cursor..end]).map_err(|_| ())?;
+        match mistral_binary_record_length(line) {
+            Some(Some(length)) => {
+                let next = cursor.checked_add(length).ok_or(())?;
+                if next > stream_bytes.len() {
+                    return Err(());
+                }
+                cursor = next;
+                continue;
+            }
+            Some(None) => return Err(()),
+            None => {}
+        }
+        let id_len = hex_digit_count(line.as_bytes());
+        if id_len > 0 && line.as_bytes().get(id_len) == Some(&b':') {
+            let payload = &line[id_len + 1..];
+            if payload.starts_with('{') || payload.starts_with('[') {
+                let value = serde_json::from_str::<Value>(payload).map_err(|_| ())?;
+                mistral_visit_flight_value(&value, &mut matches);
+            }
+        }
+        cursor = end + 1;
+    }
+    if matches.len() != 1 {
+        return Err(());
+    }
+    Ok(matches.into_values().next().unwrap_or_default())
+}
+
+fn parse_mistral_credits(data: &Value) -> Result<Value, ()> {
+    let object = data.as_object().ok_or(())?;
+    let wallet = strict_json_number(object.get("wallet_amount")).ok_or(())?;
+    let mut credit_notes = 0.0;
+    if let Some(value) = object.get("credit_notes_amount")
+        && !value.is_null()
+    {
+        credit_notes = strict_json_number(Some(value)).ok_or(())?;
+    }
+    let mut ongoing = 0.0;
+    if let Some(value) = object.get("ongoing_usage_balance")
+        && !value.is_null()
+    {
+        ongoing = strict_json_number(Some(value)).ok_or(())?;
+    }
+    let currency = object
+        .get("currency")
+        .and_then(Value::as_str)
+        .map(trim_js)
+        .filter(|currency| {
+            currency.chars().count() == 3
+                && currency.chars().all(|char| {
+                    char.is_ascii_alphabetic() || matches!(char, '\u{17f}' | '\u{212a}')
+                })
+        })
+        .ok_or(())?
+        .to_uppercase();
+    let remaining = wallet + credit_notes - ongoing;
+    if !remaining.is_finite() {
+        return Err(());
+    }
+    Ok(json!({
+        "kind":"billing",
+        "metric":"credits",
+        "label":"Balance",
+        "remaining":number_json(remaining),
+        "currency":currency,
+        "showMeter":false
+    }))
+}
+
+fn parse_mistral_vibe(data: &Value) -> Result<Value, ()> {
+    let json_data = data
+        .as_array()
+        .and_then(|array| array.first())
+        .and_then(|entry| entry.get("result"))
+        .and_then(|result| result.get("data"))
+        .and_then(|data| data.get("json"))
+        .ok_or(())?;
+    let percentage = strict_json_number(json_data.get("usage_percentage")).ok_or(())?;
+    if !(0.0..=100.0).contains(&percentage) {
+        return Err(());
+    }
+    Ok(json!({
+        "kind":"monthly",
+        "label":"Included Vibe Code",
+        "usedPercent":number_json(percentage),
+        "resetsAt":mistral_reset_time(json_data.get("reset_at")),
+    }))
+}
+
+enum MistralBody {
+    Subscription(String),
+    Json(Value),
+}
+
+#[derive(Clone, Copy)]
+struct MistralCredentialLanes<'a> {
+    cookie: &'a str,
+    console_cookie: &'a str,
+    csrf: &'a str,
+}
+
+async fn mistral_request(
+    http: &ProbeHttp,
+    url: &str,
+    lanes: MistralCredentialLanes<'_>,
+    console_request: bool,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<MistralBody, MistralFailure> {
+    let is_subscription = url.ends_with("/subscription");
+    let cookie_header = if console_request {
+        lanes.console_cookie
+    } else {
+        lanes.cookie
+    };
+    let accept = if is_subscription {
+        "text/html"
+    } else {
+        "application/json"
+    };
+    let mut headers = vec![
+        ("accept", String::from(accept)),
+        ("accept-language", String::from("en-US,en;q=0.9")),
+        ("user-agent", String::from(BROWSER_USER_AGENT)),
+        ("cookie", String::from(cookie_header)),
+    ];
+    if !lanes.csrf.is_empty() {
+        headers.push(("x-csrftoken", String::from(lanes.csrf)));
+    }
+    let task = async {
+        if context.cancel.is_cancelled() {
+            return Err(MistralFailure::unavailable());
+        }
+        let response = http
+            .send_get(url, &headers, context)
+            .await
+            .map_err(|_| MistralFailure::unavailable())?;
+        if context.cancel.is_cancelled() {
+            return Err(MistralFailure::unavailable());
+        }
+        let status = response.status().as_u16();
+        if !(200..=299).contains(&status) {
+            let challenge = response
+                .headers()
+                .get("cf-mitigated")
+                .and_then(|value| value.to_str().ok())
+                == Some("challenge");
+            let failure = if challenge {
+                "unavailable"
+            } else if (300..=399).contains(&status) {
+                "unauthorized"
+            } else {
+                status_for_http(status)
+            };
+            return Err(MistralFailure(failure));
+        }
+        if is_subscription {
+            let body = tokio::select! {
+                () = context.cancel.cancelled() => return Err(MistralFailure::unavailable()),
+                result = response.text() => result.map_err(|_| MistralFailure::unavailable())?,
+            };
+            Ok(MistralBody::Subscription(body))
+        } else {
+            ProbeHttp::read_json(response, context)
+                .await
+                .map(MistralBody::Json)
+                .map_err(|_| MistralFailure::unavailable())
+        }
+    };
+    tokio::time::timeout(tokio::time::Duration::from_millis(timeout_ms), task)
+        .await
+        .map_err(|_| MistralFailure::unavailable())?
+}
+
+fn finish_mistral_row(mut row: Value) -> Value {
+    if let Some(windows) = row.get_mut("windows").and_then(Value::as_array_mut) {
+        for window in windows {
+            if let Some(object) = window.as_object_mut()
+                && !object.contains_key("productId")
+            {
+                object.insert(String::from("productId"), json!("mistral"));
+            }
+        }
+    }
+    row
+}
+
+fn mistral_row(status: &str, updated_at: &str, windows: Vec<Value>) -> Value {
+    let normalized = limitscore_rs::port::normalize_limit_provider(json!({
+        "provider":"mistral",
+        "source":"web",
+        "status":status,
+        "updatedAt":updated_at,
+        "windows":windows,
+    }))
+    .expect("internally constructed mistral row must normalize");
+    finish_mistral_row(normalized)
+}
+
+async fn fetch_mistral(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    config: MistralProbeConfig,
+) -> ProbeOutcome {
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    let cookie = mistral_cookie(&env, &request.config);
+    if cookie.is_empty() {
+        return ProbeOutcome::Rows(vec![mistral_row("notConfigured", &updated_at, Vec::new())]);
+    }
+    let (csrf, console_cookie) = mistral_cookie_parts(&cookie);
+    let subscription_url = format!("{}/subscription", config.admin_origin);
+    let credits_url = format!("{}/api/billing/credits", config.admin_origin);
+    let probe = async {
+        let lanes = MistralCredentialLanes {
+            cookie: &cookie,
+            console_cookie: &console_cookie,
+            csrf: &csrf,
+        };
+        let subscription = mistral_request(
+            &http,
+            &subscription_url,
+            lanes,
+            false,
+            &context,
+            config.request_timeout_ms,
+        );
+        let credits = mistral_request(
+            &http,
+            &credits_url,
+            lanes,
+            false,
+            &context,
+            config.request_timeout_ms,
+        );
+        let (subscription, credits) = tokio::join!(subscription, credits);
+        let mut windows = Vec::new();
+        let mut failures = Vec::new();
+        match subscription.and_then(|body| match body {
+            MistralBody::Subscription(text) => {
+                parse_mistral_subscription(&text).map_err(|_| MistralFailure::unavailable())
+            }
+            MistralBody::Json(_) => Err(MistralFailure::unavailable()),
+        }) {
+            Ok(parsed) => windows.extend(parsed),
+            Err(error) => failures.push(error),
+        }
+        match credits.and_then(|body| match body {
+            MistralBody::Json(value) => {
+                parse_mistral_credits(&value).map_err(|_| MistralFailure::unavailable())
+            }
+            MistralBody::Subscription(_) => Err(MistralFailure::unavailable()),
+        }) {
+            Ok(parsed) => windows.push(parsed),
+            Err(error) => failures.push(error),
+        }
+
+        if !csrf.is_empty()
+            && !windows.iter().any(|window| {
+                window.get("label").and_then(Value::as_str) == Some("Included Vibe Code")
+            })
+        {
+            match mistral_request(
+                &http,
+                &config.vibe_url,
+                lanes,
+                true,
+                &context,
+                config.request_timeout_ms,
+            )
+            .await
+            .and_then(|body| match body {
+                MistralBody::Json(value) => {
+                    parse_mistral_vibe(&value).map_err(|_| MistralFailure::unavailable())
+                }
+                MistralBody::Subscription(_) => Err(MistralFailure::unavailable()),
+            }) {
+                Ok(window) => windows.push(window),
+                Err(error) => failures.push(error),
+            }
+        }
+        if context.cancel.is_cancelled() {
+            return Err(MistralFailure::unavailable());
+        }
+        if windows.is_empty() {
+            let failure = failures
+                .iter()
+                .copied()
+                .find(|failure| failure.status() == "unauthorized")
+                .or_else(|| {
+                    failures
+                        .iter()
+                        .copied()
+                        .find(|failure| failure.status() == "sourceRateLimited")
+                })
+                .or_else(|| failures.first().copied())
+                .unwrap_or_else(MistralFailure::unavailable);
+            return Err(failure);
+        }
+        Ok(windows)
+    };
+    let probe = tokio::time::timeout(
+        tokio::time::Duration::from_millis(config.fetch_timeout_ms),
+        probe,
+    )
+    .await;
+    match probe {
+        Ok(Ok(windows)) => ProbeOutcome::Rows(vec![mistral_row("ok", &updated_at, windows)]),
+        Ok(Err(error)) => {
+            ProbeOutcome::Rows(vec![mistral_row(error.status(), &updated_at, Vec::new())])
+        }
+        Err(_) => ProbeOutcome::Rows(vec![mistral_row("unavailable", &updated_at, Vec::new())]),
+    }
 }
 
 #[cfg(test)]
