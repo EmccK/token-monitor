@@ -23,6 +23,7 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 pub type LimitsFetcher =
     Arc<dyn Fn(DispatchRequest, Arc<dyn Fn(f64) + Send + Sync>) -> ProbeOutcome + Send + Sync>;
+pub type LimitsUpdateObserver = Arc<dyn Fn(Value) + Send + Sync>;
 
 enum Command {
     Refresh {
@@ -53,21 +54,24 @@ pub struct LimitsRuntimeHandle {
 }
 
 impl LimitsRuntimeHandle {
+    /// Queue a refresh synchronously and return the promise-like receiver. The
+    /// synchronous half matters for startup-once parity: JS queues that command
+    /// before the runtime's first microtask pump, so it supersedes the queued
+    /// startup refresh before either becomes a physical probe.
+    pub fn queue_refresh(&self, scope: Value, reason: &str) -> oneshot::Receiver<()> {
+        let (done, wait) = oneshot::channel();
+        let _ = self.commands.send(Command::Refresh {
+            scope,
+            reason: String::from(reason),
+            done,
+        });
+        wait
+    }
+
     /// Resolves when every intent of this refresh has settled — settled being
     /// committed, superseded or deferred, mirroring the JS promise.
     pub async fn refresh(&self, scope: Value, reason: &str) {
-        let (done, wait) = oneshot::channel();
-        if self
-            .commands
-            .send(Command::Refresh {
-                scope,
-                reason: String::from(reason),
-                done,
-            })
-            .is_ok()
-        {
-            let _ = wait.await;
-        }
+        let _ = self.queue_refresh(scope, reason).await;
     }
 
     pub fn stop(&self) {
@@ -78,10 +82,6 @@ impl LimitsRuntimeHandle {
     /// constructor publishes the initial (usually empty) snapshot.
     pub fn current_snapshot(&self) -> Value {
         self.snapshots.borrow().clone()
-    }
-
-    pub fn subscribe(&self) -> watch::Receiver<Value> {
-        self.snapshots.clone()
     }
 }
 
@@ -123,54 +123,201 @@ fn default_probe_rows(provider: &str) -> Vec<Value> {
     })]
 }
 
+struct EffectDriver {
+    commands: mpsc::UnboundedSender<Command>,
+    snapshots: watch::Sender<Value>,
+    joins: Vec<(HashSet<u64>, oneshot::Sender<()>)>,
+    fetcher: Option<LimitsFetcher>,
+    on_update: Option<LimitsUpdateObserver>,
+}
+
+impl EffectDriver {
+    async fn process_effects(
+        &mut self,
+        core: &Arc<Mutex<LimitsRuntimeCore>>,
+        deadlines: &mut HashMap<TimerSlot, (String, f64)>,
+        probe_cancel: &mut HashMap<u64, tokio::task::AbortHandle>,
+    ) {
+        let effects = {
+            let mut core = core.lock().await;
+            core.take_effects()
+        };
+        for effect in effects {
+            match effect {
+                Effect::ArmInterval { delay_ms } => {
+                    deadlines.insert(
+                        TimerSlot::Interval,
+                        (String::new(), wall_now_ms() + delay_ms),
+                    );
+                }
+                Effect::CancelInterval => {
+                    deadlines.remove(&TimerSlot::Interval);
+                }
+                Effect::ArmReset { delay_ms } => {
+                    deadlines.insert(TimerSlot::Reset, (String::new(), wall_now_ms() + delay_ms));
+                }
+                Effect::CancelReset => {
+                    deadlines.remove(&TimerSlot::Reset);
+                }
+                Effect::ArmUrgency { delay_ms } => {
+                    deadlines.insert(
+                        TimerSlot::Urgency,
+                        (String::new(), wall_now_ms() + delay_ms),
+                    );
+                }
+                Effect::CancelUrgency => {
+                    deadlines.remove(&TimerSlot::Urgency);
+                }
+                Effect::ArmRetry { provider, delay_ms } => {
+                    deadlines.insert(
+                        TimerSlot::Retry(slot_key(&provider)),
+                        (provider, wall_now_ms() + delay_ms),
+                    );
+                }
+                Effect::CancelRetry { provider } => {
+                    deadlines.remove(&TimerSlot::Retry(slot_key(&provider)));
+                }
+                Effect::Dispatch(request) => {
+                    spawn_probe(request, probe_cancel, &self.commands, self.fetcher.as_ref());
+                }
+                Effect::CancelProbe { dispatch_id } => {
+                    if let Some(handle) = probe_cancel.remove(&dispatch_id) {
+                        handle.abort();
+                    }
+                    // An aborted probe still reports back: the completion path is
+                    // the single place executor capacity is released, and the core
+                    // fences the commit through its epochs either way.
+                    let _ = self.commands.send(Command::ProbeDone {
+                        dispatch_id,
+                        outcome: ProbeOutcome::Error {
+                            status: None,
+                            code: Some(String::from("ABORT_ERR")),
+                            retry_after_ms: None,
+                        },
+                        retry_after_ms: None,
+                    });
+                }
+                Effect::Publish { snapshot } => {
+                    // JS calls onUpdate synchronously while rebuilding the
+                    // snapshot, before the refresh intent settles. The observer
+                    // therefore runs before SettleIntent effects below.
+                    if let Some(on_update) = &self.on_update {
+                        on_update(snapshot.clone());
+                    }
+                    let _ = self.snapshots.send(snapshot);
+                }
+                Effect::SettleIntent {
+                    intent_id,
+                    outcome: _,
+                } => {
+                    let mut completed = Vec::new();
+                    for (index, (pending, _)) in self.joins.iter_mut().enumerate() {
+                        pending.remove(&intent_id);
+                        if pending.is_empty() {
+                            completed.push(index);
+                        }
+                    }
+                    for index in completed.into_iter().rev() {
+                        let (_, sender) = self.joins.remove(index);
+                        let _ = sender.send(());
+                    }
+                }
+            }
+        }
+    }
+
+    async fn flush_pump(
+        &mut self,
+        core: &Arc<Mutex<LimitsRuntimeCore>>,
+        deadlines: &mut HashMap<TimerSlot, (String, f64)>,
+        probe_cancel: &mut HashMap<u64, tokio::task::AbortHandle>,
+    ) {
+        {
+            let mut core = core.lock().await;
+            core.run_scheduled_pump();
+        }
+        self.process_effects(core, deadlines, probe_cancel).await;
+    }
+
+    fn settle_all_joins(&mut self) {
+        for (_, sender) in self.joins.drain(..) {
+            let _ = sender.send(());
+        }
+    }
+}
+
 pub fn spawn_limits_runtime(
     config: LimitsRuntimeConfig,
     fetcher: Option<LimitsFetcher>,
 ) -> LimitsRuntimeHandle {
+    spawn_limits_runtime_with_observer(config, fetcher, None)
+}
+
+pub fn spawn_limits_runtime_with_observer(
+    config: LimitsRuntimeConfig,
+    fetcher: Option<LimitsFetcher>,
+    on_update: Option<LimitsUpdateObserver>,
+) -> LimitsRuntimeHandle {
     let now: Arc<dyn Fn() -> f64 + Send + Sync> = Arc::new(wall_now_ms);
     let random: Arc<dyn Fn() -> f64 + Send + Sync> = Arc::new(js_random_unit);
     let mut core = LimitsRuntimeCore::new(config, now, random);
+    // The constructor's first rebuild is synchronous in JS. Consume its queued
+    // publish here and invoke the observer before start(), while watch
+    // subscribers already see the same initial value in the channel itself.
+    drop(core.take_effects());
+    if let Some(observer) = &on_update {
+        observer(core.snapshot());
+    }
     core.start();
     let (commands, mut inbox) = mpsc::unbounded_channel::<Command>();
     let (snapshots, receiver) = watch::channel(core.snapshot());
-    let initial = core.snapshot();
-    drop(initial);
     let commands_for_probes = commands.clone();
     tokio::spawn(async move {
         let core = Arc::new(Mutex::new(core));
         let mut deadlines: HashMap<TimerSlot, (String, f64)> = HashMap::new();
         let mut probe_cancel: HashMap<u64, tokio::task::AbortHandle> = HashMap::new();
-        let mut joins: Vec<(HashSet<u64>, oneshot::Sender<()>)> = Vec::new();
+        let mut effects = EffectDriver {
+            commands: commands_for_probes,
+            snapshots,
+            joins: Vec::new(),
+            fetcher,
+            on_update,
+        };
+        // `start()` queues a startup refresh, but JS does not pump it until a
+        // microtask. This zero-delay branch is the driver equivalent; the
+        // biased select gives an already queued startup-once refresh priority,
+        // preserving its supersede-before-first-physical-probe ordering.
+        let mut startup_flush_pending = true;
         loop {
-            // Compute the earliest pending deadline for the select sleep.
             let earliest = deadlines
                 .values()
                 .map(|(_, at)| *at)
                 .fold(f64::INFINITY, f64::min);
-            let sleep = tokio::time::sleep(if earliest.is_finite() {
+            let timer_deadline = earliest.is_finite();
+            let sleep = tokio::time::sleep(if timer_deadline {
                 let delay = (earliest - wall_now_ms()).max(0.0);
                 std::time::Duration::from_millis(delay as u64)
             } else {
-                std::time::Duration::from_millis(u64::MAX / 2)
+                std::time::Duration::ZERO
             });
             tokio::select! {
+                biased;
                 command = inbox.recv() => {
                     let Some(command) = command else { break };
+                    startup_flush_pending = false;
                     match command {
                         Command::Refresh { scope, reason, done } => {
                             let intent_ids = {
                                 let mut core = core.lock().await;
                                 core.refresh(scope, &reason)
                             };
-                            // A refresh joins once every spawned intent has
-                            // settled — committed, superseded or deferred.
                             if intent_ids.is_empty() {
                                 let _ = done.send(());
                             } else {
-                                joins.push((intent_ids.into_iter().collect(), done));
+                                effects.joins.push((intent_ids.into_iter().collect(), done));
                             }
-                            process_effects(&core, &mut deadlines, &mut probe_cancel, &commands_for_probes, &snapshots, &mut joins, fetcher.as_ref()).await;
-                            flush_pump(&core, &mut deadlines, &mut probe_cancel, &commands_for_probes, &snapshots, &mut joins, fetcher.as_ref()).await;
+                            effects.process_effects(&core, &mut deadlines, &mut probe_cancel).await;
+                            effects.flush_pump(&core, &mut deadlines, &mut probe_cancel).await;
                         }
                         Command::ProbeDone { dispatch_id, outcome, retry_after_ms } => {
                             probe_cancel.remove(&dispatch_id);
@@ -178,23 +325,26 @@ pub fn spawn_limits_runtime(
                                 let mut core = core.lock().await;
                                 core.probe_finished(dispatch_id, outcome, retry_after_ms);
                             }
-                            process_effects(&core, &mut deadlines, &mut probe_cancel, &commands_for_probes, &snapshots, &mut joins, fetcher.as_ref()).await;
-                            flush_pump(&core, &mut deadlines, &mut probe_cancel, &commands_for_probes, &snapshots, &mut joins, fetcher.as_ref()).await;
+                            effects.process_effects(&core, &mut deadlines, &mut probe_cancel).await;
+                            effects.flush_pump(&core, &mut deadlines, &mut probe_cancel).await;
                         }
                         Command::Stop => {
                             {
                                 let mut core = core.lock().await;
                                 core.stop();
                             }
-                            process_effects(&core, &mut deadlines, &mut probe_cancel, &commands_for_probes, &snapshots, &mut joins, fetcher.as_ref()).await;
-                            for (_, sender) in joins.drain(..) {
-                                let _ = sender.send(());
-                            }
+                            effects.process_effects(&core, &mut deadlines, &mut probe_cancel).await;
+                            effects.settle_all_joins();
                             break;
                         }
                     }
                 }
-                _ = sleep => {
+                _ = tokio::time::sleep(std::time::Duration::ZERO), if startup_flush_pending => {
+                    startup_flush_pending = false;
+                    effects.process_effects(&core, &mut deadlines, &mut probe_cancel).await;
+                    effects.flush_pump(&core, &mut deadlines, &mut probe_cancel).await;
+                }
+                _ = sleep, if timer_deadline => {
                     let now = wall_now_ms();
                     let fired: Vec<(TimerSlot, String)> = deadlines
                         .iter()
@@ -213,9 +363,9 @@ pub fn spawn_limits_runtime(
                             let mut core = core.lock().await;
                             core.timer_fired(timer);
                         }
-                        process_effects(&core, &mut deadlines, &mut probe_cancel, &commands_for_probes, &snapshots, &mut joins, fetcher.as_ref()).await;
+                        effects.process_effects(&core, &mut deadlines, &mut probe_cancel).await;
                     }
-                    flush_pump(&core, &mut deadlines, &mut probe_cancel, &commands_for_probes, &snapshots, &mut joins, fetcher.as_ref()).await;
+                    effects.flush_pump(&core, &mut deadlines, &mut probe_cancel).await;
                 }
             }
         }
@@ -223,122 +373,6 @@ pub fn spawn_limits_runtime(
     LimitsRuntimeHandle {
         commands,
         snapshots: receiver,
-    }
-}
-
-async fn flush_pump(
-    core: &Arc<Mutex<LimitsRuntimeCore>>,
-    deadlines: &mut HashMap<TimerSlot, (String, f64)>,
-    probe_cancel: &mut HashMap<u64, tokio::task::AbortHandle>,
-    commands: &mpsc::UnboundedSender<Command>,
-    snapshots: &watch::Sender<Value>,
-    joins: &mut Vec<(HashSet<u64>, oneshot::Sender<()>)>,
-    fetcher: Option<&LimitsFetcher>,
-) {
-    {
-        let mut core = core.lock().await;
-        core.run_scheduled_pump();
-    }
-    process_effects(
-        core,
-        deadlines,
-        probe_cancel,
-        commands,
-        snapshots,
-        joins,
-        fetcher,
-    )
-    .await;
-}
-
-async fn process_effects(
-    core: &Arc<Mutex<LimitsRuntimeCore>>,
-    deadlines: &mut HashMap<TimerSlot, (String, f64)>,
-    probe_cancel: &mut HashMap<u64, tokio::task::AbortHandle>,
-    commands: &mpsc::UnboundedSender<Command>,
-    snapshots: &watch::Sender<Value>,
-    joins: &mut Vec<(HashSet<u64>, oneshot::Sender<()>)>,
-    fetcher: Option<&LimitsFetcher>,
-) {
-    let effects = {
-        let mut core = core.lock().await;
-        core.take_effects()
-    };
-    for effect in effects {
-        match effect {
-            Effect::ArmInterval { delay_ms } => {
-                deadlines.insert(
-                    TimerSlot::Interval,
-                    (String::new(), wall_now_ms() + delay_ms),
-                );
-            }
-            Effect::CancelInterval => {
-                deadlines.remove(&TimerSlot::Interval);
-            }
-            Effect::ArmReset { delay_ms } => {
-                deadlines.insert(TimerSlot::Reset, (String::new(), wall_now_ms() + delay_ms));
-            }
-            Effect::CancelReset => {
-                deadlines.remove(&TimerSlot::Reset);
-            }
-            Effect::ArmUrgency { delay_ms } => {
-                deadlines.insert(
-                    TimerSlot::Urgency,
-                    (String::new(), wall_now_ms() + delay_ms),
-                );
-            }
-            Effect::CancelUrgency => {
-                deadlines.remove(&TimerSlot::Urgency);
-            }
-            Effect::ArmRetry { provider, delay_ms } => {
-                deadlines.insert(
-                    TimerSlot::Retry(slot_key(&provider)),
-                    (provider, wall_now_ms() + delay_ms),
-                );
-            }
-            Effect::CancelRetry { provider } => {
-                deadlines.remove(&TimerSlot::Retry(slot_key(&provider)));
-            }
-            Effect::Dispatch(request) => {
-                spawn_probe(request, probe_cancel, commands, fetcher);
-            }
-            Effect::CancelProbe { dispatch_id } => {
-                if let Some(handle) = probe_cancel.remove(&dispatch_id) {
-                    handle.abort();
-                }
-                // An aborted probe still reports back: the completion path is
-                // the single place executor capacity is released, and the core
-                // fences the commit through its epochs either way.
-                let _ = commands.send(Command::ProbeDone {
-                    dispatch_id,
-                    outcome: ProbeOutcome::Error {
-                        status: None,
-                        code: Some(String::from("ABORT_ERR")),
-                        retry_after_ms: None,
-                    },
-                    retry_after_ms: None,
-                });
-            }
-            Effect::Publish { snapshot } => {
-                let _ = snapshots.send(snapshot);
-            }
-            Effect::SettleIntent {
-                intent_id,
-                outcome: _,
-            } => {
-                let mut completed = Vec::new();
-                for (index, (pending, _)) in joins.iter_mut().enumerate() {
-                    pending.remove(&intent_id);
-                    if pending.is_empty() {
-                        completed.push(index);
-                    }
-                }
-                for index in completed.into_iter().rev() {
-                    let (_, sender) = joins.remove(index);
-                    let _ = sender.send(());
-                }
-            }
-        }
     }
 }
 
@@ -450,23 +484,6 @@ pub fn config_from_agent(
     })
 }
 
-/// `deviceState` wire contract: the limits block is the record's last key.
-/// Re-inserting guarantees the position even if a stale block exists, and the
-/// summary is always a plain object here. Usage content is never touched.
-pub fn merge_limits_into_summary(summary: &mut Value, snapshot: &Value) {
-    if let Some(object) = summary.as_object_mut() {
-        object.remove("limits");
-        object.insert(String::from("limits"), snapshot.clone());
-    }
-}
-
-/// Production seam: no provider fetchers are ported in this slice, so probes
-/// resolve through the missing-fetcher path (a `notConfigured` row), exactly
-/// like the JS collector for a provider without a fetcher.
-pub fn spawn_limits_runtime_with_defaults(config: LimitsRuntimeConfig) -> LimitsRuntimeHandle {
-    spawn_limits_runtime(config, None)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,38 +499,6 @@ mod tests {
         assert_eq!(
             filtered,
             vec![String::from("claude"), String::from("codex")]
-        );
-    }
-
-    #[test]
-    fn merge_places_limits_as_the_last_key_and_never_touches_usage() {
-        let mut summary = json!({
-            "deviceId": "dev",
-            "today": { "totalTokens": 42, "claudeWebCookie": "never-here" },
-            "month": {},
-            "allTime": {},
-            "sessions": []
-        });
-        let before: serde_json::Map<String, Value> = summary.as_object().unwrap().clone();
-        let snapshot = json!({ "updatedAt": null, "refreshMs": 300000, "providers": [] });
-        merge_limits_into_summary(&mut summary, &snapshot);
-        let keys: Vec<&String> = summary.as_object().unwrap().keys().collect();
-        assert_eq!(keys.last().copied(), Some(&String::from("limits")));
-        // Every pre-existing key is byte-identical and in its original position.
-        for (index, key) in keys.iter().take(keys.len() - 1).enumerate() {
-            let original = before.keys().nth(index).expect("original key");
-            assert_eq!(key, &original);
-            assert_eq!(summary.get(*key), before.get(*key));
-        }
-        // A repeated merge replaces rather than duplicates, keeping last position.
-        let updated = json!({ "updatedAt": "2026-07-21T00:00:00.000Z", "refreshMs": 300000, "providers": [] });
-        merge_limits_into_summary(&mut summary, &updated);
-        let keys: Vec<&String> = summary.as_object().unwrap().keys().collect();
-        assert_eq!(keys.iter().filter(|k| ***k == "limits").count(), 1);
-        assert_eq!(keys.last().copied(), Some(&String::from("limits")));
-        assert_eq!(
-            summary["limits"]["updatedAt"],
-            json!("2026-07-21T00:00:00.000Z")
         );
     }
 

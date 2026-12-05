@@ -1597,7 +1597,7 @@ pub(crate) fn project_codex_session_activity(
 
 // --- materialize (port of materializeActivity) ---
 
-fn materialize_activity(summary: &Value) -> Value {
+pub(crate) fn materialize_activity(summary: &Value) -> Value {
     let mut updates: Vec<(String, Value, bool)> = Vec::new();
     for name in PERIODS {
         let Some(period) = period_named(summary, name) else {

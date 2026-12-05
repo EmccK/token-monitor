@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::Value;
 use tokio::time::Instant;
 
 use crate::collect::{CollectionState, PRICING_CHANGED_DURING_SCAN, SOURCES_CHANGED_DURING_SCAN};
@@ -20,7 +19,6 @@ use crate::tickschedule::{
     merge_self_sync_selection, self_sync_clients, self_sync_selected,
 };
 use crate::titlesync::AgentTitleSync;
-use crate::upload::SyncUploader;
 use crate::watchflow::{source_sync_clients_for_path, usage_clients_for_path};
 use crate::watchhost::WatchHost;
 use crate::watchruntime::{WatchEvent, WatchFailure};
@@ -70,14 +68,13 @@ enum WatchPlan {
 }
 
 struct RuntimeContext<'a> {
-    title_sync: Option<Arc<AgentTitleSync>>,
     config: &'a AgentConfig,
     env: &'a HashMap<String, String>,
     data_dir: &'a Path,
     hostname: &'a str,
     home: &'a str,
     platform: &'a str,
-    limits: Option<crate::limitsdriver::LimitsRuntimeHandle>,
+    device_runtime: crate::deviceruntime::DeviceRuntime,
 }
 
 fn plan_watch(ctx: &RuntimeContext<'_>, preferred_polling: bool) -> WatchPlan {
@@ -300,89 +297,6 @@ fn file_size(path: &str) -> Result<Option<u64>, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.to_string()),
     }
-}
-
-fn post_log(config: &AgentConfig, summary: &Value) {
-    println!(
-        "posted {}: today={} month={} allTime={}",
-        summary
-            .get("deviceId")
-            .and_then(|value| value.as_str())
-            .unwrap_or(&config.device_id),
-        summary
-            .pointer("/today/totalTokens")
-            .and_then(|value| value.as_f64())
-            .unwrap_or(0.0),
-        summary
-            .pointer("/month/totalTokens")
-            .and_then(|value| value.as_f64())
-            .unwrap_or(0.0),
-        summary
-            .pointer("/allTime/totalTokens")
-            .and_then(|value| value.as_f64())
-            .unwrap_or(0.0),
-    );
-}
-
-/// `deviceState` wiring: the published record carries the latest committed
-/// limits snapshot as its final key. Without a runtime (disabled) the summary
-/// is posted untouched, preserving the pre-limits wire shape exactly.
-fn merge_limits_for_post(
-    mut summary: serde_json::Value,
-    limits: Option<&crate::limitsdriver::LimitsRuntimeHandle>,
-) -> serde_json::Value {
-    if let Some(handle) = limits {
-        crate::limitsdriver::merge_limits_into_summary(&mut summary, &handle.current_snapshot());
-    }
-    summary
-}
-
-async fn post_summary(
-    ctx_title_sync: &Option<Arc<AgentTitleSync>>,
-    config: &AgentConfig,
-    uploader: &mut SyncUploader,
-    summary: Value,
-) -> Result<(), String> {
-    #[cfg(test)]
-    crate::testprobe::record("post-summary");
-    if config.dry_run {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&summary).unwrap_or_else(|_| String::from("{}"))
-        );
-        return Ok(());
-    }
-    let device_id = summary
-        .get("deviceId")
-        .and_then(Value::as_str)
-        .unwrap_or(&config.device_id)
-        .to_string();
-    let authorization = (!config.secret.is_empty()).then(|| format!("Bearer {}", config.secret));
-    let title_options = if let Some(title_sync) = &ctx_title_sync {
-        title_sync
-            .negotiate(
-                &config.hub_url,
-                &device_id,
-                authorization.as_deref(),
-                config.sync_session_titles,
-            )
-            .await
-    } else {
-        crate::titlenegotiator::TitleSyncOptions::disabled()
-    };
-    let result = uploader
-        .post_usage_with_titles(&config.hub_url, &config.secret, &summary, title_options)
-        .await;
-    if let Err(error) = result {
-        if error.hub_non_2xx
-            && let Some(title_sync) = &ctx_title_sync
-        {
-            title_sync.invalidate();
-        }
-        return Err(error.message);
-    }
-    post_log(config, &summary);
-    Ok(())
 }
 
 fn current_cursor_context(env: &HashMap<String, String>) -> Option<CursorSnapshotContext> {
@@ -674,7 +588,6 @@ async fn cursor_scan_input(
 #[allow(clippy::too_many_arguments)]
 async fn scan_once_and_post(
     ctx: &RuntimeContext<'_>,
-    uploader: &mut SyncUploader,
     state: &mut CollectionState,
     cursor_source: Option<&CursorUsageSource>,
     request: &TickRequest,
@@ -733,8 +646,9 @@ async fn scan_once_and_post(
         .expect("session archive runtime initialized above")
         .transform_summary(run.summary, now_ms())?;
     crate::collect::capture_transformed_daily_live(ctx.config, ctx.data_dir, state, &summary);
-    let summary = merge_limits_for_post(summary, ctx.limits.as_ref());
-    post_summary(&ctx.title_sync, ctx.config, uploader, summary).await?;
+    ctx.device_runtime
+        .publisher()
+        .update_usage(summary, &request.reason)?;
     if let Some(revision) = revision {
         state.cursor_integration.publish(revision);
     }
@@ -786,27 +700,25 @@ fn arm_source_timer(
 
 #[derive(Clone)]
 struct OwnedRuntimeContext {
-    title_sync: Option<Arc<AgentTitleSync>>,
     config: AgentConfig,
     env: HashMap<String, String>,
     data_dir: PathBuf,
     hostname: String,
     home: String,
     platform: String,
-    limits: Option<crate::limitsdriver::LimitsRuntimeHandle>,
+    device_runtime: crate::deviceruntime::DeviceRuntime,
 }
 
 impl OwnedRuntimeContext {
     fn borrowed(&self) -> RuntimeContext<'_> {
         RuntimeContext {
-            title_sync: self.title_sync.clone(),
             config: &self.config,
             env: &self.env,
             data_dir: &self.data_dir,
             hostname: &self.hostname,
             home: &self.home,
             platform: &self.platform,
-            limits: self.limits.clone(),
+            device_runtime: self.device_runtime.clone(),
         }
     }
 }
@@ -914,7 +826,6 @@ async fn sync_antigravity_for_tick(ctx: &RuntimeContext<'_>, state: &CollectionS
 
 async fn execute_tick(
     ctx: &RuntimeContext<'_>,
-    uploader: &mut SyncUploader,
     state: &mut CollectionState,
     cursor_source: Option<&CursorUsageSource>,
     execution: TickExecution,
@@ -949,15 +860,9 @@ async fn execute_tick(
             }
             let mut pinned_snapshot = pre_scan.snapshot;
             loop {
-                let result = scan_once_and_post(
-                    ctx,
-                    uploader,
-                    state,
-                    cursor_source,
-                    &request,
-                    pinned_snapshot.take(),
-                )
-                .await;
+                let result =
+                    scan_once_and_post(ctx, state, cursor_source, &request, pinned_snapshot.take())
+                        .await;
                 match result {
                     Err(error) if scan_inputs_changed(&error) && input_replay_allowed => {
                         input_replay_used = true;
@@ -1028,12 +933,10 @@ fn spawn_tick_worker(
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<TickExecution>();
     let (outcome_sender, outcomes) = tokio::sync::mpsc::unbounded_channel::<TickOutcome>();
     let task = tokio::spawn(async move {
-        let mut uploader = SyncUploader::default();
         while let Some(execution) = receiver.recv().await {
             let ctx = owned.borrowed();
             let outcome = execute_tick(
                 &ctx,
-                &mut uploader,
                 &mut state,
                 cursor_source.as_ref(),
                 execution,
@@ -1131,9 +1034,11 @@ fn log_tick_failure(reason: &str, error: &str) {
     }
 }
 
-/// Continuous headless runtime. Tick execution lives in a dedicated serial
+/// Continuous headless runtime. Collection ticks live in a dedicated serial
 /// worker; the event actor below remains responsive while a scan is in flight,
 /// which is what makes the JS collector's re-arm/coalescing distinction real.
+/// Network publication is a separate ordered lane shared by usage and limits,
+/// so delivery latency no longer stretches or reorders collection ticks.
 pub async fn run_continuous(
     config: &AgentConfig,
     env: &HashMap<String, String>,
@@ -1155,27 +1060,26 @@ pub async fn run_continuous(
             )
             .await;
     }
-    let limits = crate::limitsdriver::config_from_agent(
+    let limits_config = crate::limitsdriver::config_from_agent(
         config.limits_enabled,
         &config.limit_providers,
         &config.limits_refresh_mode,
         config.limits_refresh_ms,
-    )
-    .map(|runtime_config| {
-        let handle = crate::limitsdriver::spawn_limits_runtime(runtime_config, None);
-        // Mirrors createDeviceRuntime: construction starts the runtime, which
-        // fires the startup refresh immediately and concurrently with usage.
-        handle.clone()
-    });
+    );
+    let post_sink = crate::delivery::spawn_ordered_sink(config, Some(title_sync.clone()), None);
+    let device_runtime = crate::deviceruntime::DeviceRuntime::start(
+        crate::deviceruntime::headless_envelope(config),
+        limits_config,
+        Some(post_sink),
+    );
     let ctx = RuntimeContext {
-        title_sync: Some(title_sync.clone()),
         config,
         env,
         data_dir,
         hostname,
         home,
         platform,
-        limits,
+        device_runtime,
     };
     let (mut watch, mut watched_directory_key, mut preferred_polling) = start_watch(&ctx).await;
     let startup_now_ms = now_ms();
@@ -1238,14 +1142,13 @@ pub async fn run_continuous(
     )?;
     let session_archive = state.session_archive.clone();
     let owned = OwnedRuntimeContext {
-        title_sync: Some(title_sync),
         config: worker_config,
         env: env.clone(),
         data_dir: data_dir.to_path_buf(),
         hostname: hostname.to_string(),
         home: home.to_string(),
         platform: platform.to_string(),
-        limits: ctx.limits.clone(),
+        device_runtime: ctx.device_runtime.clone(),
     };
     let mut worker = spawn_tick_worker(
         owned,
@@ -1487,6 +1390,7 @@ pub async fn run_continuous(
                     source.when_idle().await;
                 }
                 worker.task.abort();
+                ctx.device_runtime.stop();
                 if let Some(runtime) = &session_archive
                     && let Err(error) = runtime.close()
                 {
@@ -1536,14 +1440,17 @@ mod tests {
         platform: &'a str,
     ) -> RuntimeContext<'a> {
         RuntimeContext {
-            limits: None,
-            title_sync: None,
             config,
             env,
             data_dir,
             hostname: "test-host",
             home,
             platform,
+            device_runtime: crate::deviceruntime::DeviceRuntime::start(
+                crate::deviceruntime::headless_envelope(config),
+                None,
+                None,
+            ),
         }
     }
 
@@ -1597,8 +1504,8 @@ mod tests {
         );
         config.sync_session_titles = true;
         let title_sync = Some(Arc::new(AgentTitleSync::new(&root)));
-        let mut uploader = SyncUploader::default();
-        post_summary(
+        let mut uploader = crate::upload::SyncUploader::default();
+        crate::delivery::post_summary(
             &title_sync,
             &config,
             &mut uploader,
@@ -1752,7 +1659,12 @@ mod tests {
             "linux"
         };
         let home_str = home.to_string_lossy();
-        let ctx = test_context(&config, &env, &data_dir, &home_str, platform);
+        let mut ctx = test_context(&config, &env, &data_dir, &home_str, platform);
+        ctx.device_runtime = crate::deviceruntime::DeviceRuntime::start(
+            crate::deviceruntime::headless_envelope(&config),
+            None,
+            Some(crate::delivery::spawn_ordered_sink(&config, None, None)),
+        );
         let context = current_cursor_context(&env).unwrap();
         let trusted_key = restart_key_for_read(&context, lane_read(1));
         let integration = Arc::new(CursorIntegrationState::new(Some(trusted_key.clone())));
@@ -1781,11 +1693,11 @@ mod tests {
                 today: empty.clone(),
                 month: empty.clone(),
                 all_time: empty,
-                t3_titles: Value::Null,
-                catalog_title_sources: Value::Null,
+                t3_titles: serde_json::Value::Null,
+                catalog_title_sources: serde_json::Value::Null,
                 catalog_projects: serde_json::json!({"today":{},"month":{},"allTime":{},"labels":{}}),
                 session_identity_version: 1,
-                today_partitions: Value::Null,
+                today_partitions: serde_json::Value::Null,
                 cursor_snapshot_key: Some(trusted_key),
                 native_past_ranges: None,
                 daily_session_past_days: None,
@@ -1806,12 +1718,9 @@ mod tests {
         let mut request = TickRequest::new("interval");
         request.today_only = true;
         let (restore_tx, _restore_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut uploader = SyncUploader::default();
-
         crate::testprobe::clear();
         let outcome = execute_tick(
             &ctx,
-            &mut uploader,
             &mut state,
             Some(&source),
             TickExecution {
@@ -1823,6 +1732,7 @@ mod tests {
         .await;
 
         assert!(outcome.posted, "tick failed: {:?}", outcome.error);
+        ctx.device_runtime.publisher().flush().await;
         assert_eq!(
             crate::testprobe::snapshot(),
             vec![

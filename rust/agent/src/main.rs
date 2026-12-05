@@ -1,4 +1,3 @@
-use serde_json::Value;
 use std::collections::HashMap;
 
 fn process_env() -> HashMap<String, String> {
@@ -15,100 +14,61 @@ fn hostname() -> String {
         .unwrap_or_else(|| String::from("device"))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn collect_and_post(
     config: &token_monitor_agent::config::AgentConfig,
-    title_sync: &token_monitor_agent::titlesync::AgentTitleSync,
+    title_sync: std::sync::Arc<token_monitor_agent::titlesync::AgentTitleSync>,
     env: &HashMap<String, String>,
     data_dir: &std::path::Path,
     hostname: &str,
-    uploader: &mut token_monitor_agent::upload::SyncUploader,
     include_history: bool,
     state: &mut token_monitor_agent::collect::CollectionState,
 ) -> Result<(), String> {
-    // runAgentOnce: the startup-once limits refresh runs concurrently with
-    // usage collection and is awaited before the record posts; its failure
-    // never fails the run.
-    let limits = token_monitor_agent::limitsdriver::config_from_agent(
+    // runAgentOnce: startup-once refresh is concurrent with usage collection.
+    // Usage publishes immediately when ready; a later limits publish enters the
+    // same ordered lane as a second complete record.
+    let limits_config = token_monitor_agent::limitsdriver::config_from_agent(
         config.limits_enabled,
         &config.limit_providers,
         &config.limits_refresh_mode,
         config.limits_refresh_ms,
-    )
-    .map(token_monitor_agent::limitsdriver::spawn_limits_runtime_with_defaults);
-    let limits_refresh = limits.as_ref().map(|handle| {
-        let handle = handle.clone();
-        tokio::spawn(async move {
-            handle.refresh(serde_json::json!({}), "startup-once").await;
-        })
-    });
-    let summary = token_monitor_agent::collect::collect_raw_usage_once(
-        config,
-        env,
-        data_dir,
-        hostname,
-        include_history,
-        state,
-    )
-    .await?;
-    let archive = state
-        .session_archive
-        .as_ref()
-        .ok_or_else(|| String::from("session archive runtime is unavailable"))?;
-    let mut summary =
-        archive.transform_summary(summary, token_monitor_agent::scan::collection_clock_ms())?;
-    token_monitor_agent::collect::capture_transformed_daily_live(config, data_dir, state, &summary);
-    if let (Some(handle), Some(refresh)) = (&limits, limits_refresh) {
-        let _ = refresh.await;
-        token_monitor_agent::limitsdriver::merge_limits_into_summary(
-            &mut summary,
-            &handle.current_snapshot(),
-        );
-        handle.stop();
-    }
-    let device_id = summary
-        .get("deviceId")
-        .and_then(Value::as_str)
-        .unwrap_or(&config.device_id)
-        .to_string();
-    let authorization = (!config.secret.is_empty()).then(|| format!("Bearer {}", config.secret));
-    let title_options = title_sync
-        .negotiate(
-            &config.hub_url,
-            &device_id,
-            authorization.as_deref(),
-            config.sync_session_titles,
-        )
-        .await;
-    let result = uploader
-        .post_usage_with_titles(&config.hub_url, &config.secret, &summary, title_options)
-        .await;
-    if let Err(error) = result {
-        if error.hub_non_2xx {
-            title_sync.invalidate();
-        }
-        return Err(error.message);
-    }
-    println!(
-        "posted {}: today={} month={} allTime={}",
-        summary
-            .get("deviceId")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&config.device_id),
-        summary
-            .pointer("/today/totalTokens")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0),
-        summary
-            .pointer("/month/totalTokens")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0),
-        summary
-            .pointer("/allTime/totalTokens")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0),
     );
-    Ok(())
+    let sink = token_monitor_agent::delivery::spawn_ordered_sink(config, Some(title_sync), None);
+    let runtime = token_monitor_agent::deviceruntime::DeviceRuntime::start(
+        token_monitor_agent::deviceruntime::headless_envelope(config),
+        limits_config,
+        Some(sink),
+    );
+    let startup_limits = runtime.queue_startup_once_refresh();
+    let publisher = runtime.publisher();
+    let result = async {
+        let summary = token_monitor_agent::collect::collect_raw_usage_once(
+            config,
+            env,
+            data_dir,
+            hostname,
+            include_history,
+            state,
+        )
+        .await?;
+        let archive = state
+            .session_archive
+            .as_ref()
+            .ok_or_else(|| String::from("session archive runtime is unavailable"))?;
+        let summary =
+            archive.transform_summary(summary, token_monitor_agent::scan::collection_clock_ms())?;
+        token_monitor_agent::collect::capture_transformed_daily_live(
+            config, data_dir, state, &summary,
+        );
+        publisher.update_usage(summary, "interval")?;
+        if let Some(startup_limits) = startup_limits {
+            let _ = startup_limits.await;
+        }
+        publisher.flush().await;
+        Ok(())
+    }
+    .await;
+    runtime.stop();
+    result
 }
 
 #[tokio::main]
@@ -196,75 +156,67 @@ async fn main() {
                     &config, &data_dir, &env, &home, platform, None,
                 );
             collection_state.session_archive = Some(archive_runtime.clone());
-            let limits = token_monitor_agent::limitsdriver::config_from_agent(
+            let limits_config = token_monitor_agent::limitsdriver::config_from_agent(
                 config.limits_enabled,
                 &config.limit_providers,
                 &config.limits_refresh_mode,
                 config.limits_refresh_ms,
-            )
-            .map(token_monitor_agent::limitsdriver::spawn_limits_runtime_with_defaults);
-            let limits_refresh = limits.as_ref().map(|handle| {
-                let handle = handle.clone();
-                tokio::spawn(async move {
-                    handle.refresh(serde_json::json!({}), "startup-once").await;
-                })
-            });
-            let result = token_monitor_agent::collect::collect_raw_usage_once(
-                &config,
-                &env,
-                &data_dir,
-                &hostname(),
-                true,
-                &mut collection_state,
-            )
-            .await
-            .and_then(|summary| {
-                archive_runtime
-                    .transform_summary(summary, token_monitor_agent::scan::collection_clock_ms())
-                    .inspect(|summary| {
-                        token_monitor_agent::collect::capture_transformed_daily_live(
-                            &config,
-                            &data_dir,
-                            &mut collection_state,
-                            summary,
-                        );
-                    })
-            });
-            let result = match (result, limits_refresh) {
-                (Ok(mut summary), Some(refresh)) => {
-                    if let Some(handle) = &limits {
-                        let _ = refresh.await;
-                        token_monitor_agent::limitsdriver::merge_limits_into_summary(
-                            &mut summary,
-                            &handle.current_snapshot(),
-                        );
-                        handle.stop();
-                    }
-                    Ok(summary)
+            );
+            let runtime = token_monitor_agent::deviceruntime::DeviceRuntime::start(
+                token_monitor_agent::deviceruntime::headless_envelope(&config),
+                limits_config,
+                None,
+            );
+            let startup_limits = runtime.queue_startup_once_refresh();
+            let publisher = runtime.publisher();
+            let result = async {
+                let summary = token_monitor_agent::collect::collect_raw_usage_once(
+                    &config,
+                    &env,
+                    &data_dir,
+                    &hostname(),
+                    true,
+                    &mut collection_state,
+                )
+                .await?;
+                let summary = archive_runtime
+                    .transform_summary(summary, token_monitor_agent::scan::collection_clock_ms())?;
+                token_monitor_agent::collect::capture_transformed_daily_live(
+                    &config,
+                    &data_dir,
+                    &mut collection_state,
+                    &summary,
+                );
+                publisher.update_usage(summary, "interval")?;
+                if let Some(startup_limits) = startup_limits {
+                    let _ = startup_limits.await;
                 }
-                (other, _) => other,
-            };
+                Ok::<(), String>(())
+            }
+            .await;
             let close_result = archive_runtime.close();
+            runtime.stop();
             match (result, close_result) {
-                (Ok(summary), Ok(())) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&summary)
-                            .unwrap_or_else(|_| String::from("{}"))
-                    );
+                (Ok(()), Ok(())) => {
+                    let record = publisher
+                        .snapshot()
+                        .expect("successful once collection publishes a complete record");
+                    token_monitor_agent::delivery::print_dry_run_record(&record);
                     return;
                 }
                 (Err(error), _) => {
                     eprintln!("Token Monitor agent collection failed: {error}");
                     std::process::exit(1);
                 }
-                (Ok(_), Err(error)) => {
+                (Ok(()), Err(error)) => {
                     eprintln!("[session-archive] close failed: {error}");
                     std::process::exit(1);
                 }
             }
         }
-        let title_sync = token_monitor_agent::titlesync::AgentTitleSync::new(&data_dir);
+        let title_sync = std::sync::Arc::new(token_monitor_agent::titlesync::AgentTitleSync::new(
+            &data_dir,
+        ));
         let authorization =
             (!config.secret.is_empty()).then(|| format!("Bearer {}", config.secret));
         title_sync
@@ -275,7 +227,6 @@ async fn main() {
                 config.sync_session_titles,
             )
             .await;
-        let mut uploader = token_monitor_agent::upload::SyncUploader::default();
         let mut collection_state = token_monitor_agent::collect::CollectionState::default();
         let archive_runtime =
             token_monitor_agent::sessionarchiveruntime::SessionUsageArchiveRuntime::new(
@@ -284,11 +235,10 @@ async fn main() {
         collection_state.session_archive = Some(archive_runtime.clone());
         let result = collect_and_post(
             &config,
-            &title_sync,
+            title_sync,
             &env,
             &data_dir,
             &hostname(),
-            &mut uploader,
             true,
             &mut collection_state,
         )
@@ -326,18 +276,18 @@ async fn main() {
 mod tests {
     #[test]
     fn once_post_pipeline_orders_transform_capture_and_upload() {
-        let source = include_str!("main.rs");
+        let source = include_str!("main.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
         let collect = source.find("collect_raw_usage_once(").unwrap();
         let transform = source.find(".transform_summary(summary").unwrap();
-        let capture = source
-            .find("capture_transformed_daily_live(config, data_dir, state, &summary)")
-            .unwrap();
-        let post = source
-            .find(".post_usage_with_titles(&config.hub_url")
-            .unwrap();
+        let capture = source.find("capture_transformed_daily_live(").unwrap();
+        let publish = source.find("publisher.update_usage(summary").unwrap();
+        let flush = source.find("publisher.flush().await").unwrap();
         assert!(
-            collect < transform && transform < capture && capture < post,
-            "once must collect, transform, capture the transformed live row, then upload"
+            collect < transform && transform < capture && capture < publish && publish < flush,
+            "once must collect, transform, capture the transformed live row, publish, then drain the post lane"
         );
     }
 }
