@@ -31,6 +31,9 @@ const ZED_BILLING_SUBSCRIPTION_TIMEOUT_MS: u64 = 6_000;
 const NOTION_SPACES_URL: &str = "https://app.notion.com/api/v3/getSpaces";
 const NOTION_ALLOWANCE_URL: &str = "https://app.notion.com/api/v3/getCreditRateLimitStatus";
 const NOTION_FETCH_TIMEOUT_MS: u64 = 12_000;
+const TRAE_API_ORIGIN: &str = "https://api.trae.cn";
+const TRAE_ENT_USAGE_PATH: &str = "/trae/api/v2/pay/ide_user_ent_usage";
+const TRAE_FETCH_TIMEOUT_MS: u64 = 12_000;
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
 pub fn production_registry() -> LimitsFetcherRegistry {
@@ -51,16 +54,18 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
         String::from(ZED_BILLING_SUBSCRIPTION_URL),
     );
     let notion = notion_registry(
-        env,
+        env.clone(),
         String::from(NOTION_SPACES_URL),
         String::from(NOTION_ALLOWANCE_URL),
     );
+    let trae = trae_registry(env, String::from(TRAE_API_ORIGIN));
     Arc::new(move |provider| {
         openrouter(provider)
             .or_else(|| opendesign(provider))
             .or_else(|| zaiteam(provider))
             .or_else(|| zed(provider))
             .or_else(|| notion(provider))
+            .or_else(|| trae(provider))
     })
 }
 
@@ -224,6 +229,40 @@ pub fn notion_registry_with_timeout(
         })
     });
     registry_from_fetchers(vec![("notion", fetcher)])
+}
+
+/// Endpoint-injectable construction used by the local HTTP fixture tests.
+/// Production uses the constant origin above; this is not a user-facing override.
+pub fn trae_registry(env: HashMap<String, String>, api_origin: String) -> LimitsFetcherRegistry {
+    trae_registry_with_timeout(env, api_origin, TRAE_FETCH_TIMEOUT_MS)
+}
+
+pub fn trae_registry_with_timeout(
+    env: HashMap<String, String>,
+    api_origin: String,
+    fetch_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_no_redirect();
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let api_origin = api_origin.clone();
+        Box::pin(async move {
+            fetch_trae(
+                request,
+                context,
+                env,
+                http,
+                TraeProbeConfig {
+                    api_origin,
+                    fetch_timeout_ms,
+                },
+            )
+            .await
+        })
+    });
+    registry_from_fetchers(vec![("trae", fetcher)])
 }
 
 fn clean_secret(value: Option<&str>) -> Option<String> {
@@ -2917,6 +2956,516 @@ async fn fetch_notion(
     }
 }
 
+fn trae_clean_secret_str(text: &str) -> String {
+    let mut raw = trim_js(text).to_string();
+    if !raw.is_empty() {
+        let bytes = raw.as_bytes();
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if (first == b'\'' || first == b'"') && first == last {
+            raw = if raw.len() == 1 {
+                String::new()
+            } else {
+                trim_js(&raw[1..raw.len() - 1]).to_string()
+            };
+        }
+    }
+    if raw.contains(['\r', '\n']) {
+        String::new()
+    } else {
+        raw
+    }
+}
+
+fn trae_clean_secret(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_str)
+        .map(trae_clean_secret_str)
+        .unwrap_or_default()
+}
+
+fn trae_first_setting(
+    config: &Value,
+    env: &HashMap<String, String>,
+    setting_name: &str,
+    env_names: &[&str],
+) -> String {
+    let explicit = trae_clean_secret(config.get(setting_name));
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    for name in env_names {
+        let value = env
+            .get(*name)
+            .map(|value| trae_clean_secret_str(value))
+            .unwrap_or_default();
+        if !value.is_empty() {
+            return value;
+        }
+    }
+    String::new()
+}
+
+fn ascii_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    text.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &text[prefix.len()..])
+}
+
+fn consume_js_whitespace(text: &str) -> &str {
+    let mut index = 0;
+    while let Some(char) = text[index..].chars().next() {
+        if !js_whitespace(char) {
+            break;
+        }
+        index += char.len_utf8();
+    }
+    &text[index..]
+}
+
+fn strip_authorization_prefix(text: &str) -> &str {
+    let Some(after_auth) = ascii_prefix(text, "authorization") else {
+        return text;
+    };
+    let after_space = consume_js_whitespace(after_auth);
+    let Some(after_colon) = after_space.strip_prefix(':') else {
+        return text;
+    };
+    consume_js_whitespace(after_colon)
+}
+
+fn strip_cloud_ide_jwt_prefix(text: &str) -> &str {
+    let Some(after_scheme) = ascii_prefix(text, "cloud-ide-jwt") else {
+        return text;
+    };
+    let after_space = consume_js_whitespace(after_scheme);
+    if after_space.len() == after_scheme.len() {
+        text
+    } else {
+        after_space
+    }
+}
+
+fn trae_access_token(env: &HashMap<String, String>, config: &Value) -> String {
+    let selected = trae_first_setting(
+        config,
+        env,
+        "traeAccessToken",
+        &["TOKEN_MONITOR_TRAE_ACCESS_TOKEN", "TRAE_ACCESS_TOKEN"],
+    );
+    trim_js(strip_cloud_ide_jwt_prefix(strip_authorization_prefix(
+        &selected,
+    )))
+    .to_string()
+}
+
+fn trae_device_id(env: &HashMap<String, String>, config: &Value) -> String {
+    trae_first_setting(
+        config,
+        env,
+        "traeDeviceId",
+        &["TOKEN_MONITOR_TRAE_DEVICE_ID", "TRAE_DEVICE_ID"],
+    )
+}
+
+fn trae_cookie(env: &HashMap<String, String>, config: &Value) -> String {
+    let selected = trae_first_setting(
+        config,
+        env,
+        "traeCookie",
+        &["TOKEN_MONITOR_TRAE_COOKIE", "TRAE_COOKIE"],
+    );
+    trim_js(strip_cookie_prefix(&selected)).to_string()
+}
+
+fn trae_number_or_null(value: Option<&Value>) -> Option<f64> {
+    match value {
+        Some(Value::Number(_)) => {
+            let number = jssemantics::to_number(value?);
+            number.is_finite().then_some(number)
+        }
+        Some(Value::String(text)) if !trim_js(text).is_empty() => {
+            let number = jssemantics::to_number(value?);
+            number.is_finite().then_some(number)
+        }
+        _ => None,
+    }
+}
+
+fn nullish_coalesce<'a>(first: Option<&'a Value>, second: Option<&'a Value>) -> Option<&'a Value> {
+    match first {
+        Some(value) if !value.is_null() => Some(value),
+        _ => second.filter(|value| !value.is_null()),
+    }
+}
+
+fn nested<'a>(value: Option<&'a Value>, keys: &[&str]) -> Option<&'a Value> {
+    let mut current = value?;
+    for key in keys {
+        current = current.as_object()?.get(*key)?;
+    }
+    Some(current)
+}
+
+fn parse_trae_ent_usage(body: &Value) -> Result<(usize, Value), ()> {
+    let packs = match body
+        .get("user_entitlement_pack_list")
+        .and_then(Value::as_array)
+    {
+        Some(packs) => packs,
+        None => match body
+            .get("userEntitlementPackList")
+            .and_then(Value::as_array)
+        {
+            Some(packs) => packs,
+            None => return Err(()),
+        },
+    };
+    let mut limit = 0.0;
+    let mut used = 0.0;
+    let mut active_pack_count = 0usize;
+    for pack in packs {
+        let quota = nullish_coalesce(
+            nested(pack.get("entitlement_base_info"), &["quota"]),
+            nested(pack.get("entitlementBaseInfo"), &["quota"]),
+        );
+        let raw_limit = nullish_coalesce(
+            nested(
+                pack.get("entitlement_base_info"),
+                &["quota", "credits_limit"],
+            ),
+            nested(pack.get("entitlementBaseInfo"), &["quota", "creditsLimit"]),
+        );
+        let raw_used = nullish_coalesce(
+            nested(pack.get("usage"), &["credits_amount"]),
+            nested(pack.get("usage"), &["creditsAmount"]),
+        );
+        let pack_limit = trae_number_or_null(raw_limit);
+        let pack_used = trae_number_or_null(raw_used);
+        let Some(pack_limit) = pack_limit else {
+            if quota.is_some_and(jssemantics::truthy) && pack_used.is_none() {
+                continue;
+            }
+            return Err(());
+        };
+        let consumed = pack_used.unwrap_or(0.0);
+        if pack_limit == 0.0 && consumed == 0.0 {
+            continue;
+        }
+        active_pack_count += 1;
+        if pack_limit <= 0.0 || consumed < 0.0 {
+            return Err(());
+        }
+        limit += pack_limit;
+        used += consumed;
+    }
+    if active_pack_count == 0 {
+        return Err(());
+    }
+    let remaining = (limit - used).max(0.0);
+    let used_percent = (used / limit * 100.0).min(100.0);
+    Ok((
+        active_pack_count,
+        json!({
+            "kind": "billing",
+            "label": "Credits",
+            "metric": "credits",
+            "currency": "CREDITS",
+            "used": number_json(used),
+            "limit": number_json(limit),
+            "remaining": number_json(remaining),
+            "usedPercent": number_json(used_percent),
+            "remainingPercent": number_json(100.0 - used_percent),
+            "resetsAt": Value::Null,
+            "showMeter": true
+        }),
+    ))
+}
+
+fn strict_json_number(value: Option<&Value>) -> Option<f64> {
+    value
+        .and_then(Value::as_f64)
+        .filter(|number| number.is_finite())
+}
+
+fn parse_trae_web_summary(body: &Value) -> Result<Value, ()> {
+    if body.get("is_credits_billing") != Some(&Value::Bool(true)) {
+        return Err(());
+    }
+    let summary = body
+        .get("usage_summary")
+        .and_then(Value::as_object)
+        .ok_or(())?;
+    let limit = strict_json_number(summary.get("total_amount")).ok_or(())?;
+    let used = strict_json_number(summary.get("consumed_amount")).ok_or(())?;
+    if limit < 0.0 || used < 0.0 {
+        return Err(());
+    }
+    let used_percent = (limit > 0.0).then(|| (used / limit * 100.0).min(100.0));
+    Ok(json!({
+        "kind": "billing",
+        "label": "Credits",
+        "metric": "credits",
+        "currency": "CREDITS",
+        "used": number_json(used),
+        "limit": number_json(limit),
+        "remaining": number_json((limit - used).max(0.0)),
+        "usedPercent": optional_number_json(used_percent),
+        "remainingPercent": optional_number_json(used_percent.map(|percent| 100.0 - percent)),
+        "resetsAt": Value::Null,
+        "showMeter": limit > 0.0
+    }))
+}
+
+fn trae_error_status(error: &HttpFailure) -> &'static str {
+    match error {
+        HttpFailure::Status(401) | HttpFailure::Status(403) => "unauthorized",
+        HttpFailure::Status(429) => "sourceRateLimited",
+        _ => "unavailable",
+    }
+}
+
+async fn trae_post_json(
+    http: &ProbeHttp,
+    url: &str,
+    headers: &[(&str, String)],
+    body: String,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<Value, HttpFailure> {
+    if context.cancel.is_cancelled() {
+        return Err(HttpFailure::transport("cancelled"));
+    }
+    let request = async {
+        let response = http.send_post_json(url, headers, body, context).await?;
+        if !response.status().is_success() {
+            return Err(HttpFailure::Status(response.status().as_u16()));
+        }
+        ProbeHttp::read_json(response, context).await
+    };
+    let result = tokio::time::timeout(tokio::time::Duration::from_millis(timeout_ms), request)
+        .await
+        .map_err(|_| HttpFailure::transport("trae deadline"))?;
+    if context.cancel.is_cancelled() {
+        return Err(HttpFailure::transport("cancelled"));
+    }
+    result
+}
+
+fn trae_web_headers(cookie: &str, token: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut headers = vec![
+        ("accept", String::from("application/json")),
+        ("content-type", String::from("application/json")),
+        ("cookie", String::from(cookie)),
+        ("origin", String::from("https://www.trae.cn")),
+        ("referer", String::from("https://www.trae.cn/")),
+        ("user-agent", String::from(BROWSER_USER_AGENT)),
+    ];
+    if let Some(token) = token {
+        headers.push(("authorization", format!("Cloud-IDE-JWT {token}")));
+    }
+    headers
+}
+
+fn trae_body_level_unauthorized(body: &Value) -> bool {
+    body.get("code").and_then(Value::as_f64) == Some(1001.0)
+}
+
+async fn fetch_trae_web_window(
+    http: &ProbeHttp,
+    api_origin: &str,
+    cookie: &str,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<Value, HttpFailure> {
+    let token_url = format!("{api_origin}/cloudide/api/v3/common/GetUserToken");
+    let token_body = trae_post_json(
+        http,
+        &token_url,
+        &trae_web_headers(cookie, None),
+        String::from("{}"),
+        context,
+        timeout_ms,
+    )
+    .await?;
+    if trae_body_level_unauthorized(&token_body) {
+        return Err(HttpFailure::Status(401));
+    }
+    let token = trae_clean_secret(
+        token_body
+            .get("Result")
+            .and_then(|result| result.get("Token")),
+    );
+    if token.is_empty() {
+        return Err(HttpFailure::transport("missing exchanged token"));
+    }
+    let usage_url = format!("{api_origin}/trae/api/v2/pay/user_current_entitlement_list");
+    let usage_body = trae_post_json(
+        http,
+        &usage_url,
+        &trae_web_headers(cookie, Some(&token)),
+        String::from(r#"{"require_usage":true,"full_data":true}"#),
+        context,
+        timeout_ms,
+    )
+    .await?;
+    if trae_body_level_unauthorized(&usage_body) {
+        return Err(HttpFailure::Status(401));
+    }
+    parse_trae_web_summary(&usage_body).map_err(|_| HttpFailure::transport("invalid web summary"))
+}
+
+fn trae_ide_headers(access_token: &str, device_id: &str) -> Vec<(&'static str, String)> {
+    let mut headers = vec![
+        ("accept", String::from("application/json")),
+        ("content-type", String::from("application/json")),
+        ("authorization", format!("Cloud-IDE-JWT {access_token}")),
+        ("x-user-region", String::from("CN")),
+        ("user-agent", String::from(BROWSER_USER_AGENT)),
+    ];
+    if !device_id.is_empty() {
+        headers.push(("x-device-id", String::from(device_id)));
+    }
+    headers
+}
+
+fn normalized_trae_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed trae row must normalize")
+}
+
+fn finish_trae_row(mut row: Value) -> Value {
+    if let Some(windows) = row.get_mut("windows").and_then(Value::as_array_mut) {
+        for window in windows {
+            if let Some(object) = window.as_object_mut()
+                && !object.contains_key("productId")
+            {
+                object.insert(String::from("productId"), json!("trae"));
+            }
+        }
+    }
+    row
+}
+
+fn trae_row(
+    status: &str,
+    updated_at: &str,
+    source: &str,
+    source_detail: Option<&str>,
+    account_key: Option<&str>,
+    window: Option<Value>,
+) -> Value {
+    let mut input = Map::new();
+    input.insert(String::from("provider"), json!("trae"));
+    if let Some(account_key) = account_key {
+        input.insert(String::from("accountKey"), json!(account_key));
+    }
+    if let Some(source_detail) = source_detail {
+        input.insert(String::from("sourceDetail"), json!(source_detail));
+    }
+    input.insert(String::from("source"), json!(source));
+    input.insert(String::from("status"), json!(status));
+    input.insert(String::from("updatedAt"), json!(updated_at));
+    let windows = window.map(|window| vec![window]).unwrap_or_default();
+    input.insert(String::from("windows"), Value::Array(windows));
+    if status == "ok"
+        && let Some(window) = input
+            .get("windows")
+            .and_then(Value::as_array)
+            .and_then(|windows| windows.first())
+    {
+        input.insert(
+            String::from("balance"),
+            json!({
+                "amount": window.get("remaining").cloned().unwrap_or(Value::Null),
+                "currency": "CREDITS"
+            }),
+        );
+    }
+    input.insert(String::from("region"), json!("cn"));
+    finish_trae_row(normalized_trae_row(Value::Object(input)))
+}
+
+struct TraeProbeConfig {
+    api_origin: String,
+    fetch_timeout_ms: u64,
+}
+
+async fn fetch_trae(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    config: TraeProbeConfig,
+) -> ProbeOutcome {
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    let access_token = trae_access_token(&env, &request.config);
+    let cookie = trae_cookie(&env, &request.config);
+    if access_token.is_empty() && cookie.is_empty() {
+        return ProbeOutcome::Rows(vec![trae_row(
+            "notConfigured",
+            &updated_at,
+            "api",
+            None,
+            None,
+            None,
+        )]);
+    }
+    let using_cookie = !cookie.is_empty();
+    let credential = if using_cookie { &cookie } else { &access_token };
+    let account_key = hash_key(&["trae", credential]);
+    let result = if using_cookie {
+        fetch_trae_web_window(
+            &http,
+            &config.api_origin,
+            &cookie,
+            &context,
+            config.fetch_timeout_ms,
+        )
+        .await
+    } else {
+        let device_id = trae_device_id(&env, &request.config);
+        let url = format!("{}{}", config.api_origin, TRAE_ENT_USAGE_PATH);
+        trae_post_json(
+            &http,
+            &url,
+            &trae_ide_headers(&access_token, &device_id),
+            String::from("{}"),
+            &context,
+            config.fetch_timeout_ms,
+        )
+        .await
+        .and_then(|body| {
+            parse_trae_ent_usage(&body)
+                .map(|(_, window)| window)
+                .map_err(|_| HttpFailure::transport("invalid entitlement packs"))
+        })
+    };
+    let (source, source_detail) = if using_cookie {
+        ("web", "managed")
+    } else {
+        ("api", "ide")
+    };
+    match result {
+        Ok(window) => ProbeOutcome::Rows(vec![trae_row(
+            "ok",
+            &updated_at,
+            source,
+            Some(source_detail),
+            Some(&account_key),
+            Some(window),
+        )]),
+        Err(error) => ProbeOutcome::Rows(vec![trae_row(
+            trae_error_status(&error),
+            &updated_at,
+            source,
+            Some(source_detail),
+            None,
+            None,
+        )]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3121,6 +3670,7 @@ mod tests {
         assert!(registry("zaiteam").is_some());
         assert!(registry("zed").is_some());
         assert!(registry("notion").is_some());
+        assert!(registry("trae").is_some());
         assert!(registry("claude").is_none());
     }
 }

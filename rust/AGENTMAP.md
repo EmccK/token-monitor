@@ -21,7 +21,7 @@
 | A5 | 持久化与归档 | session/daily archive、anchor、cold start、strict failure 语义 | open |
 | A6 | watch 与常驻进程 | watcherHost/fileWatcher/watchPolicy、3-5s 更新契约、interval fallback | open |
 | A7 | syncPayload 与 titleSync | 上传分页/delta/content、title 协商/撤销/清理 journal | done (2026-11-29) |
-| A8 | limits runtime 与 providers | 调度/并发/退避/凭据;37+ provider 按目录分批 | in-progress(runtime 核心与异步可取消 probe seam 已移植,provider registry 已按 id 分派,OpenRouter、OpenDesign、ZaiTeam、Zed 与 Notion 五个最小 headless lane 已接,未移植 provider 仍 missing-fetcher notConfigured) |
+| A8 | limits runtime 与 providers | 调度/并发/退避/凭据;37+ provider 按目录分批 | in-progress(runtime 核心与异步可取消 probe seam 已移植,provider registry 已按 id 分派,OpenRouter、OpenDesign、ZaiTeam、Zed、Notion 与 Trae 六个最小 headless lane 已接,未移植 provider 仍 missing-fetcher notConfigured) |
 | A9 | OS/WSL/跨平台 | macOS/Linux/Windows、WSL、进程优先级、SQLite/文件系统边缘 | open |
 
 ## 单元波次(初版,随实现修正)
