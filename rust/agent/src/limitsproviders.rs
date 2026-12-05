@@ -28,6 +28,9 @@ const ZED_BILLING_USAGE_URL: &str = "https://zed.dev/api/billing/usage";
 const ZED_BILLING_SUBSCRIPTION_URL: &str = "https://zed.dev/api/billing/subscription";
 const ZED_BILLING_USAGE_TIMEOUT_MS: u64 = 12_000;
 const ZED_BILLING_SUBSCRIPTION_TIMEOUT_MS: u64 = 6_000;
+const NOTION_SPACES_URL: &str = "https://app.notion.com/api/v3/getSpaces";
+const NOTION_ALLOWANCE_URL: &str = "https://app.notion.com/api/v3/getCreditRateLimitStatus";
+const NOTION_FETCH_TIMEOUT_MS: u64 = 12_000;
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
 pub fn production_registry() -> LimitsFetcherRegistry {
@@ -43,15 +46,21 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
     let opendesign = opendesign_registry(env.clone(), String::from(OPENDESIGN_API));
     let zaiteam = zaiteam_registry(env.clone(), String::from(ZAITEAM_QUOTA_URL));
     let zed = zed_registry(
-        env,
+        env.clone(),
         String::from(ZED_BILLING_USAGE_URL),
         String::from(ZED_BILLING_SUBSCRIPTION_URL),
+    );
+    let notion = notion_registry(
+        env,
+        String::from(NOTION_SPACES_URL),
+        String::from(NOTION_ALLOWANCE_URL),
     );
     Arc::new(move |provider| {
         openrouter(provider)
             .or_else(|| opendesign(provider))
             .or_else(|| zaiteam(provider))
             .or_else(|| zed(provider))
+            .or_else(|| notion(provider))
     })
 }
 
@@ -174,6 +183,47 @@ pub fn zed_registry_with_timeouts(
         })
     });
     registry_from_fetchers(vec![("zed", fetcher)])
+}
+
+/// Endpoint-injectable construction used by the local HTTP fixture tests.
+/// Production uses the constants above; this is not a user-facing override.
+pub fn notion_registry(
+    env: HashMap<String, String>,
+    spaces_url: String,
+    allowance_url: String,
+) -> LimitsFetcherRegistry {
+    notion_registry_with_timeout(env, spaces_url, allowance_url, NOTION_FETCH_TIMEOUT_MS)
+}
+
+pub fn notion_registry_with_timeout(
+    env: HashMap<String, String>,
+    spaces_url: String,
+    allowance_url: String,
+    fetch_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_no_redirect();
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let spaces_url = spaces_url.clone();
+        let allowance_url = allowance_url.clone();
+        Box::pin(async move {
+            fetch_notion(
+                request,
+                context,
+                env,
+                http,
+                NotionProbeConfig {
+                    spaces_url,
+                    allowance_url,
+                    fetch_timeout_ms,
+                },
+            )
+            .await
+        })
+    });
+    registry_from_fetchers(vec![("notion", fetcher)])
 }
 
 fn clean_secret(value: Option<&str>) -> Option<String> {
@@ -342,6 +392,39 @@ impl ProbeHttp {
             result = response.text() => result.map_err(|error| HttpFailure::transport(&error.to_string()))?,
         };
         serde_json::from_str(&body).map_err(|_| HttpFailure::transport("invalid json"))
+    }
+
+    async fn send_post_json(
+        &self,
+        url: &str,
+        headers: &[(&str, String)],
+        body: String,
+        context: &ProbeContext,
+    ) -> Result<reqwest::Response, HttpFailure> {
+        let client = self
+            .client
+            .as_ref()
+            .map_err(|error| HttpFailure::transport(error.as_str()))?
+            .clone();
+        let mut request = client.post(url).body(body);
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let response = tokio::select! {
+            () = context.cancel.cancelled() => return Err(HttpFailure::transport("cancelled")),
+            result = request.send() => result.map_err(|error| HttpFailure::transport(&error.to_string()))?,
+        };
+        let status = response.status().as_u16();
+        if status >= 400
+            && let Some(raw) = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+            && let Some(delay_ms) = parse_retry_after_header(raw, wall_now_ms())
+        {
+            (context.report_retry_after)(delay_ms);
+        }
+        Ok(response)
     }
 
     async fn get_json(
@@ -2148,6 +2231,692 @@ async fn fetch_zed(
     }
 }
 
+// ---------- Notion ----------
+
+struct NotionProbeConfig {
+    spaces_url: String,
+    allowance_url: String,
+    fetch_timeout_ms: u64,
+}
+
+#[derive(Clone)]
+struct NotionIdentity {
+    account_key: String,
+    plan_label: String,
+}
+
+#[derive(Debug)]
+enum NotionFailure {
+    Http(u16, bool),
+    Transport,
+}
+
+fn canonical_uuid_text(value: &str) -> String {
+    if value
+        .chars()
+        .any(|char| char <= '\u{1f}' || char == '\u{7f}')
+    {
+        return String::new();
+    }
+    let raw = trim_js(value).to_lowercase();
+    let hex = |text: &str| text.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if raw.len() == 36
+        && raw.as_bytes()[8] == b'-'
+        && raw.as_bytes()[13] == b'-'
+        && raw.as_bytes()[18] == b'-'
+        && raw.as_bytes()[23] == b'-'
+        && raw.bytes().filter(|byte| *byte != b'-').count() == 32
+        && hex(&raw.replace('-', ""))
+    {
+        return raw;
+    }
+    if raw.len() == 32 && hex(&raw) {
+        return format!(
+            "{}-{}-{}-{}-{}",
+            &raw[..8],
+            &raw[8..12],
+            &raw[12..16],
+            &raw[16..20],
+            &raw[20..]
+        );
+    }
+    String::new()
+}
+
+fn canonical_uuid_value(value: &Value) -> String {
+    value.as_str().map(canonical_uuid_text).unwrap_or_default()
+}
+
+fn notion_cookie_prefix_len(text: &str) -> Option<usize> {
+    if !text.get(..6)?.eq_ignore_ascii_case("cookie") {
+        return None;
+    }
+    let mut index = 6;
+    while let Some(char) = text[index..].chars().next() {
+        if !js_whitespace(char) {
+            break;
+        }
+        index += char.len_utf8();
+    }
+    if !text[index..].starts_with(':') {
+        return None;
+    }
+    Some(index + 1)
+}
+
+fn notion_starts_like_curl(text: &str) -> bool {
+    if !text
+        .get(..4)
+        .is_some_and(|start| start.eq_ignore_ascii_case("curl"))
+    {
+        return false;
+    }
+    text[4..].chars().next().is_none_or(js_whitespace)
+}
+
+fn notion_cookie_value(value: &str) -> bool {
+    !value.is_empty() && value.chars().all(cookie_value_char)
+}
+
+fn normalize_notion_cookie_header(value: &Value) -> String {
+    let Some(text) = value.as_str() else {
+        return String::new();
+    };
+    if text
+        .chars()
+        .any(|char| char <= '\u{1f}' || char == '\u{7f}')
+    {
+        return String::new();
+    }
+    let trimmed = trim_js(text);
+    if trimmed.is_empty() || notion_starts_like_curl(trimmed) {
+        return String::new();
+    }
+    let prefix_len = notion_cookie_prefix_len(trimmed);
+    let raw = prefix_len
+        .map(|index| trim_js(&trimmed[index..]))
+        .unwrap_or(trimmed);
+    if raw.is_empty() {
+        return String::new();
+    }
+    if prefix_len.is_none() && !raw.contains(';') && !raw.starts_with("token_v2=") {
+        let has_cookie_assignment = raw
+            .find('=')
+            .is_some_and(|index| raw[index + 1..].chars().any(|char| char != '='));
+        if !has_cookie_assignment {
+            return if notion_cookie_value(raw) {
+                format!("token_v2={raw}")
+            } else {
+                String::new()
+            };
+        }
+    }
+    let mut token = "";
+    for part in raw.split(';') {
+        let pair = trim_js(part);
+        let Some(separator) = pair.find('=').filter(|separator| *separator > 0) else {
+            return String::new();
+        };
+        let name = &pair[..separator];
+        let cookie_value = &pair[separator + 1..];
+        if !name.chars().all(cookie_name_char) || !notion_cookie_value(cookie_value) {
+            return String::new();
+        }
+        if name == "token_v2" {
+            if !token.is_empty() {
+                return String::new();
+            }
+            token = cookie_value;
+        }
+    }
+    if token.is_empty() {
+        String::new()
+    } else {
+        format!("token_v2={token}")
+    }
+}
+
+fn notion_configured_value(
+    config: &Value,
+    env: &HashMap<String, String>,
+    key: &str,
+    env_names: &[&str],
+) -> Value {
+    if let Some(explicit) = config.get(key)
+        && !explicit.is_null()
+        && explicit.as_str() != Some("")
+    {
+        return explicit.clone();
+    }
+    for name in env_names {
+        if let Some(value) = env.get(*name)
+            && !value.is_empty()
+        {
+            return Value::String(value.clone());
+        }
+    }
+    Value::Null
+}
+
+fn notion_cookie(config: &Value, env: &HashMap<String, String>) -> (Value, String) {
+    let raw = notion_configured_value(
+        config,
+        env,
+        "notionCookie",
+        &["TOKEN_MONITOR_NOTION_COOKIE", "NOTION_COOKIE"],
+    );
+    let normalized = normalize_notion_cookie_header(&raw);
+    (raw, normalized)
+}
+
+fn notion_workspace_id(config: &Value, env: &HashMap<String, String>) -> String {
+    canonical_uuid_value(&notion_configured_value(
+        config,
+        env,
+        "notionWorkspaceId",
+        &["TOKEN_MONITOR_NOTION_WORKSPACE_ID", "NOTION_WORKSPACE_ID"],
+    ))
+}
+
+fn notion_record_value(mut value: &Value) -> Option<&Value> {
+    for _ in 0..2 {
+        if !value.is_object() || !value.as_object()?.contains_key("value") {
+            break;
+        }
+        value = value.get("value")?;
+    }
+    value.is_object().then_some(value)
+}
+
+fn parse_notion_spaces(body: &Value, workspace_id: &str) -> Result<NotionIdentity, ()> {
+    let workspace_id = canonical_uuid_text(workspace_id);
+    let object = body
+        .as_object()
+        .filter(|_| !workspace_id.is_empty())
+        .ok_or(())?;
+    if object.len() != 1 {
+        return Err(());
+    }
+    let (user_key, container) = object.iter().next().ok_or(())?;
+    let user_id = canonical_uuid_text(user_key);
+    let container = container
+        .as_object()
+        .filter(|_| !user_id.is_empty())
+        .ok_or(())?;
+    let users = container
+        .get("notion_user")
+        .and_then(Value::as_object)
+        .ok_or(())?;
+    let spaces = container
+        .get("space")
+        .and_then(Value::as_object)
+        .ok_or(())?;
+    let matching_users: Vec<_> = users
+        .iter()
+        .filter(|(key, _)| canonical_uuid_text(key) == user_id)
+        .collect();
+    if matching_users.len() != 1 {
+        return Err(());
+    }
+    let user = notion_record_value(matching_users[0].1).ok_or(())?;
+    if canonical_uuid_value(user.get("id").unwrap_or(&Value::Null)) != user_id {
+        return Err(());
+    }
+    let matching_spaces: Vec<_> = spaces
+        .iter()
+        .filter(|(key, _)| canonical_uuid_text(key) == workspace_id)
+        .collect();
+    if matching_spaces.len() != 1 {
+        return Err(());
+    }
+    let workspace = notion_record_value(matching_spaces[0].1).ok_or(())?;
+    if canonical_uuid_value(workspace.get("id").unwrap_or(&Value::Null)) != workspace_id {
+        return Err(());
+    }
+    let tier = workspace
+        .get("subscription_tier")
+        .and_then(Value::as_str)
+        .map(str::to_lowercase)
+        .unwrap_or_default();
+    Ok(NotionIdentity {
+        account_key: hash_key(&["notion", &format!("{user_id}{workspace_id}")]),
+        plan_label: match tier.as_str() {
+            "business" => String::from("Business"),
+            "enterprise" => String::from("Enterprise"),
+            _ => String::new(),
+        },
+    })
+}
+
+fn notion_reset_iso(milliseconds: f64) -> Result<String, ()> {
+    if !milliseconds.is_finite() || milliseconds.abs() > 8_640_000_000_000_000.0 {
+        return Err(());
+    }
+    let milliseconds = milliseconds as i64;
+    let days = milliseconds.div_euclid(86_400_000);
+    let time = milliseconds.rem_euclid(86_400_000);
+    let hour = time / 3_600_000;
+    let minute = time % 3_600_000 / 60_000;
+    let second = time % 60_000 / 1_000;
+    let millisecond = time % 1_000;
+
+    // Howard Hinnant's civil-from-days conversion. ECMAScript Dates use the
+    // proleptic Gregorian calendar over the full +/-100,000,000 day range;
+    // jiff's smaller timestamp range would silently reject valid edge years.
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    let year_text = if (0..=9_999).contains(&year) {
+        format!("{year:04}")
+    } else {
+        format!("{}{:06}", if year < 0 { '-' } else { '+' }, year.abs())
+    };
+    Ok(format!(
+        "{year_text}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millisecond:03}Z"
+    ))
+}
+
+struct NotionQuotaAmounts {
+    used: f64,
+    limit: f64,
+    used_percent: f64,
+    remaining: f64,
+}
+
+fn parse_notion_quota_amounts(raw: &Value) -> Option<NotionQuotaAmounts> {
+    let object = raw.as_object()?;
+    let used = object.get("used")?.as_f64()?;
+    let limit = object.get("limit")?.as_f64()?;
+    if !used.is_finite() || used < 0.0 || !limit.is_finite() || limit <= 0.0 {
+        return None;
+    }
+    let used_percent = used / limit * 100.0;
+    if !used_percent.is_finite() {
+        return None;
+    }
+    Some(NotionQuotaAmounts {
+        used,
+        limit,
+        used_percent,
+        remaining: (limit - used).max(0.0),
+    })
+}
+
+fn notion_optional_reset(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    minimum: f64,
+) -> Result<Option<f64>, ()> {
+    let Some(value) = object.get(key) else {
+        return Ok(None);
+    };
+    let Some(number) = value.as_f64().filter(|number| number.is_finite()) else {
+        return Err(());
+    };
+    if number < minimum {
+        return Err(());
+    }
+    Ok(Some(number))
+}
+
+fn notion_amount_window(
+    kind: &str,
+    label: &str,
+    amounts: NotionQuotaAmounts,
+) -> Map<String, Value> {
+    let mut window = Map::new();
+    window.insert(String::from("kind"), json!(kind));
+    window.insert(String::from("label"), json!(label));
+    window.insert(String::from("used"), number_json(amounts.used));
+    window.insert(String::from("limit"), number_json(amounts.limit));
+    window.insert(
+        String::from("usedPercent"),
+        number_json(amounts.used_percent),
+    );
+    window.insert(String::from("remaining"), number_json(amounts.remaining));
+    window.insert(String::from("showMeter"), json!(true));
+    window
+}
+
+fn parse_notion_allowance_window(
+    raw: Option<&Value>,
+    rolling: bool,
+    resets: Option<f64>,
+    now_ms: f64,
+) -> Result<Option<Value>, ()> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let object = raw.as_object().ok_or(())?;
+    let amounts = parse_notion_quota_amounts(raw).ok_or(())?;
+    if object.get("creditType") != Some(&json!("basic_ai_credits"))
+        || object.get("scope") != Some(&json!("per_user"))
+        || (rolling && object.get("window") != Some(&json!("6h")))
+        || (!rolling && object.get("cadence") != Some(&json!("billing_period")))
+    {
+        return Err(());
+    }
+    let end = notion_optional_reset(object, "periodEndMs", f64::from_bits(1))?;
+    let mut window = notion_amount_window(
+        if rolling { "session" } else { "billing" },
+        if rolling { "Rolling" } else { "Monthly" },
+        amounts,
+    );
+    if rolling {
+        if object.contains_key("cadence") || end.is_some() {
+            return Err(());
+        }
+        window.insert(String::from("windowMinutes"), number_json(360.0));
+        if let Some(resets) = resets {
+            window.insert(
+                String::from("resetsAt"),
+                json!(notion_reset_iso(now_ms + resets * 1000.0)?),
+            );
+        }
+    } else {
+        if object.contains_key("window") {
+            return Err(());
+        }
+        window.insert(String::from("resetDescription"), json!("Monthly"));
+        if let Some(end) = end {
+            window.insert(String::from("resetsAt"), json!(notion_reset_iso(end)?));
+        }
+    }
+    Ok(Some(Value::Object(window)))
+}
+
+fn parse_notion_personal_allowance(
+    allowances: &[Value],
+    bucket_id: &str,
+    label: &str,
+) -> Option<Value> {
+    let matching: Vec<_> = allowances
+        .iter()
+        .filter(|entry| {
+            entry.is_object()
+                && entry.get("bucketId") == Some(&json!(bucket_id))
+                && entry.get("cadence") == Some(&json!("billing_period"))
+        })
+        .collect();
+    if matching.len() != 1 || matching[0].get("state") != Some(&json!("resolved")) {
+        return None;
+    }
+    let entry = matching[0];
+    let amounts = parse_notion_quota_amounts(entry.get("credits")?)?;
+    let mut window = notion_amount_window("billing", label, amounts);
+    window.insert(String::from("resetDescription"), json!("Monthly"));
+    if let Some(end) = entry.get("periodEndMs") {
+        let end = end
+            .as_f64()
+            .filter(|value| value.is_finite() && *value > 0.0)?;
+        window.insert(String::from("resetsAt"), json!(notion_reset_iso(end).ok()?));
+    }
+    Some(Value::Object(window))
+}
+
+fn parse_notion_allowance(body: &Value, now_ms: f64) -> Result<Vec<Value>, ()> {
+    let object = body.as_object().ok_or(())?;
+    let status = object.get("status").and_then(Value::as_str).ok_or(())?;
+    if !["within_limit", "not_applicable"].contains(&status) {
+        return Err(());
+    }
+    if object.contains_key("enforcement")
+        && !object.get("enforcement").is_some_and(Value::is_string)
+    {
+        return Err(());
+    }
+    if let Some(allowances) = object.get("allowances").and_then(Value::as_array) {
+        let windows: Vec<Value> = [
+            parse_notion_personal_allowance(allowances, "auto", "Standard"),
+            parse_notion_personal_allowance(allowances, "flex", "Select"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !windows.is_empty() {
+            return Ok(windows);
+        }
+    }
+    if status == "not_applicable" {
+        return Err(());
+    }
+    let resets = notion_optional_reset(object, "resetsInSeconds", 0.0)?;
+    if let Some(resets) = resets {
+        notion_reset_iso(now_ms + resets * 1000.0)?;
+    }
+    let windows: Vec<Value> = [
+        parse_notion_allowance_window(object.get("window"), true, resets, now_ms)?,
+        parse_notion_allowance_window(object.get("billingPeriodWindow"), false, None, now_ms)?,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if windows.is_empty() {
+        return Err(());
+    }
+    Ok(windows)
+}
+
+fn notion_headers(cookie: &str) -> [(&'static str, String); 3] {
+    [
+        ("cookie", String::from(cookie)),
+        ("accept", String::from("application/json")),
+        ("content-type", String::from("application/json")),
+    ]
+}
+
+async fn notion_post_json(
+    http: &ProbeHttp,
+    url: &str,
+    headers: &[(&str, String)],
+    body: String,
+    context: &ProbeContext,
+    deadline: tokio::time::Instant,
+) -> Result<Value, NotionFailure> {
+    if context.cancel.is_cancelled() {
+        return Err(NotionFailure::Transport);
+    }
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(NotionFailure::Transport);
+    }
+    let result = tokio::time::timeout(remaining, async {
+        let response = http
+            .send_post_json(url, headers, body, context)
+            .await
+            .map_err(|_| NotionFailure::Transport)?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            let challenge = status == 403
+                && response
+                    .headers()
+                    .get("cf-mitigated")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.eq_ignore_ascii_case("challenge"));
+            return Err(NotionFailure::Http(status, challenge));
+        }
+        ProbeHttp::read_json(response, context)
+            .await
+            .map_err(|_| NotionFailure::Transport)
+    })
+    .await
+    .map_err(|_| NotionFailure::Transport)?;
+    if context.cancel.is_cancelled() {
+        return Err(NotionFailure::Transport);
+    }
+    result
+}
+
+fn notion_failure_status(error: &NotionFailure) -> &'static str {
+    match error {
+        NotionFailure::Http(401, _) => "unauthorized",
+        NotionFailure::Http(403, false) => "unauthorized",
+        NotionFailure::Http(429, _) => "sourceRateLimited",
+        _ => "unavailable",
+    }
+}
+
+fn normalized_notion_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed notion row must normalize")
+}
+
+fn finish_notion_row(mut row: Value) -> Value {
+    if let Some(windows) = row.get_mut("windows").and_then(Value::as_array_mut) {
+        for window in windows {
+            if let Some(object) = window.as_object_mut()
+                && !object.contains_key("productId")
+            {
+                object.insert(String::from("productId"), json!("notion"));
+            }
+        }
+    }
+    row
+}
+
+fn notion_row(
+    status: &str,
+    updated_at: &str,
+    identity: Option<&NotionIdentity>,
+    windows: Vec<Value>,
+) -> Value {
+    let mut input = Map::new();
+    input.insert(String::from("provider"), json!("notion"));
+    if let Some(identity) = identity {
+        input.insert(String::from("accountKey"), json!(identity.account_key));
+        input.insert(String::from("planLabel"), json!(identity.plan_label));
+    }
+    input.insert(String::from("source"), json!("web"));
+    input.insert(String::from("status"), json!(status));
+    input.insert(String::from("updatedAt"), json!(updated_at));
+    input.insert(String::from("windows"), Value::Array(windows));
+    finish_notion_row(normalized_notion_row(Value::Object(input)))
+}
+
+async fn fetch_notion(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    config: NotionProbeConfig,
+) -> ProbeOutcome {
+    let now_ms = wall_now_ms();
+    let updated_at = crate::runtime::iso_from_ms(now_ms as i64);
+    let (raw_cookie, cookie) = notion_cookie(&request.config, &env);
+    if !jssemantics::truthy(&raw_cookie) {
+        return ProbeOutcome::Rows(vec![notion_row(
+            "notConfigured",
+            &updated_at,
+            None,
+            Vec::new(),
+        )]);
+    }
+    let workspace_id = notion_workspace_id(&request.config, &env);
+    if cookie.is_empty() || workspace_id.is_empty() {
+        return ProbeOutcome::Rows(vec![notion_row(
+            "unavailable",
+            &updated_at,
+            None,
+            Vec::new(),
+        )]);
+    }
+
+    let headers = notion_headers(&cookie);
+    let deadline =
+        tokio::time::Instant::now() + tokio::time::Duration::from_millis(config.fetch_timeout_ms);
+    let spaces_body = match notion_post_json(
+        &http,
+        &config.spaces_url,
+        &headers,
+        String::from("{}"),
+        &context,
+        deadline,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(error) => {
+            return ProbeOutcome::Rows(vec![notion_row(
+                notion_failure_status(&error),
+                &updated_at,
+                None,
+                Vec::new(),
+            )]);
+        }
+    };
+    let identity = match parse_notion_spaces(&spaces_body, &workspace_id) {
+        Ok(identity) => identity,
+        Err(()) => {
+            return ProbeOutcome::Rows(vec![notion_row(
+                "unavailable",
+                &updated_at,
+                None,
+                Vec::new(),
+            )]);
+        }
+    };
+    if context.cancel.is_cancelled() {
+        return ProbeOutcome::Rows(vec![notion_row(
+            "unavailable",
+            &updated_at,
+            Some(&identity),
+            Vec::new(),
+        )]);
+    }
+    let allowance_body = match notion_post_json(
+        &http,
+        &config.allowance_url,
+        &headers,
+        json!({ "spaceId": workspace_id }).to_string(),
+        &context,
+        deadline,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(error) => {
+            return ProbeOutcome::Rows(vec![notion_row(
+                notion_failure_status(&error),
+                &updated_at,
+                Some(&identity),
+                Vec::new(),
+            )]);
+        }
+    };
+    if context.cancel.is_cancelled() {
+        return ProbeOutcome::Rows(vec![notion_row(
+            "unavailable",
+            &updated_at,
+            Some(&identity),
+            Vec::new(),
+        )]);
+    }
+    match parse_notion_allowance(&allowance_body, now_ms) {
+        Ok(windows) => ProbeOutcome::Rows(vec![notion_row(
+            "ok",
+            &updated_at,
+            Some(&identity),
+            windows,
+        )]),
+        Err(()) => ProbeOutcome::Rows(vec![notion_row(
+            "unavailable",
+            &updated_at,
+            Some(&identity),
+            Vec::new(),
+        )]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2326,12 +3095,32 @@ mod tests {
     }
 
     #[test]
+    fn notion_reset_iso_covers_ecmascript_date_edges_and_expanded_years() {
+        for (input, expected) in [
+            (0.0, "1970-01-01T00:00:00.000Z"),
+            (1.9, "1970-01-01T00:00:00.001Z"),
+            (-1.9, "1969-12-31T23:59:59.999Z"),
+            (253_402_300_799_999.0, "9999-12-31T23:59:59.999Z"),
+            (253_402_300_800_000.0, "+010000-01-01T00:00:00.000Z"),
+            (8_640_000_000_000_000.0, "+275760-09-13T00:00:00.000Z"),
+            (-8_640_000_000_000_000.0, "-271821-04-20T00:00:00.000Z"),
+            (-62_167_219_200_000.0, "0000-01-01T00:00:00.000Z"),
+            (-62_167_219_200_001.0, "-000001-12-31T23:59:59.999Z"),
+        ] {
+            assert_eq!(notion_reset_iso(input).unwrap(), expected, "{input}");
+        }
+        assert!(notion_reset_iso(8_640_000_000_000_001.0).is_err());
+        assert!(notion_reset_iso(f64::INFINITY).is_err());
+    }
+
+    #[test]
     fn production_shape_registry_dispatches_only_ported_providers() {
         let registry = registry_from_env(HashMap::new());
         assert!(registry("openrouter").is_some());
         assert!(registry("opendesign").is_some());
         assert!(registry("zaiteam").is_some());
         assert!(registry("zed").is_some());
+        assert!(registry("notion").is_some());
         assert!(registry("claude").is_none());
     }
 }
