@@ -81,6 +81,9 @@ const OLLAMA_ACCOUNT_CACHE_MS: f64 = 6.0 * 60.0 * 60_000.0;
 const OLLAMA_ACCOUNT_FAILURE_TTL_MS: f64 = 5.0 * 60_000.0;
 const COPILOT_API_ORIGIN: &str = "https://api.github.com";
 const COPILOT_FETCH_TIMEOUT_MS: u64 = 12_000;
+const MUSE_ORIGIN: &str = "https://muse.ai";
+const MUSE_WEB_FETCH_TIMEOUT_MS: u64 = 20_000;
+const MUSE_CLI_TIMEOUT_MS: u64 = 15_000;
 const WORKBUDDY_PERSONAL_RANGE_MS: i64 = 101 * 365 * 24 * 60 * 60 * 1000;
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
@@ -139,6 +142,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
         String::from(KIMI_WEB_USAGES_URL),
         String::from(KIMI_MEMBERSHIP_STATS_URL),
     );
+    let muse = muse_registry(env.clone(), String::from(MUSE_ORIGIN));
     let copilot = copilot_registry(env.clone(), String::from(COPILOT_API_ORIGIN));
     let devin = devin_registry(env.clone(), String::from(DEVIN_ORIGIN));
     let ollama = ollama_registry(
@@ -165,6 +169,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| qoder(provider))
             .or_else(|| workbuddy(provider))
             .or_else(|| kimi(provider))
+            .or_else(|| muse(provider))
             .or_else(|| copilot(provider))
             .or_else(|| devin(provider))
             .or_else(|| ollama(provider))
@@ -12730,6 +12735,1108 @@ async fn fetch_ollama(
     ProbeOutcome::Rows(ollama_scope_filter(rows, &request.config))
 }
 
+// --- Muse -----------------------------------------------------------------
+
+#[derive(Clone)]
+struct MuseProbeConfig {
+    origin: String,
+    web_timeout_ms: u64,
+    cli_timeout_ms: u64,
+}
+
+type MuseActionCache = Arc<std::sync::Mutex<Option<String>>>;
+
+/// Endpoint-injectable construction used by the local HTTP fixture tests.
+/// Production uses the constant origin above; this is not a user-facing override.
+pub fn muse_registry(env: HashMap<String, String>, origin: String) -> LimitsFetcherRegistry {
+    muse_registry_with_timeouts(env, origin, MUSE_WEB_FETCH_TIMEOUT_MS, MUSE_CLI_TIMEOUT_MS)
+}
+
+pub fn muse_registry_with_timeouts(
+    env: HashMap<String, String>,
+    origin: String,
+    web_timeout_ms: u64,
+    cli_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_no_redirect();
+    let action_cache: MuseActionCache = Arc::new(std::sync::Mutex::new(None));
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let action_cache = action_cache.clone();
+        let config = MuseProbeConfig {
+            origin: origin.clone(),
+            web_timeout_ms,
+            cli_timeout_ms,
+        };
+        Box::pin(async move { fetch_muse(request, context, env, http, action_cache, config).await })
+    });
+    registry_from_fetchers(vec![("muse", fetcher)])
+}
+
+fn normalize_muse_web_cookie_header(value: &Value) -> String {
+    let Some(text) = value.as_str() else {
+        return String::new();
+    };
+    if text.chars().any(|ch| ch <= '\u{1f}' || ch == '\u{7f}') {
+        return String::new();
+    }
+    let raw = trim_js(strip_cookie_prefix(trim_js(text)));
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut pairs = Vec::new();
+    for part in raw.split(';') {
+        let part = trim_js(part);
+        let Some((name, cookie_value)) = part.split_once('=') else {
+            return String::new();
+        };
+        if name.is_empty()
+            || !name.bytes().all(|b| {
+                matches!(b,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'.' | b'^'
+                | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'-')
+            })
+            || !cookie_value.bytes().all(|b| {
+                matches!(b,
+                0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e)
+            })
+        {
+            return String::new();
+        }
+        pairs.push(format!("{name}={cookie_value}"));
+    }
+    if pairs.is_empty() {
+        String::new()
+    } else {
+        pairs.join("; ")
+    }
+}
+
+fn muse_web_cookie(env: &HashMap<String, String>, config: &Value) -> String {
+    let selected = config
+        .get("museWebCookie")
+        .filter(|value| jssemantics::truthy(value))
+        .cloned()
+        .or_else(|| {
+            env.get("TOKEN_MONITOR_MUSE_WEB_COOKIE")
+                .filter(|v| !v.is_empty())
+                .map(|v| Value::String(v.clone()))
+        })
+        .or_else(|| {
+            env.get("MUSE_WEB_COOKIE")
+                .filter(|v| !v.is_empty())
+                .map(|v| Value::String(v.clone()))
+        });
+    selected
+        .as_ref()
+        .map_or_else(String::new, normalize_muse_web_cookie_header)
+}
+
+fn normalized_muse_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed muse row must normalize")
+}
+
+fn muse_base_row(source: &str, status: &str, updated_at: &str) -> Value {
+    normalized_muse_row(
+        json!({"provider":"muse","source":source,"status":status,"updatedAt":updated_at,"windows":[]}),
+    )
+}
+
+fn muse_cli_path_join(dir: &str, name: &str, windows: bool) -> String {
+    if windows {
+        if dir.ends_with('\\') || dir.ends_with('/') {
+            format!("{dir}{name}")
+        } else {
+            format!("{dir}\\{name}")
+        }
+    } else if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+fn muse_cli_absolute(path: &str, windows: bool) -> bool {
+    if windows {
+        let b = path.as_bytes();
+        (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+            || path.starts_with("\\\\")
+    } else {
+        path.starts_with('/')
+    }
+}
+
+fn existing_muse_cli(env: &HashMap<String, String>, windows: bool) -> Option<String> {
+    let name = if windows { "muse.exe" } else { "muse" };
+    let delimiter = if windows { ';' } else { ':' };
+    let path_value = env
+        .get("PATH")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env.get("Path"))
+        .cloned()
+        .unwrap_or_default();
+    let mut directories: Vec<String> = path_value
+        .split(delimiter)
+        .filter(|part| !part.is_empty())
+        .map(String::from)
+        .collect();
+    if let Some(home) = env
+        .get("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env.get("USERPROFILE"))
+    {
+        directories.push(muse_cli_path_join(
+            &muse_cli_path_join(home, ".local", windows),
+            "bin",
+            windows,
+        ));
+    }
+    if !windows {
+        directories.extend(
+            ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+                .into_iter()
+                .map(String::from),
+        );
+    }
+    directories
+        .into_iter()
+        .map(|dir| muse_cli_path_join(&dir, name, windows))
+        .find(|file| muse_cli_absolute(file, windows) && std::path::Path::new(file).exists())
+}
+
+#[derive(Debug)]
+enum MuseCliFailure {
+    NotConfigured,
+    Unauthorized,
+    Unavailable,
+    Cancelled,
+}
+
+async fn run_muse_usage_cli(
+    command: &str,
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<String, MuseCliFailure> {
+    use tokio::io::AsyncReadExt;
+    if context.cancel.is_cancelled() {
+        return Err(MuseCliFailure::Cancelled);
+    }
+    let mut builder = tokio::process::Command::new(command);
+    builder
+        .args(["usage", "--json"])
+        .current_dir(std::env::temp_dir())
+        .envs(env.iter())
+        .env("MUSE_NO_AUTO_UPDATE", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = match builder.spawn() {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(MuseCliFailure::NotConfigured);
+        }
+        Err(_) => return Err(MuseCliFailure::Unavailable),
+    };
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let read_stdout = tokio::spawn(async move {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match stdout.read(&mut buf).await {
+                Ok(0) => return Ok::<Vec<u8>, std::io::Error>(out),
+                Ok(n) => {
+                    if out.len() + n > 256 * 1024 {
+                        return Err(std::io::Error::other("maxBuffer"));
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    });
+    let read_stderr = tokio::spawn(async move {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match stderr.read(&mut buf).await {
+                Ok(0) => return Ok::<Vec<u8>, std::io::Error>(out),
+                Ok(n) => {
+                    if out.len() + n > 256 * 1024 {
+                        return Err(std::io::Error::other("maxBuffer"));
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    });
+    enum Exit {
+        Finished(std::io::Result<std::process::ExitStatus>),
+        Timeout,
+        Cancelled,
+    }
+    let timeout = tokio::time::sleep(std::time::Duration::from_millis(timeout_ms));
+    tokio::pin!(timeout);
+    let exit = tokio::select! {
+        result = child.wait() => Exit::Finished(result),
+        _ = &mut timeout => Exit::Timeout,
+        () = context.cancel.cancelled() => Exit::Cancelled,
+    };
+    let cancelled = matches!(exit, Exit::Cancelled) || context.cancel.is_cancelled();
+    if cancelled || matches!(exit, Exit::Timeout) {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    let stdout = read_stdout
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("join")));
+    let stderr = read_stderr
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("join")));
+    if cancelled {
+        return Err(MuseCliFailure::Cancelled);
+    }
+    if matches!(exit, Exit::Timeout) {
+        return Err(MuseCliFailure::Unavailable);
+    }
+    let stdout = stdout.map_err(|_| MuseCliFailure::Unavailable)?;
+    let stderr = stderr.map_err(|_| MuseCliFailure::Unavailable)?;
+    match exit {
+        Exit::Finished(Ok(status)) if status.success() => {
+            String::from_utf8(stdout).map_err(|_| MuseCliFailure::Unavailable)
+        }
+        _ => {
+            let stderr = String::from_utf8_lossy(&stderr).to_lowercase();
+            if stderr.contains("not logged in: run `muse login")
+                || stderr.contains("not logged in: run 'muse login")
+                || stderr.contains("not logged in: run muse login")
+            {
+                Err(MuseCliFailure::Unauthorized)
+            } else {
+                Err(MuseCliFailure::Unavailable)
+            }
+        }
+    }
+}
+
+fn muse_cli_window(period: Option<&Value>, kind: &str) -> Result<Option<Value>, ()> {
+    let Some(period) = period else {
+        return Ok(None);
+    };
+    if period.is_null() {
+        return Ok(None);
+    }
+    if !period.is_object() {
+        return Err(());
+    }
+    let Some(used_percent) = period
+        .get("usedPercent")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 100.0)
+    else {
+        return Err(());
+    };
+    let reset = match period.get("resetsAtMs") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(notion_reset_iso(
+            value
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or(())?,
+        )?),
+    };
+    let duration = match period.get("windowDurationMins") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or(())?,
+        ),
+    };
+    let mut window = Map::new();
+    window.insert("kind".into(), json!(kind));
+    window.insert("productId".into(), json!("code"));
+    window.insert(
+        "label".into(),
+        json!(if kind == "weekly" {
+            "Weekly"
+        } else {
+            "Session"
+        }),
+    );
+    window.insert("usedPercent".into(), number_json(used_percent));
+    if let Some(reset) = reset {
+        window.insert("resetsAt".into(), json!(reset));
+        window.insert("boundaryKind".into(), json!("reset"));
+    }
+    if let Some(duration) = duration {
+        window.insert("windowMinutes".into(), number_json(duration));
+    }
+    Ok(Some(Value::Object(window)))
+}
+
+fn parse_muse_usage(text: &str) -> Result<(Vec<Value>, String, Option<f64>), ()> {
+    let data: Value = serde_json::from_str(text).map_err(|_| ())?;
+    if !data.is_object()
+        || data.get("schemaVersion").and_then(Value::as_f64) != Some(1.0)
+        || !data
+            .as_object()
+            .is_some_and(|object| object.contains_key("allowance"))
+    {
+        return Err(());
+    }
+    let allowance = data.get("allowance").expect("checked");
+    if allowance.is_null() {
+        return Ok((Vec::new(), String::new(), None));
+    }
+    if !allowance.is_object() {
+        return Err(());
+    }
+    let windows = [
+        muse_cli_window(allowance.get("window"), "session")?,
+        muse_cli_window(allowance.get("weekly"), "weekly")?,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let plan_label = allowance
+        .get("tier")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let as_of = match allowance.get("asOfMs") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or(())?,
+        ),
+    };
+    Ok((windows, plan_label, as_of))
+}
+
+async fn fetch_muse_code(
+    context: &ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    timeout_ms: u64,
+) -> Value {
+    let now = wall_now_ms().floor();
+    let base_updated = crate::runtime::iso_from_ms(now as i64);
+    let Some(command) = existing_muse_cli(&env, cfg!(windows)) else {
+        return muse_base_row("cli", "notConfigured", &base_updated);
+    };
+    let output = match run_muse_usage_cli(&command, &env, context, timeout_ms).await {
+        Ok(output) => output,
+        Err(MuseCliFailure::NotConfigured) => {
+            return muse_base_row("cli", "notConfigured", &base_updated);
+        }
+        Err(MuseCliFailure::Unauthorized) => {
+            return muse_base_row("cli", "unauthorized", &base_updated);
+        }
+        Err(_) => return muse_base_row("cli", "unavailable", &base_updated),
+    };
+    let Ok((windows, plan_label, as_of)) = parse_muse_usage(&output) else {
+        return muse_base_row("cli", "unavailable", &base_updated);
+    };
+    let updated_ms = as_of.map_or(now, |value| value.min(now));
+    let count = windows.len();
+    normalized_muse_row(json!({
+        "provider":"muse","source":"cli","updatedAt":crate::runtime::iso_from_ms(updated_ms as i64),
+        "windows":windows,"planLabel":plan_label,"status":if count > 0 { "ok" } else { "unavailable" }
+    }))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MuseWebFailure {
+    Unauthorized,
+    RateLimited,
+    Unavailable,
+    Cancelled,
+}
+
+struct MuseWebResponse {
+    status: u16,
+    text: String,
+}
+
+fn muse_context_copy(context: &ProbeContext) -> ProbeContext {
+    ProbeContext {
+        report_retry_after: context.report_retry_after.clone(),
+        cancel: context.cancel.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn muse_web_request_owned(
+    http: ProbeHttp,
+    origin: String,
+    method: &'static str,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Option<String>,
+    context: ProbeContext,
+    remaining: std::time::Duration,
+) -> Result<MuseWebResponse, MuseWebFailure> {
+    if context.cancel.is_cancelled() {
+        return Err(MuseWebFailure::Cancelled);
+    }
+    let task = async {
+        let mut wire = vec![(String::from("user-agent"), BROWSER_USER_AGENT.to_string())];
+        wire.extend(headers);
+        let cookie_present = wire
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"));
+        let borrowed: Vec<(&str, String)> =
+            wire.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
+        let response = if method == "POST" {
+            http.send_post_json(
+                &format!("{origin}{path}"),
+                &borrowed,
+                body.unwrap_or_default(),
+                &context,
+            )
+            .await
+        } else {
+            http.send_get(&format!("{origin}{path}"), &borrowed, &context)
+                .await
+        }
+        .map_err(|_| {
+            if context.cancel.is_cancelled() {
+                MuseWebFailure::Cancelled
+            } else {
+                MuseWebFailure::Unavailable
+            }
+        })?;
+        let status = response.status().as_u16();
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let cf_mitigated = response
+            .headers()
+            .get("cf-mitigated")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        if cookie_present
+            && (status == 401 || status == 403 || location.starts_with("https://auth.muse.ai/"))
+        {
+            return Err(if cf_mitigated == "challenge" {
+                MuseWebFailure::Unavailable
+            } else {
+                MuseWebFailure::Unauthorized
+            });
+        }
+        let text = ProbeHttp::read_text(response, &context)
+            .await
+            .map_err(|_| {
+                if context.cancel.is_cancelled() {
+                    MuseWebFailure::Cancelled
+                } else {
+                    MuseWebFailure::Unavailable
+                }
+            })?;
+        Ok(MuseWebResponse { status, text })
+    };
+    tokio::time::timeout(remaining, task)
+        .await
+        .map_err(|_| MuseWebFailure::Unavailable)?
+}
+
+fn muse_status_for_http(status: u16) -> MuseWebFailure {
+    match status {
+        401 | 403 => MuseWebFailure::Unauthorized,
+        429 => MuseWebFailure::RateLimited,
+        _ => MuseWebFailure::Unavailable,
+    }
+}
+
+fn muse_chunk_paths(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for index in 0..bytes.len() {
+        if !bytes[index..].starts_with(b"static/") {
+            continue;
+        }
+        let mut pos = index + "static/".len();
+        if bytes[pos..].starts_with(b"immutable/") {
+            pos += "immutable/".len();
+        }
+        if !bytes[pos..].starts_with(b"chunks/") {
+            continue;
+        }
+        pos += "chunks/".len();
+        let start = pos;
+        while pos < bytes.len()
+            && matches!(bytes[pos], b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'~' | b'.' | b'-')
+        {
+            pos += 1;
+        }
+        if pos == start || !bytes[start..pos].ends_with(b".js") {
+            continue;
+        }
+        let path = format!("/_next/{}", &text[index..pos]);
+        if seen.insert(path.clone()) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn muse_ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn muse_settings_module_id(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index + 3 < bytes.len() {
+        let pos = text[index..].find(".A(").map(|p| index + p)?;
+        let mut cursor = pos + 3;
+        let start = cursor;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+        if cursor == start || !bytes[cursor..].starts_with(b").then(({") {
+            index = cursor.max(pos + 1);
+            continue;
+        }
+        let id = text[start..cursor].to_string();
+        cursor += ").then(({".len();
+        let end = text[cursor..]
+            .find('}')
+            .map(|p| cursor + p)
+            .unwrap_or(text.len());
+        if text[cursor..end].contains("Settings") {
+            return Some(id);
+        }
+        index = cursor;
+    }
+    None
+}
+
+fn muse_loader_capture(text: &str, module_id: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let needle = format!("{module_id},");
+    let mut search = 0;
+    while let Some(relative) = text[search..].find(&needle) {
+        let pos = search + relative;
+        if pos == 0 || !matches!(bytes[pos - 1], b',' | b'{' | b'[') {
+            search = pos + 1;
+            continue;
+        }
+        let mut cursor = pos + needle.len();
+        let ident_start = cursor;
+        while cursor < bytes.len() && muse_ascii_word_byte(bytes[cursor]) {
+            cursor += 1;
+        }
+        if cursor == ident_start || !bytes[cursor..].starts_with(b"=>{") {
+            search = pos + 1;
+            continue;
+        }
+        cursor += 3;
+        let second_start = cursor;
+        while cursor < bytes.len() && muse_ascii_word_byte(bytes[cursor]) {
+            cursor += 1;
+        }
+        if cursor == second_start || !bytes[cursor..].starts_with(b".v(") {
+            search = pos + 1;
+            continue;
+        }
+        cursor += 3;
+        let third_start = cursor;
+        while cursor < bytes.len() && muse_ascii_word_byte(bytes[cursor]) {
+            cursor += 1;
+        }
+        if cursor == third_start || !bytes[cursor..].starts_with(b"=>Promise.all([") {
+            search = pos + 1;
+            continue;
+        }
+        cursor += "=>Promise.all([".len();
+        let end = text[cursor..].find(']').map(|p| cursor + p)?;
+        return Some(text[cursor..end].to_string());
+    }
+    None
+}
+
+fn muse_action_id(chunk: &str) -> Option<String> {
+    let bytes = chunk.as_bytes();
+    for pos in 0..bytes.len() {
+        if bytes[pos] != b'"' {
+            continue;
+        }
+        let start = pos + 1;
+        let mut end = start;
+        while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+            end += 1;
+        }
+        if end - start < 40
+            || end >= bytes.len()
+            || bytes[end] != b'"'
+            || bytes.get(end + 1) != Some(&b',')
+        {
+            continue;
+        }
+        let mut cursor = end + 2;
+        let mut scanned = 0;
+        while cursor < bytes.len() && scanned <= 200 && bytes[cursor] != b'"' {
+            cursor += 1;
+            scanned += 1;
+        }
+        if chunk[cursor..].starts_with("\"fetchSubscriptionAction\"") {
+            return Some(chunk[start..end].to_string());
+        }
+    }
+    None
+}
+
+async fn muse_chunks(
+    http: &ProbeHttp,
+    origin: &str,
+    paths: &[String],
+    context: &ProbeContext,
+    remaining: std::time::Duration,
+) -> Result<Vec<String>, MuseWebFailure> {
+    let mut set = tokio::task::JoinSet::new();
+    for (index, path) in paths.iter().cloned().enumerate() {
+        let http = http.clone();
+        let origin = origin.to_string();
+        let child_context = muse_context_copy(context);
+        set.spawn(async move {
+            let result = muse_web_request_owned(
+                http,
+                origin,
+                "GET",
+                path,
+                vec![(String::from("accept"), String::from("*/*"))],
+                None,
+                child_context,
+                remaining,
+            )
+            .await;
+            (index, result)
+        });
+    }
+    let mut results = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((index, result)) = joined {
+            results.push((index, result));
+        }
+    }
+    results.sort_by_key(|(index, _)| *index);
+    let mut bodies = Vec::new();
+    for (_, result) in results {
+        match result {
+            Ok(response) if response.status == 200 => bodies.push(response.text),
+            Err(MuseWebFailure::Cancelled) => return Err(MuseWebFailure::Cancelled),
+            _ => bodies.push(String::new()),
+        }
+    }
+    Ok(bodies)
+}
+
+async fn muse_discover_action(
+    http: &ProbeHttp,
+    config: &MuseProbeConfig,
+    cookie: &str,
+    context: &ProbeContext,
+    deadline: tokio::time::Instant,
+) -> Result<String, MuseWebFailure> {
+    let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining().is_zero() {
+        return Err(MuseWebFailure::Unavailable);
+    }
+    let page = muse_web_request_owned(
+        http.clone(),
+        config.origin.clone(),
+        "GET",
+        String::from("/"),
+        vec![
+            (String::from("cookie"), cookie.to_string()),
+            (String::from("accept"), String::from("text/html")),
+        ],
+        None,
+        muse_context_copy(context),
+        remaining(),
+    )
+    .await?;
+    if page.status != 200 {
+        return Err(muse_status_for_http(page.status));
+    }
+    let paths = muse_chunk_paths(&page.text)
+        .into_iter()
+        .take(96)
+        .collect::<Vec<_>>();
+    let mut text = String::new();
+    let mut index = 0;
+    while index < paths.len() {
+        if remaining().is_zero() {
+            return Err(MuseWebFailure::Unavailable);
+        }
+        let batch = &paths[index..(index + 8).min(paths.len())];
+        let bodies = muse_chunks(http, &config.origin, batch, context, remaining()).await?;
+        text.push('\n');
+        text.push_str(&bodies.join("\n"));
+        if text.len() > 8 * 1024 * 1024 {
+            return Err(MuseWebFailure::Unavailable);
+        }
+        if let Some(module_id) = muse_settings_module_id(&text)
+            && let Some(capture) = muse_loader_capture(&text, &module_id)
+        {
+            let settings_paths = muse_chunk_paths(&capture)
+                .into_iter()
+                .take(32)
+                .collect::<Vec<_>>();
+            let mut settings_index = 0;
+            while settings_index < settings_paths.len() {
+                let settings_batch =
+                    &settings_paths[settings_index..(settings_index + 8).min(settings_paths.len())];
+                for body in
+                    muse_chunks(http, &config.origin, settings_batch, context, remaining()).await?
+                {
+                    if let Some(id) = muse_action_id(&body) {
+                        return Ok(id);
+                    }
+                }
+                settings_index += 8;
+            }
+            break;
+        }
+        index += 8;
+    }
+    Err(MuseWebFailure::Unavailable)
+}
+
+fn muse_tokens_left(label: Option<&Value>) -> String {
+    let Some(text) = label.and_then(Value::as_str) else {
+        return String::new();
+    };
+    let bytes = text.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte != b'(' {
+            continue;
+        }
+        let mut end = index + 1;
+        while end < bytes.len() && bytes[end] != b')' && bytes[end] != b'(' {
+            end += 1;
+        }
+        if end < bytes.len() && bytes[end] == b')' {
+            let capture = &text[index + 1..end];
+            if capture.ends_with(" tokens left") {
+                return capture.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn parse_muse_web_subscription(text: &str) -> Result<(Vec<Value>, String), ()> {
+    let mut subscription: Option<Value> = None;
+    for line in text.split('\n') {
+        let trimmed = line.trim_end_matches(js_whitespace);
+        let Some(colon) = trimmed.find(':') else {
+            continue;
+        };
+        if colon == 0 || !trimmed[..colon].bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let payload = &trimmed[colon + 1..];
+        if !payload.starts_with('{') || !payload.ends_with('}') {
+            continue;
+        }
+        if let Ok(row) = serde_json::from_str::<Value>(payload)
+            && row.get("success") == Some(&Value::Bool(true))
+        {
+            subscription = row.get("subscription").cloned();
+        }
+    }
+    let subscription = subscription.ok_or(())?;
+    let usage = subscription.get("usage").ok_or(())?;
+    let percent = usage
+        .get("percentUsed")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .ok_or(())?;
+    let reset_seconds = usage
+        .get("resetsAt")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or(())?;
+    let resets_at = notion_reset_iso(reset_seconds * 1000.0)?;
+    let mut windows = vec![json!({
+        "productId":"web","kind":"weekly","label":"Weekly","usedPercent":number_json(percent),
+        "windowMinutes":10080,"resetsAt":resets_at,"resetDescription":muse_tokens_left(subscription.get("usageRowValueLabel"))
+    })];
+    let topup_balance = subscription.get("topupBalance").and_then(Value::as_f64);
+    let topup_total = subscription.get("topupTotal").and_then(Value::as_f64);
+    if topup_balance.is_some_and(|v| v.is_finite() && v >= 0.0)
+        && topup_total.is_some_and(|v| v.is_finite() && v > 0.0)
+    {
+        windows.push(json!({
+            "productId":"web","kind":"billing","metric":"credits","label":"Additional balance",
+            "remaining":number_json(topup_balance.expect("checked") / 1e6),"currency":"USD","showMeter":false,
+            "resetDescription":muse_tokens_left(subscription.get("topupRowValueLabel"))
+        }));
+    }
+    let plan = subscription
+        .get("tier")
+        .and_then(|tier| tier.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Ok((windows, plan))
+}
+
+async fn fetch_muse_web(
+    context: &ProbeContext,
+    http: ProbeHttp,
+    action_cache: MuseActionCache,
+    config: MuseProbeConfig,
+    cookie: String,
+) -> Value {
+    let now = wall_now_ms().floor();
+    let updated_at = crate::runtime::iso_from_ms(now as i64);
+    if cookie.is_empty() {
+        return muse_base_row("web", "notConfigured", &updated_at);
+    }
+    let deadline =
+        tokio::time::Instant::now() + tokio::time::Duration::from_millis(config.web_timeout_ms);
+    let result: Result<(Vec<Value>, String), MuseWebFailure> = async {
+        let cached = action_cache.lock().ok().and_then(|state| state.clone());
+        let post = |action_id: String| {
+            let http = http.clone();
+            let origin = config.origin.clone();
+            let cookie = cookie.clone();
+            let context = muse_context_copy(context);
+            async move {
+                muse_web_request_owned(
+                    http,
+                    origin,
+                    "POST",
+                    String::from("/"),
+                    vec![
+                        (String::from("cookie"), cookie),
+                        (String::from("accept"), String::from("text/x-component")),
+                        (
+                            String::from("content-type"),
+                            String::from("text/plain;charset=UTF-8"),
+                        ),
+                        (String::from("next-action"), action_id),
+                        (String::from("origin"), String::from(MUSE_ORIGIN)),
+                        (String::from("sec-fetch-site"), String::from("same-origin")),
+                        (String::from("sec-fetch-mode"), String::from("cors")),
+                        (String::from("sec-fetch-dest"), String::from("empty")),
+                    ],
+                    Some(String::from("[{\"includeAgreement\":true}]")),
+                    context,
+                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                )
+                .await
+            }
+        };
+        let mut action_id = cached.unwrap_or_default();
+        let mut response = if action_id.is_empty() {
+            None
+        } else {
+            Some(post(action_id.clone()).await?)
+        };
+        let stale = |response: &MuseWebResponse| matches!(response.status, 400 | 404 | 409);
+        if response.as_ref().is_none_or(stale) {
+            if let Ok(mut state) = action_cache.lock() {
+                *state = None;
+            }
+            action_id = muse_discover_action(&http, &config, &cookie, context, deadline).await?;
+            let discovered = post(action_id.clone()).await?;
+            if stale(&discovered) {
+                return Err(MuseWebFailure::Unavailable);
+            }
+            response = Some(discovered);
+        }
+        let response = response.expect("response present");
+        if response.status != 200 {
+            return Err(muse_status_for_http(response.status));
+        }
+        let parsed =
+            parse_muse_web_subscription(&response.text).map_err(|_| MuseWebFailure::Unavailable)?;
+        if context.cancel.is_cancelled() {
+            return Err(MuseWebFailure::Cancelled);
+        }
+        if let Ok(mut state) = action_cache.lock() {
+            *state = Some(action_id);
+        }
+        Ok(parsed)
+    }
+    .await;
+    match result {
+        Ok((windows, plan_label)) => normalized_muse_row(json!({
+            "provider":"muse","source":"web","accountLabel":"Muse (Meta)","updatedAt":updated_at,
+            "windows":windows,"planLabel":plan_label,"status":"ok"
+        })),
+        Err(status) => muse_base_row(
+            "web",
+            match status {
+                MuseWebFailure::Unauthorized => "unauthorized",
+                MuseWebFailure::RateLimited => "sourceRateLimited",
+                MuseWebFailure::Unavailable | MuseWebFailure::Cancelled => "unavailable",
+            },
+            &updated_at,
+        ),
+    }
+}
+
+fn muse_reports_key(row: &Value, key: &str) -> bool {
+    row.get("accountKey").and_then(Value::as_str) == Some(key)
+        || row
+            .get("accountKeyAliases")
+            .and_then(Value::as_array)
+            .is_some_and(|aliases| aliases.iter().any(|alias| alias.as_str() == Some(key)))
+}
+
+fn muse_scope_filter(rows: Vec<Value>, config: &Value) -> Vec<Value> {
+    let Some(scope) = config.get("limitRefreshScope") else {
+        return rows;
+    };
+    if scope.get("provider").and_then(Value::as_str) != Some("muse") {
+        return rows;
+    }
+    let Some(key_value) = scope
+        .get("accountKey")
+        .filter(|value| jssemantics::truthy(value))
+    else {
+        return rows;
+    };
+    let key = jssemantics::string_convert(key_value);
+    let keyless = config
+        .get("previousLimits")
+        .and_then(|p| p.get("providers"))
+        .and_then(Value::as_array)
+        .is_some_and(|previous| {
+            previous.iter().any(|row| {
+                row.get("provider").and_then(Value::as_str) == Some("muse")
+                    && muse_reports_key(row, &key)
+            })
+        });
+    rows.into_iter()
+        .filter(|row| {
+            row.get("removed") != Some(&Value::Bool(true))
+                && if row.get("accountKey").is_some_and(jssemantics::truthy) {
+                    muse_reports_key(row, &key)
+                } else {
+                    keyless
+                }
+        })
+        .collect()
+}
+
+async fn fetch_muse(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    action_cache: MuseActionCache,
+    config: MuseProbeConfig,
+) -> ProbeOutcome {
+    let cookie = muse_web_cookie(&env, &request.config);
+    let scoped_web_only = request
+        .config
+        .get("limitRefreshScope")
+        .and_then(|scope| scope.get("accountKey"))
+        .is_some_and(jssemantics::truthy);
+    let cli_timeout_ms = config.cli_timeout_ms;
+    let web_cookie = cookie.clone();
+    let web_config = config.clone();
+    let web_context = muse_context_copy(&context);
+    let web_future = async move {
+        if web_cookie.is_empty() {
+            json!({"provider":"muse","source":"web","removed":true})
+        } else {
+            fetch_muse_web(
+                &web_context,
+                http.clone(),
+                action_cache.clone(),
+                web_config,
+                web_cookie,
+            )
+            .await
+        }
+    };
+    let mut rows = Vec::new();
+    if scoped_web_only {
+        rows.push(web_future.await);
+    } else {
+        let cli_future = fetch_muse_code(&context, env.clone(), cli_timeout_ms);
+        let (cli, web) = tokio::join!(cli_future, web_future);
+        if cli.get("status").and_then(Value::as_str) == Some("notConfigured") && !cookie.is_empty()
+        {
+            rows.push(json!({"provider":"muse","source":"cli","removed":true}));
+        } else {
+            rows.push(cli);
+        }
+        rows.push(web);
+    }
+    if !scoped_web_only
+        && !context.cancel.is_cancelled()
+        && let Some(previous) = request
+            .config
+            .get("previousLimits")
+            .and_then(|p| p.get("providers"))
+            .and_then(Value::as_array)
+    {
+        let default_key = hash_key(&["muse", "account-slot", "default"]);
+        let current_ok = rows.iter().any(|row| {
+            row.get("source").and_then(Value::as_str) == Some("web")
+                && row.get("status").and_then(Value::as_str) == Some("ok")
+        });
+        let current_removed = rows.iter().any(|row| {
+            row.get("source").and_then(Value::as_str) == Some("web")
+                && row.get("removed") == Some(&Value::Bool(true))
+        });
+        for old in previous.iter().filter(|row| {
+            row.get("provider").and_then(Value::as_str) == Some("muse")
+                && row.get("source").and_then(Value::as_str) == Some("web")
+                && row
+                    .get("accountKey")
+                    .and_then(Value::as_str)
+                    .is_some_and(|key| !key.is_empty())
+        }) {
+            let Some(key) = old.get("accountKey").and_then(Value::as_str) else {
+                continue;
+            };
+            if key == default_key && !current_ok && !current_removed {
+                if let Some(web) = rows
+                    .iter_mut()
+                    .find(|row| row.get("source").and_then(Value::as_str) == Some("web"))
+                    && let Some(object) = web.as_object_mut()
+                {
+                    object.insert("accountKey".into(), json!(key));
+                }
+            } else {
+                let mut removal =
+                    json!({"provider":"muse","source":"web","accountKey":key,"removed":true});
+                if key == default_key
+                    && current_ok
+                    && let Some(object) = removal.as_object_mut()
+                {
+                    object.insert("replacementAccount".into(), json!({"source":"web"}));
+                }
+                rows.push(removal);
+            }
+        }
+    }
+    ProbeOutcome::Rows(muse_scope_filter(rows, &request.config))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -13118,6 +14225,7 @@ mod tests {
         assert!(registry("deepseek").is_some());
         assert!(registry("copilot").is_some());
         assert!(registry("ollama").is_some());
+        assert!(registry("muse").is_some());
         assert!(registry("claude").is_none());
     }
 }

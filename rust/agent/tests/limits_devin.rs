@@ -498,6 +498,7 @@ async fn production_registry_dispatches_devin_but_leaves_other_unported_missing(
     assert!(registry("copilot").is_some());
     assert!(registry("deepseek").is_some());
     assert!(registry("ollama").is_some());
+    assert!(registry("muse").is_some());
     assert!(registry("typesafe").is_none());
     assert!(registry("thirdparty").is_none());
 }
