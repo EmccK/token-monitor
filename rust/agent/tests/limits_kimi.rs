@@ -466,10 +466,11 @@ async fn kimi_dispatch_registry_regression_and_unported_ids_stay_not_configured(
         "workbuddy",
         "kimi",
         "deepseek",
+        "copilot",
     ] {
         assert!(production(provider).is_some(), "{provider}");
     }
-    for provider in ["copilot", "devin", "typesafe", "ollama", "thirdparty"] {
+    for provider in ["devin", "typesafe", "ollama", "thirdparty"] {
         assert!(production(provider).is_none(), "{provider}");
     }
 }

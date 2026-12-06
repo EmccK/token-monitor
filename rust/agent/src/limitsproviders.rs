@@ -72,6 +72,8 @@ const DEEPSEEK_BALANCE_URL: &str = "https://api.deepseek.com/user/balance";
 const DEEPSEEK_CONSOLE_COST_URL: &str =
     "https://platform.deepseek.com/api/v0/usage/by_api_key/cost";
 const DEEPSEEK_FETCH_TIMEOUT_MS: u64 = 12_000;
+const COPILOT_API_ORIGIN: &str = "https://api.github.com";
+const COPILOT_FETCH_TIMEOUT_MS: u64 = 12_000;
 const WORKBUDDY_PERSONAL_RANGE_MS: i64 = 101 * 365 * 24 * 60 * 60 * 1000;
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
@@ -130,6 +132,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
         String::from(KIMI_WEB_USAGES_URL),
         String::from(KIMI_MEMBERSHIP_STATS_URL),
     );
+    let copilot = copilot_registry(env.clone(), String::from(COPILOT_API_ORIGIN));
     let deepseek = deepseek_registry(
         env,
         String::from(DEEPSEEK_BALANCE_URL),
@@ -148,6 +151,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| qoder(provider))
             .or_else(|| workbuddy(provider))
             .or_else(|| kimi(provider))
+            .or_else(|| copilot(provider))
             .or_else(|| deepseek(provider))
     })
 }
@@ -8760,6 +8764,1033 @@ async fn fetch_kimi(
     )])
 }
 
+// ----- Copilot -----
+
+const COPILOT_DEFAULT_HOST: &str = "github.com";
+const COPILOT_USER_AGENT: &str = "GitHubCopilotChat/0.26.7";
+
+#[derive(Clone)]
+struct CopilotRememberedIdentity {
+    fingerprint: String,
+    account_key: String,
+    account_name: String,
+}
+
+type CopilotIdentityCache = Arc<std::sync::Mutex<HashMap<String, CopilotRememberedIdentity>>>;
+
+/// Endpoint-injectable construction used by the local HTTP fixture tests.
+/// Production uses the constant API origin above; this is not a user-facing override.
+pub fn copilot_registry(env: HashMap<String, String>, api_origin: String) -> LimitsFetcherRegistry {
+    copilot_registry_with_timeout(env, api_origin, COPILOT_FETCH_TIMEOUT_MS)
+}
+
+pub fn copilot_registry_with_timeout(
+    env: HashMap<String, String>,
+    api_origin: String,
+    fetch_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_follow_redirect();
+    let identity_cache: CopilotIdentityCache = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let identity_cache = identity_cache.clone();
+        let api_origin = api_origin.clone();
+        Box::pin(async move {
+            fetch_copilot(
+                request,
+                context,
+                env,
+                http,
+                identity_cache,
+                CopilotProbeConfig {
+                    api_origin,
+                    fetch_timeout_ms,
+                },
+            )
+            .await
+        })
+    });
+    registry_from_fetchers(vec![("copilot", fetcher)])
+}
+
+struct CopilotProbeConfig {
+    api_origin: String,
+    fetch_timeout_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+struct CopilotQuota {
+    entitlement: f64,
+    remaining: f64,
+    percent_remaining: f64,
+    has_percent_remaining: bool,
+    unlimited: bool,
+    entitlement_was_decoded: bool,
+    remaining_was_decoded: bool,
+}
+
+#[derive(Clone)]
+struct CopilotUsage {
+    premium: Option<CopilotQuota>,
+    chat: Option<CopilotQuota>,
+    copilot_plan: String,
+    token_based_billing: bool,
+    quota_reset_date: Option<Value>,
+}
+
+#[derive(Clone, Copy)]
+enum CopilotFailure {
+    Unauthorized,
+    SourceRateLimited,
+    Unavailable,
+}
+
+impl CopilotFailure {
+    fn status(self) -> &'static str {
+        match self {
+            Self::Unauthorized => "unauthorized",
+            Self::SourceRateLimited => "sourceRateLimited",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    fn http(status: u16) -> Self {
+        match status {
+            401 | 403 => Self::Unauthorized,
+            429 => Self::SourceRateLimited,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+fn copilot_config_value(config: &Value, key: &str) -> Option<Value> {
+    config
+        .get(key)
+        .filter(|value| jssemantics::truthy(value))
+        .cloned()
+}
+
+fn copilot_token(env: &HashMap<String, String>, config: &Value) -> String {
+    let explicit = copilot_config_value(config, "copilotApiToken")
+        .or_else(|| copilot_config_value(config, "copilotToken"))
+        .unwrap_or_else(|| Value::String(String::new()));
+    if let Some(cleaned) = clean_secret(explicit.as_str()) {
+        return cleaned;
+    }
+    for name in ["COPILOT_API_TOKEN", "GITHUB_COPILOT_TOKEN"] {
+        if let Some(value) = clean_secret(env.get(name).map(String::as_str)) {
+            return value;
+        }
+    }
+    String::new()
+}
+
+fn copilot_enterprise_host_input(env: &HashMap<String, String>, config: &Value) -> String {
+    let mut selected = copilot_config_value(config, "copilotEnterpriseHost");
+    if selected.is_none() {
+        for name in ["COPILOT_ENTERPRISE_HOST", "GITHUB_ENTERPRISE_HOST"] {
+            if let Some(value) = env.get(name).filter(|value| !value.is_empty()) {
+                selected = Some(Value::String(value.clone()));
+                break;
+            }
+        }
+    }
+    selected
+        .as_ref()
+        .map(jssemantics::string_convert)
+        .unwrap_or_default()
+}
+
+fn copilot_normalized_enterprise_host(raw: &str) -> String {
+    let host = trim_js(raw);
+    if host.is_empty() {
+        return String::from(COPILOT_DEFAULT_HOST);
+    }
+    let with_scheme = if host.contains("://") {
+        String::from(host)
+    } else {
+        format!("https://{host}")
+    };
+    if let Ok(url) = reqwest::Url::parse(&with_scheme)
+        && let Some(hostname) = url.host_str()
+        && !hostname.is_empty()
+    {
+        return if let Some(port) = url.port() {
+            format!("{hostname}:{port}")
+        } else {
+            String::from(hostname)
+        };
+    }
+    let without_scheme = if host
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        &host[7..]
+    } else if host
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        &host[8..]
+    } else {
+        host
+    };
+    let first = without_scheme.split('/').next().unwrap_or_default();
+    let candidate = if first.is_empty() { host } else { first };
+    let cleaned = candidate.trim_matches('.').to_lowercase();
+    if cleaned.is_empty() {
+        String::from(COPILOT_DEFAULT_HOST)
+    } else {
+        cleaned
+    }
+}
+
+fn copilot_api_host(enterprise_host: &str) -> String {
+    let host = copilot_normalized_enterprise_host(enterprise_host);
+    if host == COPILOT_DEFAULT_HOST {
+        String::from("api.github.com")
+    } else if host.starts_with("api.") {
+        host
+    } else {
+        format!("api.{host}")
+    }
+}
+
+fn copilot_decode_number(value: Option<&Value>) -> Option<f64> {
+    let value = value?;
+    if value.is_null() || value.as_str().is_some_and(str::is_empty) {
+        return None;
+    }
+    match value {
+        Value::Number(_) => jssemantics::as_number(value).filter(|number| number.is_finite()),
+        Value::String(text) => {
+            if jssemantics::js_trim(text).is_empty() {
+                return None;
+            }
+            let number = jssemantics::string_to_number(text);
+            number.is_finite().then_some(number)
+        }
+        _ => None,
+    }
+}
+
+fn copilot_parse_quota_snapshot(raw: Option<&Value>) -> Option<CopilotQuota> {
+    let raw = raw?.as_object()?;
+    let decoded_entitlement = copilot_decode_number(raw.get("entitlement"));
+    let decoded_remaining = copilot_decode_number(raw.get("remaining"));
+    let entitlement = decoded_entitlement.unwrap_or(0.0);
+    let remaining = decoded_remaining.unwrap_or(0.0);
+    let unlimited = raw.get("unlimited") == Some(&Value::Bool(true));
+    let mut percent_remaining = 0.0;
+    let mut has_percent_remaining = false;
+    let percent_raw = match raw.get("percent_remaining") {
+        Some(value) if !value.is_null() => Some(value),
+        _ => raw.get("percentRemaining"),
+    };
+    let decoded_percent = copilot_decode_number(percent_raw);
+    if unlimited {
+        percent_remaining = 100.0;
+        has_percent_remaining = true;
+    } else if let Some(percent) = decoded_percent {
+        percent_remaining = percent;
+        has_percent_remaining = true;
+    } else if decoded_entitlement.is_some_and(|value| value > 0.0) && decoded_remaining.is_some() {
+        percent_remaining = remaining / entitlement * 100.0;
+        has_percent_remaining = true;
+    }
+    Some(CopilotQuota {
+        entitlement,
+        remaining,
+        percent_remaining,
+        has_percent_remaining,
+        unlimited,
+        entitlement_was_decoded: decoded_entitlement.is_some(),
+        remaining_was_decoded: decoded_remaining.is_some(),
+    })
+}
+
+fn copilot_is_placeholder(snapshot: &CopilotQuota) -> bool {
+    if snapshot.unlimited {
+        return false;
+    }
+    if snapshot.entitlement == 0.0
+        && snapshot.remaining == 0.0
+        && snapshot.percent_remaining == 0.0
+        && !snapshot.has_percent_remaining
+    {
+        return true;
+    }
+    snapshot.entitlement_was_decoded
+        && snapshot.remaining_was_decoded
+        && snapshot.entitlement == 0.0
+        && snapshot.remaining == 0.0
+}
+
+fn copilot_usable_quota(snapshot: Option<CopilotQuota>) -> Option<CopilotQuota> {
+    snapshot.filter(|snapshot| !copilot_is_placeholder(snapshot) && snapshot.has_percent_remaining)
+}
+
+fn copilot_decode_count(raw: Option<&Value>, key: &str) -> Option<f64> {
+    copilot_decode_number(raw.and_then(|value| value.get(key)))
+}
+
+fn copilot_quota_from_counts(monthly: Option<f64>, limited: Option<f64>) -> Option<CopilotQuota> {
+    let entitlement = monthly?.max(0.0);
+    if entitlement <= 0.0 {
+        return None;
+    }
+    let remaining = limited?.max(0.0);
+    copilot_parse_quota_snapshot(Some(&json!({
+        "entitlement": number_json(entitlement),
+        "remaining": number_json(remaining),
+        "percent_remaining": number_json((remaining / entitlement * 100.0).clamp(0.0, 100.0))
+    })))
+}
+
+fn copilot_dynamic_kind(key: &str) -> &'static str {
+    let name = key.to_lowercase();
+    if name.contains("chat") {
+        "chat"
+    } else if name.contains("premium") || name.contains("completion") || name.contains("code") {
+        "premium"
+    } else {
+        "other"
+    }
+}
+
+fn copilot_parse_direct_quota(raw: Option<&Value>) -> (Option<CopilotQuota>, Option<CopilotQuota>) {
+    let object = raw.and_then(Value::as_object);
+    if object.is_none() && !raw.is_some_and(Value::is_array) {
+        return (None, None);
+    }
+    let mut premium = copilot_usable_quota(copilot_parse_quota_snapshot(
+        object.and_then(|object| object.get("premium_interactions")),
+    ));
+    let mut chat = copilot_usable_quota(copilot_parse_quota_snapshot(
+        object.and_then(|object| object.get("chat")),
+    ));
+    if premium.is_some() || chat.is_some() {
+        return (premium, chat);
+    }
+    let mut fallback_premium = None;
+    let mut fallback_chat = None;
+    let mut first_usable = None;
+    let entries: Vec<(String, Value)> = match raw {
+        Some(Value::Object(object)) => jssemantics::key_order(object.keys().cloned())
+            .into_iter()
+            .map(|key| {
+                let value = object.get(&key).cloned().unwrap_or(Value::Null);
+                (key, value)
+            })
+            .collect(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .enumerate()
+            .map(|(index, value)| (index.to_string(), value.clone()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    for (key, value) in entries {
+        let snapshot = copilot_usable_quota(copilot_parse_quota_snapshot(Some(&value)));
+        let Some(snapshot) = snapshot else { continue };
+        if first_usable.is_none() {
+            first_usable = Some(snapshot.clone());
+        }
+        match copilot_dynamic_kind(&key) {
+            "chat" if fallback_chat.is_none() => fallback_chat = Some(snapshot),
+            "premium" if fallback_premium.is_none() => fallback_premium = Some(snapshot),
+            _ => {}
+        }
+    }
+    let use_first_usable = premium.is_none()
+        && fallback_premium.is_none()
+        && chat.is_none()
+        && fallback_chat.is_none();
+    let chat_fallback = fallback_chat.or(if use_first_usable { first_usable } else { None });
+    premium = premium.or(fallback_premium);
+    chat = chat.or(chat_fallback);
+    (premium, chat)
+}
+
+fn copilot_truthy_field<'a>(
+    object: &'a Map<String, Value>,
+    snake: &str,
+    camel: &str,
+) -> Option<&'a Value> {
+    object
+        .get(snake)
+        .filter(|value| jssemantics::truthy(value))
+        .or_else(|| object.get(camel).filter(|value| jssemantics::truthy(value)))
+}
+
+fn copilot_parse_usage_response(data: &Value) -> CopilotUsage {
+    let empty = Map::new();
+    let source = data.as_object().unwrap_or(&empty);
+    let quota_source = copilot_truthy_field(source, "quota_snapshots", "quotaSnapshots");
+    let (direct_premium, direct_chat) = copilot_parse_direct_quota(quota_source);
+    let monthly_source = copilot_truthy_field(source, "monthly_quotas", "monthlyQuotas");
+    let limited_source = copilot_truthy_field(source, "limited_user_quotas", "limitedUserQuotas");
+    let monthly_chat = copilot_decode_count(monthly_source, "chat");
+    let monthly_completions = copilot_decode_count(monthly_source, "completions");
+    let limited_chat = copilot_decode_count(limited_source, "chat");
+    let limited_completions = copilot_decode_count(limited_source, "completions");
+    let plan = copilot_truthy_field(source, "copilot_plan", "copilotPlan")
+        .map(jssemantics::string_convert)
+        .unwrap_or_else(|| String::from("unknown"));
+    let plan = trim_js(&plan);
+    CopilotUsage {
+        premium: direct_premium.or_else(|| {
+            copilot_usable_quota(copilot_quota_from_counts(
+                monthly_completions,
+                limited_completions,
+            ))
+        }),
+        chat: direct_chat.or_else(|| {
+            copilot_usable_quota(copilot_quota_from_counts(monthly_chat, limited_chat))
+        }),
+        copilot_plan: if plan.is_empty() {
+            String::from("unknown")
+        } else {
+            String::from(plan)
+        },
+        token_based_billing: source.get("token_based_billing") == Some(&Value::Bool(true))
+            || source.get("tokenBasedBilling") == Some(&Value::Bool(true)),
+        quota_reset_date: copilot_truthy_field(source, "quota_reset_date", "quotaResetDate")
+            .cloned(),
+    }
+}
+
+fn copilot_days_from_civil_lenient(year: i64, month: i64, day: i64) -> i64 {
+    let total_months = year * 12 + (month - 1);
+    let normalized_year = total_months.div_euclid(12);
+    let normalized_month = total_months.rem_euclid(12) + 1;
+    let y = if normalized_month <= 2 {
+        normalized_year - 1
+    } else {
+        normalized_year
+    };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if normalized_month > 2 {
+        normalized_month - 3
+    } else {
+        normalized_month + 9
+    };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn copilot_parse_quota_reset_date(value: Option<&Value>) -> Result<Option<String>, ()> {
+    let Some(value) = value.filter(|value| jssemantics::truthy(value)) else {
+        return Ok(None);
+    };
+    let converted = jssemantics::string_convert(value);
+    let raw = trim_js(&converted);
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if let Some(ms) = jssemantics::parse_lenient_date_ms(raw) {
+        // `new Date(parsed).toISOString()` throws outside the ECMAScript Date
+        // range; inside `mapCopilotUsageToProvider` that becomes a probe failure,
+        // not a missing reset.
+        return notion_reset_iso(ms as f64).map(Some);
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
+    {
+        let parsed_year = raw[0..4].parse::<i64>().map_err(|_| ())?;
+        // Date.UTC applies the legacy 0..99 -> 1900..1999 year mapping.
+        let year = if (0..=99).contains(&parsed_year) {
+            parsed_year + 1900
+        } else {
+            parsed_year
+        };
+        let month = raw[5..7].parse::<i64>().map_err(|_| ())?;
+        let day = raw[8..10].parse::<i64>().map_err(|_| ())?;
+        let ms = copilot_days_from_civil_lenient(year, month, day) * 86_400_000;
+        return notion_reset_iso(ms as f64).map(Some);
+    }
+    Ok(None)
+}
+
+fn copilot_display_plan_label(plan: &str) -> String {
+    let raw = trim_js(plan).to_lowercase();
+    if raw.is_empty() || raw == "unknown" {
+        return String::new();
+    }
+    let mut chars = raw.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    // `charAt(0).toUpperCase()` operates on one UTF-16 code unit. A non-BMP
+    // leading scalar is only a lone surrogate there and therefore survives
+    // unchanged, even when Unicode defines an uppercase mapping for the scalar.
+    if first.len_utf16() != 1 {
+        return raw;
+    }
+    format!("{}{}", first.to_uppercase(), chars.as_str())
+}
+
+fn copilot_make_rate_window(snapshot: &CopilotQuota, resets_at: Option<&str>) -> Value {
+    let used_percent = (100.0 - snapshot.percent_remaining).max(0.0);
+    json!({
+        "usedPercent": number_json(used_percent),
+        "remainingPercent": number_json(snapshot.percent_remaining.clamp(0.0, 100.0)),
+        "resetsAt": if snapshot.unlimited { Value::Null } else { resets_at.map_or(Value::Null, |value| json!(value)) },
+        "resetDescription": if used_percent > 100.0 { format!("{}% used", jssemantics::number_to_string(used_percent.round())) } else { String::new() },
+        "showMeter": true
+    })
+}
+
+fn copilot_map_usage(usage: &CopilotUsage, meta: Value) -> Result<Value, ()> {
+    let resets_at = copilot_parse_quota_reset_date(usage.quota_reset_date.as_ref())?;
+    let mut windows = Vec::new();
+    if let Some(premium) = &usage.premium {
+        let mut window = copilot_make_rate_window(premium, resets_at.as_deref());
+        let object = window.as_object_mut().expect("window object");
+        object.insert(String::from("kind"), json!("billing"));
+        object.insert(String::from("label"), json!("Premium"));
+        windows.push(window);
+    }
+    if let Some(chat) = &usage.chat {
+        let mut window = copilot_make_rate_window(chat, resets_at.as_deref());
+        let object = window.as_object_mut().expect("window object");
+        object.insert(String::from("kind"), json!("billing"));
+        object.insert(String::from("label"), json!("Chat"));
+        windows.push(window);
+    }
+    let mut input = Map::new();
+    input.insert(String::from("provider"), json!("copilot"));
+    for key in [
+        "accountKey",
+        "accountName",
+        "accountEmail",
+        "source",
+        "sourceDetail",
+        "updatedAt",
+    ] {
+        if let Some(value) = meta.get(key) {
+            input.insert(String::from(key), value.clone());
+        }
+    }
+    input.insert(
+        String::from("accountLabel"),
+        json!(copilot_display_plan_label(&usage.copilot_plan)),
+    );
+    input.insert(
+        String::from("status"),
+        json!(if windows.is_empty() {
+            "unavailable"
+        } else {
+            "ok"
+        }),
+    );
+    input.insert(String::from("windows"), Value::Array(windows));
+    Ok(normalized_copilot_row(Value::Object(input)))
+}
+
+fn copilot_request_headers(token: &str) -> Option<Vec<(&'static str, Vec<u8>)>> {
+    Some(vec![
+        ("accept", b"application/json".to_vec()),
+        ("authorization", js_byte_string(&format!("token {token}"))?),
+        ("editor-version", b"vscode/1.96.2".to_vec()),
+        ("editor-plugin-version", b"copilot-chat/0.26.7".to_vec()),
+        ("user-agent", COPILOT_USER_AGENT.as_bytes().to_vec()),
+        ("x-github-api-version", b"2025-04-01".to_vec()),
+    ])
+}
+
+fn copilot_identity_headers(token: &str) -> Option<Vec<(&'static str, Vec<u8>)>> {
+    Some(vec![
+        ("accept", b"application/json".to_vec()),
+        ("authorization", js_byte_string(&format!("token {token}"))?),
+    ])
+}
+
+async fn copilot_fetch_json(
+    http: &ProbeHttp,
+    url: &str,
+    headers: &[(&str, Vec<u8>)],
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<Value, CopilotFailure> {
+    if context.cancel.is_cancelled() {
+        return Err(CopilotFailure::Unavailable);
+    }
+    let task = async {
+        let response = http
+            .send_get_byte_headers(url, headers, context)
+            .await
+            .map_err(|_| CopilotFailure::Unavailable)?;
+        if !response.status().is_success() {
+            return Err(CopilotFailure::http(response.status().as_u16()));
+        }
+        ProbeHttp::read_json(response, context)
+            .await
+            .map_err(|_| CopilotFailure::Unavailable)
+    };
+    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), task)
+        .await
+        .map_err(|_| CopilotFailure::Unavailable)?
+}
+
+fn copilot_usage_url(api_origin: &str, enterprise_host: &str) -> String {
+    if copilot_normalized_enterprise_host(enterprise_host) == COPILOT_DEFAULT_HOST {
+        format!("{api_origin}/copilot_internal/user")
+    } else {
+        format!(
+            "https://{}/copilot_internal/user",
+            copilot_api_host(enterprise_host)
+        )
+    }
+}
+
+fn copilot_identity_url(api_origin: &str, enterprise_host: &str) -> String {
+    if copilot_normalized_enterprise_host(enterprise_host) == COPILOT_DEFAULT_HOST {
+        format!("{api_origin}/user")
+    } else {
+        format!("https://{}/user", copilot_api_host(enterprise_host))
+    }
+}
+
+fn normalized_copilot_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed copilot row must normalize")
+}
+
+fn finish_copilot_row(mut row: Value) -> Value {
+    if let Some(windows) = row.get_mut("windows").and_then(Value::as_array_mut) {
+        for window in windows {
+            if let Some(object) = window.as_object_mut()
+                && !object.contains_key("productId")
+            {
+                object.insert(String::from("productId"), json!("copilot"));
+            }
+        }
+    }
+    row
+}
+
+fn copilot_error_row(
+    status: &str,
+    updated_at: &str,
+    account_key: Value,
+    account_name: Value,
+    source_detail: Value,
+) -> Value {
+    finish_copilot_row(normalized_copilot_row(json!({
+        "provider": "copilot",
+        "accountKey": account_key,
+        "accountName": account_name,
+        "source": "api",
+        "sourceDetail": source_detail,
+        "status": status,
+        "updatedAt": updated_at,
+        "windows": []
+    })))
+}
+
+fn copilot_scope(config: &Value) -> Option<Value> {
+    let scope = config.get("limitRefreshScope")?;
+    (scope.get("provider") == Some(&Value::String(String::from("copilot"))))
+        .then(|| scope.get("accountKey").cloned().unwrap_or(Value::Null))
+}
+
+fn copilot_account_key(seed: &str, host: &str) -> String {
+    let normalized = copilot_normalized_enterprise_host(host);
+    if normalized == COPILOT_DEFAULT_HOST {
+        hash_key(&["copilot", seed])
+    } else {
+        hash_key(&["copilot", &normalized, seed])
+    }
+}
+
+fn copilot_fallback_key(token: &str, host: &str) -> String {
+    copilot_account_key(token, host)
+}
+
+fn copilot_retire_fallbacks(rows: Vec<Value>, fallback_key: &str, config: &Value) -> Vec<Value> {
+    if copilot_scope(config)
+        .as_ref()
+        .is_some_and(jssemantics::truthy)
+    {
+        return rows;
+    }
+    let current: HashSet<&str> = rows
+        .iter()
+        .filter_map(|row| row.get("accountKey").and_then(Value::as_str))
+        .collect();
+    if current.contains(fallback_key) {
+        return rows;
+    }
+    let previous_has_key = config
+        .get("previousLimits")
+        .and_then(|previous| previous.get("providers"))
+        .and_then(Value::as_array)
+        .is_some_and(|providers| {
+            providers
+                .iter()
+                .any(|row| row.get("accountKey").and_then(Value::as_str) == Some(fallback_key))
+        });
+    if !previous_has_key {
+        return rows;
+    }
+    let mut out = rows;
+    out.push(json!({
+        "provider": "copilot",
+        "accountKey": fallback_key,
+        "removed": true
+    }));
+    out
+}
+
+fn copilot_context_clone(context: &ProbeContext) -> ProbeContext {
+    ProbeContext {
+        report_retry_after: context.report_retry_after.clone(),
+        cancel: context.cancel.clone(),
+    }
+}
+
+async fn fetch_copilot(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    identity_cache: CopilotIdentityCache,
+    config: CopilotProbeConfig,
+) -> ProbeOutcome {
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    let token = copilot_token(&env, &request.config);
+    if token.is_empty() {
+        let row = finish_copilot_row(normalized_copilot_row(json!({
+            "provider": "copilot",
+            "source": "api",
+            "status": "notConfigured",
+            "updatedAt": updated_at,
+            "windows": []
+        })));
+        return ProbeOutcome::Rows(copilot_apply_scope(vec![row], &request.config));
+    }
+    let enterprise_host_input = copilot_enterprise_host_input(&env, &request.config);
+    let enterprise_host = copilot_normalized_enterprise_host(&enterprise_host_input);
+    let fallback_key = copilot_fallback_key(&token, &enterprise_host);
+    let scope_key = copilot_scope(&request.config);
+    let injected_key = scope_key
+        .as_ref()
+        .filter(|key| key.as_str() == Some(fallback_key.as_str()))
+        .and_then(|key| key.as_str().map(String::from));
+    let explicit_key = request
+        .config
+        .get("accountKey")
+        .filter(|value| jssemantics::truthy(value))
+        .cloned()
+        .or_else(|| injected_key.map(Value::String));
+    let source_detail = request
+        .config
+        .get("sourceDetail")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let fingerprint = hash_key(&["copilot-credential", &enterprise_host, &token]);
+    let remembered = identity_cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&fingerprint)
+        .filter(|identity| identity.fingerprint == fingerprint)
+        .cloned();
+
+    let usage_headers = match copilot_request_headers(&token) {
+        Some(headers) => headers,
+        None => {
+            let row = copilot_error_row(
+                "unavailable",
+                &updated_at,
+                explicit_key.clone().unwrap_or_else(|| {
+                    json!(
+                        remembered
+                            .as_ref()
+                            .map_or(fallback_key.clone(), |identity| identity
+                                .account_key
+                                .clone())
+                    )
+                }),
+                request
+                    .config
+                    .get("accountName")
+                    .filter(|value| jssemantics::truthy(value))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        json!(
+                            remembered
+                                .as_ref()
+                                .map_or(String::new(), |identity| identity.account_name.clone())
+                        )
+                    }),
+                source_detail.clone(),
+            );
+            return ProbeOutcome::Rows(copilot_apply_scope(
+                copilot_retire_fallbacks(vec![row], &fallback_key, &request.config),
+                &request.config,
+            ));
+        }
+    };
+    let identity_headers = match copilot_identity_headers(&token) {
+        Some(headers) => headers,
+        None => {
+            let row = copilot_error_row(
+                "unavailable",
+                &updated_at,
+                explicit_key.clone().unwrap_or_else(|| {
+                    json!(
+                        remembered
+                            .as_ref()
+                            .map_or(fallback_key.clone(), |identity| identity
+                                .account_key
+                                .clone())
+                    )
+                }),
+                request
+                    .config
+                    .get("accountName")
+                    .filter(|value| jssemantics::truthy(value))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        json!(
+                            remembered
+                                .as_ref()
+                                .map_or(String::new(), |identity| identity.account_name.clone())
+                        )
+                    }),
+                source_detail.clone(),
+            );
+            return ProbeOutcome::Rows(copilot_apply_scope(
+                copilot_retire_fallbacks(vec![row], &fallback_key, &request.config),
+                &request.config,
+            ));
+        }
+    };
+    let usage_url = copilot_usage_url(&config.api_origin, &enterprise_host);
+    let identity_url = copilot_identity_url(&config.api_origin, &enterprise_host);
+    let usage_http = http.clone();
+    let usage_context = copilot_context_clone(&context);
+    let usage_handle = tokio::spawn(async move {
+        copilot_fetch_json(
+            &usage_http,
+            &usage_url,
+            &usage_headers,
+            &usage_context,
+            config.fetch_timeout_ms,
+        )
+        .await
+    });
+    let identity_http = http.clone();
+    let identity_context = copilot_context_clone(&context);
+    let identity_timeout = config.fetch_timeout_ms;
+    let identity_handle = tokio::spawn(async move {
+        copilot_fetch_json(
+            &identity_http,
+            &identity_url,
+            &identity_headers,
+            &identity_context,
+            identity_timeout,
+        )
+        .await
+        .ok()
+    });
+    // Promise.all is fail-fast: a usage rejection completes the provider while
+    // the already-started identity promise is left to finish unobserved.
+    let usage_result = usage_handle
+        .await
+        .unwrap_or(Err(CopilotFailure::Unavailable));
+    let usage_body = match usage_result {
+        Ok(body) => body,
+        Err(error) => {
+            let account_key = explicit_key.clone().unwrap_or_else(|| {
+                json!(
+                    remembered
+                        .as_ref()
+                        .map_or(fallback_key.clone(), |identity| identity
+                            .account_key
+                            .clone())
+                )
+            });
+            let account_name = request
+                .config
+                .get("accountName")
+                .filter(|value| jssemantics::truthy(value))
+                .cloned()
+                .unwrap_or_else(|| {
+                    json!(
+                        remembered
+                            .as_ref()
+                            .map_or(String::new(), |identity| identity.account_name.clone())
+                    )
+                });
+            let row = copilot_error_row(
+                error.status(),
+                &updated_at,
+                account_key,
+                account_name,
+                source_detail.clone(),
+            );
+            let rows = copilot_retire_fallbacks(vec![row], &fallback_key, &request.config);
+            return ProbeOutcome::Rows(copilot_apply_scope(rows, &request.config));
+        }
+    };
+    let usage = copilot_parse_usage_response(&usage_body);
+    if usage.premium.is_none() && usage.chat.is_none() && !usage.token_based_billing {
+        let account_key = explicit_key.clone().unwrap_or_else(|| {
+            json!(
+                remembered
+                    .as_ref()
+                    .map_or(fallback_key.clone(), |identity| identity
+                        .account_key
+                        .clone())
+            )
+        });
+        let account_name = request
+            .config
+            .get("accountName")
+            .filter(|value| jssemantics::truthy(value))
+            .cloned()
+            .unwrap_or_else(|| {
+                json!(
+                    remembered
+                        .as_ref()
+                        .map_or(String::new(), |identity| identity.account_name.clone())
+                )
+            });
+        let row = copilot_error_row(
+            "unavailable",
+            &updated_at,
+            account_key,
+            account_name,
+            source_detail.clone(),
+        );
+        let rows = copilot_retire_fallbacks(vec![row], &fallback_key, &request.config);
+        return ProbeOutcome::Rows(copilot_apply_scope(rows, &request.config));
+    }
+
+    let identity_body = identity_handle.await.unwrap_or(None);
+    let empty_identity = Map::new();
+    let identity_object = identity_body
+        .as_ref()
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_identity);
+    let login_raw = identity_object
+        .get("login")
+        .filter(|value| jssemantics::truthy(value))
+        .map(jssemantics::string_convert)
+        .unwrap_or_default();
+    let login = trim_js(&login_raw).to_string();
+    let id = identity_object.get("id");
+    let account_seed = if !login.is_empty() {
+        login.clone()
+    } else if let Some(id) = id.filter(|value| !value.is_null()) {
+        jssemantics::string_convert(id)
+    } else {
+        String::new()
+    };
+    if explicit_key.is_none() && !account_seed.is_empty() {
+        let identity = CopilotRememberedIdentity {
+            fingerprint: fingerprint.clone(),
+            account_key: copilot_account_key(&account_seed, &enterprise_host),
+            account_name: login.clone(),
+        };
+        identity_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(fingerprint.clone(), identity);
+    }
+    let resolved_key = explicit_key.clone().unwrap_or_else(|| {
+        if !account_seed.is_empty() {
+            json!(copilot_account_key(&account_seed, &enterprise_host))
+        } else if let Some(identity) = &remembered {
+            json!(identity.account_key.clone())
+        } else {
+            json!(fallback_key.clone())
+        }
+    });
+    let account_name = if !login.is_empty() {
+        json!(login)
+    } else if let Some(value) = request
+        .config
+        .get("accountName")
+        .filter(|value| jssemantics::truthy(value))
+    {
+        value.clone()
+    } else if let Some(identity) = &remembered {
+        json!(identity.account_name.clone())
+    } else {
+        json!("")
+    };
+    let mapped = copilot_map_usage(
+        &usage,
+        json!({
+            "accountKey": resolved_key,
+            "accountName": account_name,
+            "accountEmail": "",
+            "source": "api",
+            "sourceDetail": source_detail.clone(),
+            "updatedAt": updated_at
+        }),
+    );
+    let row = match mapped {
+        Ok(row) => finish_copilot_row(row),
+        Err(()) => {
+            let error_key = explicit_key.clone().unwrap_or_else(|| {
+                json!(
+                    remembered
+                        .as_ref()
+                        .map_or(fallback_key.clone(), |identity| identity
+                            .account_key
+                            .clone())
+                )
+            });
+            let error_name = request
+                .config
+                .get("accountName")
+                .filter(|value| jssemantics::truthy(value))
+                .cloned()
+                .unwrap_or_else(|| {
+                    json!(
+                        remembered
+                            .as_ref()
+                            .map_or(String::new(), |identity| identity.account_name.clone())
+                    )
+                });
+            copilot_error_row(
+                "unavailable",
+                &updated_at,
+                error_key,
+                error_name,
+                source_detail.clone(),
+            )
+        }
+    };
+    let rows = copilot_retire_fallbacks(vec![row], &fallback_key, &request.config);
+    ProbeOutcome::Rows(copilot_apply_scope(rows, &request.config))
+}
+
+fn copilot_apply_scope(rows: Vec<Value>, config: &Value) -> Vec<Value> {
+    let Some(scope_key) = copilot_scope(config).filter(jssemantics::truthy) else {
+        return rows;
+    };
+    rows.into_iter()
+        .filter(|row| {
+            row.get("removed") == Some(&Value::Bool(true))
+                || row.get("accountKey").is_some_and(|key| key == &scope_key)
+        })
+        .collect()
+}
+
 // ----- DeepSeek -----
 
 #[derive(Clone)]
@@ -10118,6 +11149,66 @@ mod tests {
     }
 
     #[test]
+    fn copilot_enterprise_host_normalization_matches_js_url_and_fallback_contract() {
+        for (input, expected) in [
+            ("", "github.com"),
+            ("https://octocorp.ghe.com/login", "octocorp.ghe.com"),
+            ("OCTOCORP.GHE.COM:8443/x", "octocorp.ghe.com:8443"),
+            ("http://EXAMPLE.com:80/a", "example.com"),
+            ("https://EXAMPLE.com:443/a", "example.com"),
+            ("https://user:pass@Example.COM:444/path", "example.com:444"),
+            ("//example.com/path", "example.com"),
+            ("not a host", "not a host"),
+            ("example.com:abc", "example.com:abc"),
+        ] {
+            assert_eq!(
+                copilot_normalized_enterprise_host(input),
+                expected,
+                "{input}"
+            );
+        }
+        assert_eq!(copilot_api_host("octocorp.ghe.com"), "api.octocorp.ghe.com");
+        assert_eq!(copilot_api_host("api.ghe.local"), "api.ghe.local");
+    }
+
+    #[test]
+    fn copilot_quota_parser_matches_placeholder_dynamic_and_count_fallback_rules() {
+        let zero = copilot_parse_quota_snapshot(Some(&json!({
+            "entitlement": 0,
+            "remaining": 0,
+            "percent_remaining": 100
+        })))
+        .unwrap();
+        assert!(copilot_is_placeholder(&zero));
+        let unlimited = copilot_parse_quota_snapshot(Some(&json!({
+            "entitlement": 0,
+            "remaining": 0,
+            "unlimited": true
+        })))
+        .unwrap();
+        assert!(!copilot_is_placeholder(&unlimited));
+        assert_eq!(unlimited.percent_remaining, 100.0);
+
+        let usage = copilot_parse_usage_response(&json!({
+            "copilot_plan": "free",
+            "quota_snapshots": {
+                "zz-other": {"entitlement": 50, "remaining": 25},
+                "chat_messages": {"entitlement": 0, "remaining": 0, "unlimited": true}
+            }
+        }));
+        assert!(usage.premium.is_none());
+        assert!(usage.chat.is_some_and(|quota| quota.unlimited));
+
+        let usage = copilot_parse_usage_response(&json!({
+            "copilot_plan": "free",
+            "monthly_quotas": {"chat": 500, "completions": 300},
+            "limited_user_quotas": {"chat": 125, "completions": 60}
+        }));
+        assert_eq!(usage.chat.unwrap().percent_remaining, 25.0);
+        assert_eq!(usage.premium.unwrap().percent_remaining, 20.0);
+    }
+
+    #[test]
     fn production_shape_registry_dispatches_only_ported_providers() {
         let registry = registry_from_env(HashMap::new());
         assert!(registry("openrouter").is_some());
@@ -10133,6 +11224,7 @@ mod tests {
         assert!(registry("workbuddy").is_some());
         assert!(registry("kimi").is_some());
         assert!(registry("deepseek").is_some());
+        assert!(registry("copilot").is_some());
         assert!(registry("claude").is_none());
     }
 }

@@ -674,7 +674,7 @@ async fn deepseek_scoped_refresh_reports_only_the_requested_identity() {
 }
 
 #[tokio::test]
-async fn deepseek_runtime_dispatch_and_thirteen_provider_registry_regression() {
+async fn deepseek_runtime_dispatch_and_ported_provider_registry_regression() {
     let registry = registry_from_env(HashMap::new());
     for id in [
         "openrouter",
@@ -690,10 +690,11 @@ async fn deepseek_runtime_dispatch_and_thirteen_provider_registry_regression() {
         "workbuddy",
         "kimi",
         "deepseek",
+        "copilot",
     ] {
         assert!(registry(id).is_some(), "{id}");
     }
-    for id in ["claude", "codex", "copilot", "ollama", "typesafe", "devin"] {
+    for id in ["claude", "codex", "ollama", "typesafe", "devin"] {
         assert!(registry(id).is_none(), "{id}");
     }
     let dir = temp_dir("runtime");
