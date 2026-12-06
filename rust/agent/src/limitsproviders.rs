@@ -160,10 +160,11 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
         String::from(DEEPSEEK_CONSOLE_COST_URL),
     );
     let factory = factory_registry(
-        env,
+        env.clone(),
         String::from(FACTORY_API_BASE_URL),
         String::from(FACTORY_APP_BASE_URL),
     );
+    let hark = hark_registry(env, String::from(HARK_SUMMARY_URL));
     Arc::new(move |provider| {
         openrouter(provider)
             .or_else(|| opendesign(provider))
@@ -184,6 +185,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| deepseek(provider))
             .or_else(|| kiro(provider))
             .or_else(|| factory(provider))
+            .or_else(|| hark(provider))
     })
 }
 
@@ -16203,6 +16205,1304 @@ async fn fetch_factory(
     ProbeOutcome::Rows(rows)
 }
 
+const HARK_SUMMARY_URL: &str = "https://hark.com/api/billing/summary";
+const HARK_FETCH_TIMEOUT_MS: u64 = 12_000;
+const HARK_COOKIE_NAME: &str = "__Secure-hark.session_token";
+
+/// Endpoint-injectable construction used by the local HTTP fixture tests.
+/// Production uses the constant above; this is not a user-facing override.
+pub fn hark_registry(env: HashMap<String, String>, summary_url: String) -> LimitsFetcherRegistry {
+    hark_registry_with_timeout(env, summary_url, HARK_FETCH_TIMEOUT_MS)
+}
+
+pub fn hark_registry_with_timeout(
+    env: HashMap<String, String>,
+    summary_url: String,
+    fetch_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_no_redirect();
+    let state = Arc::new(std::sync::Mutex::new(HashMap::<String, HarkIdentity>::new()));
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let state = state.clone();
+        let summary_url = summary_url.clone();
+        Box::pin(async move {
+            fetch_hark(
+                request,
+                context,
+                env,
+                http,
+                summary_url,
+                fetch_timeout_ms,
+                state,
+            )
+            .await
+        })
+    });
+    registry_from_fetchers(vec![("hark", fetcher)])
+}
+
+fn hark_decode_uri_component(text: &str) -> Option<String> {
+    let input = text.as_bytes();
+    let mut output = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        if input[index] != b'%' {
+            output.push(input[index]);
+            index += 1;
+            continue;
+        }
+        if index + 2 >= input.len() {
+            return None;
+        }
+        let hex = std::str::from_utf8(&input[index + 1..index + 3]).ok()?;
+        let byte = u8::from_str_radix(hex, 16).ok()?;
+        output.push(byte);
+        index += 3;
+    }
+    String::from_utf8(output).ok()
+}
+
+fn hark_has_cookie_control(text: &str) -> bool {
+    text.chars()
+        .any(|char| char <= '\u{1f}' || char == '\u{7f}')
+}
+
+fn hark_has_session_control(text: &str) -> bool {
+    hark_has_cookie_control(text) || text.contains(';')
+}
+
+fn hark_valid_session_shape(decoded: &str) -> bool {
+    let Some((first, second)) = decoded.split_once('.') else {
+        return false;
+    };
+    if !(16..=128).contains(&first.len()) || !first.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    let padding = second
+        .bytes()
+        .rev()
+        .take_while(|byte| *byte == b'=')
+        .count();
+    if padding > 2 || second[..second.len() - padding].contains('=') {
+        return false;
+    }
+    let body = &second[..second.len() - padding];
+    (16..=256).contains(&body.len())
+        && body
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'_' | b'-'))
+}
+
+fn accept_hark_session_token(token: &str) -> String {
+    let value = trim_js(token);
+    if value.is_empty() || hark_has_session_control(value) {
+        return String::new();
+    }
+    let Some(decoded) = hark_decode_uri_component(value) else {
+        return String::new();
+    };
+    if decoded.is_empty()
+        || hark_has_session_control(&decoded)
+        || !hark_valid_session_shape(&decoded)
+    {
+        return String::new();
+    }
+    String::from(value)
+}
+
+fn hark_cookie_pair_value(segment: &str) -> Option<&str> {
+    let segment = segment.trim_start_matches(js_whitespace);
+    if !segment
+        .get(..HARK_COOKIE_NAME.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(HARK_COOKIE_NAME))
+    {
+        return None;
+    }
+    let mut index = HARK_COOKIE_NAME.len();
+    while let Some(char) = segment[index..].chars().next() {
+        if !js_whitespace(char) {
+            break;
+        }
+        index += char.len_utf8();
+    }
+    if !segment[index..].starts_with('=') {
+        return None;
+    }
+    index += 1;
+    while let Some(char) = segment[index..].chars().next() {
+        if !js_whitespace(char) {
+            break;
+        }
+        index += char.len_utf8();
+    }
+    Some(&segment[index..])
+}
+
+fn normalize_hark_session_token_value(value: &Value) -> String {
+    let raw = clean_secret(value.as_str()).unwrap_or_default();
+    let raw = strip_cookie_prefix(&raw);
+    if raw.is_empty() || hark_has_cookie_control(raw) {
+        return String::new();
+    }
+    for segment in raw.split(';') {
+        if let Some(candidate) = hark_cookie_pair_value(segment) {
+            return accept_hark_session_token(candidate);
+        }
+    }
+    if raw.contains(';') {
+        return String::new();
+    }
+    accept_hark_session_token(raw)
+}
+
+fn hark_env_value<'a>(env: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+    if let Some(value) = env.get(name) {
+        return Some(value);
+    }
+    let mut keys: Vec<&String> = env
+        .keys()
+        .filter(|key| key.eq_ignore_ascii_case(name))
+        .collect();
+    keys.sort();
+    keys.first()
+        .and_then(|key| env.get(*key).map(String::as_str))
+}
+
+fn hark_env_cookie(env: &HashMap<String, String>) -> Option<String> {
+    for name in ["TOKEN_MONITOR_HARK_COOKIE", "HARK_COOKIE"] {
+        if let Some(value) = hark_env_value(env, name).filter(|value| !value.is_empty()) {
+            return Some(String::from(value));
+        }
+    }
+    None
+}
+
+fn hark_raw_cookie(config: &Value, env: &HashMap<String, String>) -> Option<Value> {
+    if let Some(value) = config
+        .get("harkCookie")
+        .filter(|value| jssemantics::truthy(value))
+    {
+        return Some(value.clone());
+    }
+    hark_env_cookie(env).map(Value::String)
+}
+
+fn hark_cookie(config: &Value, env: &HashMap<String, String>) -> String {
+    hark_raw_cookie(config, env)
+        .map(|value| normalize_hark_session_token_value(&value))
+        .unwrap_or_default()
+}
+
+fn hark_home_dir(config: &Value, env: &HashMap<String, String>) -> std::path::PathBuf {
+    if let Some(home) = config
+        .get("homeDir")
+        .and_then(Value::as_str)
+        .filter(|home| !home.is_empty())
+    {
+        return std::path::PathBuf::from(home);
+    }
+    for key in ["HOME", "USERPROFILE"] {
+        if let Some(value) = env.get(key).filter(|value| !value.is_empty()) {
+            return std::path::PathBuf::from(value);
+        }
+    }
+    if let Some(value) = std::env::var_os("HOME") {
+        return std::path::PathBuf::from(value);
+    }
+    std::path::PathBuf::new()
+}
+
+fn hark_read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        bytes.get(offset..offset + 4)?.try_into().ok()?,
+    ))
+}
+
+fn hark_read_u32_be(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(
+        bytes.get(offset..offset + 4)?.try_into().ok()?,
+    ))
+}
+
+struct HarkBinaryCookie {
+    domain: String,
+    name: String,
+    value: String,
+}
+
+fn hark_cookie_cstring(record: &[u8], offset: usize) -> Result<String, ()> {
+    if offset < 32 || offset >= record.len() {
+        return Err(());
+    }
+    let Some(end) = record[offset..].iter().position(|byte| *byte == 0) else {
+        return Err(());
+    };
+    Ok(String::from_utf8_lossy(&record[offset..offset + end]).into_owned())
+}
+
+fn read_hark_binary_cookies(bytes: &[u8]) -> Result<Vec<HarkBinaryCookie>, ()> {
+    if bytes.len() < 8 || &bytes[..4] != b"cook" {
+        return Err(());
+    }
+    let page_count = hark_read_u32_be(bytes, 4).ok_or(())? as usize;
+    let header_bytes = 8usize
+        .checked_add(page_count.checked_mul(4).ok_or(())?)
+        .ok_or(())?;
+    if page_count == 0 || header_bytes > bytes.len() {
+        return Err(());
+    }
+    let mut cookies = Vec::new();
+    let mut page_offset = header_bytes;
+    for page_index in 0..page_count {
+        let page_size = hark_read_u32_be(bytes, 8 + page_index * 4).ok_or(())? as usize;
+        if page_size < 8 || page_offset.checked_add(page_size).ok_or(())? > bytes.len() {
+            return Err(());
+        }
+        let page = &bytes[page_offset..page_offset + page_size];
+        page_offset += page_size;
+        let count = hark_read_u32_le(page, 4).ok_or(())? as usize;
+        if 8usize
+            .checked_add(count.checked_mul(4).ok_or(())?)
+            .ok_or(())?
+            > page.len()
+        {
+            return Err(());
+        }
+        for cookie_index in 0..count {
+            let record_offset = hark_read_u32_le(page, 8 + cookie_index * 4).ok_or(())? as usize;
+            if record_offset < 8 + count * 4
+                || record_offset.checked_add(32).ok_or(())? > page.len()
+            {
+                return Err(());
+            }
+            let record_size = hark_read_u32_le(page, record_offset).ok_or(())? as usize;
+            if record_size < 32 || record_offset.checked_add(record_size).ok_or(())? > page.len() {
+                return Err(());
+            }
+            let record = &page[record_offset..record_offset + record_size];
+            let domain_offset = hark_read_u32_le(record, 16).ok_or(())? as usize;
+            let name_offset = hark_read_u32_le(record, 20).ok_or(())? as usize;
+            let path_offset = hark_read_u32_le(record, 24).ok_or(())? as usize;
+            let value_offset = hark_read_u32_le(record, 28).ok_or(())? as usize;
+            let _path = hark_cookie_cstring(record, path_offset)?;
+            cookies.push(HarkBinaryCookie {
+                domain: hark_cookie_cstring(record, domain_offset)?,
+                name: hark_cookie_cstring(record, name_offset)?,
+                value: hark_cookie_cstring(record, value_offset)?,
+            });
+        }
+    }
+    Ok(cookies)
+}
+struct HarkDesktopDiscovery {
+    tokens: Vec<String>,
+    failed: bool,
+}
+
+fn read_hark_desktop_sessions(home: &std::path::Path) -> HarkDesktopDiscovery {
+    if !cfg!(target_os = "macos") {
+        return HarkDesktopDiscovery {
+            tokens: Vec::new(),
+            failed: false,
+        };
+    }
+    let path = home
+        .join("Library")
+        .join("HTTPStorages")
+        .join("com.harklabs.hark.mac.binarycookies");
+    let is_file = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata.is_file(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return HarkDesktopDiscovery {
+                tokens: Vec::new(),
+                failed: false,
+            };
+        }
+        Err(_) => {
+            return HarkDesktopDiscovery {
+                tokens: Vec::new(),
+                failed: true,
+            };
+        }
+    };
+    if !is_file {
+        return HarkDesktopDiscovery {
+            tokens: Vec::new(),
+            failed: false,
+        };
+    }
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return HarkDesktopDiscovery {
+                tokens: Vec::new(),
+                failed: true,
+            };
+        }
+    };
+    match read_hark_binary_cookies(&bytes) {
+        Ok(cookies) => HarkDesktopDiscovery {
+            tokens: cookies
+                .into_iter()
+                .filter(|cookie| {
+                    cookie.name == HARK_COOKIE_NAME
+                        && (cookie.domain == "hark.com" || cookie.domain == ".hark.com")
+                })
+                .map(|cookie| cookie.value)
+                .take(1)
+                .collect(),
+            failed: false,
+        },
+        Err(()) => HarkDesktopDiscovery {
+            tokens: Vec::new(),
+            failed: true,
+        },
+    }
+}
+fn hark_number_or_null(value: Option<&Value>) -> Option<f64> {
+    match value {
+        Some(Value::Number(_)) => {
+            let number = jssemantics::to_number(value?);
+            number.is_finite().then_some(number)
+        }
+        Some(Value::String(text)) if !trim_js(text).is_empty() => {
+            let number = jssemantics::to_number(value?);
+            number.is_finite().then_some(number)
+        }
+        _ => None,
+    }
+}
+
+fn hark_to_iso(value: Option<&Value>) -> Option<String> {
+    zai_to_iso(value)
+}
+
+fn hark_window(
+    kind: &str,
+    label: &str,
+    used: Option<&Value>,
+    limit: Option<&Value>,
+    resets_at: Option<&Value>,
+) -> Result<Option<Value>, ()> {
+    let Some(ceiling) = hark_number_or_null(limit) else {
+        return Ok(None);
+    };
+    if ceiling <= 0.0 {
+        return Ok(None);
+    }
+    let Some(spent) = hark_number_or_null(used) else {
+        return Err(());
+    };
+    if spent < 0.0 {
+        return Err(());
+    }
+    let mut window = Map::new();
+    window.insert(String::from("kind"), json!(kind));
+    window.insert(String::from("label"), json!(label));
+    window.insert(String::from("used"), number_json(spent));
+    window.insert(String::from("limit"), number_json(ceiling));
+    window.insert(
+        String::from("remaining"),
+        number_json((ceiling - spent).max(0.0)),
+    );
+    if let Some(resets_at) = hark_to_iso(resets_at) {
+        window.insert(String::from("resetsAt"), json!(resets_at));
+    }
+    Ok(Some(Value::Object(window)))
+}
+
+fn hark_feature_label(feature: Option<&Value>, period: &str, suffix: Option<&str>) -> String {
+    let name = if feature.is_some_and(|feature| feature.as_str() == Some("message")) {
+        String::from("Messages")
+    } else {
+        trim_js(
+            &feature
+                .filter(|feature| jssemantics::truthy(feature))
+                .map(jssemantics::string_convert)
+                .unwrap_or_default(),
+        )
+        .to_string()
+    };
+    let when = match period {
+        "day" => "Daily",
+        "month" => "Monthly",
+        _ => "",
+    };
+    [when, name.as_str(), suffix.unwrap_or("")]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn windows_from_hark_summary(body: &Value) -> Result<(String, Vec<Value>), ()> {
+    let plan = body
+        .get("plan")
+        .filter(|plan| jssemantics::truthy(plan) && (plan.is_object() || plan.is_array()))
+        .ok_or(())?;
+    let meters = body
+        .get("meters")
+        .filter(|meters| jssemantics::truthy(meters) && (meters.is_object() || meters.is_array()))
+        .ok_or(())?;
+    let mut windows = Vec::new();
+    let limited = plan.get("unlimited") != Some(&Value::Bool(true));
+    if limited {
+        let tokens = meters.get("harkTokens");
+        if tokens.is_none_or(|tokens| !jssemantics::truthy(tokens))
+            || hark_number_or_null(tokens.and_then(|tokens| tokens.get("dailyLimit"))).is_none()
+            || hark_number_or_null(tokens.and_then(|tokens| tokens.get("poolLimit"))).is_none()
+        {
+            return Err(());
+        }
+        if let Some(window) = hark_window(
+            "daily",
+            "Daily",
+            tokens.and_then(|tokens| tokens.get("dailyUsed")),
+            tokens.and_then(|tokens| tokens.get("dailyLimit")),
+            tokens.and_then(|tokens| tokens.get("dailyResetsAt")),
+        )? {
+            windows.push(window);
+        }
+        if let Some(window) = hark_window(
+            "billing",
+            "Monthly",
+            tokens.and_then(|tokens| tokens.get("poolUsed")),
+            tokens.and_then(|tokens| tokens.get("poolLimit")),
+            tokens.and_then(|tokens| tokens.get("poolResetsAt")),
+        )? {
+            windows.push(window);
+        }
+    }
+    if limited && let Some(rows) = meters.get("perFeature").and_then(Value::as_array) {
+        for row in rows {
+            let Some(row) = row.as_object() else {
+                continue;
+            };
+            if row.get("meter").and_then(Value::as_str) == Some("instances") {
+                continue;
+            }
+            let period = row
+                .get("period")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if period != "day" && period != "month" {
+                continue;
+            }
+            let kind = if period == "day" { "daily" } else { "billing" };
+            let count_label = hark_feature_label(row.get("feature"), period, None);
+            let token_label = hark_feature_label(row.get("feature"), period, Some("tokens"));
+            if let Some(window) = hark_window(
+                kind,
+                &count_label,
+                row.get("countUsed"),
+                row.get("countLimit"),
+                row.get("resetsAt"),
+            )? {
+                windows.push(window);
+            }
+            if let Some(window) = hark_window(
+                kind,
+                &token_label,
+                row.get("harkUsed"),
+                row.get("harkLimit"),
+                row.get("resetsAt"),
+            )? {
+                windows.push(window);
+            }
+        }
+    }
+    let topup = body.get("autoTopup");
+    let spent_minor =
+        hark_number_or_null(topup.and_then(|topup| topup.get("spentThisPeriodMinor")));
+    if topup.and_then(|topup| topup.get("enabled")) == Some(&Value::Bool(true))
+        && spent_minor.is_some_and(|spent| spent > 0.0)
+    {
+        windows.push(json!({
+            "kind": "billing",
+            "metric": "spend",
+            "label": "Top-up",
+            "used": spent_minor.unwrap_or(0.0) / 100.0,
+            "currency": "USD",
+            "showMeter": false
+        }));
+    }
+    Ok((hark_plan_label(body.get("plan")), windows))
+}
+
+fn hark_plan_label(plan: Option<&Value>) -> String {
+    let Some(plan) = plan.filter(|plan| plan.is_object()) else {
+        return String::new();
+    };
+    let id = plan.get("id").and_then(Value::as_str).unwrap_or_default();
+    let mapped = match id {
+        "free" => "Hark Pro",
+        "pro" => "Hark Pro 2",
+        "scale" => "Hark Pro 3",
+        "pro4" => "Hark Pro 4",
+        _ => "",
+    };
+    if !mapped.is_empty() {
+        return String::from(mapped);
+    }
+    plan.get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn normalized_hark_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed hark row must normalize")
+}
+
+fn hark_error_row(status: &str, updated_at: &str, account_key: &str, source_detail: &str) -> Value {
+    let mut input = Map::new();
+    input.insert(String::from("provider"), json!("hark"));
+    input.insert(
+        String::from("source"),
+        json!(if source_detail == "app" {
+            "local"
+        } else {
+            "web"
+        }),
+    );
+    input.insert(String::from("sourceDetail"), json!(source_detail));
+    input.insert(String::from("updatedAt"), json!(updated_at));
+    input.insert(String::from("windows"), json!([]));
+    if !account_key.is_empty() {
+        input.insert(String::from("accountKey"), json!(account_key));
+    }
+    input.insert(String::from("status"), json!(status));
+    normalized_hark_row(Value::Object(input))
+}
+
+async fn fetch_hark_with_token(
+    token: &str,
+    source_detail: &str,
+    context: &ProbeContext,
+    http: &ProbeHttp,
+    summary_url: &str,
+    timeout_ms: u64,
+    updated_at: &str,
+) -> Vec<Value> {
+    let decoded = hark_decode_uri_component(token).unwrap_or_default();
+    let account_key = hash_key(&["hark", &decoded]);
+    if token.is_empty() {
+        return vec![hark_error_row(
+            "unauthorized",
+            updated_at,
+            "",
+            source_detail,
+        )];
+    }
+    let headers = [
+        ("accept", String::from("application/json")),
+        ("cookie", format!("{HARK_COOKIE_NAME}={token}")),
+        ("user-agent", String::from(BROWSER_USER_AGENT)),
+    ];
+    let result = tokio::time::timeout(
+        tokio::time::Duration::from_millis(timeout_ms),
+        http.get_json(summary_url, &headers, context),
+    )
+    .await;
+    let body = match result {
+        Ok(Ok(body)) => body,
+        Ok(Err(HttpFailure::Status(status))) => {
+            return vec![hark_error_row(
+                status_for_http(status),
+                updated_at,
+                &account_key,
+                source_detail,
+            )];
+        }
+        Ok(Err(HttpFailure::Transport)) | Err(_) => {
+            return vec![hark_error_row(
+                "unavailable",
+                updated_at,
+                &account_key,
+                source_detail,
+            )];
+        }
+    };
+    if !body.is_object() {
+        return vec![hark_error_row(
+            "unavailable",
+            updated_at,
+            &account_key,
+            source_detail,
+        )];
+    }
+    let (plan_label, windows) = match windows_from_hark_summary(&body) {
+        Ok(parsed) => parsed,
+        Err(()) => {
+            return vec![hark_error_row(
+                "unavailable",
+                updated_at,
+                &account_key,
+                source_detail,
+            )];
+        }
+    };
+    let mut input = Map::new();
+    input.insert(String::from("provider"), json!("hark"));
+    input.insert(
+        String::from("source"),
+        json!(if source_detail == "app" {
+            "local"
+        } else {
+            "web"
+        }),
+    );
+    input.insert(String::from("sourceDetail"), json!(source_detail));
+    input.insert(String::from("updatedAt"), json!(updated_at));
+    input.insert(String::from("windows"), Value::Array(windows.clone()));
+    input.insert(String::from("accountKey"), json!(account_key));
+    input.insert(String::from("planLabel"), json!(plan_label));
+    input.insert(String::from("status"), json!("ok"));
+    vec![normalized_hark_row(Value::Object(input))]
+}
+fn hark_values_fingerprint(values: &[(String, Value)]) -> String {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|left, right| left.0.cmp(&right.0));
+    let serialized = serde_json::to_string(&sorted).unwrap_or_else(|_| String::from("[]"));
+    hash_key(&[&serialized])
+}
+
+fn hark_state_key(namespace: &str, fingerprint: &str) -> String {
+    format!("account-slot:hark:{namespace}:{fingerprint}")
+}
+
+#[derive(Clone, Default)]
+struct HarkIdentity {
+    account_key: String,
+    aliases: Vec<String>,
+}
+
+struct HarkAccount {
+    id: String,
+    values: Option<HashMap<String, Value>>,
+    provisional: String,
+    account_key: String,
+    aliases: Vec<String>,
+    known: bool,
+    discovered: bool,
+    discovery_status: Option<&'static str>,
+    fingerprint: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn describe_hark_account(
+    id: String,
+    values: Option<HashMap<String, Value>>,
+    stored_key: String,
+    fingerprint_values: Vec<(String, Value)>,
+    state: &std::sync::Mutex<HashMap<String, HarkIdentity>>,
+    previous_keys: &HashSet<String>,
+    discovered: bool,
+    discovery_status: Option<&'static str>,
+) -> HarkAccount {
+    let namespace = if values.is_some() {
+        format!("slot:{id}")
+    } else {
+        String::from("default")
+    };
+    let provisional = hash_key(&["hark", "account-slot", &namespace]);
+    let fingerprint = hark_values_fingerprint(&fingerprint_values);
+    let state_key = hark_state_key(&namespace, &fingerprint);
+    let remembered = state.lock().unwrap().get(&state_key).cloned();
+    let (account_key, aliases, known) = if let Some(identity) = remembered {
+        (identity.account_key, identity.aliases, true)
+    } else if !stored_key.is_empty() {
+        (stored_key, Vec::new(), true)
+    } else if previous_keys.contains(&provisional) {
+        (provisional.clone(), Vec::new(), true)
+    } else {
+        (provisional.clone(), Vec::new(), false)
+    };
+    HarkAccount {
+        id,
+        values,
+        provisional,
+        account_key,
+        aliases,
+        known,
+        discovered,
+        discovery_status,
+        fingerprint,
+    }
+}
+
+fn hark_default_pairs(config: &Value, env: &HashMap<String, String>) -> Vec<(String, Value)> {
+    vec![(
+        String::from("harkCookie"),
+        hark_raw_cookie(config, env).unwrap_or(Value::Null),
+    )]
+}
+fn hark_reports_key(row: &Value, key: &str) -> bool {
+    row.get("accountKey").and_then(Value::as_str) == Some(key)
+        || row
+            .get("accountKeyAliases")
+            .and_then(Value::as_array)
+            .is_some_and(|aliases| aliases.iter().any(|alias| alias.as_str() == Some(key)))
+}
+
+fn hark_scope_check(config: &Value, scope_key: &str) -> (bool, bool) {
+    let held = config
+        .get("previousLimits")
+        .and_then(|limits| limits.get("providers"))
+        .and_then(Value::as_array)
+        .is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row.get("provider").and_then(Value::as_str) == Some("hark")
+                    && hark_reports_key(row, scope_key)
+            })
+        });
+    (true, held)
+}
+
+fn hark_answers_scope(row: &Value, scope_key: &str, keyless: bool) -> bool {
+    let account_key = row
+        .get("accountKey")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if account_key.is_empty() {
+        keyless
+    } else {
+        hark_reports_key(row, scope_key)
+    }
+}
+
+fn hark_accounts(
+    config: &Value,
+    env: &HashMap<String, String>,
+    home: &std::path::Path,
+    state: &std::sync::Mutex<HashMap<String, HarkIdentity>>,
+) -> (Vec<HarkAccount>, bool) {
+    let previous_keys: HashSet<String> = config
+        .get("previousLimits")
+        .and_then(|limits| limits.get("providers"))
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| row.get("provider").and_then(Value::as_str) == Some("hark"))
+                .filter_map(|row| row.get("accountKey").and_then(Value::as_str))
+                .filter(|key| !key.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut accounts = Vec::new();
+    let desktop = read_hark_desktop_sessions(home);
+    let environment_token = hark_env_cookie(env);
+    for token in desktop.tokens {
+        let accepted = normalize_hark_session_token_value(&Value::String(token));
+        if accepted.is_empty() {
+            continue;
+        }
+        let decoded = hark_decode_uri_component(&accepted).unwrap_or_default();
+        if decoded.is_empty() {
+            continue;
+        }
+        let stored = hash_key(&["hark", &decoded]);
+        let mut alias_values = vec![accepted.clone()];
+        let environment_accepted = environment_token
+            .as_deref()
+            .map(|value| normalize_hark_session_token_value(&Value::String(String::from(value))))
+            .unwrap_or_default();
+        if !environment_accepted.is_empty()
+            && hark_decode_uri_component(&environment_accepted)
+                .is_some_and(|environment_decoded| environment_decoded == decoded)
+            && let Some(supplied) = &environment_token
+        {
+            alias_values.push(supplied.clone());
+        }
+        let mut aliases = Vec::new();
+        for value in alias_values {
+            if value == decoded {
+                continue;
+            }
+            let alias = hash_key(&["hark", &value]);
+            if !aliases.contains(&alias) {
+                aliases.push(alias);
+            }
+        }
+        let mut values = HashMap::new();
+        values.insert(String::from("harkCookie"), Value::String(accepted.clone()));
+        let pairs = vec![(String::from("harkCookie"), Value::String(accepted))];
+        let fingerprint = hark_values_fingerprint(&pairs);
+        let mut account = describe_hark_account(
+            format!("discovered-{fingerprint}"),
+            Some(values),
+            stored.clone(),
+            pairs,
+            state,
+            &previous_keys,
+            true,
+            None,
+        );
+        if account.account_key == stored {
+            for alias in aliases {
+                if !account.aliases.contains(&alias) {
+                    account.aliases.push(alias);
+                }
+            }
+        }
+        accounts.push(account);
+    }
+    if hark_raw_cookie(config, env).is_some() {
+        accounts.push(describe_hark_account(
+            String::from("environment"),
+            None,
+            String::new(),
+            hark_default_pairs(config, env),
+            state,
+            &previous_keys,
+            false,
+            None,
+        ));
+    }
+    // A key one account moved away from may be another account's key now; it is
+    // that account's identity, not an alias of this one.
+    let current: HashSet<String> = accounts
+        .iter()
+        .map(|account| account.account_key.clone())
+        .collect();
+    for account in &mut accounts {
+        account.aliases.retain(|alias| !current.contains(alias));
+    }
+    (accounts, desktop.failed)
+}
+fn hark_scoped_accounts(
+    accounts: Vec<HarkAccount>,
+    scope_key: &str,
+    check_keyless: bool,
+) -> (Vec<HarkAccount>, bool, bool) {
+    if let Some(index) = accounts
+        .iter()
+        .position(|account| account.provisional == scope_key)
+    {
+        return (
+            vec![accounts[index].clone_account()],
+            check_keyless,
+            check_keyless,
+        );
+    }
+    if let Some(index) = accounts
+        .iter()
+        .position(|account| account.account_key == scope_key)
+    {
+        return (vec![accounts[index].clone_account()], check_keyless, false);
+    }
+    if let Some(index) = accounts
+        .iter()
+        .position(|account| account.aliases.iter().any(|alias| alias == scope_key))
+    {
+        return (vec![accounts[index].clone_account()], false, false);
+    }
+    (
+        accounts
+            .into_iter()
+            .filter(|account| account.values.is_none() && !account.known)
+            .collect(),
+        check_keyless,
+        false,
+    )
+}
+
+impl HarkAccount {
+    fn clone_account(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            values: self.values.clone(),
+            provisional: self.provisional.clone(),
+            account_key: self.account_key.clone(),
+            aliases: self.aliases.clone(),
+            known: self.known,
+            discovered: self.discovered,
+            discovery_status: self.discovery_status,
+            fingerprint: self.fingerprint.clone(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_hark_account(
+    account: &HarkAccount,
+    config: &Value,
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+    http: &ProbeHttp,
+    summary_url: &str,
+    timeout_ms: u64,
+    updated_at: &str,
+) -> Vec<Value> {
+    if let Some(status) = account.discovery_status {
+        return vec![hark_error_row(
+            status,
+            updated_at,
+            &account.account_key,
+            if account.discovered { "app" } else { "managed" },
+        )];
+    }
+    let mut account_config = config.clone();
+    if let Some(object) = account_config.as_object_mut() {
+        object.remove("harkAmbientAccounts");
+        object.remove("harkAccountSlots");
+        if let Some(values) = &account.values {
+            object.insert(String::from("harkCookie"), Value::Null);
+            for (key, value) in values {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    let key = hark_cookie(&account_config, env);
+    let supplied = hark_raw_cookie(&account_config, env).is_some();
+    let source_detail = if account.discovered { "app" } else { "managed" };
+    if key.is_empty() && supplied {
+        return fetch_hark_with_token(
+            "",
+            source_detail,
+            context,
+            http,
+            summary_url,
+            timeout_ms,
+            updated_at,
+        )
+        .await;
+    }
+    if key.is_empty() {
+        return vec![hark_error_row(
+            "notConfigured",
+            updated_at,
+            "",
+            source_detail,
+        )];
+    }
+    fetch_hark_with_token(
+        &key,
+        source_detail,
+        context,
+        http,
+        summary_url,
+        timeout_ms,
+        updated_at,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_hark(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    summary_url: String,
+    timeout_ms: u64,
+    state: Arc<std::sync::Mutex<HashMap<String, HarkIdentity>>>,
+) -> ProbeOutcome {
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    let home = hark_home_dir(&request.config, &env);
+    let (accounts, discovery_failed) = hark_accounts(&request.config, &env, &home, &state);
+    let scope = request.config.get("limitRefreshScope");
+    let scope_key = scope
+        .filter(|scope| {
+            scope.get("provider").and_then(Value::as_str) == Some("hark")
+                && scope
+                    .get("accountKey")
+                    .and_then(Value::as_str)
+                    .is_some_and(|key| !key.is_empty())
+        })
+        .and_then(|scope| scope.get("accountKey"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let (_has_scope, keyless) = if scope_key.is_empty() {
+        (false, false)
+    } else {
+        hark_scope_check(&request.config, &scope_key)
+    };
+    let (accounts, scope_keyless, scope_filter_disabled) = if scope_key.is_empty() {
+        (accounts, false, false)
+    } else {
+        hark_scoped_accounts(accounts, &scope_key, keyless)
+    };
+
+    let mut answered = Vec::new();
+    let mut successful: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut complete = true;
+    for account in &accounts {
+        if context.cancel.is_cancelled() {
+            complete = false;
+            break;
+        }
+        let fingerprint = if account.values.is_some() {
+            account.fingerprint.clone()
+        } else {
+            hark_values_fingerprint(&hark_default_pairs(&request.config, &env))
+        };
+        let mut answers = if let Some(cached) = successful.get(&fingerprint) {
+            cached.clone()
+        } else {
+            fetch_hark_account(
+                account,
+                &request.config,
+                &env,
+                &context,
+                &http,
+                &summary_url,
+                timeout_ms,
+                &updated_at,
+            )
+            .await
+        };
+        if !scope_key.is_empty() && !scope_filter_disabled {
+            answers.retain(|row| hark_answers_scope(row, &scope_key, scope_keyless));
+        }
+        if answers
+            .iter()
+            .any(|row| row.get("status").and_then(Value::as_str) == Some("ok"))
+        {
+            successful.insert(fingerprint, answers.clone());
+        }
+        if answers.is_empty() && !scope_key.is_empty() && !scope_keyless {
+            continue;
+        }
+        if answers.is_empty() {
+            answers.push(hark_error_row("unavailable", &updated_at, "", "managed"));
+        }
+        for row in answers {
+            let mut row = row;
+            if account.discovered
+                && let Some(object) = row.as_object_mut()
+            {
+                object.insert(String::from("sourceDetail"), json!("app"));
+            }
+            let account_key = if !scope_key.is_empty() {
+                scope_key.clone()
+            } else {
+                row.get("accountKey")
+                    .and_then(Value::as_str)
+                    .filter(|key| !key.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| account.account_key.clone())
+            };
+            let moved = account.known && account_key != account.account_key;
+            answered.push((account.clone_account(), row, account_key, moved));
+        }
+    }
+    if context.cancel.is_cancelled() {
+        complete = false;
+    }
+
+    let live: HashSet<String> = answered
+        .iter()
+        .map(|(_, _, account_key, _)| account_key.clone())
+        .collect();
+    let mut rows: Vec<Value> = Vec::new();
+    let mut emitted: HashMap<String, usize> = HashMap::new();
+    for (account, row, account_key, moved) in &answered {
+        let mut aliases = account.aliases.clone();
+        if *moved && !aliases.contains(&account.account_key) {
+            aliases.push(account.account_key.clone());
+        }
+        aliases = aliases
+            .into_iter()
+            .filter(|alias| !live.contains(alias))
+            .fold(Vec::new(), |mut out, alias| {
+                if !out.contains(&alias) {
+                    out.push(alias);
+                }
+                out
+            });
+        if aliases.len() > 8 {
+            aliases = aliases.split_off(aliases.len() - 8);
+        }
+        if scope_key.is_empty() && complete {
+            let namespace = if account.values.is_some() {
+                format!("slot:{}", account.id)
+            } else {
+                String::from("default")
+            };
+            let value_pairs: Vec<(String, Value)> = account
+                .values
+                .as_ref()
+                .map(|values| {
+                    values
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect()
+                })
+                .unwrap_or_else(|| hark_default_pairs(&request.config, &env));
+            let fingerprint = hark_values_fingerprint(&value_pairs);
+            state.lock().unwrap().insert(
+                hark_state_key(&namespace, &fingerprint),
+                HarkIdentity {
+                    account_key: account_key.clone(),
+                    aliases: aliases.clone(),
+                },
+            );
+        }
+        let mut emit = row.clone();
+        if let Some(object) = emit.as_object_mut() {
+            object.insert(String::from("accountKey"), json!(account_key));
+            object.remove("accountKeyAliases");
+            if !aliases.is_empty() {
+                object.insert(
+                    String::from("accountKeyAliases"),
+                    Value::Array(aliases.iter().map(|alias| json!(alias)).collect()),
+                );
+            }
+        }
+        emit = normalized_hark_row(emit);
+        let row_key = account_key.clone();
+        if let Some(index) = emitted.get(&row_key).copied().or_else(|| {
+            rows.iter().position(|existing| {
+                hark_reports_key(existing, &row_key)
+                    || existing
+                        .get("accountKey")
+                        .and_then(Value::as_str)
+                        .is_some_and(|existing_key| hark_reports_key(&emit, existing_key))
+            })
+        }) {
+            let keep_new = rows[index].get("status").and_then(Value::as_str) != Some("ok")
+                && emit.get("status").and_then(Value::as_str) == Some("ok");
+            let (kept, dropped) = if keep_new {
+                (emit.clone(), rows[index].clone())
+            } else {
+                (rows[index].clone(), emit.clone())
+            };
+            let mut kept_aliases: Vec<String> = kept
+                .get("accountKeyAliases")
+                .and_then(Value::as_array)
+                .map(|aliases| {
+                    aliases
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(dropped_key) = dropped.get("accountKey").and_then(Value::as_str)
+                && dropped_key
+                    != kept
+                        .get("accountKey")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                && !kept_aliases.iter().any(|alias| alias == dropped_key)
+            {
+                kept_aliases.push(String::from(dropped_key));
+            }
+            if let Some(dropped_aliases) =
+                dropped.get("accountKeyAliases").and_then(Value::as_array)
+            {
+                for alias in dropped_aliases.iter().filter_map(Value::as_str) {
+                    if !kept_aliases.iter().any(|seen| seen == alias) {
+                        kept_aliases.push(String::from(alias));
+                    }
+                }
+            }
+            let kept_key = kept
+                .get("accountKey")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            kept_aliases.retain(|alias| alias != &kept_key);
+            if kept_aliases.len() > 8 {
+                kept_aliases = kept_aliases.split_off(kept_aliases.len() - 8);
+            }
+            let mut replacement = kept;
+            if let Some(object) = replacement.as_object_mut() {
+                object.remove("accountKeyAliases");
+                if !kept_aliases.is_empty() {
+                    object.insert(
+                        String::from("accountKeyAliases"),
+                        Value::Array(kept_aliases.iter().map(|alias| json!(alias)).collect()),
+                    );
+                }
+            }
+            rows[index] = normalized_hark_row(replacement);
+        } else {
+            emitted.insert(row_key, rows.len());
+            rows.push(emit);
+        }
+    }
+
+    if scope_key.is_empty() && complete {
+        let previous_rows: Vec<Value> = request
+            .config
+            .get("previousLimits")
+            .and_then(|limits| limits.get("providers"))
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter(|row| {
+                        row.get("provider").and_then(Value::as_str) == Some("hark")
+                            && row
+                                .get("accountKey")
+                                .and_then(Value::as_str)
+                                .is_some_and(|key| !key.is_empty())
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let emitted_keys: HashSet<String> = rows
+            .iter()
+            .filter_map(|row| row.get("accountKey").and_then(Value::as_str))
+            .map(String::from)
+            .collect();
+        let previous_app_keys: HashSet<String> = previous_rows
+            .iter()
+            .filter(|row| row.get("sourceDetail").and_then(Value::as_str) == Some("app"))
+            .filter_map(|row| row.get("accountKey").and_then(Value::as_str))
+            .map(String::from)
+            .collect();
+        let unresolved_discovery = answered.iter().any(|(account, row, account_key, _)| {
+            account.discovered
+                && row.get("status").and_then(Value::as_str) != Some("ok")
+                && !previous_rows
+                    .iter()
+                    .filter(|previous| {
+                        previous.get("sourceDetail").and_then(Value::as_str) == Some("app")
+                    })
+                    .any(|previous| {
+                        previous.get("accountKey").and_then(Value::as_str)
+                            == Some(account_key.as_str())
+                            && (previous.get("status").and_then(Value::as_str) == Some("ok")
+                                || previous
+                                    .get("windows")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|windows| !windows.is_empty()))
+                    })
+        });
+        let mut retired_keys = HashSet::new();
+        for previous in previous_rows {
+            let Some(key) = previous.get("accountKey").and_then(Value::as_str) else {
+                continue;
+            };
+            if !retired_keys.insert(String::from(key)) {
+                continue;
+            }
+            let app_reading = previous_app_keys.contains(key);
+            if !emitted_keys.contains(key)
+                && !(app_reading && (discovery_failed || unresolved_discovery))
+            {
+                rows.push(json!({
+                    "provider": "hark",
+                    "accountKey": key,
+                    "removed": true
+                }));
+            }
+        }
+    }
+    ProbeOutcome::Rows(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16594,6 +17894,7 @@ mod tests {
         assert!(registry("muse").is_some());
         assert!(registry("kiro").is_some());
         assert!(registry("factory").is_some());
+        assert!(registry("hark").is_some());
         assert!(registry("claude").is_none());
     }
 }
