@@ -133,6 +133,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
         String::from(KIMI_MEMBERSHIP_STATS_URL),
     );
     let copilot = copilot_registry(env.clone(), String::from(COPILOT_API_ORIGIN));
+    let devin = devin_registry(env.clone(), String::from(DEVIN_ORIGIN));
     let deepseek = deepseek_registry(
         env,
         String::from(DEEPSEEK_BALANCE_URL),
@@ -152,6 +153,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| workbuddy(provider))
             .or_else(|| kimi(provider))
             .or_else(|| copilot(provider))
+            .or_else(|| devin(provider))
             .or_else(|| deepseek(provider))
     })
 }
@@ -1479,14 +1481,21 @@ impl ProbeHttp {
         Ok(response)
     }
 
+    async fn read_text(
+        response: reqwest::Response,
+        context: &ProbeContext,
+    ) -> Result<String, HttpFailure> {
+        tokio::select! {
+            () = context.cancel.cancelled() => Err(HttpFailure::transport("cancelled")),
+            result = response.text() => result.map_err(|error| HttpFailure::transport(&error.to_string())),
+        }
+    }
+
     async fn read_json(
         response: reqwest::Response,
         context: &ProbeContext,
     ) -> Result<Value, HttpFailure> {
-        let body = tokio::select! {
-            () = context.cancel.cancelled() => return Err(HttpFailure::transport("cancelled")),
-            result = response.text() => result.map_err(|error| HttpFailure::transport(&error.to_string()))?,
-        };
+        let body = Self::read_text(response, context).await?;
         serde_json::from_str(&body).map_err(|_| HttpFailure::transport("invalid json"))
     }
 
@@ -8762,6 +8771,794 @@ async fn fetch_kimi(
         &account_key,
         windows,
     )])
+}
+
+// ----- Devin -----
+
+const DEVIN_ORIGIN: &str = "https://app.devin.ai";
+const DEVIN_FETCH_TIMEOUT_MS: u64 = 15_000;
+const DEVIN_MEMBERSHIP_TIMEOUT_MS: u64 = 3_000;
+const DEVIN_EMAIL_TTL_MS: f64 = 3_600_000.0;
+const DEVIN_EMAIL_RETRY_MS: f64 = 300_000.0;
+
+#[derive(Clone)]
+struct DevinEmailCacheEntry {
+    email: String,
+    expires_at: f64,
+}
+type DevinEmailCache = Arc<std::sync::Mutex<HashMap<String, DevinEmailCacheEntry>>>;
+
+/// Endpoint-injectable construction used by local fixture tests; production uses DEVIN_ORIGIN.
+pub fn devin_registry(env: HashMap<String, String>, origin: String) -> LimitsFetcherRegistry {
+    devin_registry_with_timeout(env, origin, DEVIN_FETCH_TIMEOUT_MS)
+}
+
+pub fn devin_registry_with_timeout(
+    env: HashMap<String, String>,
+    origin: String,
+    fetch_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_follow_redirect();
+    let email_cache: DevinEmailCache = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let email_cache = email_cache.clone();
+        let origin = origin.clone();
+        Box::pin(async move {
+            fetch_devin(
+                request,
+                context,
+                env,
+                http,
+                email_cache,
+                origin,
+                fetch_timeout_ms,
+            )
+            .await
+        })
+    });
+    registry_from_fetchers(vec![("devin", fetcher)])
+}
+
+#[derive(Clone)]
+struct DevinQuotaWindow {
+    used_percent: f64,
+    resets_at: Option<String>,
+}
+struct DevinUsage {
+    daily: Option<DevinQuotaWindow>,
+    weekly: Option<DevinQuotaWindow>,
+    plan_name: String,
+    organization: String,
+    overage_balance: Option<f64>,
+}
+
+fn devin_bearer_token(env: &HashMap<String, String>, config: &Value) -> String {
+    let explicit = config
+        .get("devinBearerToken")
+        .and_then(Value::as_str)
+        .and_then(|v| clean_secret(Some(v)))
+        .unwrap_or_default();
+    let candidates = [
+        explicit,
+        clean_secret(
+            env.get("TOKEN_MONITOR_DEVIN_BEARER_TOKEN")
+                .map(String::as_str),
+        )
+        .unwrap_or_default(),
+        clean_secret(env.get("DEVIN_BEARER_TOKEN").map(String::as_str)).unwrap_or_default(),
+        clean_secret(env.get("DEVIN_AUTHORIZATION").map(String::as_str)).unwrap_or_default(),
+    ];
+    for candidate in candidates {
+        if candidate.is_empty() {
+            continue;
+        }
+        let token = trim_js(strip_kimi_bearer_prefix(strip_kimi_authorization_prefix(
+            &candidate,
+        )));
+        if !token.is_empty() {
+            return token.to_string();
+        }
+    }
+    String::new()
+}
+
+fn devin_internal_organization_id(value: &str) -> String {
+    let trimmed = trim_js(value);
+    let id = if trimmed
+        .get(..14)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("organizations/"))
+    {
+        &trimmed[14..]
+    } else {
+        trimmed
+    };
+    let valid = id.len() > 4
+        && id.starts_with("org")
+        && matches!(id.as_bytes().get(3), Some(b'-' | b'_'))
+        && id[4..].chars().all(|c| c.is_ascii_alphanumeric());
+    if valid { id.to_string() } else { String::new() }
+}
+
+fn normalize_devin_organization(input: &str) -> String {
+    let mut raw = trim_js(input).to_string();
+    if raw.is_empty() {
+        return raw;
+    }
+    if let Ok(url) = reqwest::Url::parse(&raw) {
+        let host = url.host_str().unwrap_or_default();
+        if host == "devin.ai" || host.ends_with(".devin.ai") {
+            let parts: Vec<_> = url.path().split('/').filter(|p| !p.is_empty()).collect();
+            raw = if parts.len() >= 2 && (parts[0] == "org" || parts[0] == "organizations") {
+                format!("{}/{}", parts[0], parts[1])
+            } else {
+                url.path().to_string()
+            };
+        }
+    }
+    raw = raw.trim_matches('/').to_string();
+    if raw.starts_with("org/") || raw.starts_with("organizations/") {
+        return raw;
+    }
+    let internal = devin_internal_organization_id(&raw);
+    if internal.is_empty() {
+        format!("org/{raw}")
+    } else {
+        format!("organizations/{internal}")
+    }
+}
+
+fn devin_organization(env: &HashMap<String, String>, config: &Value) -> String {
+    let mut selected = config
+        .get("devinOrganization")
+        .filter(|v| jssemantics::truthy(v))
+        .cloned();
+    if selected.is_none() {
+        for name in [
+            "TOKEN_MONITOR_DEVIN_ORGANIZATION",
+            "DEVIN_ORGANIZATION",
+            "DEVIN_ORG",
+        ] {
+            if let Some(value) = env.get(name).filter(|v| !v.is_empty()) {
+                selected = Some(Value::String(value.clone()));
+                break;
+            }
+        }
+    }
+    selected
+        .as_ref()
+        .map(|v| normalize_devin_organization(&jssemantics::string_convert(v)))
+        .unwrap_or_default()
+}
+
+fn devin_dedupe(paths: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    paths
+        .into_iter()
+        .filter(|p| seen.insert(p.clone()))
+        .collect()
+}
+
+fn devin_quota_urls(origin: &str, organization: &str) -> Vec<String> {
+    let normalized = normalize_devin_organization(organization);
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let internal = devin_internal_organization_id(&normalized);
+    let mut paths = Vec::new();
+    if !internal.is_empty() {
+        paths.push(internal.clone());
+    }
+    paths.push(normalized.clone());
+    if let Some(rest) = normalized.strip_prefix("org/") {
+        paths.push(rest.to_string());
+    }
+    if !normalized.starts_with("org/") && !normalized.starts_with("organizations/") {
+        paths.push(format!("org/{normalized}"));
+    }
+    if !internal.is_empty() {
+        paths.push(format!("organizations/{internal}"));
+    }
+    devin_dedupe(paths)
+        .into_iter()
+        .map(|path| format!("{origin}/api/{path}/billing/quota/usage"))
+        .collect()
+}
+
+fn devin_subscription_urls(origin: &str, organization: &str) -> Vec<String> {
+    let normalized = normalize_devin_organization(organization);
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let internal = devin_internal_organization_id(&normalized);
+    let mut paths = Vec::new();
+    if !internal.is_empty() {
+        paths.push("billing/subscription".to_string());
+    }
+    paths.push(format!("{normalized}/billing/subscription"));
+    if !internal.is_empty() {
+        paths.push(format!("{internal}/billing/subscription"));
+        paths.push(format!("organizations/{internal}/billing/subscription"));
+    }
+    if let Some(rest) = normalized.strip_prefix("org/") {
+        paths.push(format!("{rest}/billing/subscription"));
+    }
+    devin_dedupe(paths)
+        .into_iter()
+        .map(|path| format!("{origin}/api/{path}"))
+        .collect()
+}
+
+fn devin_number(value: Option<&Value>) -> Option<f64> {
+    match value? {
+        Value::Number(_) => value?.as_f64().filter(|n| n.is_finite()),
+        Value::String(text) => {
+            let trimmed = jssemantics::js_trim(text);
+            if trimmed.is_empty() {
+                None
+            } else {
+                let n = jssemantics::string_to_number(trimmed);
+                n.is_finite().then_some(n)
+            }
+        }
+        _ => None,
+    }
+}
+fn devin_percent(value: Option<&Value>, current: bool) -> Option<f64> {
+    devin_number(value).map(|n| {
+        let scaled = if current { n < 1.0 } else { n <= 1.0 };
+        (if scaled { n * 100.0 } else { n }).clamp(0.0, 100.0)
+    })
+}
+fn devin_quota_percent(value: Option<&Value>) -> Option<f64> {
+    if let Some(direct) = devin_percent(value, false) {
+        return Some(direct);
+    }
+    let value = value?;
+    if !value.is_object() && !value.is_array() {
+        return None;
+    }
+    for key in [
+        "used_percent",
+        "usedPercent",
+        "usage_percent",
+        "usagePercent",
+        "percent_used",
+        "percentUsed",
+        "percent",
+    ] {
+        if let Some(v) = devin_percent(value.get(key), false) {
+            return Some(v);
+        }
+    }
+    for key in [
+        "remaining_percent",
+        "remainingPercent",
+        "percent_remaining",
+        "percentRemaining",
+    ] {
+        if let Some(v) = devin_percent(value.get(key), false) {
+            return Some((100.0 - v).max(0.0));
+        }
+    }
+    let pick = |keys: &[&str]| {
+        keys.iter()
+            .filter_map(|k| value.get(k))
+            .find(|v| !v.is_null())
+    };
+    let used = devin_number(pick(&[
+        "used",
+        "usage",
+        "used_count",
+        "usedCount",
+        "consumed",
+    ]));
+    let limit = devin_number(pick(&["limit", "quota", "total", "max", "available"]));
+    if let (Some(used), Some(limit)) = (used, limit)
+        && limit > 0.0
+    {
+        return Some((used / limit * 100.0).clamp(0.0, 100.0));
+    }
+    let remaining = devin_number(pick(&["remaining", "left", "available"]));
+    if let (Some(remaining), Some(limit)) = (remaining, limit)
+        && limit > 0.0
+    {
+        return Some(((limit - remaining) / limit * 100.0).clamp(0.0, 100.0));
+    }
+    None
+}
+
+fn devin_to_iso(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    if value.is_null() || value.as_str() == Some("") {
+        return None;
+    }
+    let ms = if let Some(n) = value.as_f64().filter(|n| n.is_finite()) {
+        let ms = if n < 20_000_000_000.0 { n * 1000.0 } else { n };
+        if !ms.is_finite() || ms.abs() > 8_640_000_000_000_000.0 {
+            return None;
+        }
+        ms.trunc() as i64
+    } else {
+        jssemantics::parse_lenient_date_ms(&jssemantics::string_convert(value))?
+    };
+    Some(crate::runtime::iso_from_ms(ms))
+}
+fn devin_reset_at(value: &Value) -> Option<String> {
+    for (key, candidate) in value.as_object()? {
+        if key.to_lowercase().contains("reset")
+            && let Some(iso) = devin_to_iso(Some(candidate))
+        {
+            return Some(iso);
+        }
+    }
+    None
+}
+fn devin_key_matches(key: &str, daily: bool, candidate: &Value) -> bool {
+    let lower = key.to_lowercase();
+    if lower.contains("hide")
+        || lower.contains("reset")
+        || lower.contains("time")
+        || lower.contains("date")
+    {
+        return false;
+    }
+    let kind = if daily {
+        lower.contains("daily") || lower.contains("day")
+    } else {
+        lower.contains("weekly") || lower.contains("week")
+    };
+    kind && (candidate.is_object()
+        || candidate.is_array()
+        || !(lower.contains("limit")
+            || lower.contains("total")
+            || lower.contains("max")
+            || lower.contains("capacity")
+            || lower.contains("allocation"))
+        || lower.contains("used")
+        || lower.contains("usage")
+        || lower.contains("consumed")
+        || lower.contains("remaining")
+        || lower.contains("percent"))
+}
+fn devin_find_quota_window(value: &Value, daily: bool) -> Option<DevinQuotaWindow> {
+    if value.is_array() {
+        return value
+            .as_array()?
+            .iter()
+            .find_map(|v| devin_find_quota_window(v, daily));
+    }
+    let object = value.as_object()?;
+    for (key, candidate) in object {
+        if devin_key_matches(key, daily, candidate)
+            && let Some(used_percent) = devin_quota_percent(Some(candidate))
+        {
+            return Some(DevinQuotaWindow {
+                used_percent,
+                resets_at: if candidate.is_object() {
+                    devin_reset_at(candidate)
+                } else {
+                    None
+                },
+            });
+        }
+    }
+    object.values().find_map(|v| {
+        if v.is_object() || v.is_array() {
+            devin_find_quota_window(v, daily)
+        } else {
+            None
+        }
+    })
+}
+fn devin_clean_plan_name(value: Option<&Value>) -> String {
+    let Some(raw) = value
+        .and_then(Value::as_str)
+        .map(trim_js)
+        .filter(|s| !s.is_empty())
+    else {
+        return String::new();
+    };
+    let mut spaced = String::new();
+    let mut separated = true;
+    for c in raw.chars() {
+        if c == '_' || c == '-' || js_whitespace(c) {
+            if !separated {
+                spaced.push(' ');
+                separated = true;
+            }
+        } else {
+            spaced.push(c);
+            separated = false;
+        }
+    }
+    let mut out = String::new();
+    let mut start = true;
+    for c in trim_js(&spaced).chars() {
+        if start && c.is_ascii_alphanumeric() {
+            out.extend(c.to_uppercase());
+            start = false;
+        } else {
+            out.push(c);
+            start = !(c.is_ascii_alphanumeric() || c == '_' || c == '$');
+        }
+    }
+    out
+}
+fn devin_find_plan_name(value: &Value) -> String {
+    if value.is_array() {
+        return value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(devin_find_plan_name)
+            .find(|s| !s.is_empty())
+            .unwrap_or_default();
+    }
+    let Some(object) = value.as_object() else {
+        return String::new();
+    };
+    for key in [
+        "plan_name",
+        "planName",
+        "plan",
+        "tier",
+        "subscription_tier",
+        "subscriptionTier",
+    ] {
+        let found = devin_clean_plan_name(object.get(key));
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    object
+        .values()
+        .filter(|v| v.is_object() || v.is_array())
+        .map(devin_find_plan_name)
+        .find(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+fn parse_devin_subscription_plan(body: &Value) -> String {
+    let Some(object) = body.as_object() else {
+        return String::new();
+    };
+    let candidates = [
+        object.get("plan_name"),
+        object.get("planName"),
+        object.get("slug"),
+        object.get("plan_slug"),
+        object.get("plan").and_then(|v| v.get("slug")),
+        object.get("plan").and_then(|v| v.get("name")),
+        object.get("subscription").and_then(|v| v.get("slug")),
+        object.get("subscription").and_then(|v| v.get("name")),
+        object.get("name"),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        let Some(raw) = candidate.as_str().map(trim_js).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let known = match raw.to_lowercase().as_str() {
+            "free" => "Free",
+            "trial" => "Trial",
+            "core" => "Core",
+            "pro" => "Pro",
+            "pro-trial" => "Pro Trial",
+            "team" => "Team",
+            "teams-v2" => "Teams",
+            "enterprise" => "Enterprise",
+            _ => "",
+        };
+        if !known.is_empty() {
+            return known.to_string();
+        }
+        let cleaned = devin_clean_plan_name(Some(&Value::String(raw.to_string())));
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    String::new()
+}
+fn devin_display_organization(value: &str) -> String {
+    let normalized = normalize_devin_organization(value);
+    normalized
+        .strip_prefix("organizations/")
+        .or_else(|| normalized.strip_prefix("org/"))
+        .unwrap_or(&normalized)
+        .to_string()
+}
+fn parse_devin_usage(body: &Value, organization: &str) -> Result<DevinUsage, ()> {
+    let object = body.as_object().ok_or(())?;
+    let balance = devin_number(object.get("overage_balance"));
+    let cents = devin_number(object.get("overage_balance_cents"));
+    let overage_balance = if balance.is_some_and(|v| v >= 0.0) {
+        balance
+    } else if cents.is_some_and(|v| v >= 0.0) {
+        cents.map(|v| v / 100.0)
+    } else {
+        None
+    };
+    let current = |kind: &str| {
+        devin_percent(object.get(&format!("{kind}_percentage")), true).map(|used_percent| {
+            DevinQuotaWindow {
+                used_percent,
+                resets_at: devin_to_iso(object.get(&format!("{kind}_reset_at"))),
+            }
+        })
+    };
+    let has_quota = object.get("has_quota_allocation") != Some(&Value::Bool(false));
+    let daily = if !has_quota || object.get("hide_daily_quota") == Some(&Value::Bool(true)) {
+        None
+    } else {
+        current("daily").or_else(|| devin_find_quota_window(body, true))
+    };
+    let weekly = if !has_quota || object.get("hide_weekly_quota") == Some(&Value::Bool(true)) {
+        None
+    } else {
+        current("weekly").or_else(|| devin_find_quota_window(body, false))
+    };
+    if daily.is_none() && weekly.is_none() && has_quota && overage_balance.is_none() {
+        return Err(());
+    }
+    Ok(DevinUsage {
+        daily,
+        weekly,
+        plan_name: devin_find_plan_name(body),
+        organization: devin_display_organization(organization),
+        overage_balance,
+    })
+}
+fn devin_headers(token: &str, internal_id: &str) -> Option<Vec<(&'static str, Vec<u8>)>> {
+    let mut headers = vec![
+        ("accept", b"application/json".to_vec()),
+        ("accept-language", b"en-US,en;q=0.9".to_vec()),
+        ("authorization", js_byte_string(&format!("Bearer {token}"))?),
+        ("user-agent", BROWSER_USER_AGENT.as_bytes().to_vec()),
+    ];
+    if !internal_id.is_empty() {
+        headers.push(("x-cog-org-id", js_byte_string(internal_id)?));
+    }
+    Some(headers)
+}
+async fn devin_fetch_json(
+    http: &ProbeHttp,
+    url: &str,
+    headers: &[(&str, Vec<u8>)],
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<(u16, Value), ()> {
+    let task = async {
+        let response = http
+            .send_get_byte_headers(url, headers, context)
+            .await
+            .map_err(|_| ())?;
+        let status = response.status().as_u16();
+        let body = ProbeHttp::read_text(response, context)
+            .await
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or(Value::Null);
+        Ok((status, body))
+    };
+    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), task)
+        .await
+        .map_err(|_| ())?
+}
+async fn fetch_devin_plan_name(
+    http: &ProbeHttp,
+    origin: &str,
+    headers: &[(&str, Vec<u8>)],
+    organization: &str,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> String {
+    let started = std::time::Instant::now();
+    for url in devin_subscription_urls(origin, organization) {
+        let elapsed = started.elapsed().as_millis() as u64;
+        if elapsed >= timeout_ms {
+            break;
+        }
+        if let Ok((status, body)) =
+            devin_fetch_json(http, &url, headers, context, timeout_ms - elapsed).await
+            && (200..300).contains(&status)
+        {
+            let plan = parse_devin_subscription_plan(&body);
+            if !plan.is_empty() {
+                return plan;
+            }
+        }
+    }
+    String::new()
+}
+async fn fetch_devin_account_email(
+    http: &ProbeHttp,
+    origin: &str,
+    headers: &[(&str, Vec<u8>)],
+    internal_id: &str,
+    account_key: &str,
+    context: &ProbeContext,
+    cache: &DevinEmailCache,
+) -> String {
+    if internal_id.is_empty() {
+        return String::new();
+    }
+    let key = format!("devin-email:{account_key}");
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&key)
+        .filter(|c| c.expires_at > wall_now_ms())
+        .cloned()
+    {
+        return cached.email;
+    }
+    let url = format!("{origin}/api/users/current-membership");
+    let mut email = String::new();
+    if let Ok((status, body)) =
+        devin_fetch_json(http, &url, headers, context, DEVIN_MEMBERSHIP_TIMEOUT_MS).await
+        && (200..300).contains(&status)
+        && body
+            .get("org")
+            .and_then(|v| v.get("org_id"))
+            .and_then(Value::as_str)
+            == Some(internal_id)
+        && let Some(raw) = body
+            .get("user")
+            .and_then(|v| v.get("email"))
+            .and_then(Value::as_str)
+    {
+        email = trim_js(raw).to_string();
+    }
+    if !context.cancel.is_cancelled() {
+        cache.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            key,
+            DevinEmailCacheEntry {
+                email: email.clone(),
+                expires_at: wall_now_ms()
+                    + if email.is_empty() {
+                        DEVIN_EMAIL_RETRY_MS
+                    } else {
+                        DEVIN_EMAIL_TTL_MS
+                    },
+            },
+        );
+    }
+    email
+}
+fn devin_window(
+    kind: &str,
+    label: &str,
+    window: Option<DevinQuotaWindow>,
+    minutes: f64,
+) -> Option<Value> {
+    window.map(|w| json!({"kind":kind,"label":label,"usedPercent":number_json(w.used_percent),"resetsAt":w.resets_at,"windowMinutes":number_json(minutes),"showMeter":true}))
+}
+fn normalized_devin_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed devin row must normalize")
+}
+fn finish_devin_row(mut row: Value) -> Value {
+    if let Some(windows) = row.get_mut("windows").and_then(Value::as_array_mut) {
+        for window in windows {
+            if let Some(object) = window.as_object_mut() {
+                object.entry("productId").or_insert(json!("devin"));
+            }
+        }
+    }
+    row
+}
+fn devin_row(status: &str, updated_at: &str) -> Value {
+    finish_devin_row(normalized_devin_row(
+        json!({"provider":"devin","source":"web","status":status,"updatedAt":updated_at,"windows":[]}),
+    ))
+}
+async fn fetch_devin(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    email_cache: DevinEmailCache,
+    origin: String,
+    timeout_ms: u64,
+) -> ProbeOutcome {
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    let token = devin_bearer_token(&env, &request.config);
+    let organization = devin_organization(&env, &request.config);
+    if token.is_empty() || organization.is_empty() {
+        return ProbeOutcome::Rows(vec![devin_row("notConfigured", &updated_at)]);
+    }
+    let internal_id = devin_internal_organization_id(&organization);
+    let account_key = hash_key(&["devin", &token, &organization]);
+    let Some(headers) = devin_headers(&token, &internal_id) else {
+        return ProbeOutcome::Rows(vec![devin_row("unavailable", &updated_at)]);
+    };
+    let mut last_status = "unavailable";
+    let mut success = None;
+    for url in devin_quota_urls(&origin, &organization) {
+        match devin_fetch_json(&http, &url, &headers, &context, timeout_ms).await {
+            Ok((status, body)) if (200..300).contains(&status) => {
+                success = Some(body);
+                break;
+            }
+            Ok((status, body)) => {
+                if status == 401 || status == 403 {
+                    let status = if body.get("detail").and_then(Value::as_str)
+                        == Some("No organizations found for auth1 user")
+                    {
+                        "notConfigured"
+                    } else {
+                        "unauthorized"
+                    };
+                    return ProbeOutcome::Rows(vec![devin_row(status, &updated_at)]);
+                }
+                last_status = status_for_http(status);
+            }
+            Err(()) => return ProbeOutcome::Rows(vec![devin_row("unavailable", &updated_at)]),
+        }
+    }
+    let Some(body) = success else {
+        return ProbeOutcome::Rows(vec![devin_row(last_status, &updated_at)]);
+    };
+    let Ok(usage) = parse_devin_usage(&body, &organization) else {
+        return ProbeOutcome::Rows(vec![devin_row("unavailable", &updated_at)]);
+    };
+    let plan_name = usage.plan_name.clone();
+    let plan_future = async {
+        if plan_name.is_empty() {
+            fetch_devin_plan_name(
+                &http,
+                &origin,
+                &headers,
+                &organization,
+                &context,
+                timeout_ms,
+            )
+            .await
+        } else {
+            plan_name
+        }
+    };
+    let email_future = fetch_devin_account_email(
+        &http,
+        &origin,
+        &headers,
+        &internal_id,
+        &account_key,
+        &context,
+        &email_cache,
+    );
+    let (plan_name, account_email) = tokio::join!(plan_future, email_future);
+    let mut windows = Vec::new();
+    if let Some(w) = devin_window("daily", "Daily", usage.daily, 1440.0) {
+        windows.push(w);
+    }
+    if let Some(w) = devin_window("weekly", "Weekly", usage.weekly, 10080.0) {
+        windows.push(w);
+    }
+    if let Some(balance) = usage.overage_balance {
+        windows.push(json!({"kind":"billing","metric":"credits","label":"Extra usage balance","remaining":number_json(balance),"currency":"USD","showMeter":false}));
+    }
+    let mut input = Map::new();
+    input.insert("provider".into(), json!("devin"));
+    input.insert("accountKey".into(), json!(account_key));
+    input.insert("accountLabel".into(), json!(plan_name));
+    input.insert("planLabel".into(), json!(plan_name));
+    input.insert("accountName".into(), json!(usage.organization));
+    input.insert("accountEmail".into(), json!(account_email));
+    input.insert("source".into(), json!("web"));
+    input.insert("status".into(), json!("ok"));
+    input.insert("updatedAt".into(), json!(updated_at));
+    input.insert("windows".into(), Value::Array(windows));
+    if let Some(balance) = usage.overage_balance {
+        input.insert(
+            "balance".into(),
+            json!({"amount":number_json(balance),"currency":"USD"}),
+        );
+    }
+    ProbeOutcome::Rows(vec![finish_devin_row(normalized_devin_row(Value::Object(
+        input,
+    )))])
 }
 
 // ----- Copilot -----

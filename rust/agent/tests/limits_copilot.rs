@@ -800,17 +800,11 @@ async fn copilot_dispatch_registry_regression_and_unported_ids_stay_not_configur
         "kimi",
         "deepseek",
         "copilot",
+        "devin",
     ] {
         assert!(production(provider).is_some(), "{provider}");
     }
-    for provider in [
-        "claude",
-        "codex",
-        "devin",
-        "ollama",
-        "typesafe",
-        "thirdparty",
-    ] {
+    for provider in ["claude", "codex", "ollama", "typesafe", "thirdparty"] {
         assert!(production(provider).is_none(), "{provider}");
     }
 }

@@ -919,7 +919,7 @@ async fn qoder_dispatch_registry_regression_and_unported_ids_stay_not_configured
     ] {
         assert!(production(provider).is_some(), "{provider}");
     }
-    for provider in ["devin", "typesafe"] {
+    for provider in ["typesafe", "ollama"] {
         assert!(production(provider).is_none(), "{provider}");
     }
 

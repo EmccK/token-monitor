@@ -691,10 +691,11 @@ async fn deepseek_runtime_dispatch_and_ported_provider_registry_regression() {
         "kimi",
         "deepseek",
         "copilot",
+        "devin",
     ] {
         assert!(registry(id).is_some(), "{id}");
     }
-    for id in ["claude", "codex", "ollama", "typesafe", "devin"] {
+    for id in ["claude", "codex", "ollama", "typesafe"] {
         assert!(registry(id).is_none(), "{id}");
     }
     let dir = temp_dir("runtime");
