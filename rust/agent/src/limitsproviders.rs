@@ -4,7 +4,7 @@
 //! has been ported. Other catalog providers have no entry and therefore keep
 //! the driver's missing-fetcher `notConfigured` behavior unchanged.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
@@ -61,6 +61,13 @@ const WORKBUDDY_AI_ENDPOINT: &str = "https://www.workbuddy.ai";
 const WORKBUDDY_PERSONAL_PATH: &str = "/v2/billing/meter/get-user-resource";
 const WORKBUDDY_ENTERPRISE_PATH: &str = "/v2/billing/meter/get-enterprise-user-usage";
 const WORKBUDDY_FETCH_TIMEOUT_MS: u64 = 12_000;
+const KIMI_CODE_USAGES_URL: &str = "https://api.kimi.com/coding/v1/usages";
+const KIMI_WEB_USAGES_URL: &str =
+    "https://www.kimi.com/apiv2/kimi.gateway.billing.v1.BillingService/GetUsages";
+const KIMI_MEMBERSHIP_STATS_URL: &str =
+    "https://www.kimi.com/apiv2/kimi.gateway.membership.v2.MembershipService/GetSubscriptionStats";
+const KIMI_FETCH_TIMEOUT_MS: u64 = 12_000;
+const KIMI_MEMBERSHIP_GRACE_MS: u64 = 2_000;
 const WORKBUDDY_PERSONAL_RANGE_MS: i64 = 101 * 365 * 24 * 60 * 60 * 1000;
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
@@ -109,9 +116,15 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
         String::from(QODER_CN_ORIGIN),
     );
     let workbuddy = workbuddy_registry(
-        env,
+        env.clone(),
         String::from(WORKBUDDY_CN_ENDPOINT),
         String::from(WORKBUDDY_AI_ENDPOINT),
+    );
+    let kimi = kimi_registry(
+        env,
+        String::from(KIMI_CODE_USAGES_URL),
+        String::from(KIMI_WEB_USAGES_URL),
+        String::from(KIMI_MEMBERSHIP_STATS_URL),
     );
     Arc::new(move |provider| {
         openrouter(provider)
@@ -125,6 +138,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| mistral(provider))
             .or_else(|| qoder(provider))
             .or_else(|| workbuddy(provider))
+            .or_else(|| kimi(provider))
     })
 }
 
@@ -7463,6 +7477,1219 @@ async fn fetch_workbuddy(
     ))
 }
 
+/// Endpoint-injectable construction used by the local HTTP fixture tests.
+/// Production uses the constants above; this is not a user-facing override.
+pub fn kimi_registry(
+    env: HashMap<String, String>,
+    code_usages_url: String,
+    web_usages_url: String,
+    membership_stats_url: String,
+) -> LimitsFetcherRegistry {
+    kimi_registry_with_timeouts(
+        env,
+        code_usages_url,
+        web_usages_url,
+        membership_stats_url,
+        KIMI_FETCH_TIMEOUT_MS,
+        KIMI_MEMBERSHIP_GRACE_MS,
+    )
+}
+
+pub fn kimi_registry_with_timeouts(
+    env: HashMap<String, String>,
+    code_usages_url: String,
+    web_usages_url: String,
+    membership_stats_url: String,
+    fetch_timeout_ms: u64,
+    membership_grace_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_follow_redirect();
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let code_usages_url = code_usages_url.clone();
+        let web_usages_url = web_usages_url.clone();
+        let membership_stats_url = membership_stats_url.clone();
+        Box::pin(async move {
+            fetch_kimi(
+                request,
+                context,
+                env,
+                http,
+                KimiProbeConfig {
+                    code_usages_url,
+                    web_usages_url,
+                    membership_stats_url,
+                    fetch_timeout_ms,
+                    membership_grace_ms,
+                },
+            )
+            .await
+        })
+    });
+    registry_from_fetchers(vec![("kimi", fetcher)])
+}
+
+struct KimiProbeConfig {
+    code_usages_url: String,
+    web_usages_url: String,
+    membership_stats_url: String,
+    fetch_timeout_ms: u64,
+    membership_grace_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KimiFailure {
+    status: &'static str,
+}
+
+impl KimiFailure {
+    fn unavailable() -> Self {
+        Self {
+            status: "unavailable",
+        }
+    }
+    fn http(status: u16) -> Self {
+        Self {
+            status: match status {
+                401 | 403 => "unauthorized",
+                429 => "sourceRateLimited",
+                _ => "unavailable",
+            },
+        }
+    }
+}
+
+fn kimi_secret(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_str)
+        .and_then(|text| clean_secret(Some(text)))
+        .unwrap_or_default()
+}
+
+fn kimi_token(env: &HashMap<String, String>, config: &Value) -> String {
+    let explicit = kimi_secret(config.get("kimiApiKey"));
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    clean_secret(env.get("KIMI_CODE_API_KEY").map(String::as_str)).unwrap_or_default()
+}
+
+fn kimi_simple_fold_eq(char: char, ascii: char) -> bool {
+    char == ascii
+        || char.to_lowercase().to_string() == ascii.to_string()
+        || (ascii == 'k' && char == '\u{212a}')
+        || (ascii == 's' && char == '\u{17f}')
+}
+
+fn kimi_starts_with_word(text: &str, word: &str) -> Option<usize> {
+    let mut index = 0usize;
+    for expected in word.chars() {
+        let char = text.get(index..)?.chars().next()?;
+        if !kimi_simple_fold_eq(char, expected) {
+            return None;
+        }
+        index += char.len_utf8();
+    }
+    Some(index)
+}
+
+fn consume_kimi_regex_whitespace(text: &str, start: usize) -> usize {
+    let mut index = start;
+    while let Some(char) = text.get(index..).and_then(|rest| rest.chars().next()) {
+        if !js_whitespace(char) {
+            break;
+        }
+        index += char.len_utf8();
+    }
+    index
+}
+
+fn strip_kimi_authorization_prefix(text: &str) -> &str {
+    let Some(mut index) = kimi_starts_with_word(text, "authorization") else {
+        return text;
+    };
+    index = consume_kimi_regex_whitespace(text, index);
+    if text.get(index..).is_none_or(|rest| !rest.starts_with(':')) {
+        return text;
+    }
+    index += 1;
+    index = consume_kimi_regex_whitespace(text, index);
+    &text[index..]
+}
+
+fn strip_kimi_bearer_prefix(text: &str) -> &str {
+    let Some(mut index) = kimi_starts_with_word(text, "bearer") else {
+        return text;
+    };
+    let whitespace_start = index;
+    index = consume_kimi_regex_whitespace(text, index);
+    if index == whitespace_start {
+        text
+    } else {
+        &text[index..]
+    }
+}
+
+fn kimi_cookie_prefix_or_curl(text: &str) -> bool {
+    if let Some(mut index) = kimi_starts_with_word(text, "cookie") {
+        index = consume_kimi_regex_whitespace(text, index);
+        if text.get(index..).is_some_and(|rest| rest.starts_with(':')) {
+            return true;
+        }
+    }
+    if let Some(mut index) = kimi_starts_with_word(text, "curl") {
+        index = consume_kimi_regex_whitespace(text, index);
+        return index != "curl".len();
+    }
+    false
+}
+
+fn kimi_storage_token(text: &str) -> Option<String> {
+    let mut index = kimi_starts_with_word(text, "access_token")?;
+    index = consume_kimi_regex_whitespace(text, index);
+    if !text.get(index..)?.starts_with('=') {
+        return None;
+    }
+    index += 1;
+    index = consume_kimi_regex_whitespace(text, index);
+    let token = &text[index..];
+    if token.is_empty()
+        || token
+            .chars()
+            .any(|char| char == ';' || char == '\'' || char == '"' || js_whitespace(char))
+    {
+        return None;
+    }
+    Some(trim_js(token).to_string())
+}
+
+fn kimi_auth_cookie_token(text: &str) -> Option<String> {
+    let mut candidates = vec![0usize];
+    for (index, char) in text.char_indices() {
+        if char == ';' || js_whitespace(char) {
+            candidates.push(index + char.len_utf8());
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    for start in candidates {
+        let Some(mut index) = kimi_starts_with_word(&text[start..], "kimi-auth") else {
+            continue;
+        };
+        index += start;
+        if !text.get(index..).is_some_and(|rest| rest.starts_with('=')) {
+            continue;
+        }
+        index += 1;
+        let tail = &text[index..];
+        let mut end = tail.len();
+        for (relative, char) in tail.char_indices() {
+            if char == ';' || char == '\'' || char == '"' || js_whitespace(char) {
+                end = relative;
+                break;
+            }
+        }
+        let token = &tail[..end];
+        if !token.is_empty() {
+            return Some(trim_js(token).to_string());
+        }
+    }
+    None
+}
+
+fn normalize_kimi_web_token_value(value: Option<&Value>) -> String {
+    let Some(raw) = value
+        .and_then(Value::as_str)
+        .and_then(|text| clean_secret(Some(text)))
+    else {
+        return String::new();
+    };
+    let stripped = trim_js(strip_kimi_bearer_prefix(strip_kimi_authorization_prefix(
+        &raw,
+    )));
+    if stripped.is_empty() {
+        return String::new();
+    }
+    if let Some(token) = kimi_storage_token(stripped) {
+        return trim_js(&token).to_string();
+    }
+    if let Some(token) = kimi_auth_cookie_token(stripped) {
+        return trim_js(&token).to_string();
+    }
+    if kimi_cookie_prefix_or_curl(stripped) || stripped.contains(';') {
+        return String::new();
+    }
+    String::from(stripped)
+}
+
+fn kimi_web_token(env: &HashMap<String, String>, config: &Value) -> String {
+    let explicit = normalize_kimi_web_token_value(config.get("kimiWebAccessToken"));
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    for name in ["KIMI_AUTH_TOKEN", "KIMI_MANUAL_COOKIE"] {
+        let token = normalize_kimi_web_token_value(
+            env.get(name)
+                .map(|value| Value::String(value.clone()))
+                .as_ref(),
+        );
+        if !token.is_empty() {
+            return token;
+        }
+    }
+    String::new()
+}
+
+fn kimi_number_or_null(value: Option<&Value>) -> Option<f64> {
+    zai_number_or_null(value)
+}
+
+fn kimi_pick_number(object: Option<&Value>, keys: &[&str]) -> Option<f64> {
+    let object = object?;
+    for key in keys {
+        if let Some(number) = kimi_number_or_null(object.get(*key)) {
+            return Some(number);
+        }
+    }
+    None
+}
+
+fn kimi_pick_string<'a>(object: Option<&'a Value>, keys: &[&str]) -> Option<&'a str> {
+    let object = object?;
+    for key in keys {
+        if let Some(text) = object.get(*key).and_then(Value::as_str)
+            && !text.trim().is_empty()
+        {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn kimi_pick_raw<'a>(object: Option<&'a Value>, keys: &[&str]) -> Option<&'a Value> {
+    let object = object?;
+    for key in keys {
+        let value = object.get(*key);
+        if value.is_some_and(|value| !value.is_null() && value.as_str() != Some("")) {
+            return value;
+        }
+    }
+    None
+}
+
+fn kimi_first_array<'a>(body: Option<&'a Value>, keys: &[&str]) -> Option<&'a [Value]> {
+    for key in keys {
+        if let Some(array) = body
+            .and_then(|body| body.get(*key))
+            .and_then(Value::as_array)
+        {
+            return Some(array);
+        }
+    }
+    None
+}
+
+fn kimi_first_object<'a>(entry: Option<&'a Value>, keys: &[&str]) -> Option<&'a Value> {
+    for key in keys {
+        if let Some(value) = entry.and_then(|entry| entry.get(*key))
+            && (value.is_object() || value.is_array())
+        {
+            return Some(value);
+        }
+    }
+    entry
+}
+
+fn kimi_object_at<'a>(body: Option<&'a Value>, keys: &[&str]) -> Option<&'a Value> {
+    for key in keys {
+        if let Some(value) = body.and_then(|body| body.get(*key))
+            && value.is_object()
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn kimi_clamp_percent(value: f64) -> f64 {
+    value.clamp(0.0, 100.0)
+}
+
+fn kimi_used_percent_from_detail(detail: Option<&Value>) -> Option<f64> {
+    const USED: [&str; 9] = [
+        "used",
+        "usedValue",
+        "used_value",
+        "usedAmount",
+        "used_amount",
+        "currentValue",
+        "current_value",
+        "consumed",
+        "consumedValue",
+    ];
+    const LIMIT: [&str; 10] = [
+        "limit",
+        "limitValue",
+        "limit_value",
+        "total",
+        "totalValue",
+        "total_value",
+        "quota",
+        "quotaValue",
+        "quota_value",
+        "max",
+    ];
+    const REMAINING: [&str; 3] = ["remaining", "remainingValue", "remaining_value"];
+    const PERCENT: [&str; 6] = [
+        "percent",
+        "percentage",
+        "usedPercent",
+        "used_percent",
+        "usagePercentage",
+        "usage_percentage",
+    ];
+    // The JS list has two more limit aliases after max; keeping the complete
+    // key order matters when several spellings coexist.
+    const LIMIT_EXTRA: [&str; 2] = ["maxValue", "max_value"];
+    const CONSUMED_EXTRA: [&str; 1] = ["consumed_value"];
+    let mut used_keys = Vec::from(USED);
+    used_keys.extend(CONSUMED_EXTRA);
+    let mut limit_keys = Vec::from(LIMIT);
+    limit_keys.extend(LIMIT_EXTRA);
+    let used = kimi_pick_number(detail, &used_keys);
+    let limit = kimi_pick_number(detail, &limit_keys);
+    if let (Some(used), Some(limit)) = (used, limit)
+        && limit > 0.0
+    {
+        return Some(kimi_clamp_percent(used / limit * 100.0));
+    }
+    let remaining = kimi_pick_number(detail, &REMAINING);
+    if let (Some(limit), Some(remaining)) = (limit, remaining)
+        && limit > 0.0
+    {
+        return Some(kimi_clamp_percent((limit - remaining) / limit * 100.0));
+    }
+    kimi_pick_number(detail, &PERCENT).map(kimi_clamp_percent)
+}
+
+fn kimi_window_minutes(duration: Option<f64>, time_unit: Option<&str>) -> Option<f64> {
+    let amount = duration.filter(|amount| *amount > 0.0)?;
+    let unit = time_unit.unwrap_or_default().trim().to_uppercase();
+    if unit.contains("MIN") {
+        Some(amount)
+    } else if unit.contains("HOUR") {
+        Some(amount * 60.0)
+    } else if unit.contains("DAY") {
+        Some(amount * 24.0 * 60.0)
+    } else if unit.contains("WEEK") {
+        Some(amount * 7.0 * 24.0 * 60.0)
+    } else if unit.contains("MONTH") {
+        Some(amount * 30.0 * 24.0 * 60.0)
+    } else {
+        None
+    }
+}
+
+fn kimi_classify_window(minutes: Option<f64>) -> &'static str {
+    if minutes.is_some_and(|minutes| minutes <= 6.0 * 60.0) {
+        "session"
+    } else {
+        "weekly"
+    }
+}
+
+fn kimi_classify_usage_name(name: &str) -> &'static str {
+    let lower = name.to_lowercase();
+    if lower.contains("hour")
+        || lower.contains("小时")
+        || lower.contains("時間")
+        || lower.contains("시간")
+    {
+        "session"
+    } else {
+        "weekly"
+    }
+}
+
+fn kimi_kind_label(kind: &str) -> &'static str {
+    if kind == "session" {
+        "5-hour"
+    } else {
+        "Weekly"
+    }
+}
+
+#[derive(Clone)]
+struct KimiWindowDraft {
+    kind: &'static str,
+    label: String,
+    used_percent: f64,
+    window_minutes: Option<f64>,
+    resets_at: Option<String>,
+    detail: String,
+}
+
+impl KimiWindowDraft {
+    fn as_value(&self) -> Value {
+        let mut object = Map::new();
+        object.insert(String::from("kind"), json!(self.kind));
+        object.insert(String::from("label"), json!(self.label));
+        object.insert(String::from("usedPercent"), number_json(self.used_percent));
+        object.insert(
+            String::from("remainingPercent"),
+            number_json(kimi_clamp_percent(100.0 - self.used_percent)),
+        );
+        if let Some(minutes) = self.window_minutes {
+            object.insert(String::from("windowMinutes"), number_json(minutes));
+        }
+        if let Some(resets_at) = &self.resets_at {
+            object.insert(String::from("resetsAt"), json!(resets_at));
+        }
+        if !self.detail.is_empty() {
+            object.insert(String::from("detail"), json!(self.detail));
+        }
+        object.insert(String::from("showMeter"), json!(true));
+        Value::Object(object)
+    }
+}
+
+fn kimi_entry_draft(entry: &Value) -> Option<KimiWindowDraft> {
+    const DETAIL: [&str; 3] = ["detail", "usage", "quota"];
+    const WINDOW: [&str; 6] = [
+        "window",
+        "period",
+        "rateLimit",
+        "rate_limit",
+        "timeWindow",
+        "time_window",
+    ];
+    const DURATION: [&str; 6] = [
+        "duration",
+        "windowDuration",
+        "window_duration",
+        "size",
+        "value",
+        "length",
+    ];
+    const UNIT: [&str; 5] = ["timeUnit", "time_unit", "unit", "windowUnit", "window_unit"];
+    const RESET: [&str; 4] = ["resetTime", "reset_time", "resetAt", "reset_at"];
+    let detail = kimi_first_object(Some(entry), &DETAIL);
+    let used_percent = kimi_used_percent_from_detail(detail)?;
+    let window = kimi_first_object(Some(entry), &WINDOW);
+    let duration = kimi_pick_number(window, &DURATION);
+    let time_unit = kimi_pick_string(window, &UNIT);
+    let reset = kimi_pick_raw(detail, &RESET).or_else(|| kimi_pick_raw(window, &RESET));
+    Some(KimiWindowDraft {
+        kind: "weekly",
+        label: String::new(),
+        used_percent,
+        window_minutes: kimi_window_minutes(duration, time_unit),
+        resets_at: zai_to_iso(reset),
+        detail: String::new(),
+    })
+}
+
+fn kimi_classify_pair(entries: Vec<KimiWindowDraft>) -> Vec<KimiWindowDraft> {
+    let mut entries = entries;
+    let first_minutes = entries[0].window_minutes;
+    let second_minutes = entries[1].window_minutes;
+    if first_minutes.is_some()
+        && second_minutes.is_some()
+        && kimi_classify_window(first_minutes) != kimi_classify_window(second_minutes)
+    {
+        entries[0].kind = kimi_classify_window(first_minutes);
+        entries[1].kind = kimi_classify_window(second_minutes);
+        return entries;
+    }
+    if first_minutes.is_some() || second_minutes.is_some() {
+        let swap = second_minutes.is_none()
+            || first_minutes
+                .is_some_and(|first| second_minutes.is_some_and(|second| first <= second));
+        if !swap {
+            entries.swap(0, 1);
+        }
+    }
+    entries[0].kind = "session";
+    entries[1].kind = "weekly";
+    entries
+}
+
+fn kimi_raw_ratio_percent(value: Option<&Value>) -> Option<f64> {
+    let ratio = kimi_number_or_null(value)?;
+    (ratio >= 0.0).then_some(ratio * 100.0)
+}
+
+fn kimi_ratio_percent(value: Option<&Value>) -> Option<f64> {
+    kimi_raw_ratio_percent(value).map(kimi_clamp_percent)
+}
+
+fn kimi_nullish_or<'a>(first: Option<&'a Value>, second: Option<&'a Value>) -> Option<&'a Value> {
+    if first.is_some_and(|value| !value.is_null()) {
+        first
+    } else {
+        second
+    }
+}
+
+fn kimi_ratio_label(value: f64) -> String {
+    // Number(value.toFixed(2)).toString(): nearest centesimal, then ECMAScript
+    // shortest-round-trip spelling rather than a fixed two-decimal string.
+    let scaled = (value * 100.0).round() / 100.0;
+    jssemantics::number_to_string(if scaled == 0.0 { 0.0 } else { scaled })
+}
+
+fn kimi_monthly_draft(
+    total: Option<&Value>,
+    code: Option<&Value>,
+    resets_key_camel_first: bool,
+) -> Option<KimiWindowDraft> {
+    let ratio = kimi_nullish_or(
+        total.and_then(|value| value.get("used_ratio")),
+        total.and_then(|value| value.get("usedRatio")),
+    );
+    let raw_used = kimi_raw_ratio_percent(ratio)?;
+    let code_ratio = kimi_nullish_or(
+        code.and_then(|value| value.get("used_ratio")),
+        code.and_then(|value| value.get("usedRatio")),
+    );
+    let raw_code = kimi_raw_ratio_percent(code_ratio);
+    let safe_code = raw_code.map(|code| code.min(raw_used));
+    let detail = safe_code.map_or(String::new(), |code| {
+        format!(
+            "Kimi {}% · Code {}%",
+            kimi_ratio_label((raw_used - code).max(0.0)),
+            kimi_ratio_label(code)
+        )
+    });
+    let reset = if resets_key_camel_first {
+        kimi_nullish_or(
+            total.and_then(|value| value.get("resetTime")),
+            total.and_then(|value| value.get("reset_time")),
+        )
+    } else {
+        kimi_nullish_or(
+            total.and_then(|value| value.get("reset_time")),
+            total.and_then(|value| value.get("resetTime")),
+        )
+    };
+    Some(KimiWindowDraft {
+        kind: "billing",
+        label: String::from("Monthly"),
+        used_percent: kimi_clamp_percent(raw_used),
+        window_minutes: None,
+        resets_at: zai_to_iso(reset),
+        detail,
+    })
+}
+
+fn parse_kimi_usage(raw_body: &Value) -> Vec<KimiWindowDraft> {
+    let body = if raw_body.get("data").is_some_and(Value::is_object) {
+        raw_body.get("data").expect("data")
+    } else {
+        raw_body
+    };
+    let mut windows = Vec::<KimiWindowDraft>::new();
+    let mut seen = HashSet::new();
+    if let Some(usage) = body.get("usage").filter(|value| value.is_object())
+        && let Some(used_percent) = kimi_used_percent_from_detail(Some(usage))
+    {
+        let name = kimi_pick_string(Some(usage), &["name", "label", "title"]).unwrap_or_default();
+        let kind = kimi_classify_usage_name(name);
+        windows.push(KimiWindowDraft {
+            kind,
+            label: if trim_js(name).is_empty() {
+                String::from(kimi_kind_label(kind))
+            } else {
+                trim_js(name).to_string()
+            },
+            used_percent,
+            window_minutes: (kind == "weekly").then_some(7.0 * 24.0 * 60.0),
+            resets_at: zai_to_iso(kimi_pick_raw(
+                Some(usage),
+                &["reset_at", "resetAt", "resetTime", "reset_time"],
+            )),
+            detail: String::new(),
+        });
+        seen.insert(kind);
+    }
+
+    const ARRAYS: [&str; 6] = [
+        "limits",
+        "limitInfos",
+        "limit_infos",
+        "rateLimits",
+        "rate_limits",
+        "windows",
+    ];
+    let entries = kimi_first_array(Some(body), &ARRAYS)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(kimi_entry_draft)
+        .collect::<Vec<_>>();
+    let classified = if entries.len() == 2 {
+        kimi_classify_pair(entries)
+    } else {
+        entries
+            .into_iter()
+            .map(|mut entry| {
+                entry.kind = kimi_classify_window(entry.window_minutes);
+                entry
+            })
+            .collect()
+    };
+    for mut entry in classified {
+        if seen.contains(entry.kind) {
+            continue;
+        }
+        seen.insert(entry.kind);
+        entry.label = String::from(kimi_kind_label(entry.kind));
+        windows.push(entry);
+    }
+
+    let pools = kimi_object_at(Some(body), &["usages"]);
+    if !seen.contains("session")
+        && let Some(source) = kimi_object_at(pools, &["limit_5h"])
+    {
+        let ratio = kimi_nullish_or(source.get("used_ratio"), source.get("usedRatio"));
+        if let Some(used_percent) = kimi_ratio_percent(ratio) {
+            windows.push(KimiWindowDraft {
+                kind: "session",
+                label: String::from("5-hour"),
+                used_percent,
+                window_minutes: Some(300.0),
+                resets_at: zai_to_iso(kimi_nullish_or(
+                    source.get("reset_time"),
+                    source.get("resetTime"),
+                )),
+                detail: String::new(),
+            });
+            seen.insert("session");
+        }
+    }
+    if !seen.contains("billing")
+        && let Some(monthly) = kimi_monthly_draft(
+            kimi_object_at(pools, &["limit_month_total"]),
+            kimi_object_at(pools, &["limit_month_code"]),
+            false,
+        )
+    {
+        windows.push(monthly);
+    }
+    windows
+}
+
+fn kimi_membership_rate_window(
+    body: Option<&Value>,
+    keys: &[&str],
+    kind: &'static str,
+    label: &str,
+    minutes: f64,
+) -> Option<KimiWindowDraft> {
+    let source = kimi_object_at(body, keys)?;
+    if source.get("enabled") == Some(&Value::Bool(false)) {
+        return None;
+    }
+    let ratio = kimi_nullish_or(
+        source.get("ratio"),
+        kimi_nullish_or(source.get("usedRatio"), source.get("used_ratio")),
+    );
+    let used_percent = kimi_ratio_percent(ratio)?;
+    let reset = kimi_nullish_or(
+        source.get("resetTime"),
+        kimi_nullish_or(
+            source.get("reset_time"),
+            kimi_nullish_or(source.get("resetAt"), source.get("reset_at")),
+        ),
+    );
+    Some(KimiWindowDraft {
+        kind,
+        label: String::from(label),
+        used_percent,
+        window_minutes: Some(minutes),
+        resets_at: zai_to_iso(reset),
+        detail: String::new(),
+    })
+}
+
+fn parse_kimi_membership_stats(raw_body: &Value) -> Vec<KimiWindowDraft> {
+    let body = if raw_body.get("data").is_some_and(Value::is_object) {
+        raw_body.get("data").expect("data")
+    } else {
+        raw_body
+    };
+    let mut windows = Vec::new();
+    if let Some(session) = kimi_membership_rate_window(
+        Some(body),
+        &[
+            "ratelimitCode5h",
+            "ratelimit_code_5h",
+            "ratelimit5h",
+            "ratelimit_5h",
+        ],
+        "session",
+        "5-hour",
+        300.0,
+    ) {
+        windows.push(session);
+    }
+    if let Some(weekly) = kimi_membership_rate_window(
+        Some(body),
+        &[
+            "ratelimitCode7d",
+            "ratelimit_code_7d",
+            "ratelimit7d",
+            "ratelimit_7d",
+        ],
+        "weekly",
+        "Weekly",
+        7.0 * 24.0 * 60.0,
+    ) {
+        windows.push(weekly);
+    }
+    let balance = kimi_object_at(Some(body), &["subscriptionBalance", "subscription_balance"]);
+    if let Some(balance) = balance {
+        let feature = balance
+            .get("feature")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let kind = balance
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if (feature.is_empty() || feature == "FEATURE_OMNI")
+            && (kind.is_empty() || kind == "SUBSCRIPTION")
+        {
+            let ratio = kimi_nullish_or(
+                balance.get("amountUsedRatio"),
+                balance.get("amount_used_ratio"),
+            );
+            if let Some(raw_used) = kimi_raw_ratio_percent(ratio) {
+                let code_ratio = kimi_nullish_or(
+                    balance.get("kimiCodeUsedRatio"),
+                    balance.get("kimi_code_used_ratio"),
+                );
+                let raw_code = kimi_raw_ratio_percent(code_ratio);
+                let safe_code = raw_code.map(|code| code.min(raw_used));
+                let detail = safe_code.map_or(String::new(), |code| {
+                    format!(
+                        "Kimi {}% · Code {}%",
+                        kimi_ratio_label((raw_used - code).max(0.0)),
+                        kimi_ratio_label(code)
+                    )
+                });
+                windows.push(KimiWindowDraft {
+                    kind: "billing",
+                    label: String::from("Monthly"),
+                    used_percent: kimi_clamp_percent(raw_used),
+                    window_minutes: None,
+                    resets_at: zai_to_iso(kimi_nullish_or(
+                        balance.get("expireTime"),
+                        balance.get("expire_time"),
+                    )),
+                    detail,
+                });
+            }
+        }
+    }
+    windows
+}
+
+fn parse_kimi_web_usage(raw_body: &Value) -> Vec<KimiWindowDraft> {
+    let body = if raw_body.get("data").is_some_and(Value::is_object) {
+        raw_body.get("data").expect("data")
+    } else {
+        raw_body
+    };
+    let Some(coding) = body
+        .get("usages")
+        .and_then(Value::as_array)
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry.get("scope") == Some(&json!("FEATURE_CODING")))
+        })
+    else {
+        return Vec::new();
+    };
+    let mut input = Map::new();
+    input.insert(
+        String::from("usage"),
+        coding.get("detail").cloned().unwrap_or(Value::Null),
+    );
+    input.insert(
+        String::from("limits"),
+        coding.get("limits").cloned().unwrap_or(Value::Null),
+    );
+    parse_kimi_usage(&Value::Object(input))
+}
+
+fn merge_kimi_windows(groups: &[Vec<KimiWindowDraft>]) -> Vec<KimiWindowDraft> {
+    let mut by_kind: HashMap<&'static str, KimiWindowDraft> = HashMap::new();
+    for group in groups {
+        for window in group {
+            by_kind.entry(window.kind).or_insert_with(|| window.clone());
+        }
+    }
+    ["session", "weekly", "billing"]
+        .into_iter()
+        .filter_map(|kind| by_kind.get(kind).cloned())
+        .collect()
+}
+
+fn kimi_base64url_value(byte: u8) -> Option<u32> {
+    stepfun_base64url_value(byte)
+}
+
+fn kimi_base64url_decode(text: &str) -> Option<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut accumulator = 0u32;
+    let mut bits = 0u32;
+    for byte in text.bytes() {
+        let value = kimi_base64url_value(byte)?;
+        accumulator = (accumulator << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            output.push((accumulator >> bits) as u8);
+            accumulator &= (1u32 << bits) - 1;
+        }
+    }
+    Some(output)
+}
+
+fn kimi_jwt_session_headers(token: &str) -> Vec<(&'static str, String)> {
+    let parts = token.split('.').collect::<Vec<_>>();
+    if parts.len() != 3 {
+        return Vec::new();
+    }
+    let Some(decoded) = kimi_base64url_decode(parts[1]) else {
+        return Vec::new();
+    };
+    let Ok(payload) = serde_json::from_slice::<Value>(&decoded) else {
+        return Vec::new();
+    };
+    let mut headers = Vec::new();
+    for (key, header) in [
+        ("device_id", "x-msh-device-id"),
+        ("ssid", "x-msh-session-id"),
+        ("sub", "x-traffic-id"),
+    ] {
+        if let Some(value) = payload.get(key).filter(|value| jssemantics::truthy(value)) {
+            headers.push((header, jssemantics::string_convert(value)));
+        }
+    }
+    headers
+}
+
+fn kimi_web_headers(token: &str) -> Option<Vec<(&'static str, Vec<u8>)>> {
+    let timezone = crate::scan::system_time_zone();
+    let mut values: Vec<(&'static str, String)> = vec![
+        ("authorization", format!("Bearer {token}")),
+        ("cookie", format!("kimi-auth={token}")),
+        ("content-type", String::from("application/json")),
+        ("accept", String::from("application/json")),
+        ("origin", String::from("https://www.kimi.com")),
+        ("referer", String::from("https://www.kimi.com/code/console")),
+        ("connect-protocol-version", String::from("1")),
+        ("x-language", String::from("en-US")),
+        ("x-msh-platform", String::from("web")),
+        ("user-agent", String::from(BROWSER_USER_AGENT)),
+    ];
+    if !timezone.is_empty() {
+        values.push(("r-timezone", timezone));
+    }
+    values.extend(kimi_jwt_session_headers(token));
+    let mut headers = Vec::new();
+    for (name, value) in values {
+        headers.push((name, js_byte_string(&value)?));
+    }
+    Some(headers)
+}
+
+fn kimi_code_headers(key: &str) -> Option<Vec<(&'static str, Vec<u8>)>> {
+    Some(vec![
+        ("authorization", js_byte_string(&format!("Bearer {key}"))?),
+        ("accept", b"application/json".to_vec()),
+    ])
+}
+
+async fn kimi_get_json(
+    http: &ProbeHttp,
+    url: &str,
+    headers: &[(&str, Vec<u8>)],
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<Value, KimiFailure> {
+    if context.cancel.is_cancelled() {
+        return Err(KimiFailure::unavailable());
+    }
+    let task = async {
+        let response = http
+            .send_get_byte_headers(url, headers, context)
+            .await
+            .map_err(|_| KimiFailure::unavailable())?;
+        if !response.status().is_success() {
+            return Err(KimiFailure::http(response.status().as_u16()));
+        }
+        ProbeHttp::read_json(response, context)
+            .await
+            .map_err(|_| KimiFailure::unavailable())
+    };
+    tokio::time::timeout(tokio::time::Duration::from_millis(timeout_ms), task)
+        .await
+        .map_err(|_| KimiFailure::unavailable())?
+}
+
+async fn kimi_post_json(
+    http: &ProbeHttp,
+    url: &str,
+    headers: &[(&str, Vec<u8>)],
+    body: String,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<Value, KimiFailure> {
+    if context.cancel.is_cancelled() {
+        return Err(KimiFailure::unavailable());
+    }
+    let task = async {
+        let response = http
+            .send_post_json_byte_headers(url, headers, body, context)
+            .await
+            .map_err(|_| KimiFailure::unavailable())?;
+        if !response.status().is_success() {
+            return Err(KimiFailure::http(response.status().as_u16()));
+        }
+        ProbeHttp::read_json(response, context)
+            .await
+            .map_err(|_| KimiFailure::unavailable())
+    };
+    tokio::time::timeout(tokio::time::Duration::from_millis(timeout_ms), task)
+        .await
+        .map_err(|_| KimiFailure::unavailable())?
+}
+
+async fn fetch_kimi_code_windows(
+    http: &ProbeHttp,
+    key: &str,
+    config: &KimiProbeConfig,
+    context: &ProbeContext,
+) -> Result<Vec<KimiWindowDraft>, KimiFailure> {
+    let Some(headers) = kimi_code_headers(key) else {
+        return Err(KimiFailure::unavailable());
+    };
+    let body = kimi_get_json(
+        http,
+        &config.code_usages_url,
+        &headers,
+        context,
+        config.fetch_timeout_ms,
+    )
+    .await?;
+    Ok(parse_kimi_usage(&body))
+}
+
+async fn fetch_kimi_web_windows(
+    http: &ProbeHttp,
+    token: &str,
+    config: &KimiProbeConfig,
+    context: &ProbeContext,
+) -> (Vec<KimiWindowDraft>, Vec<KimiFailure>) {
+    let Some(headers) = kimi_web_headers(token) else {
+        return (
+            Vec::new(),
+            vec![KimiFailure::unavailable(), KimiFailure::unavailable()],
+        );
+    };
+    let membership_cancel = context.cancel.linked_child();
+    let membership_context = ProbeContext {
+        report_retry_after: context.report_retry_after.clone(),
+        cancel: membership_cancel.clone(),
+    };
+    let usage_context = ProbeContext {
+        report_retry_after: context.report_retry_after.clone(),
+        cancel: context.cancel.clone(),
+    };
+    let membership_http = http.clone();
+    let membership_url = config.membership_stats_url.clone();
+    let membership_headers = headers.clone();
+    let timeout = config.fetch_timeout_ms;
+    let membership_task = tokio::spawn(async move {
+        kimi_post_json(
+            &membership_http,
+            &membership_url,
+            &membership_headers,
+            String::from("{}"),
+            &membership_context,
+            timeout,
+        )
+        .await
+    });
+    let usage_http = http.clone();
+    let usage_url = config.web_usages_url.clone();
+    let usage_headers = headers;
+    let usage_task = tokio::spawn(async move {
+        kimi_post_json(
+            &usage_http,
+            &usage_url,
+            &usage_headers,
+            String::from("{\"scope\":[\"FEATURE_CODING\"]}"),
+            &usage_context,
+            timeout,
+        )
+        .await
+    });
+
+    let membership = tokio::select! {
+        result = membership_task => Some(result.unwrap_or(Err(KimiFailure::unavailable()))),
+        () = tokio::time::sleep(tokio::time::Duration::from_millis(config.membership_grace_ms)) => {
+            membership_cancel.cancel();
+            None
+        }
+    };
+    let usage = usage_task.await.unwrap_or(Err(KimiFailure::unavailable()));
+
+    let membership_windows = match membership {
+        Some(Ok(ref body)) => parse_kimi_membership_stats(body),
+        _ => Vec::new(),
+    };
+    let usage_windows = match usage {
+        Ok(ref body) => parse_kimi_web_usage(body),
+        Err(_) => Vec::new(),
+    };
+    let mut errors = Vec::new();
+    if let Some(Err(error)) = membership {
+        errors.push(error);
+    }
+    if let Err(error) = usage {
+        errors.push(error);
+    }
+    (
+        merge_kimi_windows(&[usage_windows, membership_windows]),
+        errors,
+    )
+}
+
+fn kimi_failure_status(errors: &[KimiFailure]) -> &'static str {
+    if errors.iter().any(|error| error.status == "unauthorized") {
+        "unauthorized"
+    } else if errors
+        .iter()
+        .any(|error| error.status == "sourceRateLimited")
+    {
+        "sourceRateLimited"
+    } else {
+        "unavailable"
+    }
+}
+
+fn normalized_kimi_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed kimi row must normalize")
+}
+
+fn finish_kimi_row(mut row: Value) -> Value {
+    if let Some(windows) = row.get_mut("windows").and_then(Value::as_array_mut) {
+        for window in windows {
+            if let Some(object) = window.as_object_mut()
+                && !object.contains_key("productId")
+            {
+                object.insert(String::from("productId"), json!("kimi"));
+            }
+        }
+    }
+    row
+}
+
+fn kimi_row(
+    status: &str,
+    updated_at: &str,
+    source: &str,
+    account_key: &str,
+    windows: Vec<KimiWindowDraft>,
+) -> Value {
+    let mut input = Map::new();
+    input.insert(String::from("provider"), json!("kimi"));
+    if !account_key.is_empty() {
+        input.insert(String::from("accountKey"), json!(account_key));
+    }
+    input.insert(String::from("source"), json!(source));
+    input.insert(String::from("status"), json!(status));
+    input.insert(String::from("updatedAt"), json!(updated_at));
+    input.insert(
+        String::from("windows"),
+        Value::Array(windows.iter().map(KimiWindowDraft::as_value).collect()),
+    );
+    finish_kimi_row(normalized_kimi_row(Value::Object(input)))
+}
+
+async fn fetch_kimi(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    config: KimiProbeConfig,
+) -> ProbeOutcome {
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    let key = kimi_token(&env, &request.config);
+    let web_token = kimi_web_token(&env, &request.config);
+    if key.is_empty() && web_token.is_empty() {
+        return ProbeOutcome::Rows(vec![kimi_row(
+            "notConfigured",
+            &updated_at,
+            "api",
+            "",
+            Vec::new(),
+        )]);
+    }
+
+    let mut errors = Vec::new();
+    let mut code_windows = Vec::new();
+    if !key.is_empty() {
+        match fetch_kimi_code_windows(&http, &key, &config, &context).await {
+            Ok(windows) => code_windows = windows,
+            Err(error) => errors.push(error),
+        }
+    }
+    let code_kinds = code_windows
+        .iter()
+        .map(|window| window.kind)
+        .collect::<HashSet<_>>();
+    let missing_code_window = ["session", "weekly", "billing"]
+        .into_iter()
+        .any(|kind| !code_kinds.contains(kind));
+    let mut web_windows = Vec::new();
+    if !web_token.is_empty() && (key.is_empty() || missing_code_window) {
+        let (windows, web_errors) =
+            fetch_kimi_web_windows(&http, &web_token, &config, &context).await;
+        web_windows = windows;
+        errors.extend(web_errors);
+    }
+    let windows = merge_kimi_windows(&[code_windows.clone(), web_windows]);
+    let source = if code_windows.is_empty() {
+        "web"
+    } else {
+        "api"
+    };
+    let account_secret = if !key.is_empty() { &key } else { &web_token };
+    let account_key = hash_key(&["kimi", account_secret]);
+    let status = if windows.is_empty() {
+        kimi_failure_status(&errors)
+    } else {
+        "ok"
+    };
+    ProbeOutcome::Rows(vec![kimi_row(
+        status,
+        &updated_at,
+        source,
+        &account_key,
+        windows,
+    )])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7787,6 +9014,7 @@ mod tests {
         assert!(registry("mistral").is_some());
         assert!(registry("qoder").is_some());
         assert!(registry("workbuddy").is_some());
+        assert!(registry("kimi").is_some());
         assert!(registry("claude").is_none());
     }
 }
