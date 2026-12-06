@@ -68,6 +68,10 @@ const KIMI_MEMBERSHIP_STATS_URL: &str =
     "https://www.kimi.com/apiv2/kimi.gateway.membership.v2.MembershipService/GetSubscriptionStats";
 const KIMI_FETCH_TIMEOUT_MS: u64 = 12_000;
 const KIMI_MEMBERSHIP_GRACE_MS: u64 = 2_000;
+const DEEPSEEK_BALANCE_URL: &str = "https://api.deepseek.com/user/balance";
+const DEEPSEEK_CONSOLE_COST_URL: &str =
+    "https://platform.deepseek.com/api/v0/usage/by_api_key/cost";
+const DEEPSEEK_FETCH_TIMEOUT_MS: u64 = 12_000;
 const WORKBUDDY_PERSONAL_RANGE_MS: i64 = 101 * 365 * 24 * 60 * 60 * 1000;
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
@@ -121,10 +125,15 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
         String::from(WORKBUDDY_AI_ENDPOINT),
     );
     let kimi = kimi_registry(
-        env,
+        env.clone(),
         String::from(KIMI_CODE_USAGES_URL),
         String::from(KIMI_WEB_USAGES_URL),
         String::from(KIMI_MEMBERSHIP_STATS_URL),
+    );
+    let deepseek = deepseek_registry(
+        env,
+        String::from(DEEPSEEK_BALANCE_URL),
+        String::from(DEEPSEEK_CONSOLE_COST_URL),
     );
     Arc::new(move |provider| {
         openrouter(provider)
@@ -139,6 +148,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| qoder(provider))
             .or_else(|| workbuddy(provider))
             .or_else(|| kimi(provider))
+            .or_else(|| deepseek(provider))
     })
 }
 
@@ -7531,6 +7541,66 @@ pub fn kimi_registry_with_timeouts(
     registry_from_fetchers(vec![("kimi", fetcher)])
 }
 
+/// Endpoint-injectable construction used by the local HTTP fixture tests.
+/// Production uses the constants above; this is not a user-facing override.
+pub fn deepseek_registry(
+    env: HashMap<String, String>,
+    balance_url: String,
+    console_cost_url: String,
+) -> LimitsFetcherRegistry {
+    deepseek_registry_with_timeout(
+        env,
+        balance_url,
+        console_cost_url,
+        DEEPSEEK_FETCH_TIMEOUT_MS,
+    )
+}
+
+pub fn deepseek_registry_with_timeout(
+    env: HashMap<String, String>,
+    balance_url: String,
+    console_cost_url: String,
+    fetch_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_follow_redirect();
+    let console_cache = Arc::new(std::sync::Mutex::new(
+        HashMap::<String, DeepseekConsoleCache>::new(),
+    ));
+    let history_lock = Arc::new(std::sync::Mutex::new(()));
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let console_cache = console_cache.clone();
+        let history_lock = history_lock.clone();
+        let balance_url = balance_url.clone();
+        let console_cost_url = console_cost_url.clone();
+        Box::pin(async move {
+            fetch_deepseek(
+                request,
+                context,
+                env,
+                http,
+                console_cache,
+                history_lock,
+                DeepseekProbeConfig {
+                    balance_url,
+                    console_cost_url,
+                    fetch_timeout_ms,
+                },
+            )
+            .await
+        })
+    });
+    registry_from_fetchers(vec![("deepseek", fetcher)])
+}
+
+struct DeepseekProbeConfig {
+    balance_url: String,
+    console_cost_url: String,
+    fetch_timeout_ms: u64,
+}
+
 struct KimiProbeConfig {
     code_usages_url: String,
     web_usages_url: String,
@@ -8690,6 +8760,1053 @@ async fn fetch_kimi(
     )])
 }
 
+// ----- DeepSeek -----
+
+#[derive(Clone)]
+struct DeepseekConsoleCache {
+    start: f64,
+    expires_at: f64,
+    tool_spends: Vec<(String, f64)>,
+}
+
+#[derive(Clone)]
+struct DeepseekFundedRow {
+    currency: String,
+    amount: f64,
+    paid: f64,
+}
+
+#[derive(Clone)]
+struct DeepseekHistoryEntry {
+    tracking_since: f64,
+    last_paid: Option<f64>,
+    all_time_spend: f64,
+    daily_spend: Vec<(String, f64)>,
+}
+
+struct DeepseekConsumption {
+    today_spend: f64,
+    week_spend: f64,
+    month_spend: f64,
+    all_time_spend: f64,
+    tracking_since: String,
+    month_since_tracking: bool,
+}
+
+fn deepseek_clean_config_secret(value: Option<&Value>) -> Option<String> {
+    clean_secret(value.and_then(Value::as_str))
+}
+
+fn deepseek_token(env: &HashMap<String, String>, config: &Value) -> String {
+    if let Some(explicit) = deepseek_clean_config_secret(config.get("deepseekApiKey")) {
+        return explicit;
+    }
+    for name in ["DEEPSEEK_API_KEY", "DEEPSEEK_KEY"] {
+        if let Some(value) = clean_secret(env.get(name).map(String::as_str)) {
+            return value;
+        }
+    }
+    String::new()
+}
+
+fn deepseek_skip_whitespace(text: &str) -> &str {
+    text.trim_start_matches(jssemantics::is_js_whitespace)
+}
+
+fn deepseek_strip_ascii_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let head = text.get(..word.len())?;
+    head.eq_ignore_ascii_case(word)
+        .then_some(&text[word.len()..])
+}
+
+fn normalize_deepseek_web_token(value: Option<&Value>) -> String {
+    let Some(cleaned) = deepseek_clean_config_secret(value) else {
+        return String::new();
+    };
+    let mut raw = cleaned.as_str();
+    if let Some(rest) = deepseek_strip_ascii_word(raw, "authorization") {
+        let rest = deepseek_skip_whitespace(rest);
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            raw = deepseek_skip_whitespace(after_colon);
+        }
+    }
+    if let Some(rest) = deepseek_strip_ascii_word(raw, "bearer") {
+        let skipped = deepseek_skip_whitespace(rest);
+        if skipped.len() != rest.len() {
+            raw = skipped;
+        }
+    }
+    let raw = jssemantics::js_trim(raw);
+    if raw.chars().any(|char| {
+        char <= '\u{1f}' || char == '\u{7f}' || char == ';' || jssemantics::is_js_whitespace(char)
+    }) {
+        String::new()
+    } else {
+        String::from(raw)
+    }
+}
+
+fn deepseek_number_or_null(value: Option<&Value>) -> Option<f64> {
+    let value = value?;
+    if let Value::Number(_) = value {
+        let number = jssemantics::as_number(value)?;
+        return number.is_finite().then_some(number);
+    }
+    if let Value::String(text) = value {
+        if jssemantics::js_trim(text).is_empty() {
+            return None;
+        }
+        let number = jssemantics::string_to_number(text);
+        return number.is_finite().then_some(number);
+    }
+    None
+}
+
+fn deepseek_js_string(value: Option<&Value>) -> String {
+    value
+        .filter(|value| jssemantics::truthy(value))
+        .map(jssemantics::string_convert)
+        .unwrap_or_default()
+}
+
+fn select_deepseek_funded_row(rows: &[Value]) -> Result<DeepseekFundedRow, ()> {
+    let mut parsed = Vec::new();
+    for row in rows {
+        let field = |key: &str| {
+            if !jssemantics::truthy(row) {
+                return row.clone();
+            }
+            row.get(key)
+                .cloned()
+                .unwrap_or_else(limitscore_rs::js::undefined)
+        };
+        let amount = jssemantics::to_number(&field("total_balance"));
+        let paid = jssemantics::to_number(&field("topped_up_balance"));
+        let currency_value = field("currency");
+        let currency =
+            jssemantics::js_trim(&deepseek_js_string(Some(&currency_value))).to_uppercase();
+        if amount.is_finite() && paid.is_finite() && !currency.is_empty() {
+            parsed.push(DeepseekFundedRow {
+                currency,
+                amount,
+                paid,
+            });
+        }
+    }
+    if parsed.is_empty() {
+        return Err(());
+    }
+    let mut funded: Vec<DeepseekFundedRow> = parsed
+        .iter()
+        .filter(|row| row.amount > 0.0)
+        .cloned()
+        .collect();
+    limitscore_rs::js::sort(&mut funded, |a, b| {
+        let by_amount = b.amount - a.amount;
+        if by_amount != 0.0 {
+            by_amount
+        } else if a.currency == "USD" {
+            -1.0
+        } else if b.currency == "USD" {
+            1.0
+        } else {
+            0.0
+        }
+    });
+    if let Some(row) = funded.first() {
+        return Ok(row.clone());
+    }
+    Ok(parsed
+        .iter()
+        .find(|row| row.currency == "USD")
+        .unwrap_or(&parsed[0])
+        .clone())
+}
+
+fn deepseek_zoned(ms: f64, timezone: &jiff::tz::TimeZone) -> Option<jiff::Zoned> {
+    if !ms.is_finite() {
+        return None;
+    }
+    let ms = ms as i64 as f64;
+    let seconds = (ms / 1000.0).floor();
+    let fraction_ms = ms - seconds * 1000.0;
+    let nanoseconds = (fraction_ms * 1_000_000.0).round() as i32;
+    jiff::Timestamp::new(seconds as i64, nanoseconds)
+        .ok()
+        .map(|timestamp| timestamp.to_zoned(timezone.clone()))
+}
+
+fn deepseek_timezone(env: &HashMap<String, String>) -> jiff::tz::TimeZone {
+    if let Some(name) = env
+        .get("TZ")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        && let Ok(timezone) = jiff::tz::TimeZone::get(name)
+    {
+        return timezone;
+    }
+    jiff::tz::TimeZone::system()
+}
+
+fn deepseek_local_day_key(ms: f64, timezone: &jiff::tz::TimeZone) -> String {
+    let Some(zoned) = deepseek_zoned(ms, timezone) else {
+        return String::new();
+    };
+    let date = zoned.date();
+    format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
+}
+
+fn deepseek_midnight_ms(date: jiff::civil::Date, timezone: &jiff::tz::TimeZone) -> Option<f64> {
+    Some(
+        date.at(0, 0, 0, 0)
+            .to_zoned(timezone.clone())
+            .ok()?
+            .timestamp()
+            .as_millisecond() as f64,
+    )
+}
+
+fn deepseek_start_of_local_day(ms: f64, timezone: &jiff::tz::TimeZone) -> Option<f64> {
+    deepseek_midnight_ms(deepseek_zoned(ms, timezone)?.date(), timezone)
+}
+
+fn deepseek_start_of_local_month(ms: f64, timezone: &jiff::tz::TimeZone) -> Option<f64> {
+    let date = deepseek_zoned(ms, timezone)?.date();
+    deepseek_midnight_ms(jiff::civil::date(date.year(), date.month(), 1), timezone)
+}
+
+fn deepseek_local_day_start_from_key(key: &str, timezone: &jiff::tz::TimeZone) -> Option<f64> {
+    let bytes = key.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    if !bytes
+        .iter()
+        .enumerate()
+        .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let year = key[0..4].parse::<i16>().ok()?;
+    let month = key[5..7].parse::<i8>().ok()?;
+    let day = key[8..10].parse::<i8>().ok()?;
+    let date = jiff::civil::date(year, month, day);
+    let start = deepseek_midnight_ms(date, timezone)?;
+    (deepseek_local_day_key(start, timezone) == key).then_some(start)
+}
+
+fn deepseek_round2(value: f64) -> f64 {
+    ((value + f64::EPSILON) * 100.0).round() / 100.0
+}
+
+fn deepseek_valid_date_ms(value: Option<&Value>) -> Option<f64> {
+    let milliseconds = value.map_or(f64::NAN, jssemantics::to_number);
+    if milliseconds.is_finite() && (milliseconds as i64).abs() <= 8_640_000_000_000_000_i64 {
+        Some(milliseconds)
+    } else {
+        None
+    }
+}
+
+fn deepseek_add_daily_spend(
+    daily_spend: &mut Vec<(String, f64)>,
+    timestamp: f64,
+    amount: f64,
+    timezone: &jiff::tz::TimeZone,
+) {
+    if amount <= 0.0 || amount.is_nan() {
+        return;
+    }
+    let key = deepseek_local_day_key(timestamp, timezone);
+    let current = daily_spend
+        .iter()
+        .find(|(day, _)| day == &key)
+        .map(|(_, amount)| *amount)
+        .unwrap_or(0.0);
+    let rounded = deepseek_round2(current + amount);
+    if let Some(existing) = daily_spend.iter_mut().find(|(day, _)| day == &key) {
+        existing.1 = rounded;
+    } else {
+        daily_spend.push((key, rounded));
+    }
+}
+
+fn compact_deepseek_legacy_entry(
+    entry: &Value,
+    _currency: &str,
+    now: f64,
+    timezone: &jiff::tz::TimeZone,
+) -> DeepseekHistoryEntry {
+    let mut snapshots = entry
+        .get("snapshots")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|snapshot| {
+            let ts = deepseek_valid_date_ms(snapshot.get("ts"));
+            let paid = jssemantics::to_number(snapshot.get("paid").unwrap_or(&Value::Null));
+            (ts.is_some() && paid.is_finite()).then_some((ts.unwrap_or(0.0), paid))
+        })
+        .collect::<Vec<_>>();
+    limitscore_rs::js::sort(&mut snapshots, |a, b| a.0 - b.0);
+    let mut daily_spend = Vec::new();
+    for index in 1..snapshots.len() {
+        deepseek_add_daily_spend(
+            &mut daily_spend,
+            snapshots[index].0,
+            (snapshots[index - 1].1 - snapshots[index].1).max(0.0),
+            timezone,
+        );
+    }
+    let all_time_spend = deepseek_round2(
+        daily_spend
+            .iter()
+            .fold(0.0, |sum, (_, amount)| sum + amount),
+    );
+    DeepseekHistoryEntry {
+        tracking_since: snapshots.first().map(|(ts, _)| *ts).unwrap_or(now),
+        last_paid: snapshots.last().map(|(_, paid)| *paid),
+        all_time_spend,
+        daily_spend,
+    }
+}
+
+fn deepseek_entry_json(entry: &DeepseekHistoryEntry, currency: &str) -> Value {
+    let mut daily = Map::new();
+    for (key, amount) in &entry.daily_spend {
+        daily.insert(key.clone(), number_json(*amount));
+    }
+    json!({
+        "version": 2,
+        "currency": currency,
+        "trackingSince": number_json(entry.tracking_since),
+        "lastPaid": entry.last_paid.map_or(Value::Null, number_json),
+        "allTimeSpend": number_json(entry.all_time_spend),
+        "dailySpend": Value::Object(daily)
+    })
+}
+
+fn deepseek_entry_from_json(entry: &DeepseekHistoryEntry, currency: &str) -> Value {
+    deepseek_entry_json(entry, currency)
+}
+
+fn deepseek_js_json_string(value: &Value) -> String {
+    match value {
+        Value::Null => String::from("null"),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(_) => {
+            jssemantics::number_to_string(jssemantics::as_number(value).unwrap_or(f64::NAN))
+        }
+        Value::String(text) => serde_json::to_string(text).unwrap_or_else(|_| String::from("\"\"")),
+        Value::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(deepseek_js_json_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        Value::Object(object) => format!(
+            "{{{}}}",
+            object
+                .iter()
+                .map(|(key, item)| format!(
+                    "{}:{}",
+                    serde_json::to_string(key).unwrap_or_else(|_| String::from("\"\"")),
+                    deepseek_js_json_string(item)
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    }
+}
+
+fn normalized_deepseek_entry(
+    entry: Option<&Value>,
+    currency: &str,
+    now: f64,
+    timezone: &jiff::tz::TimeZone,
+) -> (DeepseekHistoryEntry, bool) {
+    let strict_version_two = entry
+        .and_then(|entry| entry.get("version"))
+        .is_some_and(|version| version.as_f64() == Some(2.0));
+    let exact_currency = entry
+        .and_then(|entry| entry.get("currency"))
+        .and_then(Value::as_str)
+        == Some(currency);
+    if !strict_version_two || !exact_currency {
+        if exact_currency
+            && entry
+                .and_then(|entry| entry.get("snapshots"))
+                .is_some_and(Value::is_array)
+            && let Some(raw) = entry
+        {
+            return (
+                compact_deepseek_legacy_entry(raw, currency, now, timezone),
+                true,
+            );
+        }
+        return (
+            DeepseekHistoryEntry {
+                tracking_since: now,
+                last_paid: None,
+                all_time_spend: 0.0,
+                daily_spend: Vec::new(),
+            },
+            true,
+        );
+    }
+
+    let tracking_since =
+        deepseek_valid_date_ms(entry.and_then(|entry| entry.get("trackingSince"))).unwrap_or(now);
+    let last_paid_value = entry.and_then(|entry| entry.get("lastPaid"));
+    let absent_last_paid = last_paid_value.is_none_or(|value| {
+        value.is_null() || jssemantics::is_undefined(value) || value.as_str() == Some("")
+    });
+    let last_paid_number = if absent_last_paid {
+        f64::NAN
+    } else {
+        last_paid_value.map_or(f64::NAN, jssemantics::to_number)
+    };
+    let last_paid = last_paid_number.is_finite().then_some(last_paid_number);
+    let mut daily_spend = entry
+        .and_then(|entry| entry.get("dailySpend"))
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, value)| {
+            let amount = jssemantics::to_number(value);
+            (deepseek_local_day_start_from_key(key, timezone).is_some()
+                && amount.is_finite()
+                && amount > 0.0)
+                .then(|| (key.clone(), deepseek_round2(amount)))
+        })
+        .collect::<Vec<_>>();
+    daily_spend.sort_by(|a, b| a.0.cmp(&b.0));
+    let stored_all_time = entry
+        .and_then(|entry| entry.get("allTimeSpend"))
+        .map_or(f64::NAN, jssemantics::to_number);
+    let all_time_spend = if stored_all_time.is_finite() && stored_all_time >= 0.0 {
+        deepseek_round2(stored_all_time)
+    } else {
+        deepseek_round2(
+            daily_spend
+                .iter()
+                .fold(0.0, |sum, (_, amount)| sum + amount),
+        )
+    };
+    let normalized = DeepseekHistoryEntry {
+        tracking_since,
+        last_paid,
+        all_time_spend,
+        daily_spend,
+    };
+    let changed = entry.is_none_or(|raw| {
+        deepseek_js_json_string(&deepseek_entry_from_json(&normalized, currency))
+            != deepseek_js_json_string(raw)
+    });
+    (normalized, changed)
+}
+
+fn deepseek_prune_daily_spend(
+    daily_spend: &[(String, f64)],
+    now: f64,
+    timezone: &jiff::tz::TimeZone,
+) -> Vec<(String, f64)> {
+    let cutoff = deepseek_start_of_local_day(now - 40.0 * 24.0 * 60.0 * 60.0 * 1000.0, timezone)
+        .unwrap_or(f64::NEG_INFINITY);
+    let mut pruned = daily_spend
+        .iter()
+        .filter(|(key, _)| {
+            deepseek_local_day_start_from_key(key, timezone).is_some_and(|start| start >= cutoff)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    pruned.sort_by(|a, b| a.0.cmp(&b.0));
+    pruned
+}
+
+fn compact_deepseek_legacy_entries(
+    store: &mut Map<String, Value>,
+    now: f64,
+    timezone: &jiff::tz::TimeZone,
+) -> bool {
+    let mut changed = false;
+    let keys = store.keys().cloned().collect::<Vec<_>>();
+    for key in keys {
+        let Some(entry) = store.get(&key).cloned() else {
+            continue;
+        };
+        let currency_value = entry.get("currency");
+        let currency_text = deepseek_js_string(currency_value);
+        let currency = jssemantics::js_trim(&currency_text);
+        if currency.is_empty() || !entry.get("snapshots").is_some_and(Value::is_array) {
+            continue;
+        }
+        let mut compacted = compact_deepseek_legacy_entry(&entry, currency, now, timezone);
+        compacted.daily_spend = deepseek_prune_daily_spend(&compacted.daily_spend, now, timezone);
+        store.insert(key, deepseek_entry_json(&compacted, currency));
+        changed = true;
+    }
+    changed
+}
+
+fn deepseek_read_json(path: &std::path::Path) -> Value {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Value::Null;
+    };
+    if jssemantics::js_trim(&content).is_empty() {
+        return Value::Null;
+    }
+    serde_json::from_str(&content).unwrap_or(Value::Null)
+}
+
+fn deepseek_write_json_atomic(path: &std::path::Path, value: &Value) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let temp_path = path.with_file_name(format!(
+        "{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+    ));
+    let mut serialized = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
+    serialized.push('\n');
+    std::fs::write(&temp_path, serialized).map_err(|error| error.to_string())?;
+    std::fs::rename(&temp_path, path).map_err(|error| error.to_string())
+}
+
+fn deepseek_shared_data_dir(env: &HashMap<String, String>) -> std::path::PathBuf {
+    let home = env
+        .get("HOME")
+        .or_else(|| env.get("USERPROFILE"))
+        .cloned()
+        .unwrap_or_default();
+    let platform = if std::env::consts::OS == "macos" {
+        "darwin"
+    } else if std::env::consts::OS == "windows" {
+        "win32"
+    } else {
+        std::env::consts::OS
+    };
+    crate::paths::shared_data_dir(env, platform, &home)
+}
+
+fn compute_deepseek_consumption(
+    entry: &DeepseekHistoryEntry,
+    now: f64,
+    timezone: &jiff::tz::TimeZone,
+) -> DeepseekConsumption {
+    let today_key = deepseek_local_day_key(now, timezone);
+    let today = deepseek_zoned(now, timezone).map(|zoned| zoned.date());
+    let week_start_key = today
+        .and_then(|date| date.checked_sub(jiff::Span::new().days(6)).ok())
+        .map(|date| format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day()))
+        .unwrap_or_default();
+    let month_key = today_key.get(..7).unwrap_or("").to_string();
+    let mut week_spend = 0.0;
+    let mut month_spend = 0.0;
+    for (key, amount) in &entry.daily_spend {
+        if key.as_str() >= week_start_key.as_str() && key.as_str() <= today_key.as_str() {
+            week_spend += amount;
+        }
+        if key.starts_with(&month_key) {
+            month_spend += amount;
+        }
+    }
+    DeepseekConsumption {
+        today_spend: deepseek_round2(
+            entry
+                .daily_spend
+                .iter()
+                .find(|(key, _)| key == &today_key)
+                .map(|(_, amount)| *amount)
+                .unwrap_or(0.0),
+        ),
+        week_spend: deepseek_round2(week_spend),
+        month_spend: deepseek_round2(month_spend),
+        all_time_spend: deepseek_round2(entry.all_time_spend),
+        tracking_since: notion_reset_iso(entry.tracking_since)
+            .expect("validated DeepSeek tracking timestamp must format"),
+        month_since_tracking: deepseek_start_of_local_month(now, timezone)
+            .is_some_and(|start| entry.tracking_since > start),
+    }
+}
+
+fn record_deepseek_consumption(
+    account_key: &str,
+    currency: &str,
+    paid: f64,
+    now: f64,
+    env: &HashMap<String, String>,
+) -> Result<DeepseekConsumption, String> {
+    if account_key.is_empty() || currency.is_empty() || !paid.is_finite() {
+        return Err(String::from("invalid DeepSeek balance observation"));
+    }
+    let timezone = deepseek_timezone(env);
+    let data_dir = deepseek_shared_data_dir(env);
+    let store_path = data_dir.join("deepseek-balance-v2.json");
+    let legacy_store_path = data_dir.join("deepseek-balance.json");
+    let current = deepseek_read_json(&store_path);
+    let (mut store, migrated) = if current.is_object() {
+        (current.as_object().cloned().unwrap_or_default(), false)
+    } else {
+        let legacy = deepseek_read_json(&legacy_store_path);
+        if legacy.is_object() && legacy_store_path != store_path {
+            (legacy.as_object().cloned().unwrap_or_default(), true)
+        } else {
+            (Map::new(), false)
+        }
+    };
+    let mut changed = migrated | compact_deepseek_legacy_entries(&mut store, now, &timezone);
+    let raw_entry = store.get(account_key).cloned();
+    let (mut entry, normalized_changed) =
+        normalized_deepseek_entry(raw_entry.as_ref(), currency, now, &timezone);
+    changed |= normalized_changed;
+
+    if entry.last_paid.is_none() {
+        entry.last_paid = Some(paid);
+        changed = true;
+    } else if entry.last_paid != Some(paid) {
+        let drop = (entry.last_paid.unwrap_or(0.0) - paid).max(0.0);
+        deepseek_add_daily_spend(&mut entry.daily_spend, now, drop, &timezone);
+        entry.all_time_spend = deepseek_round2(entry.all_time_spend + drop);
+        entry.last_paid = Some(paid);
+        changed = true;
+    }
+
+    let pruned = deepseek_prune_daily_spend(&entry.daily_spend, now, &timezone);
+    if pruned != entry.daily_spend {
+        changed = true;
+    }
+    entry.daily_spend = pruned;
+
+    if changed {
+        store.insert(
+            String::from(account_key),
+            deepseek_entry_json(&entry, currency),
+        );
+        deepseek_write_json_atomic(&store_path, &Value::Object(store))?;
+    }
+    Ok(compute_deepseek_consumption(&entry, now, &timezone))
+}
+
+fn deepseek_fetch_status(status: u16) -> &'static str {
+    match status {
+        401 => "unauthorized",
+        429 => "sourceRateLimited",
+        _ => "unavailable",
+    }
+}
+
+async fn deepseek_get_json(
+    http: &ProbeHttp,
+    url: &str,
+    headers: &[(&str, Vec<u8>)],
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<Value, &'static str> {
+    let task = async {
+        let response = http
+            .send_get_byte_headers(url, headers, context)
+            .await
+            .map_err(|_| "unavailable")?;
+        if !response.status().is_success() {
+            return Err(deepseek_fetch_status(response.status().as_u16()));
+        }
+        ProbeHttp::read_json(response, context)
+            .await
+            .map_err(|_| "unavailable")
+    };
+    tokio::time::timeout(tokio::time::Duration::from_millis(timeout_ms), task)
+        .await
+        .map_err(|_| "unavailable")?
+}
+
+fn deepseek_console_cache_key(account_key: &str, token: &str, currency: &str) -> String {
+    hash_key(&["deepseek-console", account_key, token, currency])
+}
+
+fn deepseek_strict_zero(value: Option<&Value>) -> bool {
+    value
+        .and_then(jssemantics::as_number)
+        .is_some_and(|number| number == 0.0)
+}
+
+fn deepseek_strict_number_eq(value: Option<&Value>, expected: f64) -> bool {
+    value
+        .and_then(jssemantics::as_number)
+        .is_some_and(|number| number == expected)
+}
+
+struct DeepseekConsoleAccount<'a> {
+    token: &'a str,
+    account_key: &'a str,
+    currency: &'a str,
+    now: f64,
+    timezone: &'a jiff::tz::TimeZone,
+}
+
+async fn fetch_deepseek_tool_spends(
+    http: &ProbeHttp,
+    config: &DeepseekProbeConfig,
+    context: &ProbeContext,
+    cache: &Arc<std::sync::Mutex<HashMap<String, DeepseekConsoleCache>>>,
+    account: DeepseekConsoleAccount<'_>,
+) -> Vec<(String, f64)> {
+    let token = account.token;
+    let account_key = account.account_key;
+    let currency = account.currency;
+    let now = account.now;
+    let timezone = account.timezone;
+    if token.is_empty() {
+        return Vec::new();
+    }
+    let Some(zoned) = deepseek_zoned(now, timezone) else {
+        return Vec::new();
+    };
+    let date = zoned.date();
+    let tz = f64::from(zoned.offset().seconds());
+    let month_start_utc = jiff::civil::date(date.year(), date.month(), 1)
+        .at(0, 0, 0, 0)
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .map(|zoned| zoned.timestamp().as_millisecond() as f64)
+        .unwrap_or(f64::NAN);
+    let Some(tomorrow) = date.checked_add(jiff::Span::new().days(1)).ok() else {
+        return Vec::new();
+    };
+    let month_end_utc = tomorrow
+        .at(0, 0, 0, 0)
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .map(|zoned| zoned.timestamp().as_millisecond() as f64)
+        .unwrap_or(f64::NAN);
+    let start = month_start_utc / 1000.0 - tz;
+    let end = month_end_utc / 1000.0 - tz;
+    let cache_key = deepseek_console_cache_key(account_key, token, currency);
+    if let Some(cached) = cache.lock().ok().and_then(|cache| {
+        cache.get(&cache_key).and_then(|cached| {
+            (cached.start == start && cached.expires_at > now).then(|| cached.tool_spends.clone())
+        })
+    }) {
+        return cached;
+    }
+
+    let query = format!(
+        "start={}&end={}&tz={}",
+        jssemantics::number_to_string(start),
+        jssemantics::number_to_string(end),
+        jssemantics::number_to_string(tz)
+    );
+    let url = format!("{}?{}", config.console_cost_url, query);
+    let Some(authorization) = js_byte_string(&format!("Bearer {token}")) else {
+        return Vec::new();
+    };
+    let headers = [("authorization", authorization)];
+    let Ok(body) = deepseek_get_json(http, &url, &headers, context, config.fetch_timeout_ms).await
+    else {
+        return Vec::new();
+    };
+    let data = body.get("data").and_then(|data| data.get("biz_data"));
+    if !deepseek_strict_zero(body.get("code"))
+        || !deepseek_strict_zero(body.get("data").and_then(|data| data.get("biz_code")))
+        || !deepseek_strict_number_eq(data.and_then(|data| data.get("start")), start)
+        || !deepseek_strict_number_eq(data.and_then(|data| data.get("end")), end)
+    {
+        return Vec::new();
+    }
+    let rows = data
+        .and_then(|data| data.get("data"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let Some(row) = rows
+        .iter()
+        .find(|item| deepseek_js_string(item.get("currency")).to_uppercase() == currency)
+    else {
+        return Vec::new();
+    };
+    let mut list = Vec::new();
+    for key in ["series", "function_series"] {
+        if let Some(series) = row.get(key).and_then(Value::as_array) {
+            list.extend(series.iter().cloned());
+        }
+    }
+    if list.is_empty() {
+        return Vec::new();
+    }
+    let mut malformed = false;
+    let mut spends = Vec::new();
+    for (key, names) in [
+        ("searchSpend", ["server-tool-search", "tool-search"]),
+        ("fetchSpend", ["server-tool-fetch", "tool-fetch"]),
+    ] {
+        let mut total = 0.0;
+        for item in list.iter().filter(|item| {
+            item.get("model")
+                .and_then(Value::as_str)
+                .is_some_and(|model| names.contains(&model))
+        }) {
+            let Some(buckets) = item.get("buckets").and_then(Value::as_array) else {
+                malformed = true;
+                break;
+            };
+            for bucket in buckets {
+                let Some(cost) = deepseek_number_or_null(bucket.get("cost")) else {
+                    malformed = true;
+                    break;
+                };
+                total += cost;
+            }
+            if malformed {
+                break;
+            }
+        }
+        if malformed {
+            break;
+        }
+        if total > 0.0 {
+            spends.push((String::from(key), total));
+        }
+    }
+    if malformed {
+        return Vec::new();
+    }
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(
+            cache_key,
+            DeepseekConsoleCache {
+                start,
+                expires_at: now + 60.0 * 60_000.0,
+                tool_spends: spends.clone(),
+            },
+        );
+    }
+    spends
+}
+
+fn deepseek_reports_key(row: &Value, key: &str) -> bool {
+    row.get("accountKey").and_then(Value::as_str) == Some(key)
+        || row
+            .get("accountKeyAliases")
+            .and_then(Value::as_array)
+            .is_some_and(|aliases| aliases.iter().any(|alias| alias.as_str() == Some(key)))
+}
+
+struct DeepseekScopeCheck {
+    key: String,
+    keyless: bool,
+}
+
+fn deepseek_scope_check(config: &Value) -> Option<DeepseekScopeCheck> {
+    let scope = config.get("limitRefreshScope")?;
+    if scope.get("provider") != Some(&Value::String(String::from("deepseek"))) {
+        return None;
+    }
+    let key_value = scope.get("accountKey")?;
+    if !jssemantics::truthy(key_value) {
+        return None;
+    }
+    let key = jssemantics::string_convert(key_value);
+    let keyless = config
+        .get("previousLimits")
+        .and_then(|previous| previous.get("providers"))
+        .and_then(Value::as_array)
+        .is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row.get("provider").and_then(Value::as_str) == Some("deepseek")
+                    && deepseek_reports_key(row, &key)
+            })
+        });
+    Some(DeepseekScopeCheck { key, keyless })
+}
+
+fn deepseek_answers_scope(row: &Value, check: &DeepseekScopeCheck) -> bool {
+    if row.get("accountKey").is_some_and(jssemantics::truthy) {
+        deepseek_reports_key(row, &check.key)
+    } else {
+        check.keyless
+    }
+}
+
+fn deepseek_probe_row(row: Value, config: &Value) -> ProbeOutcome {
+    let rows = if let Some(check) = deepseek_scope_check(config) {
+        if deepseek_answers_scope(&row, &check) {
+            vec![row]
+        } else {
+            Vec::new()
+        }
+    } else {
+        vec![row]
+    };
+    ProbeOutcome::Rows(rows)
+}
+
+fn normalized_deepseek_row(input: Value) -> Value {
+    let mut row = limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed deepseek row must normalize");
+    if let Some(windows) = row.get_mut("windows").and_then(Value::as_array_mut) {
+        for window in windows {
+            if let Some(object) = window.as_object_mut()
+                && !object.contains_key("productId")
+            {
+                object.insert(String::from("productId"), json!("deepseek"));
+            }
+        }
+    }
+    row
+}
+
+fn deepseek_error_row(status: &str, account_key: &str, updated_at: &str) -> Value {
+    normalized_deepseek_row(json!({
+        "provider": "deepseek",
+        "source": "api",
+        "accountKey": account_key,
+        "status": status,
+        "updatedAt": updated_at,
+        "windows": []
+    }))
+}
+
+async fn fetch_deepseek(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    console_cache: Arc<std::sync::Mutex<HashMap<String, DeepseekConsoleCache>>>,
+    history_lock: Arc<std::sync::Mutex<()>>,
+    config: DeepseekProbeConfig,
+) -> ProbeOutcome {
+    let now = wall_now_ms().floor();
+    let updated_at = crate::runtime::iso_from_ms(now as i64);
+    let key = deepseek_token(&env, &request.config);
+    if key.is_empty() {
+        return deepseek_probe_row(
+            normalized_deepseek_row(json!({
+                "provider": "deepseek",
+                "source": "api",
+                "status": "notConfigured",
+                "updatedAt": updated_at,
+                "windows": []
+            })),
+            &request.config,
+        );
+    }
+    let account_key = hash_key(&["deepseek", &key]);
+    let Some(authorization) = js_byte_string(&format!("Bearer {key}")) else {
+        return deepseek_probe_row(
+            deepseek_error_row("unavailable", &account_key, &updated_at),
+            &request.config,
+        );
+    };
+    let headers = [
+        ("authorization", authorization),
+        ("accept", b"application/json".to_vec()),
+    ];
+    let body = match deepseek_get_json(
+        &http,
+        &config.balance_url,
+        &headers,
+        &context,
+        config.fetch_timeout_ms,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(status) => {
+            return deepseek_probe_row(
+                deepseek_error_row(status, &account_key, &updated_at),
+                &request.config,
+            );
+        }
+    };
+    let row = body
+        .get("balance_infos")
+        .and_then(Value::as_array)
+        .and_then(|rows| select_deepseek_funded_row(rows).ok());
+    let Some(balance_row) = row else {
+        return deepseek_probe_row(
+            deepseek_error_row("unavailable", &account_key, &updated_at),
+            &request.config,
+        );
+    };
+    let spend_result = {
+        let _guard = history_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        record_deepseek_consumption(
+            &account_key,
+            &balance_row.currency,
+            balance_row.paid,
+            now,
+            &env,
+        )
+    };
+    let spend = match spend_result {
+        Ok(spend) => spend,
+        Err(_) => {
+            return deepseek_probe_row(
+                deepseek_error_row("unavailable", &account_key, &updated_at),
+                &request.config,
+            );
+        }
+    };
+    let web_token = normalize_deepseek_web_token(request.config.get("deepseekWebToken"));
+    let timezone = deepseek_timezone(&env);
+    let tool_spends = fetch_deepseek_tool_spends(
+        &http,
+        &config,
+        &context,
+        &console_cache,
+        DeepseekConsoleAccount {
+            token: &web_token,
+            account_key: &account_key,
+            currency: &balance_row.currency,
+            now,
+            timezone: &timezone,
+        },
+    )
+    .await;
+    let mut balance = Map::new();
+    balance.insert(String::from("amount"), number_json(balance_row.amount));
+    balance.insert(String::from("currency"), json!(balance_row.currency));
+    balance.insert(String::from("todaySpend"), number_json(spend.today_spend));
+    balance.insert(String::from("weekSpend"), number_json(spend.week_spend));
+    balance.insert(String::from("monthSpend"), number_json(spend.month_spend));
+    balance.insert(
+        String::from("allTimeSpend"),
+        number_json(spend.all_time_spend),
+    );
+    balance.insert(String::from("trackingSince"), json!(spend.tracking_since));
+    balance.insert(
+        String::from("monthSinceTracking"),
+        json!(spend.month_since_tracking),
+    );
+    for (key, value) in tool_spends {
+        balance.insert(key, number_json(value));
+    }
+    let row = normalized_deepseek_row(json!({
+        "provider": "deepseek",
+        "accountKey": account_key,
+        "accountLabel": "Pay-as-you-go",
+        "source": "api",
+        "status": "ok",
+        "updatedAt": updated_at,
+        "windows": [{
+            "kind": "billing",
+            "metric": "credits",
+            "label": "Balance",
+            "remaining": number_json(balance_row.amount),
+            "currency": balance_row.currency
+        }],
+        "balance": Value::Object(balance)
+    }));
+    deepseek_probe_row(row, &request.config)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9015,6 +10132,7 @@ mod tests {
         assert!(registry("qoder").is_some());
         assert!(registry("workbuddy").is_some());
         assert!(registry("kimi").is_some());
+        assert!(registry("deepseek").is_some());
         assert!(registry("claude").is_none());
     }
 }
