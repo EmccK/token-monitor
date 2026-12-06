@@ -167,6 +167,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
     let hark = hark_registry(env.clone(), String::from(HARK_SUMMARY_URL));
     let manus = manus_registry(env.clone(), String::from(MANUS_CREDITS_URL));
     let thirdparty = thirdparty_registry(env.clone());
+    let cursor = cursor_registry(env.clone(), CursorEndpoints::production());
     let cline = cline_registry(env, String::from(CLINE_API_BASE));
     Arc::new(move |provider| {
         openrouter(provider)
@@ -192,6 +193,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| manus(provider))
             .or_else(|| cline(provider))
             .or_else(|| thirdparty(provider))
+            .or_else(|| cursor(provider))
     })
 }
 
@@ -20674,6 +20676,1552 @@ async fn fetch_thirdparty(
     ])
 }
 
+const CURSOR_USAGE_SUMMARY_URL: &str = "https://cursor.com/api/usage-summary";
+const CURSOR_AUTH_ME_URL: &str = "https://cursor.com/api/auth/me";
+const CURSOR_REQUEST_USAGE_URL: &str = "https://cursor.com/api/usage";
+const CURSOR_SAND_USAGE_URL: &str = "https://cursor.com/api/dashboard/get-sand-usage-status";
+const CURSOR_PLAN_INFO_URL: &str = "https://cursor.com/api/dashboard/get-plan-info";
+const CURSOR_PREPAID_BILLING_URL: &str =
+    "https://cursor.com/api/dashboard/get-user-prepaid-billing";
+const CURSOR_CURRENT_PERIOD_USAGE_URL: &str =
+    "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage";
+const CURSOR_FETCH_TIMEOUT_MS: u64 = 15_000;
+const CURSOR_DASHBOARD_TIMEOUT_MS: u64 = 5_000;
+const CURSOR_USER_INFO_TTL_MS: f64 = 60.0 * 60_000.0;
+
+/// Endpoint-injectable shape used by the local fixture tests. Production uses
+/// [`CursorEndpoints::production`]; these are not user-facing overrides.
+#[derive(Clone)]
+pub struct CursorEndpoints {
+    pub usage_summary: String,
+    pub auth_me: String,
+    pub request_usage: String,
+    pub sand_usage: String,
+    pub plan_info: String,
+    pub prepaid_billing: String,
+    pub current_period_usage: String,
+}
+
+impl CursorEndpoints {
+    fn production() -> Self {
+        Self {
+            usage_summary: String::from(CURSOR_USAGE_SUMMARY_URL),
+            auth_me: String::from(CURSOR_AUTH_ME_URL),
+            request_usage: String::from(CURSOR_REQUEST_USAGE_URL),
+            sand_usage: String::from(CURSOR_SAND_USAGE_URL),
+            plan_info: String::from(CURSOR_PLAN_INFO_URL),
+            prepaid_billing: String::from(CURSOR_PREPAID_BILLING_URL),
+            current_period_usage: String::from(CURSOR_CURRENT_PERIOD_USAGE_URL),
+        }
+    }
+}
+
+pub fn cursor_registry(
+    env: HashMap<String, String>,
+    endpoints: CursorEndpoints,
+) -> LimitsFetcherRegistry {
+    cursor_registry_with_timeouts(
+        env,
+        endpoints,
+        CURSOR_FETCH_TIMEOUT_MS,
+        CURSOR_DASHBOARD_TIMEOUT_MS,
+    )
+}
+
+pub fn cursor_registry_with_timeouts(
+    env: HashMap<String, String>,
+    endpoints: CursorEndpoints,
+    fetch_timeout_ms: u64,
+    dashboard_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_no_redirect();
+    let user_cache: CursorUserInfoCache = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let endpoints = endpoints.clone();
+        let user_cache = user_cache.clone();
+        Box::pin(async move {
+            fetch_cursor(
+                request,
+                context,
+                env,
+                http,
+                endpoints,
+                user_cache,
+                fetch_timeout_ms,
+                dashboard_timeout_ms,
+            )
+            .await
+        })
+    });
+    registry_from_fetchers(vec![("cursor", fetcher)])
+}
+
+#[derive(Clone)]
+struct CursorAccount {
+    id: String,
+    session_token: String,
+    user_id: Option<String>,
+    label: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct CursorUserInfo {
+    email: Option<String>,
+    sub: Option<String>,
+}
+
+#[derive(Clone)]
+struct CursorUserInfoCacheEntry {
+    user: CursorUserInfo,
+    expires_at: f64,
+}
+
+type CursorUserInfoCache = Arc<std::sync::Mutex<HashMap<String, CursorUserInfoCacheEntry>>>;
+
+fn cursor_home_dir(config: &Value, env: &HashMap<String, String>) -> std::path::PathBuf {
+    if let Some(home) = config
+        .get("homeDir")
+        .and_then(Value::as_str)
+        .filter(|home| !home.is_empty())
+    {
+        return std::path::PathBuf::from(home);
+    }
+    for key in ["HOME", "USERPROFILE"] {
+        if let Some(value) = env.get(key).filter(|value| !value.is_empty()) {
+            return std::path::PathBuf::from(value);
+        }
+    }
+    if let Some(value) = std::env::var_os("HOME") {
+        return std::path::PathBuf::from(value);
+    }
+    std::path::PathBuf::new()
+}
+
+fn cursor_credentials_path(home: &std::path::Path) -> std::path::PathBuf {
+    home.join(".config")
+        .join("tokscale")
+        .join("cursor-credentials.json")
+}
+
+fn cursor_json_key_is_array_index(key: &str) -> Option<u32> {
+    if key.is_empty() || key.len() > 10 || !key.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if key.len() > 1 && key.starts_with('0') {
+        return None;
+    }
+    let value = key.parse::<u64>().ok()?;
+    (value < u64::from(u32::MAX)).then_some(value as u32)
+}
+
+fn cursor_entries_js_order(object: &Map<String, Value>) -> Vec<(&String, &Value)> {
+    let mut indexed = Vec::new();
+    let mut ordinary = Vec::new();
+    for (key, value) in object {
+        if let Some(index) = cursor_json_key_is_array_index(key) {
+            indexed.push((index, key, value));
+        } else {
+            ordinary.push((key, value));
+        }
+    }
+    indexed.sort_by_key(|(index, _, _)| *index);
+    indexed
+        .into_iter()
+        .map(|(_, key, value)| (key, value))
+        .chain(ordinary)
+        .collect()
+}
+
+fn normalize_cursor_account(id: &str, value: &Value) -> Option<CursorAccount> {
+    if id.is_empty() || !value.is_object() {
+        return None;
+    }
+    let session_token = value.get("sessionToken")?.as_str()?;
+    if session_token.is_empty() {
+        return None;
+    }
+    Some(CursorAccount {
+        id: String::from(id),
+        session_token: String::from(session_token),
+        user_id: value
+            .get("userId")
+            .and_then(Value::as_str)
+            .map(String::from),
+        label: value.get("label").and_then(Value::as_str).map(String::from),
+    })
+}
+
+fn cursor_collation_rank(char: char) -> (u8, u32) {
+    const PUNCTUATION: &str = " _-,;:!?.\'\"()[]{}@*/\\&#%`^+<=>|~$";
+    if let Some(index) = PUNCTUATION.find(char) {
+        return (0, index as u32);
+    }
+    if char.is_ascii_digit() {
+        return (1, char as u32);
+    }
+    if char.is_ascii_alphabetic() {
+        return (2, char as u32);
+    }
+    (3, char as u32)
+}
+
+fn cursor_locale_compare(left: &str, right: &str) -> std::cmp::Ordering {
+    let mut left_chars = left.chars();
+    let mut right_chars = right.chars();
+    loop {
+        match (left_chars.next(), right_chars.next()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(left), Some(right)) => {
+                let ordering = cursor_collation_rank(left).cmp(&cursor_collation_rank(right));
+                if ordering != std::cmp::Ordering::Equal {
+                    return ordering;
+                }
+            }
+        }
+    }
+}
+
+fn read_cursor_accounts(home: &std::path::Path) -> Vec<CursorAccount> {
+    let Ok(raw) = std::fs::read(cursor_credentials_path(home)) else {
+        return Vec::new();
+    };
+    let raw = String::from_utf8_lossy(&raw);
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    if !parsed.is_object() {
+        return Vec::new();
+    }
+    let Some(accounts_value) = parsed.get("accounts") else {
+        return Vec::new();
+    };
+    let entries: Vec<(String, &Value)> = match accounts_value {
+        Value::Object(accounts) => cursor_entries_js_order(accounts)
+            .into_iter()
+            .map(|(id, value)| (id.clone(), value))
+            .collect(),
+        Value::Array(accounts) => accounts
+            .iter()
+            .enumerate()
+            .map(|(index, value)| (index.to_string(), value))
+            .collect(),
+        _ => return Vec::new(),
+    };
+    let active = parsed
+        .get("activeAccountId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut out: Vec<CursorAccount> = entries
+        .into_iter()
+        .filter_map(|(id, value)| normalize_cursor_account(&id, value))
+        .collect();
+    out.sort_by(|left, right| {
+        let left_rank = u8::from(left.id != active);
+        let right_rank = u8::from(right.id != active);
+        left_rank.cmp(&right_rank).then_with(|| {
+            let left_name = (left
+                .label
+                .as_deref()
+                .filter(|label| !label.is_empty())
+                .or_else(|| left.user_id.as_deref().filter(|user| !user.is_empty()))
+                .unwrap_or(&left.id))
+            .to_lowercase();
+            let right_name = (right
+                .label
+                .as_deref()
+                .filter(|label| !label.is_empty())
+                .or_else(|| right.user_id.as_deref().filter(|user| !user.is_empty()))
+                .unwrap_or(&right.id))
+            .to_lowercase();
+            cursor_locale_compare(&left_name, &right_name)
+        })
+    });
+    out
+}
+
+fn canonical_cursor_user_id(value: &str) -> String {
+    let bytes = value.as_bytes();
+    for start in 0..bytes.len() {
+        if !bytes[start..].starts_with(b"user_") {
+            continue;
+        }
+        let mut end = start + 5;
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+            end += 1;
+        }
+        if end > start + 5 {
+            return String::from(&value[start..end]);
+        }
+    }
+    String::new()
+}
+
+fn hash_cursor_account_key(account: &CursorAccount, resolved_user_id: Option<&str>) -> String {
+    let canonical = [
+        resolved_user_id.unwrap_or(""),
+        account.user_id.as_deref().unwrap_or(""),
+        &account.id,
+    ]
+    .into_iter()
+    .map(canonical_cursor_user_id)
+    .find(|value| !value.is_empty());
+    if let Some(canonical) = canonical {
+        hash_key(&["cursor", &canonical])
+    } else {
+        hash_key(&["cursor-local", &account.id])
+    }
+}
+
+fn cursor_display_plan_word(word: &str) -> String {
+    let lower = word.to_lowercase();
+    if ["ai", "api", "cbp", "gpt", "k12"].contains(&lower.as_str()) {
+        return lower.to_uppercase();
+    }
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    first.to_uppercase().collect::<String>() + chars.as_str()
+}
+
+fn cursor_format_membership(value: Option<&str>) -> String {
+    let Some(value) = value else {
+        return String::new();
+    };
+    let raw = trim_js(value).to_lowercase();
+    if raw.is_empty() {
+        return String::new();
+    }
+    if raw == "pro+" || raw == "pro_plus" {
+        return String::from("Pro+");
+    }
+    if raw == "unified_ultra" {
+        return String::from("Ultra");
+    }
+    if raw.contains('@') {
+        return String::new();
+    }
+    let cleaned = raw
+        .chars()
+        .map(|char| {
+            if char == '_' || char == '-' {
+                ' '
+            } else {
+                char
+            }
+        })
+        .collect::<String>()
+        .split(js_whitespace)
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    cleaned
+        .split(js_whitespace)
+        .filter(|word| !word.is_empty())
+        .map(cursor_display_plan_word)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn cursor_number_or_null(value: Option<&Value>) -> Option<f64> {
+    match value {
+        Some(Value::Number(number)) => number.as_f64().filter(|value| value.is_finite()),
+        _ => None,
+    }
+}
+
+fn cursor_clamp_percent(value: Option<f64>) -> Option<f64> {
+    value.map(|value| value.clamp(0.0, 100.0))
+}
+
+fn cursor_percent_from_used_limit(used: Option<f64>, limit: Option<f64>) -> Option<f64> {
+    let used = used?;
+    let limit = limit?;
+    if limit <= 0.0 {
+        return None;
+    }
+    cursor_clamp_percent(Some((used / limit) * 100.0))
+}
+
+fn cursor_cents_to_usd(value: Option<f64>) -> f64 {
+    limitscore_rs::js::math_round(value.unwrap_or(0.0)) / 100.0
+}
+
+fn cursor_date_ms(value: Option<&Value>) -> Option<i64> {
+    let value = value?;
+    if value.is_null() || value.as_str() == Some("") {
+        return None;
+    }
+    jssemantics::date_constructor_ms(value)
+}
+
+fn cursor_iso_timestamp(value: Option<&Value>) -> Option<String> {
+    Some(crate::archivehelpers::iso_string(cursor_date_ms(value)?))
+}
+
+#[derive(Clone, Default)]
+struct CursorGrokBotUsage {
+    used_percent: Option<f64>,
+    resets_at: Option<String>,
+    window_minutes: Option<f64>,
+    has_nonzero_included_limit: bool,
+    is_unified: bool,
+}
+
+fn parse_cursor_grok_bot(input: Option<&Value>) -> CursorGrokBotUsage {
+    let empty = Value::Object(Map::new());
+    let usage = input.unwrap_or(&empty);
+    let resets_at = cursor_iso_timestamp(usage.get("nextResetTimestampUtc"));
+    let start_ms = cursor_date_ms(usage.get("currentPeriodStart"));
+    let reset_ms = cursor_date_ms(usage.get("nextResetTimestampUtc"));
+    let window_minutes = match (start_ms, reset_ms) {
+        (Some(start), Some(reset)) if reset > start => {
+            Some(((reset - start) as f64 / 60_000.0).round())
+        }
+        _ => None,
+    };
+    CursorGrokBotUsage {
+        used_percent: cursor_clamp_percent(cursor_number_or_null(usage.get("usagePercent"))),
+        resets_at,
+        window_minutes,
+        has_nonzero_included_limit: usage.get("hasNonZeroIncludedLimit")
+            == Some(&Value::Bool(true)),
+        is_unified: usage.get("isUnified") == Some(&Value::Bool(true)),
+    }
+}
+
+fn cursor_int64_or_null(value: Option<&Value>) -> Option<f64> {
+    match value {
+        Some(Value::Number(number)) => number.as_f64().filter(|number| number.is_finite()),
+        Some(Value::String(text)) => {
+            let trimmed = trim_js(text);
+            if trimmed.is_empty()
+                || !trimmed
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte == b'-')
+                || trimmed.bytes().filter(|byte| *byte == b'-').count() > 1
+                || trimmed.starts_with('-') && trimmed.len() == 1
+                || trimmed[1..].bytes().any(|byte| !byte.is_ascii_digit())
+            {
+                return None;
+            }
+            let parsed = jssemantics::string_to_number(text);
+            (parsed.is_finite() && parsed.fract() == 0.0 && parsed.abs() <= 9_007_199_254_740_991.0)
+                .then_some(parsed)
+        }
+        _ => None,
+    }
+}
+
+fn cursor_epoch_ms_to_iso(value: Option<&Value>) -> Option<String> {
+    let ms = cursor_int64_or_null(value)?;
+    if ms <= 0.0 || ms > 8_640_000_000_000_000.0 {
+        return None;
+    }
+    Some(crate::archivehelpers::iso_string(ms.trunc() as i64))
+}
+
+#[derive(Clone, Default)]
+struct CursorPlanInfo {
+    is_merged: bool,
+    plan_name: Option<String>,
+    included_usage_period: Option<String>,
+    included_usage_resets_at: Option<String>,
+    billing_cycle_end: Option<String>,
+}
+
+fn parse_cursor_plan_info(input: Option<&Value>) -> CursorPlanInfo {
+    let empty = Value::Object(Map::new());
+    let response = input.unwrap_or(&empty);
+    let info = response.get("planInfo").filter(|value| value.is_object());
+    let period = info
+        .and_then(|info| info.get("includedUsagePeriod"))
+        .and_then(Value::as_str);
+    CursorPlanInfo {
+        is_merged: response.get("isMerged") == Some(&Value::Bool(true)),
+        plan_name: info
+            .and_then(|info| info.get("planName"))
+            .and_then(Value::as_str)
+            .map(String::from),
+        included_usage_period: match period {
+            Some("INCLUDED_USAGE_PERIOD_WEEKLY") => Some(String::from("weekly")),
+            Some("INCLUDED_USAGE_PERIOD_MONTHLY") => Some(String::from("monthly")),
+            _ => None,
+        },
+        included_usage_resets_at: cursor_epoch_ms_to_iso(
+            info.and_then(|info| info.get("includedUsageResetsAt")),
+        ),
+        billing_cycle_end: cursor_epoch_ms_to_iso(
+            info.and_then(|info| info.get("billingCycleEnd")),
+        ),
+    }
+}
+
+#[derive(Clone)]
+struct CursorPrepaidBilling {
+    available_usd: Option<f64>,
+}
+
+fn parse_cursor_prepaid_billing(input: Option<&Value>) -> CursorPrepaidBilling {
+    let empty = Value::Object(Map::new());
+    let response = input.unwrap_or(&empty);
+    let available = match response.get("availableCents") {
+        None => Some(0.0),
+        value => cursor_int64_or_null(value),
+    };
+    CursorPrepaidBilling {
+        available_usd: available.map(|value| value.max(0.0) / 100.0),
+    }
+}
+
+fn cursor_decimal_or_null(value: Option<&Value>) -> Option<f64> {
+    match value {
+        Some(Value::Number(number)) => number.as_f64().filter(|number| number.is_finite()),
+        Some(Value::String(text)) if !trim_js(text).is_empty() => {
+            let parsed = jssemantics::string_to_number(text);
+            parsed.is_finite().then_some(parsed)
+        }
+        _ => None,
+    }
+}
+
+fn parse_cursor_current_period(input: Option<&Value>) -> Option<f64> {
+    let plan = input
+        .and_then(|response| response.get("planUsage"))
+        .filter(|value| value.is_object());
+    cursor_clamp_percent(cursor_decimal_or_null(
+        plan.and_then(|plan| plan.get("totalPercentUsed")),
+    ))
+}
+
+fn parse_cursor_user_info(input: Option<&Value>) -> CursorUserInfo {
+    let empty = Value::Object(Map::new());
+    let info = input.unwrap_or(&empty);
+    CursorUserInfo {
+        email: info.get("email").and_then(Value::as_str).map(String::from),
+        sub: info.get("sub").and_then(Value::as_str).map(String::from),
+    }
+}
+
+fn cursor_parse_request_usage(input: Option<&Value>) -> (Option<f64>, Option<f64>) {
+    let empty = Value::Object(Map::new());
+    let usage = input.unwrap_or(&empty);
+    let gpt4 = usage
+        .get("gpt-4")
+        .filter(|value| jssemantics::truthy(value))
+        .or_else(|| usage.get("gpt4").filter(|value| jssemantics::truthy(value)));
+    (
+        cursor_number_or_null(gpt4.and_then(|gpt4| gpt4.get("numRequestsTotal")))
+            .or_else(|| cursor_number_or_null(gpt4.and_then(|gpt4| gpt4.get("numRequests")))),
+        cursor_number_or_null(gpt4.and_then(|gpt4| gpt4.get("maxRequestUsage"))),
+    )
+}
+
+fn cursor_has_any_number(values: &[Option<&Value>]) -> bool {
+    values.iter().flatten().any(|value| {
+        matches!(value, Value::Number(number) if number.as_f64().is_some_and(|number| number.is_finite()))
+    })
+}
+
+#[derive(Clone, Default)]
+struct CursorUsageSummary {
+    plan_percent: Option<f64>,
+    auto_percent: Option<f64>,
+    api_percent: Option<f64>,
+    plan_used_usd: f64,
+    plan_limit_usd: f64,
+    plan_remaining_usd: Option<f64>,
+    on_demand_used_usd: f64,
+    on_demand_limit_usd: Option<f64>,
+    on_demand_remaining_usd: Option<f64>,
+    team_on_demand_used_usd: Option<f64>,
+    team_on_demand_limit_usd: Option<f64>,
+    team_on_demand_remaining_usd: Option<f64>,
+    team_pooled_percent: Option<f64>,
+    team_pooled_used_usd: Option<f64>,
+    team_pooled_limit_usd: Option<f64>,
+    team_pooled_remaining_usd: Option<f64>,
+    billing_cycle_end: Option<String>,
+    membership_type: Option<String>,
+    has_overall_usage: bool,
+    has_team_pooled_usage: bool,
+    requests_used: Option<f64>,
+    requests_limit: Option<f64>,
+    grok_bot: Option<CursorGrokBotUsage>,
+    plan_info: Option<CursorPlanInfo>,
+    prepaid: Option<CursorPrepaidBilling>,
+}
+
+fn parse_cursor_usage_summary(
+    input: Option<&Value>,
+    request_usage: Option<&Value>,
+    unified_plan: bool,
+) -> CursorUsageSummary {
+    let empty = Value::Object(Map::new());
+    let summary = input.unwrap_or(&empty);
+    let individual = summary
+        .get("individualUsage")
+        .filter(|value| value.is_object());
+    let plan = individual
+        .and_then(|value| value.get("plan"))
+        .filter(|value| value.is_object());
+    let on_demand = individual
+        .and_then(|value| value.get("onDemand"))
+        .filter(|value| value.is_object());
+    let overall = individual
+        .and_then(|value| value.get("overall"))
+        .filter(|value| value.is_object());
+    let team = summary.get("teamUsage").filter(|value| value.is_object());
+    let team_on_demand = team
+        .and_then(|value| value.get("onDemand"))
+        .filter(|value| value.is_object());
+    let team_pooled = team
+        .and_then(|value| value.get("pooled"))
+        .filter(|value| value.is_object());
+
+    let plan_used = cursor_number_or_null(plan.and_then(|value| value.get("used"))).unwrap_or(0.0);
+    let plan_limit =
+        cursor_number_or_null(plan.and_then(|value| value.get("limit"))).unwrap_or(0.0);
+    let overall_used = cursor_number_or_null(overall.and_then(|value| value.get("used")));
+    let overall_limit = cursor_number_or_null(overall.and_then(|value| value.get("limit")));
+    let overall_remaining = cursor_number_or_null(overall.and_then(|value| value.get("remaining")));
+    let team_pooled_used = cursor_number_or_null(team_pooled.and_then(|value| value.get("used")));
+    let team_pooled_limit = cursor_number_or_null(team_pooled.and_then(|value| value.get("limit")));
+    let team_pooled_remaining =
+        cursor_number_or_null(team_pooled.and_then(|value| value.get("remaining")));
+
+    let mut plan_percent = cursor_clamp_percent(cursor_number_or_null(
+        plan.and_then(|value| value.get("totalPercentUsed")),
+    ));
+    if plan_percent.is_none() {
+        if plan_limit > 0.0 {
+            plan_percent = cursor_percent_from_used_limit(
+                cursor_number_or_null(plan.and_then(|value| value.get("used"))),
+                Some(plan_limit),
+            );
+        } else if !unified_plan && overall_limit.is_some_and(|limit| limit > 0.0) {
+            plan_percent = cursor_percent_from_used_limit(overall_used, overall_limit);
+        } else if !unified_plan && team_pooled_limit.is_some_and(|limit| limit > 0.0) {
+            plan_percent = cursor_percent_from_used_limit(team_pooled_used, team_pooled_limit);
+        }
+    }
+
+    let mut resolved_plan_used = plan_used;
+    let mut resolved_plan_limit = plan_limit;
+    let mut resolved_plan_remaining =
+        cursor_number_or_null(plan.and_then(|value| value.get("remaining")));
+    if resolved_plan_limit <= 0.0 && resolved_plan_used <= 0.0 {
+        if overall_used.is_some() && overall_limit.is_some() {
+            resolved_plan_used = overall_used.unwrap_or(0.0);
+            resolved_plan_limit = overall_limit.unwrap_or(0.0);
+            resolved_plan_remaining = overall_remaining;
+        } else if team_pooled_used.is_some() && team_pooled_limit.is_some() {
+            resolved_plan_used = team_pooled_used.unwrap_or(0.0);
+            resolved_plan_limit = team_pooled_limit.unwrap_or(0.0);
+            resolved_plan_remaining = team_pooled_remaining;
+        }
+    }
+
+    let (requests_used, requests_limit) = cursor_parse_request_usage(request_usage);
+    let on_demand_used =
+        cursor_number_or_null(on_demand.and_then(|value| value.get("used"))).unwrap_or(0.0);
+    let on_demand_limit = cursor_number_or_null(on_demand.and_then(|value| value.get("limit")));
+    let on_demand_remaining =
+        cursor_number_or_null(on_demand.and_then(|value| value.get("remaining")));
+    let team_on_demand_used =
+        cursor_number_or_null(team_on_demand.and_then(|value| value.get("used")));
+    let team_on_demand_limit =
+        cursor_number_or_null(team_on_demand.and_then(|value| value.get("limit")));
+    let team_on_demand_remaining =
+        cursor_number_or_null(team_on_demand.and_then(|value| value.get("remaining")));
+
+    CursorUsageSummary {
+        plan_percent,
+        auto_percent: cursor_clamp_percent(cursor_number_or_null(
+            plan.and_then(|value| value.get("autoPercentUsed")),
+        )),
+        api_percent: cursor_clamp_percent(cursor_number_or_null(
+            plan.and_then(|value| value.get("apiPercentUsed")),
+        )),
+        plan_used_usd: cursor_cents_to_usd(Some(resolved_plan_used)),
+        plan_limit_usd: cursor_cents_to_usd(Some(resolved_plan_limit)),
+        plan_remaining_usd: resolved_plan_remaining.map(|value| cursor_cents_to_usd(Some(value))),
+        on_demand_used_usd: cursor_cents_to_usd(Some(on_demand_used)),
+        on_demand_limit_usd: on_demand_limit.map(|value| cursor_cents_to_usd(Some(value))),
+        on_demand_remaining_usd: on_demand_remaining.map(|value| cursor_cents_to_usd(Some(value))),
+        team_on_demand_used_usd: team_on_demand_used.map(|value| cursor_cents_to_usd(Some(value))),
+        team_on_demand_limit_usd: team_on_demand_limit
+            .map(|value| cursor_cents_to_usd(Some(value))),
+        team_on_demand_remaining_usd: team_on_demand_remaining
+            .map(|value| cursor_cents_to_usd(Some(value))),
+        team_pooled_percent: cursor_percent_from_used_limit(team_pooled_used, team_pooled_limit),
+        team_pooled_used_usd: team_pooled_used.map(|value| cursor_cents_to_usd(Some(value))),
+        team_pooled_limit_usd: team_pooled_limit.map(|value| cursor_cents_to_usd(Some(value))),
+        team_pooled_remaining_usd: team_pooled_remaining
+            .map(|value| cursor_cents_to_usd(Some(value))),
+        billing_cycle_end: summary
+            .get("billingCycleEnd")
+            .and_then(Value::as_str)
+            .map(String::from),
+        membership_type: summary
+            .get("membershipType")
+            .and_then(Value::as_str)
+            .map(String::from),
+        has_overall_usage: cursor_has_any_number(&[
+            overall.and_then(|value| value.get("used")),
+            overall.and_then(|value| value.get("limit")),
+            overall.and_then(|value| value.get("remaining")),
+        ]),
+        has_team_pooled_usage: cursor_has_any_number(&[
+            team_pooled.and_then(|value| value.get("used")),
+            team_pooled.and_then(|value| value.get("limit")),
+            team_pooled.and_then(|value| value.get("remaining")),
+        ]),
+        requests_used,
+        requests_limit,
+        ..CursorUsageSummary::default()
+    }
+}
+
+fn cursor_decode_uri_component(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            out.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        if index + 2 >= bytes.len() {
+            return None;
+        }
+        let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok()?;
+        let value = u8::from_str_radix(hex, 16).ok()?;
+        out.push(value);
+        index += 3;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn cursor_session_access_token(session_token: &str) -> String {
+    let Some(decoded) = cursor_decode_uri_component(session_token) else {
+        return String::new();
+    };
+    let Some(separator) = decoded.find("::") else {
+        return String::new();
+    };
+    let access = trim_js(&decoded[separator + 2..]);
+    if access.split('.').count() == 3 {
+        String::from(access)
+    } else {
+        String::new()
+    }
+}
+
+#[derive(Debug)]
+enum CursorRequestFailure {
+    Unauthorized,
+    Network,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cursor_request_json(
+    http: ProbeHttp,
+    url: String,
+    session_token: String,
+    method: &str,
+    extra_headers: Vec<(&'static str, String)>,
+    body: Option<String>,
+    bearer_token: String,
+    timeout_ms: u64,
+    context: ProbeContext,
+) -> Result<Value, CursorRequestFailure> {
+    if context.cancel.is_cancelled() {
+        return Err(CursorRequestFailure::Network);
+    }
+    let task = async move {
+        let client = http
+            .client
+            .as_ref()
+            .map_err(|_| CursorRequestFailure::Network)?
+            .clone();
+        let method = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|_| CursorRequestFailure::Network)?;
+        let mut request = client.request(method, &url);
+        let defaults = [
+            ("accept", "*/*".to_string()),
+            ("accept-language", "en-US,en;q=0.9".to_string()),
+            ("referer", "https://cursor.com/dashboard".to_string()),
+            ("user-agent", BROWSER_USER_AGENT.to_string()),
+        ];
+        for (name, value) in defaults {
+            if !extra_headers
+                .iter()
+                .any(|(extra, _)| extra.eq_ignore_ascii_case(name))
+            {
+                request = request.header(name, value);
+            }
+        }
+        for (name, value) in extra_headers {
+            request = request.header(name, value);
+        }
+        if bearer_token.is_empty() {
+            request = request.header(
+                "cookie",
+                format!("WorkosCursorSessionToken={session_token}"),
+            );
+        } else {
+            request = request.header("authorization", format!("Bearer {bearer_token}"));
+        }
+        if let Some(body) = body {
+            request = request.body(body);
+        }
+        let response = tokio::select! {
+            () = context.cancel.cancelled() => return Err(CursorRequestFailure::Network),
+            result = request.send() => result.map_err(|_| CursorRequestFailure::Network)?,
+        };
+        let status = response.status().as_u16();
+        if status == 401 || status == 403 {
+            return Err(CursorRequestFailure::Unauthorized);
+        }
+        if !(200..300).contains(&status) {
+            return Err(CursorRequestFailure::Network);
+        }
+        let text = tokio::select! {
+            () = context.cancel.cancelled() => return Err(CursorRequestFailure::Network),
+            result = response.text() => result.map_err(|_| CursorRequestFailure::Network)?,
+        };
+        serde_json::from_str(&text).map_err(|_| CursorRequestFailure::Network)
+    };
+    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), task)
+        .await
+        .map_err(|_| CursorRequestFailure::Network)?
+}
+
+async fn cursor_dashboard_rpc(
+    http: ProbeHttp,
+    url: String,
+    session_token: String,
+    timeout_ms: u64,
+    context: ProbeContext,
+) -> Result<Value, CursorRequestFailure> {
+    cursor_request_json(
+        http,
+        url,
+        session_token,
+        "POST",
+        vec![
+            ("accept", String::from("application/json")),
+            ("content-type", String::from("application/json")),
+            ("origin", String::from("https://cursor.com")),
+        ],
+        Some(String::from("{}")),
+        String::new(),
+        timeout_ms.min(CURSOR_DASHBOARD_TIMEOUT_MS),
+        context,
+    )
+    .await
+}
+
+struct CursorProbeSuccess {
+    usage: CursorUsageSummary,
+    user: CursorUserInfo,
+}
+
+async fn probe_cursor(
+    session_token: &str,
+    http: ProbeHttp,
+    endpoints: CursorEndpoints,
+    context: ProbeContext,
+    cache: CursorUserInfoCache,
+    fetch_timeout_ms: u64,
+    dashboard_timeout_ms: u64,
+) -> Result<CursorProbeSuccess, CursorRequestFailure> {
+    if session_token.is_empty() {
+        return Err(CursorRequestFailure::Unauthorized);
+    }
+    let cache_key = hash_key(&[session_token]);
+    let now = wall_now_ms();
+    let cached_user = {
+        let mut cache = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.retain(|_, entry| entry.expires_at > now);
+        cache.get(&cache_key).map(|entry| entry.user.clone())
+    };
+
+    let grok_task = tokio::spawn(cursor_dashboard_rpc(
+        http.clone(),
+        endpoints.sand_usage.clone(),
+        String::from(session_token),
+        dashboard_timeout_ms,
+        clone_probe_context(&context),
+    ));
+    let plan_task = tokio::spawn(cursor_dashboard_rpc(
+        http.clone(),
+        endpoints.plan_info.clone(),
+        String::from(session_token),
+        dashboard_timeout_ms,
+        clone_probe_context(&context),
+    ));
+    let usage_task = tokio::spawn(cursor_request_json(
+        http.clone(),
+        endpoints.usage_summary.clone(),
+        String::from(session_token),
+        "GET",
+        Vec::new(),
+        None,
+        String::new(),
+        fetch_timeout_ms,
+        clone_probe_context(&context),
+    ));
+    let user_task = cached_user.is_none().then(|| {
+        tokio::spawn(cursor_request_json(
+            http.clone(),
+            endpoints.auth_me.clone(),
+            String::from(session_token),
+            "GET",
+            Vec::new(),
+            None,
+            String::new(),
+            fetch_timeout_ms,
+            clone_probe_context(&context),
+        ))
+    });
+
+    let usage_result = usage_task
+        .await
+        .unwrap_or(Err(CursorRequestFailure::Network));
+    let usage_body = match usage_result {
+        Ok(body) => body,
+        Err(error) => {
+            if matches!(error, CursorRequestFailure::Unauthorized)
+                && let Ok(mut cache) = cache.lock()
+            {
+                cache.remove(&cache_key);
+            }
+            return Err(error);
+        }
+    };
+    let user_result = match user_task {
+        Some(task) => task.await.unwrap_or(Err(CursorRequestFailure::Network)),
+        None => Err(CursorRequestFailure::Network),
+    };
+    let used_cached_user = cached_user.is_some();
+    let user = cached_user.unwrap_or_else(|| {
+        user_result
+            .ok()
+            .as_ref()
+            .map(|body| parse_cursor_user_info(Some(body)))
+            .unwrap_or_default()
+    });
+    if !used_cached_user
+        && user.sub.as_deref().is_some_and(|sub| !sub.is_empty())
+        && !context.cancel.is_cancelled()
+        && let Ok(mut cache) = cache.lock()
+    {
+        cache.insert(
+            cache_key.clone(),
+            CursorUserInfoCacheEntry {
+                user: user.clone(),
+                expires_at: wall_now_ms() + CURSOR_USER_INFO_TTL_MS,
+            },
+        );
+    }
+
+    let mut request_usage = None;
+    if let Some(sub) = user.sub.as_deref().filter(|sub| !sub.is_empty()) {
+        let url = format!(
+            "{}?user={}",
+            endpoints.request_usage,
+            encode_uri_component(sub)
+        );
+        if let Ok(body) = cursor_request_json(
+            http.clone(),
+            url,
+            String::from(session_token),
+            "GET",
+            Vec::new(),
+            None,
+            String::new(),
+            fetch_timeout_ms,
+            clone_probe_context(&context),
+        )
+        .await
+        {
+            request_usage = Some(body);
+        }
+    }
+
+    let grok_body = grok_task.await.ok().and_then(Result::ok);
+    let plan_body = plan_task.await.ok().and_then(Result::ok);
+    let grok_bot = grok_body
+        .as_ref()
+        .map(|body| parse_cursor_grok_bot(Some(body)));
+    let plan_info = plan_body
+        .as_ref()
+        .map(|body| parse_cursor_plan_info(Some(body)));
+    let unified_plan = plan_info
+        .as_ref()
+        .map(|info| info.is_merged)
+        .unwrap_or_else(|| grok_bot.as_ref().is_some_and(|grok| grok.is_unified));
+
+    let mut prepaid = None;
+    let mut period_percent = None;
+    if unified_plan {
+        let access_token = cursor_session_access_token(session_token);
+        let prepaid_task = tokio::spawn(cursor_dashboard_rpc(
+            http.clone(),
+            endpoints.prepaid_billing.clone(),
+            String::from(session_token),
+            dashboard_timeout_ms,
+            clone_probe_context(&context),
+        ));
+        let period_task = (!access_token.is_empty()).then(|| {
+            tokio::spawn(cursor_request_json(
+                http.clone(),
+                endpoints.current_period_usage.clone(),
+                String::from(session_token),
+                "POST",
+                vec![
+                    ("accept", String::from("application/json")),
+                    ("content-type", String::from("application/json")),
+                    ("connect-protocol-version", String::from("1")),
+                ],
+                Some(String::from("{}")),
+                access_token,
+                dashboard_timeout_ms.min(CURSOR_DASHBOARD_TIMEOUT_MS),
+                clone_probe_context(&context),
+            ))
+        });
+        let prepaid_result = prepaid_task
+            .await
+            .unwrap_or(Err(CursorRequestFailure::Network));
+        if let Ok(body) = prepaid_result {
+            prepaid = Some(parse_cursor_prepaid_billing(Some(&body)));
+        }
+        if let Some(task) = period_task
+            && let Ok(Ok(body)) = task.await
+        {
+            period_percent = parse_cursor_current_period(Some(&body));
+        }
+    }
+
+    let mut usage =
+        parse_cursor_usage_summary(Some(&usage_body), request_usage.as_ref(), unified_plan);
+    usage.grok_bot = grok_bot;
+    usage.plan_info = plan_info;
+    usage.prepaid = prepaid;
+    if unified_plan {
+        let sand_percent = usage
+            .grok_bot
+            .as_ref()
+            .filter(|grok| grok.is_unified)
+            .and_then(|grok| grok.used_percent);
+        let summary_fallback = usage
+            .plan_info
+            .as_ref()
+            .filter(|info| info.included_usage_period.as_deref() == Some("monthly"))
+            .and(usage.plan_percent);
+        usage.plan_percent = period_percent.or(sand_percent).or(summary_fallback);
+    }
+    Ok(CursorProbeSuccess { usage, user })
+}
+
+fn cursor_reset_iso(usage: &CursorUsageSummary) -> Option<String> {
+    usage
+        .billing_cycle_end
+        .as_deref()
+        .and_then(|value| cursor_iso_timestamp(Some(&Value::String(String::from(value)))))
+}
+
+fn cursor_billing_window(label: &str, fields: Map<String, Value>) -> Map<String, Value> {
+    let mut window = Map::new();
+    window.insert(String::from("kind"), json!("billing"));
+    window.insert(String::from("label"), json!(label));
+    for (key, value) in fields {
+        window.insert(key, value);
+    }
+    window
+}
+
+fn cursor_included_window(
+    usage: &CursorUsageSummary,
+    billing_resets_at: Option<&str>,
+) -> Option<Map<String, Value>> {
+    let percent = usage.plan_percent?;
+    let weekly = usage
+        .plan_info
+        .as_ref()
+        .and_then(|info| info.included_usage_period.as_deref())
+        != Some("monthly");
+    let mut window = Map::new();
+    window.insert(
+        String::from("kind"),
+        json!(if weekly { "weekly" } else { "billing" }),
+    );
+    window.insert(String::from("label"), json!("Included usage"));
+    window.insert(String::from("usedPercent"), number_json(percent));
+    window.insert(
+        String::from("resetsAt"),
+        if weekly {
+            usage
+                .plan_info
+                .as_ref()
+                .and_then(|info| info.included_usage_resets_at.clone())
+                .map_or(Value::Null, Value::String)
+        } else {
+            billing_resets_at.map_or(Value::Null, |value| Value::String(String::from(value)))
+        },
+    );
+    window.insert(
+        String::from("windowMinutes"),
+        if weekly {
+            number_json(7.0 * 24.0 * 60.0)
+        } else {
+            Value::Null
+        },
+    );
+    window.insert(String::from("resetDescription"), json!(""));
+    window.insert(String::from("showMeter"), json!(true));
+    Some(window)
+}
+
+fn cursor_prepaid_window(usage: &CursorUsageSummary) -> Option<Map<String, Value>> {
+    let available = usage.prepaid.as_ref()?.available_usd?;
+    if available <= 0.0 {
+        return None;
+    }
+    let mut fields = Map::new();
+    fields.insert(String::from("metric"), json!("credits"));
+    fields.insert(String::from("currency"), json!("USD"));
+    fields.insert(String::from("remaining"), number_json(available));
+    fields.insert(String::from("resetsAt"), Value::Null);
+    fields.insert(String::from("windowMinutes"), Value::Null);
+    fields.insert(String::from("resetDescription"), json!(""));
+    fields.insert(String::from("showMeter"), json!(false));
+    Some(cursor_billing_window("Prepaid balance", fields))
+}
+
+fn cursor_on_demand_window(
+    usage: &CursorUsageSummary,
+    resets_at: Option<&str>,
+) -> Option<Map<String, Value>> {
+    let personal_used = usage.on_demand_used_usd;
+    let personal_limit = usage.on_demand_limit_usd;
+    let team_used = usage.team_on_demand_used_usd.unwrap_or(0.0);
+    let team_limit = usage.team_on_demand_limit_usd;
+    let (used, limit, explicit_remaining) = if personal_limit.is_some_and(|limit| limit > 0.0) {
+        (personal_used, personal_limit, usage.on_demand_remaining_usd)
+    } else if team_limit.is_some_and(|limit| limit > 0.0) {
+        (team_used, team_limit, usage.team_on_demand_remaining_usd)
+    } else if personal_used > 0.0 {
+        (personal_used, None, None)
+    } else if team_used > 0.0 {
+        (team_used, None, None)
+    } else {
+        return None;
+    };
+    let remaining = explicit_remaining.or_else(|| limit.map(|limit| (limit - used).max(0.0)));
+    let mut fields = Map::new();
+    fields.insert(String::from("metric"), json!("spend"));
+    fields.insert(String::from("currency"), json!("USD"));
+    fields.insert(
+        String::from("usedPercent"),
+        optional_number_json(cursor_percent_from_used_limit(Some(used), limit)),
+    );
+    fields.insert(String::from("used"), number_json(used));
+    fields.insert(String::from("limit"), optional_number_json(limit));
+    fields.insert(String::from("remaining"), optional_number_json(remaining));
+    fields.insert(
+        String::from("resetsAt"),
+        resets_at.map_or(Value::Null, |value| Value::String(String::from(value))),
+    );
+    fields.insert(String::from("windowMinutes"), Value::Null);
+    fields.insert(String::from("resetDescription"), json!(""));
+    fields.insert(String::from("showMeter"), json!(false));
+    Some(cursor_billing_window("On-demand spend", fields))
+}
+
+fn finish_cursor_row(mut row: Value, invalidate_legacy: bool) -> Value {
+    if let Some(windows) = row.get_mut("windows").and_then(Value::as_array_mut) {
+        for window in windows {
+            if let Some(object) = window.as_object_mut()
+                && !object.contains_key("productId")
+            {
+                object.insert(String::from("productId"), json!("cursor"));
+            }
+        }
+    }
+    if invalidate_legacy && let Some(object) = row.as_object_mut() {
+        object.insert(
+            String::from("invalidateCachedWindowLabels"),
+            json!(["Requests", "Cursor Models", "Other Models", "Overall"]),
+        );
+    }
+    row
+}
+
+fn normalized_cursor_row(input: Value, invalidate_legacy: bool) -> Value {
+    let row = limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed cursor row must normalize");
+    finish_cursor_row(row, invalidate_legacy)
+}
+
+fn cursor_not_configured_row(updated_at: &str) -> Value {
+    normalized_cursor_row(
+        json!({
+            "provider": "cursor",
+            "accountKey": "",
+            "accountLabel": "",
+            "status": "notConfigured",
+            "source": "web",
+            "updatedAt": updated_at,
+            "windows": []
+        }),
+        false,
+    )
+}
+
+fn cursor_error_row(account: &CursorAccount, status: &str, updated_at: &str) -> Value {
+    normalized_cursor_row(
+        json!({
+            "provider": "cursor",
+            "accountKey": hash_cursor_account_key(account, None),
+            "accountLabel": account.label.clone().unwrap_or_default(),
+            "status": status,
+            "source": "web",
+            "updatedAt": updated_at,
+            "windows": []
+        }),
+        false,
+    )
+}
+
+fn cursor_success_row(
+    account: &CursorAccount,
+    probe: CursorProbeSuccess,
+    updated_at: &str,
+) -> Value {
+    let usage = probe.usage;
+    let resets_at = cursor_reset_iso(&usage).or_else(|| {
+        usage
+            .plan_info
+            .as_ref()
+            .and_then(|info| info.billing_cycle_end.clone())
+    });
+    let plan_type = if let Some(info) = &usage.plan_info {
+        if info.is_merged { "unified" } else { "legacy" }
+    } else if let Some(grok) = &usage.grok_bot {
+        if grok.is_unified { "unified" } else { "legacy" }
+    } else {
+        "unknown"
+    };
+    let unified = plan_type == "unified";
+    let legacy = plan_type == "legacy";
+    let has_request_usage =
+        usage.requests_used.is_some() && usage.requests_limit.is_some_and(|limit| limit > 0.0);
+    let mut windows = Vec::new();
+
+    if unified {
+        if let Some(window) = cursor_included_window(&usage, resets_at.as_deref()) {
+            windows.push(Value::Object(window));
+        }
+    } else if legacy && has_request_usage {
+        let used = usage.requests_used.unwrap_or(0.0);
+        let limit = usage.requests_limit.unwrap_or(0.0);
+        let mut fields = Map::new();
+        fields.insert(
+            String::from("usedPercent"),
+            optional_number_json(cursor_percent_from_used_limit(Some(used), Some(limit))),
+        );
+        fields.insert(String::from("used"), number_json(used));
+        fields.insert(String::from("limit"), number_json(limit));
+        fields.insert(
+            String::from("remaining"),
+            number_json((limit - used).max(0.0)),
+        );
+        fields.insert(
+            String::from("resetsAt"),
+            resets_at
+                .as_deref()
+                .map_or(Value::Null, |value| Value::String(String::from(value))),
+        );
+        fields.insert(String::from("windowMinutes"), Value::Null);
+        fields.insert(
+            String::from("resetDescription"),
+            json!(
+                usage
+                    .membership_type
+                    .as_ref()
+                    .map(|membership| format!("Cursor {membership}"))
+                    .unwrap_or_default()
+            ),
+        );
+        windows.push(Value::Object(cursor_billing_window("Requests", fields)));
+    } else if legacy && (usage.auto_percent.is_some() || usage.api_percent.is_some()) {
+        if let Some(percent) = usage.auto_percent {
+            let mut fields = Map::new();
+            fields.insert(String::from("usedPercent"), number_json(percent));
+            fields.insert(
+                String::from("resetsAt"),
+                resets_at
+                    .as_deref()
+                    .map_or(Value::Null, |value| Value::String(String::from(value))),
+            );
+            fields.insert(String::from("windowMinutes"), Value::Null);
+            windows.push(Value::Object(cursor_billing_window(
+                "Cursor Models",
+                fields,
+            )));
+        }
+        if let Some(percent) = usage.api_percent {
+            let mut fields = Map::new();
+            fields.insert(String::from("usedPercent"), number_json(percent));
+            fields.insert(
+                String::from("resetsAt"),
+                resets_at
+                    .as_deref()
+                    .map_or(Value::Null, |value| Value::String(String::from(value))),
+            );
+            fields.insert(String::from("windowMinutes"), Value::Null);
+            windows.push(Value::Object(cursor_billing_window("Other Models", fields)));
+        }
+    } else if legacy && usage.has_overall_usage && usage.plan_percent.is_some() {
+        let mut fields = Map::new();
+        fields.insert(
+            String::from("usedPercent"),
+            number_json(usage.plan_percent.unwrap_or(0.0)),
+        );
+        fields.insert(String::from("used"), number_json(usage.plan_used_usd));
+        fields.insert(String::from("limit"), number_json(usage.plan_limit_usd));
+        fields.insert(
+            String::from("remaining"),
+            optional_number_json(usage.plan_remaining_usd),
+        );
+        fields.insert(
+            String::from("resetsAt"),
+            resets_at
+                .as_deref()
+                .map_or(Value::Null, |value| Value::String(String::from(value))),
+        );
+        fields.insert(String::from("windowMinutes"), Value::Null);
+        windows.push(Value::Object(cursor_billing_window("Overall", fields)));
+    }
+
+    if !unified
+        && usage
+            .grok_bot
+            .as_ref()
+            .is_some_and(|grok| grok.has_nonzero_included_limit && grok.used_percent.is_some())
+    {
+        let grok = usage.grok_bot.as_ref().expect("checked");
+        windows.push(json!({
+            "kind": "weekly",
+            "label": "Grok Bot",
+            "usedPercent": number_json(grok.used_percent.unwrap_or(0.0)),
+            "resetsAt": grok.resets_at.as_deref().map_or(Value::Null, |value| Value::String(String::from(value))),
+            "windowMinutes": optional_number_json(grok.window_minutes),
+            "resetDescription": "",
+            "showMeter": true
+        }));
+    }
+
+    if usage.has_team_pooled_usage
+        || usage.team_pooled_limit_usd.is_some()
+        || usage.team_pooled_used_usd.is_some_and(|used| used > 0.0)
+    {
+        let remaining = usage.team_pooled_remaining_usd.or_else(|| {
+            usage
+                .team_pooled_limit_usd
+                .map(|limit| (limit - usage.team_pooled_used_usd.unwrap_or(0.0)).max(0.0))
+        });
+        let mut fields = Map::new();
+        fields.insert(
+            String::from("usedPercent"),
+            optional_number_json(usage.team_pooled_percent.or_else(|| {
+                cursor_percent_from_used_limit(
+                    usage.team_pooled_used_usd,
+                    usage.team_pooled_limit_usd,
+                )
+            })),
+        );
+        fields.insert(
+            String::from("used"),
+            optional_number_json(usage.team_pooled_used_usd),
+        );
+        fields.insert(
+            String::from("limit"),
+            optional_number_json(usage.team_pooled_limit_usd),
+        );
+        fields.insert(String::from("remaining"), optional_number_json(remaining));
+        fields.insert(
+            String::from("resetsAt"),
+            resets_at
+                .as_deref()
+                .map_or(Value::Null, |value| Value::String(String::from(value))),
+        );
+        fields.insert(String::from("windowMinutes"), Value::Null);
+        fields.insert(
+            String::from("resetDescription"),
+            json!("Shared team usage pool."),
+        );
+        windows.push(Value::Object(cursor_billing_window("Team pool", fields)));
+    }
+
+    if unified && let Some(window) = cursor_prepaid_window(&usage) {
+        windows.push(Value::Object(window));
+    }
+    if !unified && let Some(window) = cursor_on_demand_window(&usage, resets_at.as_deref()) {
+        windows.push(Value::Object(window));
+    }
+
+    let membership = cursor_format_membership(usage.membership_type.as_deref());
+    let plan_label = if !membership.is_empty() {
+        membership
+    } else if unified {
+        usage
+            .plan_info
+            .as_ref()
+            .and_then(|info| info.plan_name.clone())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let status = if plan_type == "unknown" && windows.is_empty() {
+        "unavailable"
+    } else {
+        "ok"
+    };
+    normalized_cursor_row(
+        json!({
+            "provider": "cursor",
+            "accountKey": hash_cursor_account_key(account, probe.user.sub.as_deref()),
+            "accountLabel": probe
+                .user
+                .email
+                .clone()
+                .filter(|email| !email.is_empty())
+                .or_else(|| account.label.clone())
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| cursor_format_membership(usage.membership_type.as_deref())),
+            "accountEmail": probe.user.email.unwrap_or_default(),
+            "planLabel": plan_label,
+            "status": status,
+            "source": "web",
+            "updatedAt": updated_at,
+            "windows": windows
+        }),
+        plan_type == "unknown",
+    )
+}
+
+async fn fetch_cursor_account(
+    account: CursorAccount,
+    http: ProbeHttp,
+    endpoints: CursorEndpoints,
+    context: ProbeContext,
+    cache: CursorUserInfoCache,
+    fetch_timeout_ms: u64,
+    dashboard_timeout_ms: u64,
+) -> Value {
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    match probe_cursor(
+        &account.session_token,
+        http,
+        endpoints,
+        context,
+        cache,
+        fetch_timeout_ms,
+        dashboard_timeout_ms,
+    )
+    .await
+    {
+        Ok(probe) => cursor_success_row(&account, probe, &updated_at),
+        Err(CursorRequestFailure::Unauthorized) => {
+            cursor_error_row(&account, "unauthorized", &updated_at)
+        }
+        Err(CursorRequestFailure::Network) => {
+            cursor_error_row(&account, "unavailable", &updated_at)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_cursor(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    endpoints: CursorEndpoints,
+    cache: CursorUserInfoCache,
+    fetch_timeout_ms: u64,
+    dashboard_timeout_ms: u64,
+) -> ProbeOutcome {
+    let accounts = read_cursor_accounts(&cursor_home_dir(&request.config, &env));
+    let disabled: HashSet<String> = request
+        .config
+        .get("cursorDisabledAccountIds")
+        .and_then(Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .map(|id| {
+                    if jssemantics::truthy(id) {
+                        trim_js(&jssemantics::string_convert(id)).to_string()
+                    } else {
+                        String::new()
+                    }
+                })
+                .filter(|id| !id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let accounts: Vec<CursorAccount> = accounts
+        .into_iter()
+        .filter(|account| !disabled.contains(&account.id))
+        .collect();
+    if accounts.is_empty() {
+        let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+        return ProbeOutcome::Rows(vec![cursor_not_configured_row(&updated_at)]);
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for (index, account) in accounts.into_iter().enumerate() {
+        let http = http.clone();
+        let endpoints = endpoints.clone();
+        let context = clone_probe_context(&context);
+        let cache = cache.clone();
+        set.spawn(async move {
+            (
+                index,
+                fetch_cursor_account(
+                    account,
+                    http,
+                    endpoints,
+                    context,
+                    cache,
+                    fetch_timeout_ms,
+                    dashboard_timeout_ms,
+                )
+                .await,
+            )
+        });
+    }
+    let mut rows = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(row) = joined {
+            rows.push(row);
+        }
+    }
+    rows.sort_by_key(|(index, _)| *index);
+    ProbeOutcome::Rows(rows.into_iter().map(|(_, row)| row).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -21199,6 +22747,7 @@ mod tests {
         assert!(registry("hark").is_some());
         assert!(registry("manus").is_some());
         assert!(registry("cline").is_some());
+        assert!(registry("cursor").is_some());
         assert!(registry("claude").is_none());
     }
 }
