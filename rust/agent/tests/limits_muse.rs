@@ -455,6 +455,7 @@ async fn cli_success_process_shape_and_failure_mapping() {
 async fn production_registry_dispatches_muse_and_unported_stay_missing() {
     let reg = registry_from_env(HashMap::new());
     assert!(reg("muse").is_some());
+    assert!(reg("kiro").is_some());
     assert!(reg("ollama").is_some());
     assert!(reg("deepseek").is_some());
     assert!(reg("typesafe").is_none());

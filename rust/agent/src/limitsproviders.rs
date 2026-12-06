@@ -84,6 +84,8 @@ const COPILOT_FETCH_TIMEOUT_MS: u64 = 12_000;
 const MUSE_ORIGIN: &str = "https://muse.ai";
 const MUSE_WEB_FETCH_TIMEOUT_MS: u64 = 20_000;
 const MUSE_CLI_TIMEOUT_MS: u64 = 15_000;
+const KIRO_CLI_TIMEOUT_MS: u64 = 20_000;
+const KIRO_DAY_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
 const WORKBUDDY_PERSONAL_RANGE_MS: i64 = 101 * 365 * 24 * 60 * 60 * 1000;
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
@@ -143,6 +145,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
         String::from(KIMI_MEMBERSHIP_STATS_URL),
     );
     let muse = muse_registry(env.clone(), String::from(MUSE_ORIGIN));
+    let kiro = kiro_registry(env.clone());
     let copilot = copilot_registry(env.clone(), String::from(COPILOT_API_ORIGIN));
     let devin = devin_registry(env.clone(), String::from(DEVIN_ORIGIN));
     let ollama = ollama_registry(
@@ -174,6 +177,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| devin(provider))
             .or_else(|| ollama(provider))
             .or_else(|| deepseek(provider))
+            .or_else(|| kiro(provider))
     })
 }
 
@@ -13837,6 +13841,998 @@ async fn fetch_muse(
     ProbeOutcome::Rows(muse_scope_filter(rows, &request.config))
 }
 
+// ---------------------------------------------------------------------------
+// Kiro
+
+pub fn kiro_registry(env: HashMap<String, String>) -> LimitsFetcherRegistry {
+    kiro_registry_with_timeout(env, KIRO_CLI_TIMEOUT_MS)
+}
+
+pub fn kiro_registry_with_timeout(
+    env: HashMap<String, String>,
+    cli_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        Box::pin(async move { fetch_kiro(request, context, env, cli_timeout_ms).await })
+    });
+    registry_from_fetchers(vec![("kiro", fetcher)])
+}
+
+fn normalized_kiro_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed kiro row must normalize")
+}
+
+fn kiro_status_row(status: &str, updated_at: &str) -> Value {
+    normalized_kiro_row(json!({
+        "provider":"kiro","accountKey":"","accountLabel":"","source":"cli","status":status,
+        "updatedAt":updated_at,"windows":[]
+    }))
+}
+
+fn kiro_char_upper(ch: char) -> char {
+    ch.to_uppercase().next().unwrap_or(ch)
+}
+
+fn kiro_ascii_ci_at(text: &str, index: usize, needle: &str) -> bool {
+    let mut rest = text.get(index..).unwrap_or("").chars();
+    for expected in needle.chars() {
+        let Some(actual) = rest.next() else {
+            return false;
+        };
+        if kiro_char_upper(actual) != kiro_char_upper(expected) {
+            return false;
+        }
+    }
+    true
+}
+
+fn kiro_find_ci(text: &str, needle: &str) -> Option<usize> {
+    text.char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(text.len()))
+        .find(|index| kiro_ascii_ci_at(text, *index, needle))
+}
+
+fn kiro_skip_ws(text: &str, mut index: usize) -> usize {
+    while let Some(ch) = text.get(index..).and_then(|tail| tail.chars().next()) {
+        if !js_whitespace(ch) {
+            break;
+        }
+        index += ch.len_utf8();
+    }
+    index
+}
+
+fn kiro_decimal_at(text: &str, index: usize) -> Option<(f64, usize)> {
+    let tail = text.get(index..)?;
+    let mut end = index;
+    let mut digits = 0usize;
+    for ch in tail.chars() {
+        if ch.is_ascii_digit() {
+            digits += 1;
+            end += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    if text.get(end..).is_some_and(|tail| tail.starts_with('.')) {
+        let fraction_start = end + 1;
+        let mut fraction_end = fraction_start;
+        for ch in text.get(fraction_start..).unwrap_or("").chars() {
+            if ch.is_ascii_digit() {
+                fraction_end += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        end = fraction_end;
+    }
+    let parsed = text.get(index..end)?.parse::<f64>().ok()?;
+    parsed.is_finite().then_some((parsed, end))
+}
+
+fn kiro_number_after_prefix(text: &str, prefix: &str) -> Option<f64> {
+    let at = kiro_find_ci(text, prefix)?;
+    let start = kiro_skip_ws(text, at + prefix.len());
+    kiro_decimal_at(text, start).map(|(number, _)| number)
+}
+
+fn kiro_block_percent(text: &str) -> Option<f64> {
+    for (start, ch) in text.char_indices() {
+        if ch != '█' {
+            continue;
+        }
+        let mut index = start;
+        while text.get(index..).is_some_and(|tail| tail.starts_with('█')) {
+            index += '█'.len_utf8();
+        }
+        index = kiro_skip_ws(text, index);
+        let Some((number, end)) = kiro_decimal_at(text, index) else {
+            continue;
+        };
+        if text.get(end..).is_some_and(|tail| tail.starts_with('%')) {
+            return Some(number);
+        }
+    }
+    None
+}
+
+fn kiro_covered_pair(text: &str, insensitive: bool) -> Option<(f64, f64)> {
+    for (start, ch) in text.char_indices() {
+        if ch != '(' {
+            continue;
+        }
+        let Some((used, mut index)) = kiro_decimal_at(text, start + 1) else {
+            continue;
+        };
+        index = kiro_skip_ws(text, index);
+        let of_matches = if insensitive {
+            kiro_ascii_ci_at(text, index, "of")
+        } else {
+            text.get(index..).is_some_and(|tail| tail.starts_with("of"))
+        };
+        if !of_matches {
+            continue;
+        }
+        index = kiro_skip_ws(text, index + 2);
+        let Some((total, end)) = kiro_decimal_at(text, index) else {
+            continue;
+        };
+        if !text
+            .get(end..)
+            .is_some_and(|tail| tail.chars().next().is_some_and(js_whitespace))
+        {
+            continue;
+        }
+        index = kiro_skip_ws(text, end);
+        let covered_matches = if insensitive {
+            kiro_ascii_ci_at(text, index, "covered")
+        } else {
+            text.get(index..)
+                .is_some_and(|tail| tail.starts_with("covered"))
+        };
+        if covered_matches {
+            return Some((used, total));
+        }
+    }
+    None
+}
+
+fn kiro_bonus_pair(text: &str) -> Option<(f64, f64)> {
+    for (start, ch) in text.char_indices() {
+        if !ch.is_ascii_digit() {
+            continue;
+        }
+        let Some((used, mut index)) = kiro_decimal_at(text, start) else {
+            continue;
+        };
+        index = kiro_skip_ws(text, index);
+        if !text.get(index..).is_some_and(|tail| tail.starts_with('/')) {
+            continue;
+        }
+        index = kiro_skip_ws(text, index + 1);
+        let Some((total, end)) = kiro_decimal_at(text, index) else {
+            continue;
+        };
+        if !text
+            .get(end..)
+            .is_some_and(|tail| tail.chars().next().is_some_and(js_whitespace))
+        {
+            continue;
+        }
+        index = kiro_skip_ws(text, end);
+        if kiro_ascii_ci_at(text, index, "credits used") {
+            return Some((used, total));
+        }
+    }
+    None
+}
+
+fn strip_kiro_ansi(text: &str) -> String {
+    let mut out = String::new();
+    let mut index = 0usize;
+    while index < text.len() {
+        let rest = &text[index..];
+        if !rest.starts_with('\u{1b}') {
+            let ch = rest.chars().next().expect("non-empty");
+            out.push(ch);
+            index += ch.len_utf8();
+            continue;
+        }
+        if rest.len() >= 2 && rest.as_bytes().get(1) == Some(&b'[') {
+            let mut cursor = index + 2;
+            while let Some(b) = text.as_bytes().get(cursor) {
+                if matches!(b, b'0'..=b'9' | b';' | b'?') {
+                    cursor += 1;
+                } else {
+                    break;
+                }
+            }
+            while let Some(b) = text.as_bytes().get(cursor) {
+                if (b' '..=b'/').contains(b) {
+                    cursor += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Some(b) = text.as_bytes().get(cursor)
+                && (b'@'..=b'~').contains(b)
+            {
+                index = cursor + 1;
+                continue;
+            }
+        } else if rest.len() >= 2 && rest.as_bytes().get(1) == Some(&b']') {
+            let mut cursor = index + 2;
+            let mut newline = false;
+            let mut end = None;
+            while cursor < text.len() {
+                let tail = &text[cursor..];
+                let ch = tail.chars().next().expect("in range");
+                if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                    newline = true;
+                    break;
+                }
+                if ch == '\u{7}' {
+                    end = Some(cursor + ch.len_utf8());
+                    break;
+                }
+                if ch == '\u{1b}' && tail.as_bytes().get(1) == Some(&b'\\') {
+                    end = Some(cursor + 2);
+                    break;
+                }
+                cursor += ch.len_utf8();
+            }
+            if !newline && let Some(after) = end {
+                index = after;
+                continue;
+            }
+        }
+        out.push('\u{1b}');
+        index += 1;
+    }
+    out
+}
+
+fn kiro_parse_reset_date(raw: &str, now_ms: i64) -> Option<String> {
+    let value = trim_js(raw);
+    if value.is_empty() {
+        return None;
+    }
+    let local_midnight_ms = |year: i16, month: i8, day: i8| {
+        jiff::civil::date(year, month, day)
+            .at(0, 0, 0, 0)
+            .to_zoned(jiff::tz::TimeZone::system())
+            .ok()
+            .map(|zoned| zoned.timestamp().as_millisecond())
+    };
+    if value.contains('-') {
+        let parts: Vec<_> = value.split('-').collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        let year = parts[0].parse::<i16>().ok()?;
+        let month = parts[1].parse::<i8>().ok()?;
+        let day = parts[2].parse::<i8>().ok()?;
+        if jiff::civil::Date::new(year, month, day).is_err() {
+            return None;
+        }
+        return local_midnight_ms(year, month, day).map(crate::runtime::iso_from_ms);
+    }
+    let parts: Vec<_> = value.split('/').collect();
+    if parts.len() != 2 {
+        return None;
+    }
+    let month = parts[0].parse::<i32>().ok()?;
+    let day = parts[1].parse::<i32>().ok()?;
+    let stamp = jiff::Timestamp::from_millisecond(now_ms).ok()?;
+    let zoned_now = stamp.to_zoned(jiff::tz::TimeZone::system());
+    let mut year = zoned_now.date().year() as i32;
+    let constructor_ms = |year: i32, month_one_based: i32, day: i32| {
+        let zero_based = month_one_based - 1;
+        let normalized_year = year + zero_based.div_euclid(12);
+        let normalized_month = zero_based.rem_euclid(12) + 1;
+        if !(0..=9999).contains(&normalized_year) || !(1..=12).contains(&normalized_month) {
+            return None;
+        }
+        let first = jiff::civil::date(normalized_year as i16, normalized_month as i8, 1);
+        let date = first
+            .checked_add(jiff::Span::new().days((day - 1) as i64))
+            .ok()?;
+        date.at(0, 0, 0, 0)
+            .to_zoned(jiff::tz::TimeZone::system())
+            .ok()
+            .map(|zoned| zoned.timestamp().as_millisecond())
+    };
+    let mut candidate = constructor_ms(year, month, day)?;
+    if candidate <= now_ms {
+        year += 1;
+        candidate = constructor_ms(year, month, day)?;
+    }
+    Some(crate::runtime::iso_from_ms(candidate))
+}
+
+fn kiro_display_plan_name(plan_name: &str) -> String {
+    let collapsed =
+        replace_character_runs(&trim_js(plan_name).replace(js_whitespace, " "), ' ', |ch| {
+            ch == ' '
+        });
+    let cleaned = trim_js(&collapsed);
+    if kiro_find_ci(cleaned, "kiro").is_none() {
+        return cleaned.to_string();
+    }
+    cleaned
+        .split(' ')
+        .map(|word| {
+            if word.chars().map(kiro_char_upper).collect::<String>() == "KIRO" {
+                String::from("Kiro")
+            } else {
+                let mut chars = word.chars();
+                let first = chars
+                    .next()
+                    .map(|ch| ch.to_uppercase().collect::<String>())
+                    .unwrap_or_default();
+                format!("{}{}", first, chars.as_str().to_lowercase())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn kiro_plan_tier_label(display_name: &str) -> String {
+    let text = trim_js(display_name);
+    if kiro_ascii_ci_at(text, 0, "kiro") {
+        let mut index = 4;
+        while text
+            .get(index..)
+            .and_then(|tail| tail.chars().next())
+            .is_some_and(js_whitespace)
+        {
+            index += text[index..].chars().next().expect("peeked").len_utf8();
+        }
+        if index > 4 {
+            let stripped = trim_js(&text[index..]);
+            if !stripped.is_empty() {
+                return stripped.to_string();
+            }
+        }
+    }
+    String::from(display_name)
+}
+
+fn kiro_parse_plan_name(text: &str) -> (String, bool) {
+    for line in text.split('\n') {
+        if let Some(index) = line.find("Plan:") {
+            return (trim_js(&line[index + 5..]).to_string(), true);
+        }
+    }
+    if let Some(usage) = text.find("Estimated Usage") {
+        let after = &text[usage + "Estimated Usage".len()..];
+        let after_ws = kiro_skip_ws_after_horizontal(after);
+        if after
+            .get(after_ws..)
+            .is_some_and(|tail| tail.starts_with('|'))
+            && let Some(second) = after[after_ws + 1..].find('|')
+        {
+            let rest = &after[after_ws + 1 + second + 1..];
+            let horizontal = kiro_skip_ws_after_horizontal(rest);
+            let tail = &rest[horizontal..];
+            let mut chars = tail.chars();
+            if chars.next().is_some_and(|ch| ch.is_ascii_uppercase()) {
+                let mut end = 1;
+                while let Some(ch) = tail.get(end..).and_then(|tail| tail.chars().next()) {
+                    if ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == ' ' {
+                        end += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                return (trim_js(&tail[..end]).to_string(), false);
+            }
+        }
+    }
+    for (start, ch) in text.char_indices() {
+        if ch != '|' {
+            continue;
+        }
+        let mut index = start + 1;
+        while text
+            .get(index..)
+            .and_then(|tail| tail.chars().next())
+            .is_some_and(|ch| ch == ' ' || ch == '\t')
+        {
+            index += text[index..].chars().next().expect("peeked").len_utf8();
+        }
+        if text
+            .get(index..)
+            .is_some_and(|tail| tail.starts_with("KIRO"))
+        {
+            let mut end = index + 4;
+            while text
+                .get(end..)
+                .and_then(|tail| tail.chars().next())
+                .is_some_and(|ch| ch == ' ' || ch == '\t')
+            {
+                end += text[end..].chars().next().expect("peeked").len_utf8();
+            }
+            let word_start = end;
+            while text
+                .get(end..)
+                .and_then(|tail| tail.chars().next())
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                end += text[end..].chars().next().expect("peeked").len_utf8();
+            }
+            if end > word_start {
+                return (text[index..end].to_string(), false);
+            }
+        }
+    }
+    (String::from("Kiro"), false)
+}
+
+fn kiro_skip_ws_after_horizontal(text: &str) -> usize {
+    let mut index = 0usize;
+    while text
+        .get(index..)
+        .and_then(|tail| tail.chars().next())
+        .is_some_and(|ch| ch == ' ' || ch == '\t')
+    {
+        index += text[index..].chars().next().expect("peeked").len_utf8();
+    }
+    index
+}
+
+fn kiro_parse_bonus(text: &str) -> Option<(f64, f64, Option<f64>)> {
+    kiro_find_ci(text, "bonus credits")?;
+    let pair = kiro_bonus_pair(text).or_else(|| {
+        let at = kiro_find_ci(text, "Bonus credits:")?;
+        let start = kiro_skip_ws(text, at + "Bonus credits:".len());
+        let (used, mut index) = kiro_decimal_at(text, start)?;
+        index = kiro_skip_ws(text, index);
+        if !text.get(index..).is_some_and(|tail| tail.starts_with('/')) {
+            return None;
+        }
+        index = kiro_skip_ws(text, index + 1);
+        let (total, _) = kiro_decimal_at(text, index)?;
+        Some((used, total))
+    })?;
+    let (used, total) = pair;
+    if !(used.is_finite() && total.is_finite() && total > 0.0) {
+        return None;
+    }
+    let expiry = kiro_find_ci(text, "expires in").and_then(|at| {
+        let start = kiro_skip_ws(text, at + "expires in".len());
+        let (number, end) = kiro_decimal_at(text, start)?;
+        let tail = text.get(end..)?;
+        let after_ws = kiro_skip_ws(text, end);
+        let day_start = tail
+            .as_bytes()
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(tail.len());
+        let _ = after_ws;
+        let rest = &tail[day_start..];
+        (rest.len() >= 3
+            && rest[..3].eq_ignore_ascii_case("day")
+            && (rest.len() == 3
+                || rest.as_bytes()[3].is_ascii_whitespace()
+                || rest[..].chars().nth(3) == Some('s')))
+        .then_some(number)
+    });
+    Some((used, total, expiry))
+}
+
+fn kiro_est_cost(text: &str) -> Option<f64> {
+    text.char_indices().find_map(|(at, _)| {
+        if !kiro_ascii_ci_at(text, at, "Est") {
+            return None;
+        }
+        let mut index = at + 3;
+        if text.get(index..).is_some_and(|tail| tail.starts_with('.')) {
+            index += 1;
+        }
+        index = kiro_skip_ws(text, index);
+        if !kiro_ascii_ci_at(text, index, "cost:") {
+            return None;
+        }
+        index = kiro_skip_ws(text, index + 5);
+        if text.get(index..).is_some_and(|tail| tail.starts_with('$')) {
+            index += 1;
+        }
+        kiro_decimal_at(text, index).map(|(number, _)| number)
+    })
+}
+
+fn kiro_parse_overages(text: &str) -> Option<(Option<f64>, Option<f64>)> {
+    let at = kiro_find_ci(text, "Overages:")?;
+    let line_end = text[at..]
+        .find('\n')
+        .map(|offset| at + offset)
+        .unwrap_or(text.len());
+    let status = trim_js(&text[at + "Overages:".len()..line_end]).to_lowercase();
+    if !status.starts_with("enabled") {
+        return None;
+    }
+    Some((
+        kiro_number_after_prefix(text, "Credits used:"),
+        kiro_est_cost(text),
+    ))
+}
+
+fn kiro_parse_reset_marker(text: &str) -> Option<String> {
+    let marker = "resets on ";
+    let at = text.find(marker)?;
+    let tail = &text[at + marker.len()..];
+    if tail.len() >= 10 {
+        let candidate = &tail[..10];
+        let bytes = candidate.as_bytes();
+        if bytes.iter().enumerate().all(|(index, b)| {
+            if index == 4 || index == 7 {
+                *b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        }) {
+            return Some(candidate.to_string());
+        }
+    }
+    if tail.len() >= 5 {
+        let candidate = &tail[..5];
+        let bytes = candidate.as_bytes();
+        if bytes[0].is_ascii_digit()
+            && bytes[1].is_ascii_digit()
+            && bytes[2] == b'/'
+            && bytes[3].is_ascii_digit()
+            && bytes[4].is_ascii_digit()
+        {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+#[derive(Debug)]
+struct KiroParsedUsage {
+    display_plan_name: String,
+    has_metrics: bool,
+    credits_percent: f64,
+    credits_used: f64,
+    credits_total: f64,
+    resets_at: Option<String>,
+    bonus: Option<(f64, f64, Option<f64>)>,
+    overage: Option<(Option<f64>, Option<f64>)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KiroFailure {
+    NotConfigured,
+    Unavailable,
+    Cancelled,
+}
+
+fn parse_kiro_usage(raw_output: &str, now_ms: i64) -> Result<KiroParsedUsage, KiroFailure> {
+    let stripped = strip_kiro_ansi(raw_output);
+    let trimmed = trim_js(&stripped);
+    let lowered = stripped.to_lowercase();
+    if [
+        "not logged in",
+        "login required",
+        "failed to initialize auth portal",
+        "kiro-cli login",
+        "oauth error",
+    ]
+    .iter()
+    .any(|marker| lowered.contains(marker))
+    {
+        return Err(KiroFailure::NotConfigured);
+    }
+    if trimmed.is_empty() || lowered.contains("could not retrieve usage information") {
+        return Err(KiroFailure::Unavailable);
+    }
+    let (plan_name, matched_new_format) = kiro_parse_plan_name(&stripped);
+    let managed =
+        lowered.contains("managed by admin") || lowered.contains("managed by organization");
+    let percent = kiro_block_percent(&stripped);
+    let mut credits_percent = percent.unwrap_or(f64::NAN);
+    let mut credits_used = 0.0;
+    let mut credits_total = 50.0;
+    let credits = kiro_covered_pair(&stripped, false);
+    if let Some((used, total)) = credits {
+        credits_used = used;
+        credits_total = total;
+    }
+    if percent.is_none() && credits.is_some() && credits_total > 0.0 {
+        credits_percent = credits_used / credits_total * 100.0;
+    }
+    let has_metric = percent.is_some() || credits.is_some();
+    if matched_new_format && managed && !has_metric {
+        return Ok(KiroParsedUsage {
+            display_plan_name: kiro_display_plan_name(&plan_name),
+            has_metrics: false,
+            credits_percent: 0.0,
+            credits_used: 0.0,
+            credits_total: 0.0,
+            resets_at: None,
+            bonus: None,
+            overage: None,
+        });
+    }
+    if !has_metric {
+        return Err(KiroFailure::Unavailable);
+    }
+    let resets_at =
+        kiro_parse_reset_marker(&stripped).and_then(|raw| kiro_parse_reset_date(&raw, now_ms));
+    Ok(KiroParsedUsage {
+        display_plan_name: kiro_display_plan_name(&plan_name),
+        has_metrics: true,
+        credits_percent: if credits_percent.is_finite() {
+            credits_percent.clamp(0.0, 100.0)
+        } else {
+            0.0
+        },
+        credits_used,
+        credits_total,
+        resets_at,
+        bonus: kiro_parse_bonus(&stripped),
+        overage: kiro_parse_overages(&stripped),
+    })
+}
+
+fn kiro_path_join(dir: &str, name: &str, windows: bool) -> String {
+    muse_cli_path_join(dir, name, windows)
+}
+
+fn kiro_existing_cli(env: &HashMap<String, String>, windows: bool) -> Option<String> {
+    if let Some(command) = env
+        .get("TOKEN_MONITOR_KIRO_COMMAND")
+        .filter(|value| !value.is_empty())
+    {
+        return Some(command.clone());
+    }
+    let names: &[&str] = if windows {
+        &["kiro-cli.exe", "kiro-cli.cmd", "kiro-cli"]
+    } else {
+        &["kiro-cli"]
+    };
+    let delimiter = if windows { ';' } else { ':' };
+    let path_value = env
+        .get("PATH")
+        .filter(|value| !value.is_empty())
+        .or_else(|| env.get("Path"));
+    if let Some(path_value) = path_value {
+        for dir in path_value.split(delimiter).filter(|part| !part.is_empty()) {
+            for name in names {
+                let full = kiro_path_join(dir, name, windows);
+                if std::path::Path::new(&full).exists() {
+                    return Some(full);
+                }
+            }
+        }
+    }
+    let mut candidates = Vec::new();
+    if windows {
+        if let Some(local) = env.get("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+            candidates.push(kiro_path_join(
+                &kiro_path_join(&kiro_path_join(local, "Programs", windows), "Kiro", windows),
+                "kiro-cli.exe",
+                windows,
+            ));
+        }
+        candidates.push(String::from("C:\\Program Files\\Kiro\\kiro-cli.exe"));
+    } else {
+        if let Some(home) = env.get("HOME").filter(|value| !value.is_empty()) {
+            candidates.push(kiro_path_join(
+                &kiro_path_join(&kiro_path_join(home, ".local", windows), "bin", windows),
+                "kiro-cli",
+                windows,
+            ));
+        }
+        candidates.extend(
+            [
+                "/opt/homebrew/bin/kiro-cli",
+                "/usr/local/bin/kiro-cli",
+                "/usr/bin/kiro-cli",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+    }
+    let mut seen = HashSet::new();
+    candidates
+        .into_iter()
+        .filter(|candidate| seen.insert(candidate.clone()))
+        .find(|candidate| std::path::Path::new(candidate).exists())
+}
+
+struct KiroCliOutput {
+    stdout: String,
+    stderr: String,
+    exit_code: Option<i32>,
+}
+
+async fn spawn_kiro_usage_cli(
+    binary: &str,
+    args: &[&str],
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<KiroCliOutput, KiroFailure> {
+    use tokio::io::AsyncReadExt;
+    if context.cancel.is_cancelled() {
+        return Err(KiroFailure::Cancelled);
+    }
+    let mut command = tokio::process::Command::new(binary);
+    command
+        .args(args)
+        .env_clear()
+        .envs(env.iter())
+        .env("TERM", "xterm-256color")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(false);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(KiroFailure::NotConfigured);
+        }
+        Err(_) => return Err(KiroFailure::Unavailable),
+    };
+    let child_pid = child.id().unwrap_or(0);
+    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+    let stdout_task = tokio::spawn(async move {
+        let mut out = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut out).await;
+        out
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut out = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut out).await;
+        out
+    });
+    enum Exit {
+        Finished(Option<std::process::ExitStatus>),
+        Timeout,
+        Cancelled,
+    }
+    let timeout = tokio::time::sleep(std::time::Duration::from_millis(timeout_ms));
+    tokio::pin!(timeout);
+    let exit = tokio::select! {
+        result = child.wait() => Exit::Finished(result.ok()),
+        _ = &mut timeout => Exit::Timeout,
+        () = context.cancel.cancelled() => Exit::Cancelled,
+    };
+    if let Exit::Finished(status) = exit {
+        let stdout = stdout_task.await.unwrap_or_default();
+        let stderr = stderr_task.await.unwrap_or_default();
+        return Ok(KiroCliOutput {
+            stdout: String::from_utf8_lossy(&stdout).to_string(),
+            stderr: String::from_utf8_lossy(&stderr).to_string(),
+            exit_code: status.and_then(|status| status.code()),
+        });
+    }
+    #[cfg(unix)]
+    if child_pid > 0 {
+        unsafe {
+            libc::kill(child_pid as i32, libc::SIGTERM);
+        }
+    }
+    #[cfg(windows)]
+    let _ = child.start_kill();
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+    Err(if matches!(exit, Exit::Cancelled) {
+        KiroFailure::Cancelled
+    } else {
+        KiroFailure::Unavailable
+    })
+}
+
+fn kiro_output_text(output: &KiroCliOutput) -> String {
+    if !trim_js(&output.stdout).is_empty() {
+        output.stdout.clone()
+    } else {
+        output.stderr.clone()
+    }
+}
+
+fn kiro_should_retry_without_engine(output: &KiroCliOutput) -> bool {
+    if output.exit_code.unwrap_or(0) == 0 {
+        return false;
+    }
+    let text = strip_kiro_ansi(&format!("{}\n{}", output.stdout, output.stderr));
+    text.lines().any(|line| {
+        if let Some(rest) = line.strip_prefix("error: ") {
+            let mut matched = false;
+            for prefix in [
+                "unexpected argument",
+                "unrecognized option",
+                "unknown option",
+            ] {
+                if let Some(mut tail) = rest.strip_prefix(prefix) {
+                    tail = tail.trim_start();
+                    let tail = tail.strip_prefix(['\'', '"']).unwrap_or(tail);
+                    if let Some(after) = tail.strip_prefix("--agent-engine") {
+                        let after = after.strip_prefix("=v2").unwrap_or(after);
+                        matched = after.is_empty()
+                            || after
+                                .chars()
+                                .next()
+                                .is_some_and(|ch| ch == '\'' || ch == '"' || ch.is_whitespace());
+                    }
+                }
+            }
+            if matched {
+                return true;
+            }
+        }
+        let mut rest = line.strip_prefix("error: ").unwrap_or(line);
+        rest = rest.strip_prefix("Conflicting options: ").unwrap_or(rest);
+        if let Some(after) = rest.strip_prefix("--legacy-ui cannot be used with --agent-engine=v2")
+        {
+            return after.is_empty()
+                || after
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch == '.' || ch.is_whitespace());
+        }
+        false
+    })
+}
+
+fn kiro_is_v2_usage_summary(text: &str) -> bool {
+    let stripped = strip_kiro_ansi(text);
+    let summary = stripped.lines().any(|line| {
+        let lower = line.to_lowercase();
+        if !lower.starts_with("plan:") {
+            return false;
+        }
+        let Some(pipe) = lower.find('|') else {
+            return false;
+        };
+        let mut rest = lower[pipe + 1..].trim_start();
+        let digits = rest.chars().take_while(|ch| ch.is_ascii_digit()).count();
+        if digits == 0 {
+            return false;
+        }
+        rest = rest[digits..].trim_start();
+        if let Some(after) = rest.strip_prefix("usage breakdown") {
+            let after = after.strip_prefix('s').unwrap_or(after);
+            return after.trim().is_empty();
+        }
+        false
+    });
+    summary
+        && kiro_block_percent(&stripped).is_none()
+        && kiro_covered_pair(&stripped, true).is_none()
+}
+
+async fn run_kiro_usage_cli(
+    binary: &str,
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<String, KiroFailure> {
+    let pinned = spawn_kiro_usage_cli(
+        binary,
+        &["chat", "--no-interactive", "--agent-engine=v2", "/usage"],
+        env,
+        context,
+        timeout_ms,
+    )
+    .await?;
+    let mut output = kiro_output_text(&pinned);
+    if kiro_should_retry_without_engine(&pinned) {
+        output = kiro_output_text(
+            &spawn_kiro_usage_cli(
+                binary,
+                &["chat", "--no-interactive", "/usage"],
+                env,
+                context,
+                timeout_ms,
+            )
+            .await?,
+        );
+    }
+    if !kiro_is_v2_usage_summary(&output) {
+        return Ok(output);
+    }
+    Ok(kiro_output_text(
+        &spawn_kiro_usage_cli(
+            binary,
+            &[
+                "chat",
+                "--no-interactive",
+                "--agent-engine=v1",
+                "--legacy-ui",
+                "/usage",
+            ],
+            env,
+            context,
+            timeout_ms,
+        )
+        .await?,
+    ))
+}
+
+async fn fetch_kiro(
+    _request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    timeout_ms: u64,
+) -> ProbeOutcome {
+    let now_ms = wall_now_ms() as i64;
+    let updated_at = crate::runtime::iso_from_ms(now_ms);
+    let Some(binary) = kiro_existing_cli(&env, cfg!(windows)) else {
+        return ProbeOutcome::Rows(vec![kiro_status_row("notConfigured", &updated_at)]);
+    };
+    let text = match run_kiro_usage_cli(&binary, &env, &context, timeout_ms).await {
+        Ok(text) => text,
+        Err(KiroFailure::NotConfigured) => {
+            return ProbeOutcome::Rows(vec![kiro_status_row("notConfigured", &updated_at)]);
+        }
+        Err(KiroFailure::Cancelled) => {
+            return ProbeOutcome::Rows(vec![kiro_status_row("unavailable", &updated_at)]);
+        }
+        Err(KiroFailure::Unavailable) => {
+            return ProbeOutcome::Rows(vec![kiro_status_row("unavailable", &updated_at)]);
+        }
+    };
+    let parsed = match parse_kiro_usage(&text, now_ms) {
+        Ok(parsed) => parsed,
+        Err(KiroFailure::NotConfigured) => {
+            return ProbeOutcome::Rows(vec![kiro_status_row("notConfigured", &updated_at)]);
+        }
+        Err(_) => return ProbeOutcome::Rows(vec![kiro_status_row("unavailable", &updated_at)]),
+    };
+    let mut windows = Vec::new();
+    if parsed.has_metrics {
+        let mut window = json!({
+            "productId":"kiro","kind":"billing","label":"Credits","usedPercent":number_json(parsed.credits_percent),
+            "used":number_json(parsed.credits_used),"limit":number_json(parsed.credits_total)
+        });
+        if let Some(resets) = &parsed.resets_at {
+            window["resetsAt"] = json!(resets);
+            window["boundaryKind"] = json!("reset");
+        }
+        windows.push(window);
+    }
+    if let Some((used, total, expiry_days)) = parsed.bonus {
+        let expiry_iso = expiry_days
+            .map(|days| crate::runtime::iso_from_ms((now_ms as f64 + days * KIRO_DAY_MS) as i64));
+        let mut window = json!({
+            "productId":"kiro","kind":"billing","label":"Bonus","usedPercent":number_json((used / total * 100.0).clamp(0.0, 100.0)),
+            "used":number_json(used),"limit":number_json(total)
+        });
+        if let Some(iso) = expiry_iso {
+            window["resetsAt"] = json!(iso);
+            window["boundaryKind"] = json!("expiry");
+        }
+        windows.push(window);
+    }
+    if let Some((credits, cost)) = parsed.overage
+        && (credits.is_some() || cost.is_some())
+    {
+        windows.push(json!({
+            "productId":"kiro","kind":"billing","label":"Overage","showMeter":false,
+            "used":optional_number_json(credits),"remaining":optional_number_json(cost)
+        }));
+    }
+    ProbeOutcome::Rows(vec![normalized_kiro_row(json!({
+        "provider":"kiro","accountKey":hash_key(&["kiro","default"]),
+        "accountLabel":kiro_plan_tier_label(&parsed.display_plan_name),"source":"cli","status":"ok",
+        "updatedAt":updated_at,"windows":windows
+    }))])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -14226,6 +15222,7 @@ mod tests {
         assert!(registry("copilot").is_some());
         assert!(registry("ollama").is_some());
         assert!(registry("muse").is_some());
+        assert!(registry("kiro").is_some());
         assert!(registry("claude").is_none());
     }
 }

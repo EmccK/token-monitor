@@ -494,6 +494,7 @@ async fn devin_redirect_deadline_cancellation_and_transport_shape_match_headless
 async fn production_registry_dispatches_devin_but_leaves_other_unported_missing() {
     let registry = registry_from_env(HashMap::new());
     assert!(registry("devin").is_some());
+    assert!(registry("kiro").is_some());
     assert!(registry("openrouter").is_some());
     assert!(registry("copilot").is_some());
     assert!(registry("deepseek").is_some());
