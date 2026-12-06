@@ -409,6 +409,7 @@ async fn production_registry_dispatches_ollama_and_unported_stay_missing() {
     let reg = registry_from_env(HashMap::new());
     assert!(reg("ollama").is_some());
     assert!(reg("muse").is_some());
+    assert!(reg("factory").is_some());
     assert!(reg("kiro").is_some());
     assert!(reg("devin").is_some());
     assert!(reg("deepseek").is_some());

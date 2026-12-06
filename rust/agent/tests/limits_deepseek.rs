@@ -692,6 +692,7 @@ async fn deepseek_runtime_dispatch_and_ported_provider_registry_regression() {
         "deepseek",
         "copilot",
         "devin",
+        "factory",
     ] {
         assert!(registry(id).is_some(), "{id}");
     }

@@ -803,6 +803,7 @@ async fn copilot_dispatch_registry_regression_and_unported_ids_stay_not_configur
         "copilot",
         "devin",
         "ollama",
+        "factory",
     ] {
         assert!(production(provider).is_some(), "{provider}");
     }

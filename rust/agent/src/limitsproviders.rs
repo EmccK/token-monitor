@@ -155,9 +155,14 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
         String::from(OLLAMA_ME_URL),
     );
     let deepseek = deepseek_registry(
-        env,
+        env.clone(),
         String::from(DEEPSEEK_BALANCE_URL),
         String::from(DEEPSEEK_CONSOLE_COST_URL),
+    );
+    let factory = factory_registry(
+        env,
+        String::from(FACTORY_API_BASE_URL),
+        String::from(FACTORY_APP_BASE_URL),
     );
     Arc::new(move |provider| {
         openrouter(provider)
@@ -178,6 +183,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| ollama(provider))
             .or_else(|| deepseek(provider))
             .or_else(|| kiro(provider))
+            .or_else(|| factory(provider))
     })
 }
 
@@ -14833,6 +14839,1370 @@ async fn fetch_kiro(
     }))])
 }
 
+// ---------------------------------------------------------------------------
+// Factory
+
+const FACTORY_API_BASE_URL: &str = "https://api.factory.ai";
+const FACTORY_APP_BASE_URL: &str = "https://app.factory.ai";
+const FACTORY_FETCH_TIMEOUT_MS: u64 = 12_000;
+const FACTORY_ENV_FILE_MAX_BYTES: u64 = 256 * 1024;
+
+/// Endpoint-injectable construction used by the local HTTP fixture tests.
+/// Production uses the constants above; this is not a user-facing override.
+pub fn factory_registry(
+    env: HashMap<String, String>,
+    api_base: String,
+    app_base: String,
+) -> LimitsFetcherRegistry {
+    factory_registry_with_timeout(env, api_base, app_base, FACTORY_FETCH_TIMEOUT_MS)
+}
+
+pub fn factory_registry_with_timeout(
+    env: HashMap<String, String>,
+    api_base: String,
+    app_base: String,
+    fetch_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_follow_redirect();
+    let state = Arc::new(std::sync::Mutex::new(
+        HashMap::<String, FactoryIdentity>::new(),
+    ));
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let state = state.clone();
+        let api_base = api_base.clone();
+        let app_base = app_base.clone();
+        Box::pin(async move {
+            fetch_factory(
+                request,
+                context,
+                env,
+                http,
+                api_base,
+                app_base,
+                fetch_timeout_ms,
+                state,
+            )
+            .await
+        })
+    });
+    registry_from_fetchers(vec![("factory", fetcher)])
+}
+
+#[derive(Clone, Default)]
+struct FactoryIdentity {
+    account_key: String,
+    aliases: Vec<String>,
+}
+
+#[derive(Clone)]
+struct FactoryFailure {
+    http_status: Option<u16>,
+}
+
+fn factory_failure_status(error: &FactoryFailure) -> &'static str {
+    match error.http_status {
+        Some(401 | 403) => "unauthorized",
+        Some(429) => "sourceRateLimited",
+        _ => "unavailable",
+    }
+}
+
+fn factory_home_dir(config: &Value, env: &HashMap<String, String>) -> std::path::PathBuf {
+    if let Some(home) = config
+        .get("homeDir")
+        .and_then(Value::as_str)
+        .filter(|home| !home.is_empty())
+    {
+        return std::path::PathBuf::from(home);
+    }
+    for key in ["HOME", "USERPROFILE"] {
+        if let Some(value) = env.get(key).filter(|value| !value.is_empty()) {
+            return std::path::PathBuf::from(value);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(value) = std::env::var_os("USERPROFILE") {
+            return std::path::PathBuf::from(value);
+        }
+    }
+    if let Some(value) = std::env::var_os("HOME") {
+        return std::path::PathBuf::from(value);
+    }
+    std::path::PathBuf::new()
+}
+
+enum FactoryFileRead {
+    Missing,
+    Unavailable,
+    Contents(String),
+}
+
+fn read_factory_env_file(home: &std::path::Path) -> FactoryFileRead {
+    let path = home.join(".factory").join(".env");
+    let open = || {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        options.open(&path)
+    };
+    let mut file = match open() {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return FactoryFileRead::Missing;
+        }
+        Err(_) => return FactoryFileRead::Unavailable,
+    };
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(_) => return FactoryFileRead::Unavailable,
+    };
+    if !metadata.is_file() || metadata.len() > FACTORY_ENV_FILE_MAX_BYTES {
+        return FactoryFileRead::Unavailable;
+    }
+    #[cfg(not(unix))]
+    {
+        match std::fs::symlink_metadata(&path) {
+            Ok(link_metadata) if link_metadata.file_type().is_symlink() => {
+                return FactoryFileRead::Unavailable;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return FactoryFileRead::Missing;
+            }
+            Err(_) => return FactoryFileRead::Unavailable,
+            _ => {}
+        }
+    }
+    let mut bytes = Vec::new();
+    let read = std::io::Read::read_to_end(
+        &mut std::io::Read::take(&mut file, FACTORY_ENV_FILE_MAX_BYTES + 1),
+        &mut bytes,
+    );
+    match read {
+        Ok(_) if bytes.len() <= FACTORY_ENV_FILE_MAX_BYTES as usize => {
+            FactoryFileRead::Contents(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        _ => FactoryFileRead::Unavailable,
+    }
+}
+
+fn factory_strip_inline_comment(value: &str) -> &str {
+    let mut start = None;
+    let mut previous_whitespace = false;
+    for (index, char) in value.char_indices() {
+        if char == '#' && previous_whitespace {
+            // The whitespace belongs to the replaced `\s+#.*` run in JS.
+            start = Some(value[..index].trim_end_matches(js_whitespace).len());
+            break;
+        }
+        previous_whitespace = js_whitespace(char);
+    }
+    start.map_or(value, |end| &value[..end])
+}
+
+fn parse_factory_api_key(source: &str) -> Option<String> {
+    for line in source.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let mut rest = line.trim_start_matches(js_whitespace);
+        if let Some(after_export) = rest.strip_prefix("export") {
+            let whitespace =
+                after_export.len() - after_export.trim_start_matches(js_whitespace).len();
+            if whitespace > 0 {
+                rest = after_export.trim_start_matches(js_whitespace);
+            }
+        }
+        let Some(after_name) = rest.strip_prefix("FACTORY_API_KEY") else {
+            continue;
+        };
+        let after_space = after_name.trim_start_matches(js_whitespace);
+        let Some(after_equals) = after_space.strip_prefix('=') else {
+            continue;
+        };
+        let value = after_equals
+            .trim_start_matches(js_whitespace)
+            .trim_end_matches(js_whitespace);
+        let value = clean_secret(Some(factory_strip_inline_comment(value)));
+        if value.is_some() {
+            return value;
+        }
+    }
+    None
+}
+
+fn resolve_factory_automatic_api_key(
+    env: &HashMap<String, String>,
+    home: &std::path::Path,
+) -> (String, &'static str) {
+    if let Some(key) = clean_secret(env.get("FACTORY_API_KEY").map(String::as_str)) {
+        return (key, "env");
+    }
+    if let FactoryFileRead::Contents(contents) = read_factory_env_file(home)
+        && let Some(key) = parse_factory_api_key(&contents)
+    {
+        return (key, "droid-env");
+    }
+    (String::new(), "")
+}
+
+fn factory_env_api_key(
+    config: &Value,
+    env: &HashMap<String, String>,
+    home: &std::path::Path,
+) -> String {
+    if let Some(key) = clean_secret(config.get("factoryApiKey").and_then(Value::as_str)) {
+        return key;
+    }
+    resolve_factory_automatic_api_key(env, home).0
+}
+
+fn factory_number_or_null(value: Option<&Value>) -> Option<f64> {
+    match value? {
+        Value::Number(_) => {
+            let number = jssemantics::to_number(value?);
+            number.is_finite().then_some(number)
+        }
+        Value::String(text) if !trim_js(text).is_empty() => {
+            let number = jssemantics::to_number(value?);
+            number.is_finite().then_some(number)
+        }
+        _ => None,
+    }
+}
+
+fn factory_to_iso(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    if value.is_null() || value.as_str() == Some("") {
+        return None;
+    }
+    let milliseconds = if value.is_number() {
+        let number = jssemantics::to_number(value);
+        if !number.is_finite() {
+            return None;
+        }
+        let milliseconds = if number < 20_000_000_000.0 {
+            number * 1000.0
+        } else {
+            number
+        };
+        if milliseconds.abs() > 8_640_000_000_000_000.0 {
+            return None;
+        }
+        milliseconds.trunc() as i64
+    } else {
+        jssemantics::parse_lenient_date_ms(&jssemantics::string_convert(value))?
+    };
+    Some(crate::runtime::iso_from_ms(milliseconds))
+}
+
+fn factory_window(
+    window: Option<&Value>,
+    kind: &str,
+    label: &str,
+    window_minutes: Option<f64>,
+    now_ms: f64,
+    additional: bool,
+    limit_id: &str,
+) -> Option<Value> {
+    let used_percent = factory_number_or_null(window.and_then(|window| window.get("usedPercent")))?;
+    let seconds_remaining =
+        factory_number_or_null(window.and_then(|window| window.get("secondsRemaining")));
+    let raw_end = window.and_then(|window| window.get("windowEnd"));
+    let numeric_end = raw_end.and_then(Value::as_str).and_then(|text| {
+        let trimmed = trim_js(text);
+        (!trimmed.is_empty()
+            && trimmed
+                .chars()
+                .all(|char| char.is_ascii_digit() || char == '.')
+            && trimmed.chars().filter(|char| *char == '.').count() <= 1
+            && trimmed
+                .chars()
+                .next()
+                .is_some_and(|char| char.is_ascii_digit())
+            && trimmed
+                .split('.')
+                .all(|part| !part.is_empty() && part.chars().all(|char| char.is_ascii_digit())))
+        .then(|| trimmed.parse::<f64>().ok())
+        .flatten()
+    });
+    let window_end = if let Some(number) = numeric_end {
+        factory_to_iso(Some(&number_json(number)))
+    } else {
+        factory_to_iso(raw_end)
+    };
+    let reset_from_remaining =
+        seconds_remaining
+            .filter(|seconds| *seconds > 0.0)
+            .and_then(|seconds| {
+                let milliseconds = now_ms + seconds * 1000.0;
+                (milliseconds.is_finite() && milliseconds.abs() <= 8_640_000_000_000_000.0)
+                    .then(|| crate::runtime::iso_from_ms(milliseconds.trunc() as i64))
+            });
+    let end_ms = window_end
+        .as_deref()
+        .and_then(jssemantics::parse_lenient_date_ms);
+    let resets_at = reset_from_remaining.clone().or_else(|| {
+        window_end
+            .clone()
+            .filter(|_| end_ms.is_some_and(|milliseconds| (milliseconds as f64) > now_ms))
+    });
+    let stale_expired = window_end.is_some()
+        && reset_from_remaining.is_none()
+        && seconds_remaining.is_none()
+        && end_ms.is_some_and(|milliseconds| (milliseconds as f64) <= now_ms);
+    let mut object = Map::new();
+    object.insert(String::from("kind"), json!(kind));
+    object.insert(String::from("label"), json!(label));
+    object.insert(
+        String::from("usedPercent"),
+        number_json(if stale_expired {
+            0.0
+        } else {
+            used_percent.clamp(0.0, 100.0)
+        }),
+    );
+    if let Some(minutes) = window_minutes {
+        object.insert(String::from("windowMinutes"), number_json(minutes));
+    }
+    if let Some(resets_at) = resets_at {
+        object.insert(String::from("resetsAt"), json!(resets_at));
+    }
+    if additional {
+        object.insert(String::from("additional"), json!(true));
+    }
+    if !limit_id.is_empty() {
+        object.insert(String::from("limitId"), json!(limit_id));
+    }
+    Some(Value::Object(object))
+}
+
+fn append_factory_pool(
+    windows: &mut Vec<Value>,
+    pool: Option<&Value>,
+    prefix: &str,
+    additional: bool,
+    now_ms: f64,
+) {
+    let Some(pool) = pool.filter(|pool| pool.is_object()) else {
+        return;
+    };
+    if additional {
+        let present = ["fiveHour", "weekly", "monthly"].iter().any(|field| {
+            let entry = pool.get(*field);
+            factory_number_or_null(entry.and_then(|entry| entry.get("usedPercent")))
+                .is_some_and(|value| value > 0.0)
+                || entry
+                    .and_then(|entry| entry.get("windowEnd"))
+                    .is_some_and(|v| !v.is_null())
+                || entry
+                    .and_then(|entry| entry.get("secondsRemaining"))
+                    .is_some_and(|v| !v.is_null())
+        });
+        if !present {
+            return;
+        }
+    }
+    for (field, kind, plain_label, minutes, suffix) in [
+        ("fiveHour", "session", "5-hour", Some(300.0), "5h"),
+        ("weekly", "weekly", "Weekly", Some(10_080.0), "weekly"),
+        ("monthly", "billing", "Monthly", None, "monthly"),
+    ] {
+        let label = if prefix.is_empty() {
+            String::from(plain_label)
+        } else {
+            format!("{prefix} {plain_label}")
+        };
+        let limit_id = format!(
+            "factory-{}{}",
+            if prefix.is_empty() {
+                String::new()
+            } else {
+                format!("{}-", prefix.to_lowercase())
+            },
+            suffix
+        );
+        if let Some(window) = factory_window(
+            pool.get(field),
+            kind,
+            &label,
+            minutes,
+            now_ms,
+            additional,
+            &limit_id,
+        ) {
+            windows.push(window);
+        }
+    }
+}
+
+fn parse_factory_token_rate_limits(
+    body: &Value,
+    now_ms: f64,
+) -> Option<(Vec<Value>, Option<Value>)> {
+    if body.get("usesTokenRateLimitsBilling") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    let standard = body.get("limits").and_then(|limits| limits.get("standard"));
+    if standard.is_none_or(|standard| !jssemantics::truthy(standard)) {
+        return None;
+    }
+    let mut windows = Vec::new();
+    append_factory_pool(&mut windows, standard, "", false, now_ms);
+    append_factory_pool(
+        &mut windows,
+        body.get("limits").and_then(|limits| limits.get("core")),
+        "Core",
+        true,
+        now_ms,
+    );
+    let balance = factory_number_or_null(body.get("extraUsageBalanceCents")).map(|cents| {
+        json!({
+            "amount": number_json((cents / 100.0).max(0.0)),
+            "currency": "USD"
+        })
+    });
+    Some((windows, balance))
+}
+
+fn factory_legacy_percent(bucket: Option<&Value>) -> Option<f64> {
+    let used = factory_number_or_null(bucket.and_then(|bucket| bucket.get("userTokens")));
+    let allowance = factory_number_or_null(bucket.and_then(|bucket| bucket.get("totalAllowance")));
+    let ratio = factory_number_or_null(bucket.and_then(|bucket| bucket.get("usedRatio")));
+    let allowance_reliable =
+        allowance.is_some_and(|value| value > 0.0 && value <= 1_000_000_000_000.0);
+    if ratio.is_some_and(|value| (-0.001..=1.001).contains(&value))
+        && !(ratio == Some(0.0) && used.is_some_and(|value| value > 0.0) && allowance_reliable)
+    {
+        return Some((ratio? * 100.0).clamp(0.0, 100.0));
+    }
+    if allowance_reliable && let Some(used) = used {
+        return Some((used / allowance? * 100.0).clamp(0.0, 100.0));
+    }
+    if !allowance_reliable && ratio.is_some_and(|value| (-0.1..=100.1).contains(&value)) {
+        return Some((ratio?).clamp(0.0, 100.0));
+    }
+    None
+}
+
+fn parse_factory_legacy_usage(body: &Value) -> (Vec<Value>, Option<Value>) {
+    let Some(usage) = body.get("usage").filter(|usage| usage.is_object()) else {
+        return (Vec::new(), None);
+    };
+    let resets_at = factory_to_iso(usage.get("endDate"));
+    let mut windows = Vec::new();
+    for (field, label, limit_id) in [
+        ("standard", "Standard", "factory-standard"),
+        ("premium", "Premium", "factory-premium"),
+    ] {
+        let bucket = usage.get(field);
+        let Some(used_percent) = factory_legacy_percent(bucket) else {
+            continue;
+        };
+        let used = factory_number_or_null(bucket.and_then(|bucket| bucket.get("userTokens")));
+        let limit = factory_number_or_null(bucket.and_then(|bucket| bucket.get("totalAllowance")));
+        let mut object = Map::new();
+        object.insert(String::from("kind"), json!("billing"));
+        object.insert(String::from("label"), json!(label));
+        object.insert(String::from("limitId"), json!(limit_id));
+        object.insert(String::from("usedPercent"), number_json(used_percent));
+        if let Some(used) = used {
+            object.insert(String::from("used"), number_json(used.max(0.0)));
+        }
+        if limit.is_some_and(|value| value > 0.0 && value <= 1_000_000_000_000.0) {
+            object.insert(String::from("limit"), number_json(limit.unwrap_or(0.0)));
+        }
+        if let Some(resets_at) = &resets_at {
+            object.insert(String::from("resetsAt"), json!(resets_at));
+        }
+        windows.push(Value::Object(object));
+    }
+    (windows, None)
+}
+
+fn factory_js_string(value: Option<&Value>) -> String {
+    let Some(value) = value else {
+        return String::new();
+    };
+    if !jssemantics::truthy(value) {
+        return String::new();
+    }
+    jssemantics::string_convert(value)
+}
+
+fn factory_trimmed_js_string(value: Option<&Value>) -> String {
+    trim_js(&factory_js_string(value)).to_string()
+}
+
+fn factory_user_id(auth_body: &Value) -> String {
+    let profile = auth_body.get("userProfile");
+    let direct = factory_trimmed_js_string(profile.and_then(|profile| profile.get("id")));
+    if !direct.is_empty() {
+        return direct;
+    }
+    factory_trimmed_js_string(
+        profile
+            .and_then(|profile| profile.get("workosUser"))
+            .and_then(|user| user.get("id")),
+    )
+}
+
+fn factory_identity(
+    auth_body: &Value,
+    api_key: &str,
+    fallback_user_id: &str,
+) -> Map<String, Value> {
+    let profile = auth_body.get("userProfile");
+    let direct_id = factory_trimmed_js_string(profile.and_then(|profile| profile.get("id")));
+    let workos_id = factory_trimmed_js_string(
+        profile
+            .and_then(|profile| profile.get("workosUser"))
+            .and_then(|user| user.get("id")),
+    );
+    let user_id = if !direct_id.is_empty() {
+        direct_id
+    } else if !workos_id.is_empty() {
+        workos_id
+    } else {
+        String::from(fallback_user_id)
+    };
+    let organization = auth_body.get("organization");
+    let plan = organization
+        .and_then(|organization| organization.get("subscription"))
+        .and_then(|subscription| subscription.get("orbSubscription"))
+        .and_then(|subscription| subscription.get("plan"))
+        .and_then(|plan| plan.get("name"))
+        .map(|value| factory_js_string(Some(value)))
+        .unwrap_or_default();
+    let tier = organization
+        .and_then(|organization| organization.get("subscription"))
+        .and_then(|subscription| subscription.get("factoryTier"))
+        .map(|value| factory_js_string(Some(value)))
+        .unwrap_or_default();
+    let plan_label = plan_label_from_parts(&[&plan, &tier]);
+    let mut identity = Map::new();
+    identity.insert(
+        String::from("accountKey"),
+        json!(hash_key(&[
+            "factory",
+            if user_id.is_empty() {
+                api_key
+            } else {
+                &user_id
+            }
+        ])),
+    );
+    identity.insert(
+        String::from("accountEmail"),
+        json!(
+            profile
+                .and_then(|profile| profile.get("email"))
+                .or_else(|| {
+                    profile
+                        .and_then(|profile| profile.get("workosUser"))
+                        .and_then(|user| user.get("email"))
+                })
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+        ),
+    );
+    identity.insert(
+        String::from("accountName"),
+        json!(
+            organization
+                .and_then(|organization| organization.get("name"))
+                .or_else(|| organization.and_then(|organization| organization.get("fullName")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+        ),
+    );
+    identity.insert(String::from("planLabel"), json!(plan_label.clone()));
+    identity.insert(String::from("accountLabel"), json!(plan_label));
+    identity
+}
+
+fn encode_uri_component(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.as_bytes() {
+        let char = *byte as char;
+        if char.is_ascii_alphanumeric() || "-_.!~*'()".contains(char) {
+            out.push(char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+async fn factory_get_json(
+    http: &ProbeHttp,
+    url: &str,
+    token: &str,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<Value, FactoryFailure> {
+    if context.cancel.is_cancelled() {
+        return Err(FactoryFailure { http_status: None });
+    }
+    let headers = [
+        ("authorization", format!("Bearer {token}")),
+        ("accept", String::from("application/json")),
+        ("content-type", String::from("application/json")),
+        ("origin", String::from(FACTORY_APP_BASE_URL)),
+        ("referer", format!("{FACTORY_APP_BASE_URL}/")),
+        ("x-factory-client", String::from("web-app")),
+    ];
+    let result = tokio::time::timeout(
+        tokio::time::Duration::from_millis(timeout_ms),
+        http.get_json(url, &headers, context),
+    )
+    .await;
+    match result {
+        Ok(Ok(body)) => Ok(body),
+        Ok(Err(HttpFailure::Status(status))) => Err(FactoryFailure {
+            http_status: Some(status),
+        }),
+        Ok(Err(HttpFailure::Transport)) | Err(_) => Err(FactoryFailure { http_status: None }),
+    }
+}
+
+fn remember_factory_error(
+    error: &FactoryFailure,
+    auth_error: &mut Option<FactoryFailure>,
+    rate_limit_error: &mut Option<FactoryFailure>,
+) {
+    match error.http_status {
+        Some(429) if rate_limit_error.is_none() => *rate_limit_error = Some(error.clone()),
+        Some(401 | 403) if auth_error.is_none() => *auth_error = Some(error.clone()),
+        _ => {}
+    }
+}
+
+fn normalized_factory_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed factory row must normalize")
+}
+
+fn finish_factory_row(mut row: Value) -> Value {
+    if let Some(windows) = row.get_mut("windows").and_then(Value::as_array_mut) {
+        for window in windows {
+            if let Some(object) = window.as_object_mut()
+                && !object.contains_key("productId")
+            {
+                object.insert(String::from("productId"), json!("factory"));
+            }
+        }
+    }
+    row
+}
+
+fn factory_error_row(status: &str, updated_at: &str, account_key: &str) -> Value {
+    let mut input = Map::new();
+    input.insert(String::from("provider"), json!("factory"));
+    if !account_key.is_empty() {
+        input.insert(String::from("accountKey"), json!(account_key));
+    }
+    input.insert(String::from("status"), json!(status));
+    input.insert(String::from("updatedAt"), json!(updated_at));
+    input.insert(String::from("windows"), json!([]));
+    finish_factory_row(normalized_factory_row(Value::Object(input)))
+}
+
+async fn fetch_factory_with_token(
+    token: &str,
+    context: &ProbeContext,
+    http: &ProbeHttp,
+    api_base: &str,
+    app_base: &str,
+    timeout_ms: u64,
+    updated_at: &str,
+) -> Result<Value, FactoryFailure> {
+    let now_ms = wall_now_ms();
+    let mut last_error = None;
+    let mut auth_error = None;
+    let mut rate_limit_error = None;
+    for base_url in [api_base, app_base] {
+        let auth_url = format!("{base_url}/api/app/auth/me");
+        let auth_body = match factory_get_json(http, &auth_url, token, context, timeout_ms).await {
+            Ok(body) => body,
+            Err(error) => {
+                remember_factory_error(&error, &mut auth_error, &mut rate_limit_error);
+                last_error = Some(error);
+                continue;
+            }
+        };
+        let limits_url = format!("{api_base}/api/billing/limits");
+        let limits_body =
+            match factory_get_json(http, &limits_url, token, context, timeout_ms).await {
+                Ok(body) => Some(body),
+                Err(error) => {
+                    remember_factory_error(&error, &mut auth_error, &mut rate_limit_error);
+                    let _ = error;
+                    None
+                }
+            };
+        let mut usage = limits_body
+            .as_ref()
+            .and_then(|body| parse_factory_token_rate_limits(body, now_ms));
+        let mut usage_user_id = String::new();
+        if usage.is_none() {
+            let user_id = factory_user_id(&auth_body);
+            let legacy_url = format!(
+                "{base_url}/api/organization/subscription/usage?useCache=true{}",
+                if user_id.is_empty() {
+                    String::new()
+                } else {
+                    format!("&userId={}", encode_uri_component(&user_id))
+                }
+            );
+            let legacy_body =
+                match factory_get_json(http, &legacy_url, token, context, timeout_ms).await {
+                    Ok(body) => body,
+                    Err(error) => {
+                        remember_factory_error(&error, &mut auth_error, &mut rate_limit_error);
+                        last_error = Some(error);
+                        continue;
+                    }
+                };
+            usage = Some(parse_factory_legacy_usage(&legacy_body));
+            usage_user_id = legacy_body
+                .get("userId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string();
+        }
+        let Some((windows, balance)) = usage else {
+            continue;
+        };
+        if windows.is_empty() && balance.is_none() && rate_limit_error.is_some() {
+            last_error = rate_limit_error.clone();
+            continue;
+        }
+        let mut input = factory_identity(&auth_body, token, &usage_user_id);
+        input.insert(String::from("provider"), json!("factory"));
+        input.insert(String::from("source"), json!("api"));
+        input.insert(
+            String::from("status"),
+            json!(if !windows.is_empty() || balance.is_some() {
+                "ok"
+            } else {
+                "unavailable"
+            }),
+        );
+        input.insert(String::from("updatedAt"), json!(updated_at));
+        input.insert(String::from("windows"), Value::Array(windows));
+        if let Some(balance) = balance {
+            input.insert(String::from("balance"), balance);
+        }
+        return Ok(finish_factory_row(normalized_factory_row(Value::Object(
+            input,
+        ))));
+    }
+    Err(rate_limit_error
+        .or(auth_error)
+        .or(last_error)
+        .unwrap_or(FactoryFailure { http_status: None }))
+}
+
+fn factory_values_fingerprint(values: &[(String, String)]) -> String {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|left, right| left.0.cmp(&right.0));
+    let serialized = serde_json::to_string(&sorted).unwrap_or_else(|_| String::from("[]"));
+    hash_key(&[&serialized])
+}
+
+fn factory_state_key(namespace: &str, fingerprint: &str) -> String {
+    format!("account-slot:factory:{namespace}:{fingerprint}")
+}
+
+struct FactoryAccount {
+    id: String,
+    values: Option<HashMap<String, String>>,
+    provisional: String,
+    account_key: String,
+    aliases: Vec<String>,
+    known: bool,
+    discovered: bool,
+    discovery_status: Option<&'static str>,
+    fingerprint: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn describe_factory_account(
+    id: String,
+    values: Option<HashMap<String, String>>,
+    stored_key: String,
+    fingerprint_values: Vec<(String, String)>,
+    state: &std::sync::Mutex<HashMap<String, FactoryIdentity>>,
+    previous_keys: &HashSet<String>,
+    discovered: bool,
+    discovery_status: Option<&'static str>,
+) -> FactoryAccount {
+    let namespace = if values.is_some() {
+        format!("slot:{id}")
+    } else {
+        String::from("default")
+    };
+    let provisional = hash_key(&["factory", "account-slot", &namespace]);
+    let fingerprint = factory_values_fingerprint(&fingerprint_values);
+    let state_key = factory_state_key(&namespace, &fingerprint);
+    let remembered = state.lock().unwrap().get(&state_key).cloned();
+    let (account_key, aliases, known) = if let Some(identity) = remembered {
+        (identity.account_key, identity.aliases, true)
+    } else if !stored_key.is_empty() {
+        (stored_key, Vec::new(), true)
+    } else if previous_keys.contains(&provisional) {
+        (provisional.clone(), Vec::new(), true)
+    } else {
+        (provisional.clone(), Vec::new(), false)
+    };
+    FactoryAccount {
+        id,
+        values,
+        provisional,
+        account_key,
+        aliases,
+        known,
+        discovered,
+        discovery_status,
+        fingerprint,
+    }
+}
+
+fn factory_default_value(config: &Value, env: &HashMap<String, String>) -> String {
+    if let Some(value) = config.get("factoryApiKey").and_then(Value::as_str)
+        && !value.is_empty()
+    {
+        return String::from(value);
+    }
+    clean_secret(env.get("FACTORY_API_KEY").map(String::as_str)).unwrap_or_default()
+}
+
+fn factory_reports_key(row: &Value, key: &str) -> bool {
+    row.get("accountKey").and_then(Value::as_str) == Some(key)
+        || row
+            .get("accountKeyAliases")
+            .and_then(Value::as_array)
+            .is_some_and(|aliases| aliases.iter().any(|alias| alias.as_str() == Some(key)))
+}
+
+fn factory_scope_check(config: &Value, scope_key: &str) -> (bool, bool) {
+    let held = config
+        .get("previousLimits")
+        .and_then(|limits| limits.get("providers"))
+        .and_then(Value::as_array)
+        .is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row.get("provider").and_then(Value::as_str) == Some("factory")
+                    && factory_reports_key(row, scope_key)
+            })
+        });
+    (true, held)
+}
+
+fn factory_answers_scope(row: &Value, scope_key: &str, keyless: bool) -> bool {
+    let account_key = row
+        .get("accountKey")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if account_key.is_empty() {
+        keyless
+    } else {
+        factory_reports_key(row, scope_key)
+    }
+}
+
+fn factory_accounts(
+    config: &Value,
+    env: &HashMap<String, String>,
+    home: &std::path::Path,
+    state: &std::sync::Mutex<HashMap<String, FactoryIdentity>>,
+) -> (Vec<FactoryAccount>, bool) {
+    let previous_keys: HashSet<String> = config
+        .get("previousLimits")
+        .and_then(|limits| limits.get("providers"))
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| row.get("provider").and_then(Value::as_str) == Some("factory"))
+                .filter_map(|row| row.get("accountKey").and_then(Value::as_str))
+                .filter(|key| !key.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut accounts = Vec::new();
+    let mut discovery_failed = false;
+    match read_factory_env_file(home) {
+        FactoryFileRead::Missing => {}
+        FactoryFileRead::Unavailable => discovery_failed = true,
+        FactoryFileRead::Contents(contents) => {
+            if let Some(key) = parse_factory_api_key(&contents) {
+                let mut values = HashMap::new();
+                values.insert(String::from("factoryApiKey"), key.clone());
+                let pairs = vec![(String::from("factoryApiKey"), key.clone())];
+                let fingerprint = factory_values_fingerprint(&pairs);
+                let stored = hash_key(&["factory", &key]);
+                accounts.push(describe_factory_account(
+                    format!("discovered-{fingerprint}"),
+                    Some(values),
+                    stored,
+                    pairs,
+                    state,
+                    &previous_keys,
+                    true,
+                    None,
+                ));
+            }
+        }
+    }
+    let default_value = factory_default_value(config, env);
+    if !default_value.is_empty() {
+        accounts.push(describe_factory_account(
+            String::from("environment"),
+            None,
+            String::new(),
+            vec![(String::from("factoryApiKey"), default_value.clone())],
+            state,
+            &previous_keys,
+            false,
+            None,
+        ));
+    }
+    if discovery_failed {
+        // Headless collection has no persisted ambient metadata. The flag still
+        // suppresses retirement of previously accepted app rows below.
+    }
+    (accounts, discovery_failed)
+}
+
+fn factory_scoped_accounts(
+    accounts: Vec<FactoryAccount>,
+    scope_key: &str,
+    check_keyless: bool,
+) -> (Vec<FactoryAccount>, bool, bool) {
+    if let Some(index) = accounts
+        .iter()
+        .position(|account| account.provisional == scope_key)
+    {
+        return (
+            vec![accounts[index].clone_account()],
+            check_keyless,
+            check_keyless,
+        );
+    }
+    if let Some(index) = accounts
+        .iter()
+        .position(|account| account.account_key == scope_key)
+    {
+        return (vec![accounts[index].clone_account()], check_keyless, false);
+    }
+    if let Some(index) = accounts
+        .iter()
+        .position(|account| account.aliases.iter().any(|alias| alias == scope_key))
+    {
+        return (vec![accounts[index].clone_account()], false, false);
+    }
+    (
+        accounts
+            .into_iter()
+            .filter(|account| account.values.is_none() && !account.known)
+            .collect(),
+        check_keyless,
+        false,
+    )
+}
+
+impl FactoryAccount {
+    fn clone_account(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            values: self.values.clone(),
+            provisional: self.provisional.clone(),
+            account_key: self.account_key.clone(),
+            aliases: self.aliases.clone(),
+            known: self.known,
+            discovered: self.discovered,
+            discovery_status: self.discovery_status,
+            fingerprint: self.fingerprint.clone(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_factory_account(
+    account: &FactoryAccount,
+    config: &Value,
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+    http: &ProbeHttp,
+    api_base: &str,
+    app_base: &str,
+    timeout_ms: u64,
+    updated_at: &str,
+    home: &std::path::Path,
+) -> Result<Vec<Value>, FactoryFailure> {
+    if let Some(status) = account.discovery_status {
+        return Ok(vec![factory_error_row(
+            status,
+            updated_at,
+            &account.account_key,
+        )]);
+    }
+    let mut account_config = config.clone();
+    if let Some(object) = account_config.as_object_mut() {
+        object.remove("factoryAmbientAccounts");
+        object.remove("factoryAccountSlots");
+        if let Some(values) = &account.values {
+            object.insert(String::from("factoryApiKey"), Value::Null);
+            for (key, value) in values {
+                object.insert(key.clone(), json!(value));
+            }
+        }
+    }
+    let key = factory_env_api_key(&account_config, env, home);
+    if key.is_empty() {
+        return Ok(vec![factory_error_row("notConfigured", updated_at, "")]);
+    }
+    fetch_factory_with_token(
+        &key, context, http, api_base, app_base, timeout_ms, updated_at,
+    )
+    .await
+    .map(|row| vec![row])
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_factory(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    api_base: String,
+    app_base: String,
+    timeout_ms: u64,
+    state: Arc<std::sync::Mutex<HashMap<String, FactoryIdentity>>>,
+) -> ProbeOutcome {
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    let home = factory_home_dir(&request.config, &env);
+    let (accounts, discovery_failed) = factory_accounts(&request.config, &env, &home, &state);
+    let scope = request.config.get("limitRefreshScope");
+    let scope_key = scope
+        .filter(|scope| {
+            scope.get("provider").and_then(Value::as_str) == Some("factory")
+                && scope
+                    .get("accountKey")
+                    .and_then(Value::as_str)
+                    .is_some_and(|key| !key.is_empty())
+        })
+        .and_then(|scope| scope.get("accountKey"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let (_has_scope, keyless) = if scope_key.is_empty() {
+        (false, false)
+    } else {
+        factory_scope_check(&request.config, &scope_key)
+    };
+    let (accounts, scope_keyless, scope_filter_disabled) = if scope_key.is_empty() {
+        (accounts, false, false)
+    } else {
+        factory_scoped_accounts(accounts, &scope_key, keyless)
+    };
+
+    let mut answered = Vec::new();
+    let mut successful: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut complete = true;
+    for account in &accounts {
+        if context.cancel.is_cancelled() {
+            complete = false;
+            break;
+        }
+        let key = if account.values.is_some() {
+            account
+                .values
+                .as_ref()
+                .and_then(|values| values.get("factoryApiKey"))
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            factory_default_value(&request.config, &env)
+        };
+        let fingerprint = if account.values.is_some() {
+            account.fingerprint.clone()
+        } else {
+            factory_values_fingerprint(&[(String::from("factoryApiKey"), key)])
+        };
+        let mut answers = if let Some(cached) = successful.get(&fingerprint) {
+            cached.clone()
+        } else {
+            match fetch_factory_account(
+                account,
+                &request.config,
+                &env,
+                &context,
+                &http,
+                &api_base,
+                &app_base,
+                timeout_ms,
+                &updated_at,
+                &home,
+            )
+            .await
+            {
+                Ok(rows) => rows,
+                Err(error) => vec![factory_error_row(
+                    factory_failure_status(&error),
+                    &updated_at,
+                    "",
+                )],
+            }
+        };
+        if !scope_key.is_empty() && !scope_filter_disabled {
+            answers.retain(|row| factory_answers_scope(row, &scope_key, scope_keyless));
+        }
+        if answers
+            .iter()
+            .any(|row| row.get("status").and_then(Value::as_str) == Some("ok"))
+        {
+            successful.insert(fingerprint, answers.clone());
+        }
+        if answers.is_empty() && !scope_key.is_empty() && !scope_keyless {
+            continue;
+        }
+        if answers.is_empty() {
+            answers.push(factory_error_row("unavailable", &updated_at, ""));
+        }
+        for row in answers {
+            let mut row = row;
+            if account.discovered
+                && let Some(object) = row.as_object_mut()
+            {
+                object.insert(String::from("sourceDetail"), json!("app"));
+            }
+            let account_key = if !scope_key.is_empty() {
+                scope_key.clone()
+            } else {
+                row.get("accountKey")
+                    .and_then(Value::as_str)
+                    .filter(|key| !key.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| account.account_key.clone())
+            };
+            let moved = account.known && account_key != account.account_key;
+            answered.push((account.clone_account(), row, account_key, moved));
+        }
+    }
+    if context.cancel.is_cancelled() {
+        complete = false;
+    }
+
+    let live: HashSet<String> = answered
+        .iter()
+        .map(|(_, _, account_key, _)| account_key.clone())
+        .collect();
+    let mut rows: Vec<Value> = Vec::new();
+    let mut emitted: HashMap<String, usize> = HashMap::new();
+    for (account, row, account_key, moved) in &answered {
+        let mut aliases = account.aliases.clone();
+        if *moved && !aliases.contains(&account.account_key) {
+            aliases.push(account.account_key.clone());
+        }
+        aliases = aliases
+            .into_iter()
+            .filter(|alias| !live.contains(alias))
+            .fold(Vec::new(), |mut out, alias| {
+                if !out.contains(&alias) {
+                    out.push(alias);
+                }
+                out
+            });
+        if aliases.len() > 8 {
+            aliases = aliases.split_off(aliases.len() - 8);
+        }
+        if scope_key.is_empty() && complete {
+            let namespace = if account.values.is_some() {
+                format!("slot:{}", account.id)
+            } else {
+                String::from("default")
+            };
+            let value_pairs: Vec<(String, String)> = account
+                .values
+                .as_ref()
+                .map(|values| {
+                    values
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    vec![(
+                        String::from("factoryApiKey"),
+                        factory_default_value(&request.config, &env),
+                    )]
+                });
+            let fingerprint = factory_values_fingerprint(&value_pairs);
+            state.lock().unwrap().insert(
+                factory_state_key(&namespace, &fingerprint),
+                FactoryIdentity {
+                    account_key: account_key.clone(),
+                    aliases: aliases.clone(),
+                },
+            );
+        }
+        let mut emit = row.clone();
+        if let Some(object) = emit.as_object_mut() {
+            object.insert(String::from("accountKey"), json!(account_key));
+            object.remove("accountKeyAliases");
+            if !aliases.is_empty() {
+                object.insert(
+                    String::from("accountKeyAliases"),
+                    Value::Array(aliases.iter().map(|alias| json!(alias)).collect()),
+                );
+            }
+        }
+        emit = finish_factory_row(normalized_factory_row(emit));
+        let row_key = account_key.clone();
+        if let Some(index) = emitted.get(&row_key).copied().or_else(|| {
+            rows.iter().position(|existing| {
+                factory_reports_key(existing, &row_key)
+                    || existing
+                        .get("accountKey")
+                        .and_then(Value::as_str)
+                        .is_some_and(|existing_key| factory_reports_key(&emit, existing_key))
+            })
+        }) {
+            let keep_new = rows[index].get("status").and_then(Value::as_str) != Some("ok")
+                && emit.get("status").and_then(Value::as_str) == Some("ok");
+            let (kept, dropped) = if keep_new {
+                (emit.clone(), rows[index].clone())
+            } else {
+                (rows[index].clone(), emit.clone())
+            };
+            let mut kept_aliases: Vec<String> = kept
+                .get("accountKeyAliases")
+                .and_then(Value::as_array)
+                .map(|aliases| {
+                    aliases
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(dropped_key) = dropped.get("accountKey").and_then(Value::as_str)
+                && dropped_key
+                    != kept
+                        .get("accountKey")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                && !kept_aliases.iter().any(|alias| alias == dropped_key)
+            {
+                kept_aliases.push(String::from(dropped_key));
+            }
+            if let Some(dropped_aliases) =
+                dropped.get("accountKeyAliases").and_then(Value::as_array)
+            {
+                for alias in dropped_aliases.iter().filter_map(Value::as_str) {
+                    if !kept_aliases.iter().any(|seen| seen == alias) {
+                        kept_aliases.push(String::from(alias));
+                    }
+                }
+            }
+            let kept_key = kept
+                .get("accountKey")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            kept_aliases.retain(|alias| alias != &kept_key);
+            if kept_aliases.len() > 8 {
+                kept_aliases = kept_aliases.split_off(kept_aliases.len() - 8);
+            }
+            let mut replacement = kept;
+            if let Some(object) = replacement.as_object_mut() {
+                object.remove("accountKeyAliases");
+                if !kept_aliases.is_empty() {
+                    object.insert(
+                        String::from("accountKeyAliases"),
+                        Value::Array(kept_aliases.iter().map(|alias| json!(alias)).collect()),
+                    );
+                }
+            }
+            rows[index] = finish_factory_row(normalized_factory_row(replacement));
+        } else {
+            emitted.insert(row_key, rows.len());
+            rows.push(emit);
+        }
+    }
+
+    if scope_key.is_empty() && complete {
+        let previous_rows: Vec<Value> = request
+            .config
+            .get("previousLimits")
+            .and_then(|limits| limits.get("providers"))
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter(|row| {
+                        row.get("provider").and_then(Value::as_str) == Some("factory")
+                            && row
+                                .get("accountKey")
+                                .and_then(Value::as_str)
+                                .is_some_and(|key| !key.is_empty())
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let emitted_keys: HashSet<String> = rows
+            .iter()
+            .filter_map(|row| row.get("accountKey").and_then(Value::as_str))
+            .map(String::from)
+            .collect();
+        let previous_app_keys: HashSet<String> = previous_rows
+            .iter()
+            .filter(|row| row.get("sourceDetail").and_then(Value::as_str) == Some("app"))
+            .filter_map(|row| row.get("accountKey").and_then(Value::as_str))
+            .map(String::from)
+            .collect();
+        let unresolved_discovery = answered.iter().any(|(account, row, account_key, _)| {
+            account.discovered
+                && row.get("status").and_then(Value::as_str) != Some("ok")
+                && !previous_rows.iter().any(|previous| {
+                    previous.get("accountKey").and_then(Value::as_str) == Some(account_key.as_str())
+                        && (previous.get("status").and_then(Value::as_str) == Some("ok")
+                            || previous
+                                .get("windows")
+                                .and_then(Value::as_array)
+                                .is_some_and(|windows| !windows.is_empty()))
+                })
+        });
+        for previous in previous_rows {
+            let Some(key) = previous.get("accountKey").and_then(Value::as_str) else {
+                continue;
+            };
+            let app_reading = previous_app_keys.contains(key);
+            if !emitted_keys.contains(key)
+                && !(app_reading && (discovery_failed || unresolved_discovery))
+            {
+                rows.push(json!({
+                    "provider": "factory",
+                    "accountKey": key,
+                    "removed": true
+                }));
+            }
+        }
+    }
+    ProbeOutcome::Rows(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -15223,6 +16593,7 @@ mod tests {
         assert!(registry("ollama").is_some());
         assert!(registry("muse").is_some());
         assert!(registry("kiro").is_some());
+        assert!(registry("factory").is_some());
         assert!(registry("claude").is_none());
     }
 }

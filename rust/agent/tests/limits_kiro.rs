@@ -209,6 +209,7 @@ async fn no_binary_stays_not_configured_and_production_registry_dispatch_is_boun
     let reg = registry_from_env(HashMap::new());
     assert!(reg("kiro").is_some());
     assert!(reg("muse").is_some());
+    assert!(reg("factory").is_some());
     assert!(reg("typesafe").is_none());
     assert!(reg("thirdparty").is_none());
     assert!(reg("claude").is_none());

@@ -468,6 +468,7 @@ async fn kimi_dispatch_registry_regression_and_unported_ids_stay_not_configured(
         "muse",
         "deepseek",
         "copilot",
+        "factory",
     ] {
         assert!(production(provider).is_some(), "{provider}");
     }
