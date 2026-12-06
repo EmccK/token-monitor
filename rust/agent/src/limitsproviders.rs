@@ -165,7 +165,8 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
         String::from(FACTORY_APP_BASE_URL),
     );
     let hark = hark_registry(env.clone(), String::from(HARK_SUMMARY_URL));
-    let manus = manus_registry(env, String::from(MANUS_CREDITS_URL));
+    let manus = manus_registry(env.clone(), String::from(MANUS_CREDITS_URL));
+    let cline = cline_registry(env, String::from(CLINE_API_BASE));
     Arc::new(move |provider| {
         openrouter(provider)
             .or_else(|| opendesign(provider))
@@ -188,6 +189,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| factory(provider))
             .or_else(|| hark(provider))
             .or_else(|| manus(provider))
+            .or_else(|| cline(provider))
     })
 }
 
@@ -18127,6 +18129,622 @@ async fn fetch_manus_with_token(
     vec![normalized_manus_row(Value::Object(input))]
 }
 
+pub fn cline_registry(env: HashMap<String, String>, api_base: String) -> LimitsFetcherRegistry {
+    cline_registry_with_timeout(env, api_base, CLINE_FETCH_TIMEOUT_MS)
+}
+
+pub fn cline_registry_with_timeout(
+    env: HashMap<String, String>,
+    api_base: String,
+    fetch_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_follow_redirect();
+    let state = Arc::new(std::sync::Mutex::new(
+        HashMap::<String, ClineIdentity>::new(),
+    ));
+    let api_base = api_base.trim_end_matches('/').to_string();
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let state = state.clone();
+        let api_base = api_base.clone();
+        Box::pin(async move {
+            fetch_cline(
+                request,
+                context,
+                env,
+                http,
+                api_base,
+                fetch_timeout_ms,
+                state,
+            )
+            .await
+        })
+    });
+    registry_from_fetchers(vec![("cline", fetcher)])
+}
+
+const CLINE_API_BASE: &str = "https://api.cline.bot";
+const CLINE_USAGE_LIMITS_PATH: &str = "/api/v1/users/me/plan/usage-limits";
+const CLINE_USERS_ME_PATH: &str = "/api/v1/users/me";
+const CLINE_FETCH_TIMEOUT_MS: u64 = 12_000;
+
+fn cline_env_value<'a>(env: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+    if let Some(value) = env.get(name) {
+        return Some(value.as_str());
+    }
+    env.iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+fn cline_api_key(config: &Value, env: &HashMap<String, String>) -> String {
+    if let Some(key) = clean_secret(config.get("clineApiKey").and_then(Value::as_str)) {
+        return key;
+    }
+    for name in ["CLINE_API_KEY", "CLINEPASS_API_KEY"] {
+        if let Some(key) = cline_env_value(env, name).and_then(|value| clean_secret(Some(value))) {
+            return key;
+        }
+    }
+    String::new()
+}
+
+fn cline_home_dir(config: &Value, env: &HashMap<String, String>) -> std::path::PathBuf {
+    if let Some(dir) = clean_secret(config.get("homeDir").and_then(Value::as_str)) {
+        return std::path::PathBuf::from(dir);
+    }
+    if let Some(dir) = clean_secret(config.get("configDir").and_then(Value::as_str)) {
+        return std::path::PathBuf::from(dir).join("home");
+    }
+    if let Some(dir) = cline_env_value(env, "HOME") {
+        return std::path::PathBuf::from(dir);
+    }
+    if let Some(dir) = cline_env_value(env, "USERPROFILE") {
+        return std::path::PathBuf::from(dir);
+    }
+    std::path::PathBuf::from(".")
+}
+
+fn cline_providers_path(
+    env: &HashMap<String, String>,
+    home: &std::path::Path,
+) -> std::path::PathBuf {
+    if let Some(dir) =
+        cline_env_value(env, "CLINE_SESSION_DATA_DIR").and_then(|v| clean_secret(Some(v)))
+    {
+        return std::path::PathBuf::from(dir)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(""))
+            .join("settings")
+            .join("providers.json");
+    }
+    if let Some(dir) = cline_env_value(env, "CLINE_DATA_DIR").and_then(|v| clean_secret(Some(v))) {
+        return std::path::PathBuf::from(dir)
+            .join("settings")
+            .join("providers.json");
+    }
+    if let Some(dir) = cline_env_value(env, "CLINE_DIR").and_then(|v| clean_secret(Some(v))) {
+        return std::path::PathBuf::from(dir)
+            .join("data")
+            .join("settings")
+            .join("providers.json");
+    }
+    home.join(".cline")
+        .join("data")
+        .join("settings")
+        .join("providers.json")
+}
+
+#[derive(Clone, Default)]
+struct ClineCredential {
+    access_token: String,
+    account_seed: String,
+    account_id: String,
+    email: String,
+    source: String,
+}
+
+fn cline_auth_from_root(root: &Value) -> Result<(String, String, String), &'static str> {
+    let Some(providers) = root.get("providers").filter(|value| value.is_object()) else {
+        return Err("unauthorized");
+    };
+    for section in ["cline", "cline-pass"] {
+        let auth = providers
+            .get(section)
+            .and_then(|provider| provider.get("settings"))
+            .and_then(|settings| settings.get("auth"));
+        let Some(auth) = auth else { continue };
+        if let Some(token) = clean_secret(auth.get("accessToken").and_then(Value::as_str)) {
+            let user_info = auth
+                .get("metadata")
+                .and_then(|metadata| metadata.get("userInfo"));
+            let account_id = clean_secret(auth.get("accountId").and_then(Value::as_str))
+                .or_else(|| {
+                    clean_secret(
+                        user_info
+                            .and_then(|info| info.get("clineUserId"))
+                            .and_then(Value::as_str),
+                    )
+                })
+                .unwrap_or_default();
+            let email = clean_secret(
+                user_info
+                    .and_then(|info| info.get("email"))
+                    .and_then(Value::as_str),
+            )
+            .unwrap_or_default();
+            return Ok((token, account_id, email));
+        }
+    }
+    Err("unauthorized")
+}
+
+fn read_cline_session(
+    env: &HashMap<String, String>,
+    home: &std::path::Path,
+) -> Result<(String, String, String), &'static str> {
+    let path = cline_providers_path(env, home);
+    let bytes = std::fs::read(path).map_err(|_| "notConfigured")?;
+    let raw = String::from_utf8_lossy(&bytes);
+    let root: Value = serde_json::from_str(&raw).map_err(|_| "notConfigured")?;
+    if !root.is_object() {
+        return Err("unauthorized");
+    }
+    cline_auth_from_root(&root)
+}
+
+fn discover_cline_session(
+    env: &HashMap<String, String>,
+    home: &std::path::Path,
+) -> Result<Option<ClineCredential>, &'static str> {
+    let path = cline_providers_path(env, home);
+    let raw = match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("unavailable"),
+    };
+    let root: Value = match serde_json::from_str(&raw) {
+        Ok(root) => root,
+        Err(_) => return Err("unavailable"),
+    };
+    match cline_auth_from_root(&root) {
+        Ok((token, account_id, email)) => {
+            let access_token = format_cline_access_token(&token);
+            Ok(Some(ClineCredential {
+                access_token,
+                account_seed: account_id.clone(),
+                account_id,
+                email,
+                source: String::from("oauth"),
+            }))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+fn format_cline_access_token(token: &str) -> String {
+    let Some(clean) = clean_secret(Some(token)) else {
+        return String::new();
+    };
+    if clean.to_lowercase().starts_with("workos:") {
+        clean
+    } else {
+        format!("workos:{clean}")
+    }
+}
+
+fn resolve_cline_credential(
+    config: &Value,
+    env: &HashMap<String, String>,
+    home: &std::path::Path,
+) -> Result<ClineCredential, &'static str> {
+    let key = cline_api_key(config, env);
+    if !key.is_empty() {
+        return Ok(ClineCredential {
+            access_token: key.clone(),
+            account_seed: key,
+            account_id: String::new(),
+            email: String::new(),
+            source: String::from("api"),
+        });
+    }
+    let (token, account_id, email) = read_cline_session(env, home)?;
+    Ok(ClineCredential {
+        access_token: format_cline_access_token(&token),
+        account_seed: account_id.clone(),
+        account_id,
+        email,
+        source: String::from("oauth"),
+    })
+}
+
+fn cline_nullish<'a>(object: &'a Value, first: &str, second: &str) -> Option<&'a Value> {
+    object
+        .get(first)
+        .filter(|value| !value.is_null())
+        .or_else(|| object.get(second).filter(|value| !value.is_null()))
+}
+
+fn cline_percent(value: Option<&Value>) -> Option<f64> {
+    zai_number_or_null(value).map(|number| number.clamp(0.0, 100.0))
+}
+
+fn cline_reset_iso(value: Option<&Value>) -> Result<Option<String>, ()> {
+    match value {
+        None => Ok(None),
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) if trim_js(text).is_empty() => Ok(None),
+        Some(value) => zai_to_iso(Some(value)).map(Some).ok_or(()),
+    }
+}
+
+fn parse_cline_limits(payload: &Value) -> Option<Vec<Value>> {
+    if payload.get("success") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    let limits = payload
+        .get("data")
+        .and_then(|data| data.get("limits"))
+        .and_then(Value::as_array)?;
+    let mut by_kind: HashMap<&'static str, Value> = HashMap::new();
+    for raw in limits {
+        if !(raw.is_object() || raw.is_array()) {
+            return None;
+        }
+        let raw_type = raw.as_object().and_then(|object| object.get("type"));
+        if raw_type.is_some_and(|value| !value.is_null() && !value.is_string()) {
+            return None;
+        }
+        let window_type = raw_type
+            .and_then(Value::as_str)
+            .map(|value| trim_js(value).to_lowercase())
+            .unwrap_or_default();
+        let Some(kind) = (match window_type.as_str() {
+            "five_hour" => Some("session"),
+            "weekly" => Some("weekly"),
+            "monthly" => Some("billing"),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let percent_raw = cline_nullish(raw, "percentUsed", "percent_used");
+        let percent_missing = percent_raw.is_none()
+            || percent_raw
+                .and_then(Value::as_str)
+                .is_some_and(|text| trim_js(text).is_empty());
+        let Some(percent) = (if percent_missing {
+            None
+        } else {
+            cline_percent(percent_raw)
+        }) else {
+            if !percent_missing {
+                return None;
+            }
+            continue;
+        };
+        let reset_raw = cline_nullish(raw, "resetsAt", "resets_at");
+        let Ok(resets_at) = cline_reset_iso(reset_raw) else {
+            return None;
+        };
+        by_kind.insert(kind, json!({
+            "kind": kind,
+            "windowMinutes": match kind { "session" => json!(300), "weekly" => json!(10080), _ => Value::Null },
+            "usedPercent": number_json(percent),
+            "resetsAt": resets_at.map(Value::String).unwrap_or(Value::Null),
+            "label": if kind == "billing" { json!("Monthly") } else { Value::Null },
+            "showMeter": true
+        }));
+    }
+    Some(
+        ["session", "weekly", "billing"]
+            .iter()
+            .filter_map(|kind| by_kind.remove(kind))
+            .collect(),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum ClineHttpFailure {
+    Status(u16),
+    Transport,
+}
+
+async fn cline_fetch_json(
+    http: &ProbeHttp,
+    url: &str,
+    token: &str,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<Value, ClineHttpFailure> {
+    let headers = [
+        ("accept", String::from("application/json")),
+        ("authorization", format!("Bearer {token}")),
+    ];
+    tokio::time::timeout(tokio::time::Duration::from_millis(timeout_ms), async {
+        let response = http
+            .send_get(url, &headers, context)
+            .await
+            .map_err(|_| ClineHttpFailure::Transport)?;
+        let status = response.status().as_u16();
+        if !(200..=299).contains(&status) {
+            return Err(ClineHttpFailure::Status(status));
+        }
+        ProbeHttp::read_json(response, context)
+            .await
+            .map_err(|_| ClineHttpFailure::Transport)
+    })
+    .await
+    .map_err(|_| ClineHttpFailure::Transport)?
+}
+
+fn cline_status_for_http(status: u16) -> &'static str {
+    if status == 401 {
+        "unauthorized"
+    } else if status == 429 {
+        "sourceRateLimited"
+    } else {
+        "unavailable"
+    }
+}
+
+fn normalized_cline_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed cline row must normalize")
+}
+
+fn finish_cline_row(mut row: Value) -> Value {
+    if let Some(windows) = row.get_mut("windows").and_then(Value::as_array_mut) {
+        for window in windows {
+            if let Some(object) = window.as_object_mut() {
+                object.entry("productId").or_insert(json!("cline"));
+            }
+        }
+    }
+    row
+}
+
+fn cline_error_row(status: &str, updated_at: &str, source: &str) -> Value {
+    finish_cline_row(normalized_cline_row(json!({
+        "provider":"cline","source":source,"status":status,"updatedAt":updated_at,"windows":[]
+    })))
+}
+
+fn cline_provider_result(
+    credential: &ClineCredential,
+    account_id: &str,
+    email: &str,
+    status: &str,
+    updated_at: &str,
+    windows: Vec<Value>,
+) -> Value {
+    let seed = if credential.account_seed.is_empty() {
+        account_id
+    } else {
+        credential.account_seed.as_str()
+    };
+    let account_key = if seed.is_empty() {
+        String::new()
+    } else {
+        hash_key(&["cline", seed])
+    };
+    let aliases = if !account_id.is_empty() && seed != account_id {
+        vec![hash_key(&["cline", account_id])]
+    } else {
+        Vec::new()
+    };
+    finish_cline_row(normalized_cline_row(json!({
+        "provider":"cline",
+        "accountKey": account_key,
+        "accountKeyAliases": aliases,
+        "accountLabel":"",
+        "accountEmail": trim_js(email).to_lowercase(),
+        "source": credential.source,
+        "status": status,
+        "updatedAt": updated_at,
+        "windows": windows
+    })))
+}
+
+fn cline_local_dates(now_ms: f64) -> (String, String) {
+    let zoned = jiff::Timestamp::from_millisecond(now_ms as i64)
+        .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+        .to_zoned(jiff::tz::TimeZone::system());
+    let date = zoned.date();
+    let start = jiff::civil::date(date.year(), date.month(), 1);
+    (format!("{start}"), format!("{date}"))
+}
+
+fn cline_is_free_item(item: &Value) -> bool {
+    ["aiModelName", "aiModelTypeName"].iter().any(|key| {
+        let value = item
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_lowercase();
+        value == "cline-free" || value.starts_with("cline-free/")
+    })
+}
+
+async fn fetch_cline_with_credential(
+    credential: &ClineCredential,
+    context: &ProbeContext,
+    http: &ProbeHttp,
+    api_base: &str,
+    timeout_ms: u64,
+    updated_at: &str,
+    now_ms: f64,
+) -> Vec<Value> {
+    if credential.access_token.is_empty() {
+        return vec![cline_error_row(
+            "unauthorized",
+            updated_at,
+            &credential.source,
+        )];
+    }
+    if context.cancel.is_cancelled() {
+        return vec![cline_error_row(
+            "unavailable",
+            updated_at,
+            &credential.source,
+        )];
+    }
+    let usage_url = format!("{api_base}{CLINE_USAGE_LIMITS_PATH}");
+    let usage_result = cline_fetch_json(
+        http,
+        &usage_url,
+        &credential.access_token,
+        context,
+        timeout_ms,
+    )
+    .await;
+    let (plan_payload, plan_status) = match usage_result {
+        Ok(payload) => (Some(payload), None),
+        Err(ClineHttpFailure::Status(401)) => {
+            return vec![cline_error_row(
+                "unauthorized",
+                updated_at,
+                &credential.source,
+            )];
+        }
+        Err(ClineHttpFailure::Status(404)) => (None, None),
+        Err(ClineHttpFailure::Status(status)) => (None, Some(cline_status_for_http(status))),
+        Err(ClineHttpFailure::Transport) => (None, Some("unavailable")),
+    };
+    let (plan_windows, plan_status) = if let Some(payload) = plan_payload.as_ref() {
+        match parse_cline_limits(payload) {
+            Some(windows) => (windows, plan_status),
+            None => (Vec::new(), Some("unavailable")),
+        }
+    } else {
+        (Vec::new(), plan_status)
+    };
+    if context.cancel.is_cancelled() {
+        return vec![cline_error_row(
+            "unavailable",
+            updated_at,
+            &credential.source,
+        )];
+    }
+
+    let mut account_id = credential.account_id.clone();
+    let mut email = credential.email.clone();
+    if account_id.is_empty() {
+        let me_url = format!("{api_base}{CLINE_USERS_ME_PATH}");
+        if let Ok(payload) =
+            cline_fetch_json(http, &me_url, &credential.access_token, context, timeout_ms).await
+            && let Some(data) = payload.get("data").filter(|value| value.is_object())
+        {
+            account_id = clean_secret(data.get("id").and_then(Value::as_str)).unwrap_or_default();
+            if email.is_empty() {
+                email = clean_secret(data.get("email").and_then(Value::as_str)).unwrap_or_default();
+            }
+        }
+    }
+    if context.cancel.is_cancelled() {
+        return vec![cline_error_row(
+            "unavailable",
+            updated_at,
+            &credential.source,
+        )];
+    }
+
+    let mut credit_window = None;
+    let mut spend_window = None;
+    if !account_id.is_empty() {
+        let balance_url = format!(
+            "{api_base}/api/v1/users/{}/balance",
+            encode_uri_component(&account_id)
+        );
+        if let Ok(payload) = cline_fetch_json(
+            http,
+            &balance_url,
+            &credential.access_token,
+            context,
+            timeout_ms,
+        )
+        .await
+            && payload.get("success") == Some(&Value::Bool(true))
+            && let Some(data) = payload.get("data").filter(|value| value.is_object())
+            && let Some(balance) =
+                factory_number_or_null(data.get("balance")).filter(|value| *value >= 0.0)
+        {
+            credit_window = Some(json!({
+                "kind":"billing","metric":"credits","label":"Credits",
+                "remaining": number_json(balance / 1_000_000.0),
+                "currency":"CREDITS","showMeter":false
+            }));
+        }
+        if context.cancel.is_cancelled() {
+            return vec![cline_error_row(
+                "unavailable",
+                updated_at,
+                &credential.source,
+            )];
+        }
+        let (start, end) = cline_local_dates(now_ms);
+        let usages_url = format!(
+            "{api_base}/api/v1/users/{}/usages/daily?startDate={start}&endDate={end}",
+            encode_uri_component(&account_id)
+        );
+        if let Ok(payload) = cline_fetch_json(
+            http,
+            &usages_url,
+            &credential.access_token,
+            context,
+            timeout_ms,
+        )
+        .await
+            && payload.get("success") == Some(&Value::Bool(true))
+            && let Some(items) = payload
+                .get("data")
+                .and_then(|data| data.get("items"))
+                .and_then(Value::as_array)
+        {
+            let spend = items
+                .iter()
+                .filter(|item| !cline_is_free_item(item))
+                .filter_map(|item| factory_number_or_null(item.get("costUsd")))
+                .filter(|cost| *cost > 0.0)
+                .sum::<f64>()
+                / 100_000_000.0;
+            if spend > 0.0 {
+                spend_window = Some(json!({
+                    "kind":"billing","metric":"spend","label":"Usage credits",
+                    "used": number_json(spend),"limit":null,
+                    "currency":"USD","showMeter":false
+                }));
+            }
+        }
+    }
+
+    let mut readings = plan_windows;
+    if let Some(window) = credit_window {
+        readings.push(window)
+    }
+    if let Some(window) = spend_window {
+        readings.push(window)
+    }
+    let status = plan_status.unwrap_or(if readings.is_empty() {
+        "unavailable"
+    } else {
+        "ok"
+    });
+    if readings.is_empty() && plan_status.is_none() {
+        return vec![cline_error_row(status, updated_at, &credential.source)];
+    }
+    vec![cline_provider_result(
+        credential,
+        &account_id,
+        &email,
+        status,
+        updated_at,
+        readings,
+    )]
+}
+
 fn manus_values_fingerprint(values: &[(String, Value)]) -> String {
     let mut sorted = values.to_vec();
     sorted.sort_by(|left, right| left.0.cmp(&right.0));
@@ -18735,6 +19353,602 @@ async fn fetch_manus(
     ProbeOutcome::Rows(rows)
 }
 
+fn cline_values_fingerprint(values: &[(String, Value)]) -> String {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|left, right| left.0.cmp(&right.0));
+    hash_key(&[&serde_json::to_string(&sorted).unwrap_or_else(|_| String::from("[]"))])
+}
+
+fn cline_state_key(namespace: &str, fingerprint: &str) -> String {
+    format!("account-slot:cline:{namespace}:{fingerprint}")
+}
+
+#[derive(Clone, Default)]
+struct ClineIdentity {
+    account_key: String,
+    aliases: Vec<String>,
+}
+
+#[derive(Clone)]
+struct ClineAccount {
+    credential_override: Option<ClineCredential>,
+    id: String,
+    values: Option<HashMap<String, Value>>,
+    provisional: String,
+    account_key: String,
+    aliases: Vec<String>,
+    known: bool,
+    discovered: bool,
+    fingerprint: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn describe_cline_account(
+    id: String,
+    values: Option<HashMap<String, Value>>,
+    stored_key: String,
+    fingerprint_values: Vec<(String, Value)>,
+    state: &std::sync::Mutex<HashMap<String, ClineIdentity>>,
+    previous_keys: &HashSet<String>,
+    discovered: bool,
+    credential_override: Option<ClineCredential>,
+) -> ClineAccount {
+    let namespace = if values.is_some() {
+        format!("slot:{id}")
+    } else {
+        String::from("default")
+    };
+    let provisional = hash_key(&["cline", "account-slot", &namespace]);
+    let fingerprint = cline_values_fingerprint(&fingerprint_values);
+    let remembered = state
+        .lock()
+        .unwrap()
+        .get(&cline_state_key(&namespace, &fingerprint))
+        .cloned();
+    let (account_key, aliases, known) = if let Some(identity) = remembered {
+        (identity.account_key, identity.aliases, true)
+    } else if !stored_key.is_empty() {
+        (stored_key, Vec::new(), true)
+    } else if previous_keys.contains(&provisional) {
+        (provisional.clone(), Vec::new(), true)
+    } else {
+        (provisional.clone(), Vec::new(), false)
+    };
+    ClineAccount {
+        credential_override,
+        id,
+        values,
+        provisional,
+        account_key,
+        aliases,
+        known,
+        discovered,
+        fingerprint,
+    }
+}
+
+fn cline_default_pairs(config: &Value, env: &HashMap<String, String>) -> Vec<(String, Value)> {
+    let value = if let Some(value) = config
+        .get("clineApiKey")
+        .filter(|value| jssemantics::truthy(value))
+    {
+        value.clone()
+    } else {
+        Value::String(cline_api_key(&Value::Object(Map::new()), env))
+    };
+    vec![(String::from("clineApiKey"), value)]
+}
+
+fn cline_reports_key(row: &Value, key: &str) -> bool {
+    row.get("accountKey").and_then(Value::as_str) == Some(key)
+        || row
+            .get("accountKeyAliases")
+            .and_then(Value::as_array)
+            .is_some_and(|aliases| aliases.iter().any(|alias| alias.as_str() == Some(key)))
+}
+
+fn cline_scope_keyless(config: &Value, scope_key: &str) -> bool {
+    config
+        .get("previousLimits")
+        .and_then(|limits| limits.get("providers"))
+        .and_then(Value::as_array)
+        .is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row.get("provider").and_then(Value::as_str) == Some("cline")
+                    && cline_reports_key(row, scope_key)
+            })
+        })
+}
+
+fn cline_answers_scope(row: &Value, scope_key: &str, keyless: bool) -> bool {
+    let key = row
+        .get("accountKey")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if key.is_empty() {
+        keyless
+    } else {
+        cline_reports_key(row, scope_key)
+    }
+}
+
+fn cline_accounts(
+    config: &Value,
+    env: &HashMap<String, String>,
+    home: &std::path::Path,
+    state: &std::sync::Mutex<HashMap<String, ClineIdentity>>,
+) -> (Vec<ClineAccount>, bool) {
+    let previous_keys: HashSet<String> = config
+        .get("previousLimits")
+        .and_then(|limits| limits.get("providers"))
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| row.get("provider").and_then(Value::as_str) == Some("cline"))
+                .filter_map(|row| row.get("accountKey").and_then(Value::as_str))
+                .filter(|key| !key.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut accounts = Vec::new();
+    let mut discovery_failed = false;
+    match discover_cline_session(env, home) {
+        Ok(Some(session)) => {
+            let stored = if session.account_seed.is_empty() {
+                String::new()
+            } else {
+                hash_key(&["cline", &session.account_seed])
+            };
+            let mut values = HashMap::new();
+            values.insert(
+                String::from("clineApiKey"),
+                Value::String(session.access_token.clone()),
+            );
+            let pairs = vec![(
+                String::from("clineApiKey"),
+                Value::String(session.access_token.clone()),
+            )];
+            let fingerprint = cline_values_fingerprint(&pairs);
+            accounts.push(describe_cline_account(
+                format!("discovered-{fingerprint}"),
+                Some(values),
+                stored,
+                pairs,
+                state,
+                &previous_keys,
+                true,
+                Some(session),
+            ));
+        }
+        Ok(None) => {}
+        Err(_) => discovery_failed = true,
+    }
+    if cline_default_pairs(config, env)
+        .iter()
+        .any(|(_, value)| jssemantics::truthy(value))
+    {
+        accounts.push(describe_cline_account(
+            String::from("environment"),
+            None,
+            String::new(),
+            cline_default_pairs(config, env),
+            state,
+            &previous_keys,
+            false,
+            None,
+        ));
+    }
+    let current: HashSet<String> = accounts
+        .iter()
+        .map(|account| account.account_key.clone())
+        .collect();
+    for account in &mut accounts {
+        account.aliases.retain(|alias| !current.contains(alias));
+    }
+    (accounts, discovery_failed)
+}
+
+fn cline_scoped_accounts(
+    accounts: Vec<ClineAccount>,
+    scope_key: &str,
+    keyless: bool,
+) -> (Vec<ClineAccount>, bool, bool) {
+    if let Some(index) = accounts
+        .iter()
+        .position(|account| account.provisional == scope_key)
+    {
+        return (vec![accounts[index].clone()], keyless, keyless);
+    }
+    if let Some(index) = accounts
+        .iter()
+        .position(|account| account.account_key == scope_key)
+    {
+        return (vec![accounts[index].clone()], keyless, false);
+    }
+    if let Some(index) = accounts
+        .iter()
+        .position(|account| account.aliases.iter().any(|alias| alias == scope_key))
+    {
+        return (vec![accounts[index].clone()], false, false);
+    }
+    (
+        accounts
+            .into_iter()
+            .filter(|account| account.values.is_none() && !account.known)
+            .collect(),
+        keyless,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_cline_account(
+    account: &ClineAccount,
+    config: &Value,
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+    http: &ProbeHttp,
+    api_base: &str,
+    timeout_ms: u64,
+    updated_at: &str,
+) -> Vec<Value> {
+    let mut account_config = config.clone();
+    if let Some(object) = account_config.as_object_mut() {
+        object.remove("clineAmbientAccounts");
+        object.remove("clineAccountSlots");
+        if let Some(values) = &account.values {
+            object.insert(String::from("clineApiKey"), Value::Null);
+            for (key, value) in values {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    let home = cline_home_dir(&account_config, env);
+    let credential = if let Some(credential) = &account.credential_override {
+        credential.clone()
+    } else {
+        if cline_api_key(&account_config, env).is_empty() {
+            return vec![cline_error_row("notConfigured", updated_at, "oauth")];
+        }
+        match resolve_cline_credential(&account_config, env, &home) {
+            Ok(credential) => credential,
+            Err(status) => return vec![cline_error_row(status, updated_at, "oauth")],
+        }
+    };
+    fetch_cline_with_credential(
+        &credential,
+        context,
+        http,
+        api_base,
+        timeout_ms,
+        updated_at,
+        wall_now_ms(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_cline(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    api_base: String,
+    timeout_ms: u64,
+    state: Arc<std::sync::Mutex<HashMap<String, ClineIdentity>>>,
+) -> ProbeOutcome {
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    let home = cline_home_dir(&request.config, &env);
+    let (accounts, discovery_failed) = cline_accounts(&request.config, &env, &home, &state);
+    let scope = request.config.get("limitRefreshScope");
+    let scope_key = scope
+        .filter(|scope| {
+            scope.get("provider").and_then(Value::as_str) == Some("cline")
+                && scope
+                    .get("accountKey")
+                    .and_then(Value::as_str)
+                    .is_some_and(|key| !key.is_empty())
+        })
+        .and_then(|scope| scope.get("accountKey"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let keyless = if scope_key.is_empty() {
+        false
+    } else {
+        cline_scope_keyless(&request.config, &scope_key)
+    };
+    let (accounts, scope_keyless, scope_filter_disabled) = if scope_key.is_empty() {
+        (accounts, false, false)
+    } else {
+        cline_scoped_accounts(accounts, &scope_key, keyless)
+    };
+    let mut answered = Vec::new();
+    let mut successful: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut complete = true;
+    for account in &accounts {
+        if context.cancel.is_cancelled() {
+            complete = false;
+            break;
+        }
+        let fingerprint = if account.values.is_some() {
+            account.fingerprint.clone()
+        } else {
+            cline_values_fingerprint(&cline_default_pairs(&request.config, &env))
+        };
+        let mut answers = if let Some(cached) = successful.get(&fingerprint) {
+            cached.clone()
+        } else {
+            fetch_cline_account(
+                account,
+                &request.config,
+                &env,
+                &context,
+                &http,
+                &api_base,
+                timeout_ms,
+                &updated_at,
+            )
+            .await
+        };
+        if !scope_key.is_empty() && !scope_filter_disabled {
+            answers.retain(|row| cline_answers_scope(row, &scope_key, scope_keyless));
+        }
+        if answers
+            .iter()
+            .any(|row| row.get("status").and_then(Value::as_str) == Some("ok"))
+        {
+            successful.insert(fingerprint, answers.clone());
+        }
+        if answers.is_empty() && !scope_key.is_empty() && !scope_keyless {
+            continue;
+        }
+        if answers.is_empty() {
+            answers.push(cline_error_row("unavailable", &updated_at, "oauth"));
+        }
+        for row in answers {
+            let mut row = row;
+            if account.discovered
+                && let Some(object) = row.as_object_mut()
+            {
+                object.insert(String::from("sourceDetail"), json!("app"));
+            }
+            let account_key = if !scope_key.is_empty() {
+                scope_key.clone()
+            } else {
+                row.get("accountKey")
+                    .and_then(Value::as_str)
+                    .filter(|key| !key.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| account.account_key.clone())
+            };
+            let moved = account.known && account_key != account.account_key;
+            answered.push((account.clone(), row, account_key, moved));
+        }
+    }
+    if context.cancel.is_cancelled() {
+        complete = false;
+    }
+    let live: HashSet<String> = answered.iter().map(|(_, _, key, _)| key.clone()).collect();
+    let mut rows: Vec<Value> = Vec::new();
+    let mut emitted: HashMap<String, usize> = HashMap::new();
+    for (account, row, account_key, moved) in &answered {
+        let reported_aliases: Vec<String> = row
+            .get("accountKeyAliases")
+            .and_then(Value::as_array)
+            .map(|aliases| {
+                aliases
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut aliases = account.aliases.clone();
+        for alias in &reported_aliases {
+            if !aliases.contains(alias) {
+                aliases.push(alias.clone());
+            }
+        }
+        if *moved && !aliases.contains(&account.account_key) {
+            aliases.push(account.account_key.clone());
+        }
+        aliases = aliases
+            .into_iter()
+            .filter(|alias| !live.contains(alias))
+            .fold(Vec::new(), |mut out, alias| {
+                if !out.contains(&alias) {
+                    out.push(alias);
+                }
+                out
+            });
+        if aliases.len() > 8 {
+            aliases = aliases.split_off(aliases.len() - 8);
+        }
+        if scope_key.is_empty() && complete {
+            let namespace = if account.values.is_some() {
+                format!("slot:{}", account.id)
+            } else {
+                String::from("default")
+            };
+            let pairs: Vec<(String, Value)> = account
+                .values
+                .as_ref()
+                .map(|values| {
+                    values
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect()
+                })
+                .unwrap_or_else(|| cline_default_pairs(&request.config, &env));
+            let mut state_aliases = aliases.clone();
+            for alias in &reported_aliases {
+                let ambient_live = answered
+                    .iter()
+                    .any(|(other, _, key, _)| other.discovered && key == alias);
+                if ambient_live && !state_aliases.contains(alias) {
+                    state_aliases.push(alias.clone());
+                }
+            }
+            state.lock().unwrap().insert(
+                cline_state_key(&namespace, &cline_values_fingerprint(&pairs)),
+                ClineIdentity {
+                    account_key: account_key.clone(),
+                    aliases: state_aliases,
+                },
+            );
+        }
+        let mut emit = row.clone();
+        if let Some(object) = emit.as_object_mut() {
+            object.insert(String::from("accountKey"), json!(account_key));
+            object.remove("accountKeyAliases");
+            if !aliases.is_empty() {
+                object.insert(
+                    String::from("accountKeyAliases"),
+                    Value::Array(aliases.iter().map(|alias| json!(alias)).collect()),
+                );
+            }
+        }
+        emit = normalized_cline_row(emit);
+        if let Some(index) = emitted.get(account_key).copied().or_else(|| {
+            rows.iter().position(|existing| {
+                cline_reports_key(existing, account_key)
+                    || existing
+                        .get("accountKey")
+                        .and_then(Value::as_str)
+                        .is_some_and(|existing_key| cline_reports_key(row, existing_key))
+            })
+        }) {
+            let keep_new = rows[index].get("status").and_then(Value::as_str) != Some("ok")
+                && emit.get("status").and_then(Value::as_str) == Some("ok");
+            let (kept, dropped) = if keep_new {
+                (emit.clone(), rows[index].clone())
+            } else {
+                (rows[index].clone(), emit.clone())
+            };
+            let mut kept_aliases: Vec<String> = kept
+                .get("accountKeyAliases")
+                .and_then(Value::as_array)
+                .map(|aliases| {
+                    aliases
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(dropped_key) = dropped.get("accountKey").and_then(Value::as_str)
+                && dropped_key
+                    != kept
+                        .get("accountKey")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                && !kept_aliases.iter().any(|alias| alias == dropped_key)
+            {
+                kept_aliases.push(String::from(dropped_key));
+            }
+            if let Some(dropped_aliases) =
+                dropped.get("accountKeyAliases").and_then(Value::as_array)
+            {
+                for alias in dropped_aliases.iter().filter_map(Value::as_str) {
+                    if !kept_aliases.iter().any(|seen| seen == alias) {
+                        kept_aliases.push(String::from(alias));
+                    }
+                }
+            }
+            let kept_key = kept
+                .get("accountKey")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            kept_aliases.retain(|alias| alias != &kept_key);
+            if kept_aliases.len() > 8 {
+                kept_aliases = kept_aliases.split_off(kept_aliases.len() - 8);
+            }
+            let mut replacement = kept;
+            if let Some(object) = replacement.as_object_mut() {
+                object.remove("accountKeyAliases");
+                if !kept_aliases.is_empty() {
+                    object.insert(
+                        String::from("accountKeyAliases"),
+                        Value::Array(kept_aliases.iter().map(|alias| json!(alias)).collect()),
+                    );
+                }
+            }
+            rows[index] = normalized_cline_row(replacement);
+        } else {
+            emitted.insert(account_key.clone(), rows.len());
+            rows.push(emit);
+        }
+    }
+    if scope_key.is_empty() && complete {
+        let previous_rows: Vec<Value> = request
+            .config
+            .get("previousLimits")
+            .and_then(|limits| limits.get("providers"))
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter(|row| {
+                        row.get("provider").and_then(Value::as_str) == Some("cline")
+                            && row
+                                .get("accountKey")
+                                .and_then(Value::as_str)
+                                .is_some_and(|key| !key.is_empty())
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let emitted_keys: HashSet<String> = rows
+            .iter()
+            .filter_map(|row| row.get("accountKey").and_then(Value::as_str))
+            .map(String::from)
+            .collect();
+        let previous_app_keys: HashSet<String> = previous_rows
+            .iter()
+            .filter(|row| row.get("sourceDetail").and_then(Value::as_str) == Some("app"))
+            .filter_map(|row| row.get("accountKey").and_then(Value::as_str))
+            .map(String::from)
+            .collect();
+        let unresolved_discovery = answered.iter().any(|(account, row, account_key, _)| {
+            account.discovered
+                && row.get("status").and_then(Value::as_str) != Some("ok")
+                && !previous_rows
+                    .iter()
+                    .filter(|previous| {
+                        previous.get("sourceDetail").and_then(Value::as_str) == Some("app")
+                    })
+                    .any(|previous| {
+                        previous.get("accountKey").and_then(Value::as_str)
+                            == Some(account_key.as_str())
+                            && (previous.get("status").and_then(Value::as_str) == Some("ok")
+                                || previous
+                                    .get("windows")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|windows| !windows.is_empty()))
+                    })
+        });
+        let mut retired_keys = HashSet::new();
+        for previous in previous_rows {
+            let Some(key) = previous.get("accountKey").and_then(Value::as_str) else {
+                continue;
+            };
+            if !retired_keys.insert(String::from(key)) {
+                continue;
+            }
+            let app_reading = previous_app_keys.contains(key);
+            if !emitted_keys.contains(key)
+                && !(app_reading && (discovery_failed || unresolved_discovery))
+            {
+                rows.push(json!({"provider": "cline", "accountKey": key, "removed": true}));
+            }
+        }
+    }
+    ProbeOutcome::Rows(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -19106,6 +20320,137 @@ mod tests {
     }
 
     #[test]
+    fn cline_credential_resolution_matches_js_priority_truthiness_and_workos_spelling() {
+        let values = env(&[
+            ("CLINE_API_KEY", " cline-env "),
+            ("CLINEPASS_API_KEY", "pass-env"),
+        ]);
+        assert_eq!(
+            cline_api_key(&json!({"clineApiKey":" explicit "}), &values),
+            "explicit"
+        );
+        assert_eq!(
+            cline_api_key(&json!({"clineApiKey":"   "}), &values),
+            "cline-env"
+        );
+        assert_eq!(
+            cline_api_key(&json!({"clineApiKey":true}), &values),
+            "cline-env"
+        );
+        assert_eq!(
+            cline_default_pairs(&json!({"clineApiKey":"   "}), &values),
+            vec![(String::from("clineApiKey"), json!("   "))]
+        );
+        assert_eq!(
+            cline_default_pairs(&json!({"clineApiKey":true}), &values),
+            vec![(String::from("clineApiKey"), json!(true))]
+        );
+        assert_eq!(
+            cline_default_pairs(&json!({}), &values),
+            vec![(String::from("clineApiKey"), json!("cline-env"))]
+        );
+        let pass_only = env(&[("clinepass_api_key", " pass-only ")]);
+        assert_eq!(cline_api_key(&json!({}), &pass_only), "pass-only");
+        assert_eq!(format_cline_access_token("jwt"), "workos:jwt");
+        assert_eq!(format_cline_access_token("workos:jwt"), "workos:jwt");
+        assert_eq!(format_cline_access_token("WoRkOs:jwt"), "WoRkOs:jwt");
+    }
+
+    #[test]
+    fn cline_session_discovery_paths_and_metadata_identity_match_js_contract() {
+        assert_eq!(
+            cline_providers_path(
+                &env(&[("CLINE_SESSION_DATA_DIR", "/store/data/session")]),
+                std::path::Path::new("/home")
+            ),
+            std::path::PathBuf::from("/store/data/settings/providers.json")
+        );
+        assert_eq!(
+            cline_providers_path(
+                &env(&[("CLINE_DATA_DIR", "/store/data")]),
+                std::path::Path::new("/home")
+            ),
+            std::path::PathBuf::from("/store/data/settings/providers.json")
+        );
+        let home = std::env::temp_dir().join(format!(
+            "cline-session-unit-{}-{}",
+            std::process::id(),
+            wall_now_ms() as u64
+        ));
+        let settings = home.join(".cline/data/settings");
+        std::fs::create_dir_all(&settings).unwrap();
+        std::fs::write(
+            settings.join("providers.json"),
+            json!({
+                "providers": {
+                    "cline": {"settings":{"auth":{"accessToken":"  "}}},
+                    "cline-pass": {"settings":{"auth":{
+                        "accessToken":"stored-token",
+                        "metadata":{"userInfo":{"clineUserId":" usr-meta ","email":" User@Example.com "}}
+                    }}}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (token, account_id, email) = read_cline_session(&HashMap::new(), &home).unwrap();
+        assert_eq!(token, "stored-token");
+        assert_eq!(account_id, "usr-meta");
+        assert_eq!(email, "User@Example.com");
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn cline_window_parser_matches_js_normalization_failure_and_repeat_contract() {
+        let windows = parse_cline_limits(&json!({
+            "success":true,
+            "data":{"limits":[
+                {"type":"monthly","percentUsed":75.5,"resetsAt":1_700_000_000_000i64},
+                {"type":" FIVE_HOUR ","percentUsed":"120","resets_at":1_700_000_000i64},
+                {"type":"unknown","percentUsed":1},
+                {"type":"weekly","percentUsed":20},
+                {"type":"weekly","percentUsed":30},
+                [],
+                {"type":"monthly"}
+            ]}
+        }))
+        .unwrap();
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[0]["kind"], json!("session"));
+        assert_eq!(windows[0]["windowMinutes"], json!(300));
+        assert_eq!(windows[0]["usedPercent"], json!(100));
+        assert_eq!(
+            windows[0]["resetsAt"],
+            json!(crate::runtime::iso_from_ms(1_700_000_000_000))
+        );
+        assert_eq!(windows[1]["kind"], json!("weekly"));
+        assert_eq!(windows[1]["windowMinutes"], json!(10080));
+        assert_eq!(windows[1]["usedPercent"], json!(30));
+        assert_eq!(windows[1]["resetsAt"], json!(null));
+        assert_eq!(windows[2]["kind"], json!("billing"));
+        assert_eq!(windows[2]["usedPercent"], json!(75.5));
+        assert_eq!(windows[2]["label"], json!("Monthly"));
+
+        let skipped_absent = parse_cline_limits(&json!({
+            "success":true,
+            "data":{"limits":[{"type":"weekly"},{"type":"weekly","percentUsed":""}]}
+        }))
+        .unwrap();
+        assert!(skipped_absent.is_empty());
+        for payload in [
+            json!({"success":false,"data":{"limits":[]}}),
+            json!({"success":true,"data":{}}),
+            json!({"success":true,"data":{"limits":[null]}}),
+            json!({"success":true,"data":{"limits":[1]}}),
+            json!({"success":true,"data":{"limits":[{"type":1,"percentUsed":1}]}}),
+            json!({"success":true,"data":{"limits":[{"type":"weekly","percentUsed":"bad"}]}}),
+            json!({"success":true,"data":{"limits":[{"type":"weekly","percentUsed":1,"resetsAt":"not a date"}]}}),
+        ] {
+            assert!(parse_cline_limits(&payload).is_none(), "{payload}");
+        }
+    }
+
+    #[test]
     fn production_shape_registry_dispatches_only_ported_providers() {
         let registry = registry_from_env(HashMap::new());
         assert!(registry("openrouter").is_some());
@@ -19128,6 +20473,7 @@ mod tests {
         assert!(registry("factory").is_some());
         assert!(registry("hark").is_some());
         assert!(registry("manus").is_some());
+        assert!(registry("cline").is_some());
         assert!(registry("claude").is_none());
     }
 }
