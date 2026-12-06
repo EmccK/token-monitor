@@ -5,6 +5,7 @@
 //! the driver's missing-fetcher `notConfigured` behavior unchanged.
 
 use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
@@ -72,6 +73,12 @@ const DEEPSEEK_BALANCE_URL: &str = "https://api.deepseek.com/user/balance";
 const DEEPSEEK_CONSOLE_COST_URL: &str =
     "https://platform.deepseek.com/api/v0/usage/by_api_key/cost";
 const DEEPSEEK_FETCH_TIMEOUT_MS: u64 = 12_000;
+const OLLAMA_SETTINGS_URL: &str = "https://ollama.com/settings";
+const OLLAMA_BALANCE_URL: &str = "https://ollama.com/api/balance";
+const OLLAMA_ME_URL: &str = "https://ollama.com/api/me";
+const OLLAMA_FETCH_TIMEOUT_MS: u64 = 12_000;
+const OLLAMA_ACCOUNT_CACHE_MS: f64 = 6.0 * 60.0 * 60_000.0;
+const OLLAMA_ACCOUNT_FAILURE_TTL_MS: f64 = 5.0 * 60_000.0;
 const COPILOT_API_ORIGIN: &str = "https://api.github.com";
 const COPILOT_FETCH_TIMEOUT_MS: u64 = 12_000;
 const WORKBUDDY_PERSONAL_RANGE_MS: i64 = 101 * 365 * 24 * 60 * 60 * 1000;
@@ -134,6 +141,12 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
     );
     let copilot = copilot_registry(env.clone(), String::from(COPILOT_API_ORIGIN));
     let devin = devin_registry(env.clone(), String::from(DEVIN_ORIGIN));
+    let ollama = ollama_registry(
+        env.clone(),
+        String::from(OLLAMA_SETTINGS_URL),
+        String::from(OLLAMA_BALANCE_URL),
+        String::from(OLLAMA_ME_URL),
+    );
     let deepseek = deepseek_registry(
         env,
         String::from(DEEPSEEK_BALANCE_URL),
@@ -154,6 +167,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| kimi(provider))
             .or_else(|| copilot(provider))
             .or_else(|| devin(provider))
+            .or_else(|| ollama(provider))
             .or_else(|| deepseek(provider))
     })
 }
@@ -11635,6 +11649,1087 @@ async fn fetch_deepseek(
     deepseek_probe_row(row, &request.config)
 }
 
+// ----- Ollama -----
+
+#[derive(Clone)]
+struct OllamaValidationEntry {
+    key: String,
+    expires_at: f64,
+    row: Value,
+}
+
+#[derive(Clone)]
+struct OllamaAccountIdentity {
+    account_key: String,
+    email: String,
+    label: String,
+    expires_at: f64,
+}
+
+#[derive(Default)]
+struct OllamaCaches {
+    validation: Option<OllamaValidationEntry>,
+    accounts: HashMap<String, OllamaAccountIdentity>,
+    account_order: Vec<String>,
+    failures: HashMap<String, f64>,
+    failure_order: Vec<String>,
+}
+
+type OllamaCacheState = Arc<std::sync::Mutex<OllamaCaches>>;
+
+struct OllamaProbeConfig {
+    settings_url: String,
+    balance_url: String,
+    me_url: String,
+    timeout_ms: u64,
+}
+
+pub fn ollama_registry(
+    env: HashMap<String, String>,
+    settings_url: String,
+    balance_url: String,
+    me_url: String,
+) -> LimitsFetcherRegistry {
+    ollama_registry_with_timeout(
+        env,
+        settings_url,
+        balance_url,
+        me_url,
+        OLLAMA_FETCH_TIMEOUT_MS,
+    )
+}
+
+pub fn ollama_registry_with_timeout(
+    env: HashMap<String, String>,
+    settings_url: String,
+    balance_url: String,
+    me_url: String,
+    timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    // Both lanes pass redirect: 'manual' to the headless global fetch. Redirect
+    // handling for the settings page is the provider loop below, never reqwest's.
+    let http = ProbeHttp::direct_no_redirect();
+    let caches: OllamaCacheState = Arc::new(std::sync::Mutex::new(OllamaCaches::default()));
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let caches = caches.clone();
+        let config = OllamaProbeConfig {
+            settings_url: settings_url.clone(),
+            balance_url: balance_url.clone(),
+            me_url: me_url.clone(),
+            timeout_ms,
+        };
+        Box::pin(async move { fetch_ollama(request, context, env, http, caches, config).await })
+    });
+    registry_from_fetchers(vec![("ollama", fetcher)])
+}
+
+fn ollama_control(char: char) -> bool {
+    (char as u32) <= 0x1f || char as u32 == 0x7f
+}
+
+fn ollama_cookie_pairs(value: &str) -> Vec<(String, String)> {
+    let mut header = clean_secret(Some(value)).unwrap_or_default();
+    if let Some(mut index) = kimi_starts_with_word(&header, "cookie") {
+        index = consume_kimi_regex_whitespace(&header, index);
+        if header[index..].starts_with(':') {
+            header = trim_js(&header[index + 1..]).to_string();
+        }
+    }
+    if header.is_empty() {
+        return Vec::new();
+    }
+    header
+        .split(';')
+        .filter_map(|part| {
+            let separator = part.find('=')?;
+            if separator == 0 {
+                return None;
+            }
+            let name = trim_js(&part[..separator]).to_string();
+            let value = trim_js(&part[separator + 1..]).to_string();
+            let valid_name = !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+.^_`|~-".contains(c));
+            (valid_name && !value.is_empty() && !value.chars().any(ollama_control))
+                .then_some((name, value))
+        })
+        .collect()
+}
+
+fn ollama_session_cookie_name(name: &str) -> bool {
+    matches!(
+        name,
+        "session"
+            | "__Secure-session"
+            | "ollama_session"
+            | "__Host-ollama_session"
+            | "wos-session"
+            | "__Secure-next-auth.session-token"
+            | "next-auth.session-token"
+    ) || name.starts_with("__Secure-next-auth.session-token.")
+        || name.starts_with("next-auth.session-token.")
+}
+
+fn normalize_ollama_cookie_header_value(value: Option<&Value>) -> String {
+    let Some(raw) = value.and_then(Value::as_str) else {
+        return String::new();
+    };
+    let pairs = ollama_cookie_pairs(raw);
+    if !pairs
+        .iter()
+        .any(|(name, _)| ollama_session_cookie_name(name))
+    {
+        return String::new();
+    }
+    pairs
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn ollama_session_cookie(env: &HashMap<String, String>, config: &Value) -> String {
+    let explicit = normalize_ollama_cookie_header_value(config.get("ollamaCookie"));
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    for name in ["OLLAMA_COOKIE", "TOKEN_MONITOR_OLLAMA_COOKIE"] {
+        let value = normalize_ollama_cookie_header_value(
+            env.get(name).map(|v| Value::String(v.clone())).as_ref(),
+        );
+        if !value.is_empty() {
+            return value;
+        }
+    }
+    String::new()
+}
+
+fn ollama_api_key(env: &HashMap<String, String>, config: &Value) -> String {
+    let explicit = config
+        .get("ollamaApiKey")
+        .and_then(Value::as_str)
+        .and_then(|v| clean_secret(Some(v)))
+        .unwrap_or_default();
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    for name in ["TOKEN_MONITOR_OLLAMA_API_KEY", "OLLAMA_API_KEY"] {
+        if let Some(value) = clean_secret(env.get(name).map(String::as_str)) {
+            return value;
+        }
+    }
+    String::new()
+}
+
+fn ollama_to_iso(value: &str) -> Option<String> {
+    let raw = trim_js(value);
+    if raw.is_empty() {
+        return None;
+    }
+    // These are website datetime strings, normally already ISO. Rust's strict
+    // parser covers the production shape; non-ISO lenient Date input is absent.
+    if let Ok(ms) = raw.parse::<f64>() {
+        return Some(crate::runtime::iso_from_ms((ms * 1000.0) as i64));
+    }
+    if raw.len() >= 10 {
+        let zoned = if raw.ends_with('Z') || raw.contains('+') || raw.matches('-').count() > 2 {
+            jiff::Timestamp::from_str(raw)
+                .ok()
+                .map(|t| t.as_millisecond())
+        } else {
+            jiff::civil::DateTime::from_str(raw)
+                .ok()
+                .and_then(|dt| dt.to_zoned(jiff::tz::TimeZone::system()).ok())
+                .map(|z| z.timestamp().as_millisecond())
+        };
+        if let Some(ms) = zoned {
+            return Some(crate::runtime::iso_from_ms(ms));
+        }
+    }
+    None
+}
+
+fn capture_after_pattern(text: &str, prefix: &str, terminator: char) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let start = lower.find(&prefix.to_ascii_lowercase())? + prefix.len();
+    let tail = &text[start..];
+    let end = tail.find(terminator).unwrap_or(tail.len());
+    Some(tail[..end].to_string())
+}
+
+fn dollar_amount(text: &str) -> Option<f64> {
+    let n = text.replace(',', "").parse::<f64>().ok()?;
+    n.is_finite().then_some(n)
+}
+
+fn scan_dollar_pair(block: &str) -> Option<(f64, f64)> {
+    // Shape extracted from the JS regex: `>$x of $y used<`, allowing whitespace.
+    for (index, _) in block.match_indices('$') {
+        let tail = &block[index + 1..];
+        let end_a = tail
+            .find(|c: char| !(c.is_ascii_digit() || c == ',' || c == '.'))
+            .unwrap_or(tail.len());
+        if end_a == 0 {
+            continue;
+        }
+        let used = dollar_amount(&tail[..end_a]);
+        let rest = trim_js(&tail[end_a..]);
+        if !rest.to_ascii_lowercase().starts_with("of") {
+            continue;
+        }
+        let rest = trim_js(&rest[2..]);
+        let Some(rest) = rest.strip_prefix('$') else {
+            continue;
+        };
+        let end_b = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == ',' || c == '.'))
+            .unwrap_or(rest.len());
+        if end_b == 0 {
+            continue;
+        }
+        let limit = dollar_amount(&rest[..end_b]);
+        let after = trim_js(&rest[end_b..]);
+        if after.to_ascii_lowercase().starts_with("used")
+            && let (Some(used), Some(limit)) = (used, limit)
+            && limit > 0.0
+        {
+            return Some((used, limit));
+        }
+    }
+    None
+}
+
+fn strip_html_noise(html: &str) -> String {
+    let mut text = String::from(html);
+    while let Some(start) = text.find("<!--") {
+        let Some(end) = text[start + 4..].find("-->") else {
+            break;
+        };
+        text.replace_range(start..start + 4 + end + 3, " ");
+    }
+    for tag in ["script", "style"] {
+        loop {
+            let lower = text.to_ascii_lowercase();
+            let open = format!("<{tag}");
+            let Some(start) = lower.find(&open) else {
+                break;
+            };
+            let close = format!("</{tag}");
+            let Some(close_at) = lower[start..].find(&close).map(|i| start + i) else {
+                break;
+            };
+            let Some(gt) = lower[close_at..].find('>').map(|i| close_at + i + 1) else {
+                break;
+            };
+            text.replace_range(start..gt, " ");
+        }
+    }
+    text.replace("&nbsp;", " ").replace("&#160;", " ")
+}
+
+fn number_before_percent(text: &str, width_only: bool) -> Option<f64> {
+    let lower = text.to_ascii_lowercase();
+    if width_only && !lower.contains("width") {
+        return None;
+    }
+    let mut best = None;
+    for (idx, _) in text.match_indices('%') {
+        let before = &text[..idx];
+        let mut pos = before.len();
+        while pos > 0
+            && before[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace())
+        {
+            pos -= 1;
+        }
+        let mut start = pos;
+        while start > 0
+            && before[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_digit() || c == '.')
+        {
+            start -= 1;
+        }
+        if start == pos {
+            continue;
+        }
+        if width_only {
+            let prefix = before[..start].to_ascii_lowercase();
+            if !prefix.trim_end().ends_with("width:") && !prefix.trim_end().ends_with("width") {
+                continue;
+            }
+        } else {
+            let after = lower[idx + 1..].trim_start().to_string();
+            if !after.starts_with("used") {
+                continue;
+            }
+        }
+        if let Ok(n) = before[start..pos].parse::<f64>() {
+            best = Some(n);
+            break;
+        }
+    }
+    best
+}
+
+fn html_data_time(block: &str) -> Option<String> {
+    let lower = block.to_ascii_lowercase();
+    let at = lower.find("data-time")?;
+    let tail = &block[at..];
+    let quote_at = tail.find(['"', '\''])? + 1;
+    let quote = tail.as_bytes()[quote_at - 1] as char;
+    let rest = &tail[quote_at..];
+    let end = rest.find(quote)?;
+    ollama_to_iso(&rest[..end])
+}
+
+fn parse_monthly_dollars(block: &str) -> Option<(f64, f64, f64)> {
+    let (used, limit) = scan_dollar_pair(block)?;
+    let remaining = (limit - used).max(0.0);
+    Some((used, limit, remaining))
+}
+
+fn credit_wallet_windows(text: &str) -> Vec<Value> {
+    let lower = text.to_ascii_lowercase();
+    let Some(heading) = lower.find("usage credits") else {
+        return Vec::new();
+    };
+    let tail = &text[heading..];
+    let end = tail
+        .to_ascii_lowercase()
+        .find("</section")
+        .unwrap_or(tail.len().min(4000));
+    let wallet = &tail[..end.min(4000)];
+    let refill = capture_after_pattern(wallet, "refills", '<')
+        .map(|s| trim_js(&s).to_string())
+        .unwrap_or_default();
+    let mut windows = Vec::new();
+    if let Some(pos) = wallet.find('$') {
+        let tail = &wallet[pos + 1..];
+        let end = tail
+            .find(|c: char| !(c.is_ascii_digit() || c == ',' || c == '.'))
+            .unwrap_or(tail.len());
+        if end > 0
+            && let Some(amount) = dollar_amount(&tail[..end])
+        {
+            windows.push(json!({"kind":"billing","metric":"credits","label":"Credit balance","remaining":number_json(amount),"currency":"USD","showMeter":false,"resetDescription":refill.clone()}));
+        }
+    }
+    let lower_wallet = wallet.to_ascii_lowercase();
+    if let Some(label_at) = lower_wallet.find("monthly credits used")
+        && let Some(pos) = wallet[label_at..].find('$')
+    {
+        let tail = &wallet[label_at + pos + 1..];
+        let end = tail
+            .find(|c: char| !(c.is_ascii_digit() || c == ',' || c == '.'))
+            .unwrap_or(tail.len());
+        if end > 0
+            && let Some(amount) = dollar_amount(&tail[..end])
+        {
+            windows.push(json!({"kind":"billing","metric":"spend","label":"Monthly credits used","used":number_json(amount),"currency":"USD","showMeter":false}));
+        }
+    }
+    windows
+}
+
+fn ollama_kind_rank(kind: &str) -> usize {
+    match kind {
+        "session" => 0,
+        "weekly" => 1,
+        _ => 2,
+    }
+}
+
+fn parse_ollama_usage_html(html: &str) -> (Vec<Value>, String, String) {
+    let text = strip_html_noise(html);
+    let lower = text.to_ascii_lowercase();
+    let mut labels = Vec::<(usize, String)>::new();
+    for needle in [
+        "session usage",
+        "hourly usage",
+        "weekly usage",
+        "monthly usage",
+        "free usage",
+    ] {
+        let mut start = 0;
+        while let Some(relative) = lower[start..].find(needle) {
+            let index = start + relative;
+            let monthly = needle == "monthly usage" || needle == "free usage";
+            let complete_element = !monthly || {
+                let before = text[..index].chars().rev().find(|c| !c.is_whitespace());
+                let after = text[index + needle.len()..]
+                    .chars()
+                    .find(|c| !c.is_whitespace());
+                before == Some('>') && after == Some('<')
+            };
+            if complete_element {
+                labels.push((index, String::from(needle)));
+            }
+            start = index + needle.len();
+        }
+    }
+    labels.sort_by_key(|(index, _)| *index);
+    let mut windows = Vec::new();
+    let mut seen = HashSet::new();
+    for (position, (index, label)) in labels.iter().enumerate() {
+        let kind = if label.starts_with("weekly") {
+            "weekly"
+        } else if label.starts_with("monthly") || label.starts_with("free") {
+            "billing"
+        } else {
+            "session"
+        };
+        if !seen.insert(kind) {
+            continue;
+        }
+        let next = labels[position + 1..]
+            .iter()
+            .find(|(_, other)| other != label)
+            .map(|(i, _)| *i)
+            .unwrap_or(text.len().min(index + 4000));
+        let raw_end = next.min(index + 4000);
+        let mut block = &text[*index..raw_end];
+        if let Some(cut) = block.to_ascii_lowercase().find("usage credits")
+            && cut > 0
+        {
+            block = &block[..cut];
+        }
+        let dollars = if kind == "billing" {
+            parse_monthly_dollars(block)
+        } else {
+            None
+        };
+        let percent_text =
+            number_before_percent(block, false).or_else(|| number_before_percent(block, true));
+        let used_percent = if let Some((used, limit, _)) = dollars {
+            Some((used / limit * 100.0).clamp(0.0, 100.0))
+        } else {
+            percent_text.map(|v| v.clamp(0.0, 100.0))
+        };
+        let Some(used_percent) = used_percent else {
+            continue;
+        };
+        let resets_at = html_data_time(block);
+        let mut window = Map::new();
+        window.insert("kind".into(), json!(kind));
+        if let Some((used, limit, remaining)) = dollars {
+            window.insert("metric".into(), json!("credits"));
+            window.insert("label".into(), json!("Included credits"));
+            window.insert("used".into(), number_json(used));
+            window.insert("limit".into(), number_json(limit));
+            window.insert("remaining".into(), number_json(remaining));
+            window.insert("currency".into(), json!("USD"));
+        } else if kind == "billing" {
+            window.insert("label".into(), json!("Monthly"));
+        }
+        window.insert("usedPercent".into(), number_json(used_percent));
+        window.insert(
+            "resetsAt".into(),
+            resets_at.map_or(Value::Null, Value::String),
+        );
+        if kind != "billing" {
+            let minutes = if kind == "weekly" {
+                10080.0
+            } else if label.starts_with("hourly") {
+                60.0
+            } else {
+                300.0
+            };
+            window.insert("windowMinutes".into(), number_json(minutes));
+        }
+        window.insert("showMeter".into(), json!(true));
+        windows.push(Value::Object(window));
+    }
+    windows.sort_by_key(|window| {
+        ollama_kind_rank(
+            window
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("billing"),
+        )
+    });
+    windows.extend(credit_wallet_windows(&text));
+    let plan = capture_after_pattern(&text, "included usage</span>", '<')
+        .or_else(|| capture_after_pattern(&text, "cloud usage</span>", '<'))
+        .or_else(|| capture_after_pattern(&text, "usage credits", '<'))
+        .map(|v| {
+            trim_js(v.trim_start_matches(|c| c != '>'))
+                .trim_start_matches('>')
+                .trim()
+                .to_string()
+        })
+        .unwrap_or_default();
+    let email = capture_after_pattern(&text, "id=\"header-email\"", '<')
+        .or_else(|| capture_after_pattern(&text, "id='header-email'", '<'))
+        .map(|v| {
+            trim_js(v.trim_start_matches(|c| c != '>'))
+                .trim_start_matches('>')
+                .trim()
+                .to_lowercase()
+        })
+        .filter(|v| v.contains('@'))
+        .unwrap_or_default();
+    (windows, plan, email)
+}
+
+fn looks_signed_out_ollama(html: &str) -> bool {
+    let lower = html.to_lowercase();
+    let auth = lower.contains("/api/auth/signin")
+        || lower.contains("/auth/signin")
+        || lower.contains("href=\"/signin\"")
+        || lower.contains("href='/signin'")
+        || lower.contains("action=\"/signin\"")
+        || lower.contains("action='/signin'")
+        || lower.contains("href=\"/login\"")
+        || lower.contains("href='/login'")
+        || lower.contains("action=\"/login\"")
+        || lower.contains("action='/login'");
+    let email = lower.contains("type=\"email\"")
+        || lower.contains("type='email'")
+        || lower.contains("name=\"email\"")
+        || lower.contains("name='email'");
+    let password = lower.contains("type=\"password\"")
+        || lower.contains("type='password'")
+        || lower.contains("name=\"password\"")
+        || lower.contains("name='password'");
+    lower.contains("<form") && (auth || lower.contains("sign in to ollama") || (email && password))
+}
+
+fn ollama_auth_url(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = url.path().to_ascii_lowercase();
+    ((host == "ollama.com" || host == "www.ollama.com") && path == "/signin")
+        || host == "signin.ollama.com"
+        || (host.ends_with(".workos.com") && path.starts_with("/user_management/authorize"))
+}
+
+fn ollama_cookie_url_allowed(url: &reqwest::Url, fixture_origin: Option<&reqwest::Url>) -> bool {
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    let production = url.scheme() == "https" && (host == "ollama.com" || host == "www.ollama.com");
+    if production {
+        return true;
+    }
+    fixture_origin.is_some_and(|base| {
+        base.scheme() == url.scheme()
+            && base.host_str() == url.host_str()
+            && base.port_or_known_default() == url.port_or_known_default()
+    })
+}
+
+async fn ollama_read_json_response(
+    response: reqwest::Response,
+    context: &ProbeContext,
+) -> Result<Value, &'static str> {
+    let status = response.status().as_u16();
+    if !response.status().is_success() {
+        return Err(match status {
+            401 | 403 => "unauthorized",
+            429 => "sourceRateLimited",
+            _ => "unavailable",
+        });
+    }
+    ProbeHttp::read_json(response, context)
+        .await
+        .map_err(|_| "unavailable")
+}
+
+async fn ollama_request_json(
+    http: &ProbeHttp,
+    method: &str,
+    url: &str,
+    token: &str,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<Value, &'static str> {
+    let task = async {
+        let Some(authorization) = js_byte_string(&format!("Bearer {token}")) else {
+            return Err("unavailable");
+        };
+        let headers = if method == "POST" {
+            vec![
+                ("authorization", authorization),
+                ("accept", b"application/json".to_vec()),
+                ("content-type", b"application/json".to_vec()),
+            ]
+        } else {
+            vec![
+                ("authorization", authorization),
+                ("accept", b"application/json".to_vec()),
+            ]
+        };
+        let response = if method == "POST" {
+            http.send_post_json_byte_headers(url, &headers, String::from("{}"), context)
+                .await
+                .map_err(|_| "unavailable")?
+        } else {
+            http.send_get_byte_headers(url, &headers, context)
+                .await
+                .map_err(|_| "unavailable")?
+        };
+        ollama_read_json_response(response, context).await
+    };
+    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), task)
+        .await
+        .map_err(|_| "unavailable")?
+}
+
+fn finite_ollama_number(value: Option<&Value>) -> Option<f64> {
+    match value? {
+        Value::Number(n) => n.as_f64().filter(|v| v.is_finite()),
+        Value::String(s) if regexless_decimal(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn regexless_decimal(s: &str) -> bool {
+    let t = s.trim();
+    let rest = t.strip_prefix('-').unwrap_or(t);
+    !rest.is_empty()
+        && rest.chars().filter(|c| *c == '.').count() <= 1
+        && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && rest.chars().any(|c| c.is_ascii_digit())
+}
+
+fn usage_percent_from_remaining(value: Option<&Value>) -> Option<f64> {
+    finite_ollama_number(value).map(|n| ((100.0 - n).clamp(0.0, 100.0) * 1000.0).round() / 1000.0)
+}
+
+fn parse_ollama_balance(body: &Value) -> Option<Vec<Value>> {
+    let included = body.get("included").filter(|v| v.is_object());
+    let mut windows = Vec::new();
+    if let Some(included) = included {
+        let session = included.get("session").filter(|v| v.is_object());
+        let weekly = included.get("weekly").filter(|v| v.is_object());
+        if session.is_some() || weekly.is_some() {
+            for (obj, kind, minutes) in [(session, "session", 300.0), (weekly, "weekly", 10080.0)] {
+                if let Some(obj) = obj
+                    && let Some(percent) =
+                        usage_percent_from_remaining(obj.get("remaining_percent"))
+                {
+                    windows.push(json!({"kind":kind,"usedPercent":number_json(percent),"resetsAt":obj.get("resets_at").and_then(Value::as_str).and_then(ollama_to_iso),"windowMinutes":number_json(minutes),"showMeter":true}));
+                }
+            }
+        } else {
+            let allowance = finite_ollama_number(included.get("allowance_usd"));
+            let balance = finite_ollama_number(included.get("balance_usd"));
+            if let (Some(allowance), Some(balance)) = (allowance, balance)
+                && allowance > 0.0
+            {
+                let remaining = balance.max(0.0);
+                let used = (allowance - remaining).clamp(0.0, allowance);
+                let reset = included
+                    .get("period")
+                    .and_then(|p| p.get("until"))
+                    .and_then(Value::as_str)
+                    .and_then(ollama_to_iso);
+                windows.push(json!({"kind":"billing","metric":"credits","label":"Included credits","used":number_json(used),"limit":number_json(allowance),"remaining":number_json(remaining),"currency":"USD","resetsAt":reset,"showMeter":true}));
+            }
+        }
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    if let Some(balance) =
+        finite_ollama_number(body.get("purchased").and_then(|p| p.get("balance_usd")))
+    {
+        windows.push(json!({"kind":"billing","metric":"credits","label":"Credit balance","remaining":number_json(balance),"currency":"USD","showMeter":false}));
+    }
+    if let (Some(allowance), Some(included_balance)) = (
+        finite_ollama_number(body.get("included").and_then(|i| i.get("allowance_usd"))),
+        finite_ollama_number(body.get("included").and_then(|i| i.get("balance_usd"))),
+    ) {
+        let spent = (allowance - included_balance).max(0.0);
+        windows.push(json!({"kind":"billing","metric":"spend","label":"Monthly credits used","used":number_json(spent),"currency":"USD","showMeter":false}));
+    }
+    Some(windows)
+}
+
+fn normalized_ollama_row(input: Value) -> Value {
+    let mut row = limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed ollama row must normalize");
+    if let Some(windows) = row.get_mut("windows").and_then(Value::as_array_mut) {
+        for window in windows {
+            if let Some(object) = window.as_object_mut()
+                && !object.contains_key("productId")
+            {
+                object.insert("productId".into(), json!("ollama"));
+            }
+        }
+    }
+    row
+}
+
+fn ollama_row(source: &str, status: &str, updated_at: &str) -> Value {
+    normalized_ollama_row(
+        json!({"provider":"ollama","source":source,"status":status,"updatedAt":updated_at,"windows":[]}),
+    )
+}
+
+fn ollama_fallback_account_key(key: &str) -> String {
+    hash_key(&["ollama", &format!("api-key:{key}")])
+}
+fn ollama_cookie_account_key(cookie: &str) -> String {
+    let identity = ollama_cookie_pairs(cookie)
+        .into_iter()
+        .filter(|(name, _)| ollama_session_cookie_name(name))
+        .map(|(n, v)| format!("{n}={v}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    hash_key(&["ollama", &identity])
+}
+
+fn ollama_cache_get_account(
+    caches: &OllamaCacheState,
+    key_hash: &str,
+) -> Option<OllamaAccountIdentity> {
+    let mut state = caches.lock().ok()?;
+    let now = wall_now_ms();
+    if state
+        .accounts
+        .get(key_hash)
+        .is_some_and(|v| v.expires_at <= now)
+    {
+        state.accounts.remove(key_hash);
+        state.account_order.retain(|k| k != key_hash);
+    }
+    let value = state.accounts.get(key_hash).cloned();
+    if value.is_some() {
+        state.account_order.retain(|k| k != key_hash);
+        state.account_order.push(key_hash.to_string());
+    }
+    value
+}
+
+async fn resolve_ollama_api_identity(
+    http: &ProbeHttp,
+    config: &OllamaProbeConfig,
+    key: &str,
+    context: &ProbeContext,
+    caches: &OllamaCacheState,
+) -> Option<OllamaAccountIdentity> {
+    let key_hash = hash_key(&["ollama-api-key", key]);
+    if let Some(cached) = ollama_cache_get_account(caches, &key_hash) {
+        return Some(cached);
+    }
+    let now = wall_now_ms();
+    if caches
+        .lock()
+        .ok()
+        .and_then(|s| s.failures.get(&key_hash).copied())
+        .is_some_and(|until| until > now)
+    {
+        return None;
+    }
+    let body = ollama_request_json(
+        http,
+        "POST",
+        &config.me_url,
+        key,
+        context,
+        config.timeout_ms,
+    )
+    .await
+    .ok();
+    let email = body
+        .as_ref()
+        .and_then(|b| b.get("Email").or_else(|| b.get("email")))
+        .and_then(Value::as_str)
+        .map(trim_js)
+        .unwrap_or("")
+        .to_lowercase();
+    let mut state = caches.lock().ok()?;
+    if email.is_empty() || !email.contains('@') {
+        state
+            .failures
+            .insert(key_hash.clone(), now + OLLAMA_ACCOUNT_FAILURE_TTL_MS);
+        state.failure_order.retain(|k| k != &key_hash);
+        state.failure_order.push(key_hash.clone());
+        while state.failures.len() > 4 {
+            let oldest = state.failure_order.first().cloned().unwrap_or_default();
+            state.failure_order.remove(0);
+            state.failures.remove(&oldest);
+        }
+        return None;
+    }
+    let label = body
+        .as_ref()
+        .and_then(|b| b.get("Plan").or_else(|| b.get("plan")))
+        .and_then(Value::as_str)
+        .map(|v| trim_js(v).to_string())
+        .unwrap_or_default();
+    let identity = OllamaAccountIdentity {
+        account_key: hash_key(&["ollama", &email]),
+        email,
+        label,
+        expires_at: now + OLLAMA_ACCOUNT_CACHE_MS,
+    };
+    state.accounts.insert(key_hash.clone(), identity.clone());
+    state.failures.remove(&key_hash);
+    state.failure_order.retain(|k| k != &key_hash);
+    state.account_order.retain(|k| k != &key_hash);
+    state.account_order.push(key_hash);
+    while state.accounts.len() > 4 {
+        let oldest = state.account_order.first().cloned().unwrap_or_default();
+        state.account_order.remove(0);
+        state.accounts.remove(&oldest);
+    }
+    Some(identity)
+}
+
+async fn fetch_ollama_settings(
+    http: &ProbeHttp,
+    config: &OllamaProbeConfig,
+    cookie: &str,
+    context: &ProbeContext,
+) -> Result<String, &'static str> {
+    let fixture_base = reqwest::Url::parse(&config.settings_url).ok();
+    let mut url = fixture_base.clone().ok_or("unavailable")?;
+    let task = async {
+        for _ in 0..=4 {
+            let mut headers = vec![
+                (
+                    "accept",
+                    b"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".to_vec(),
+                ),
+                ("accept-language", b"en-US,en;q=0.9".to_vec()),
+                ("user-agent", BROWSER_USER_AGENT.as_bytes().to_vec()),
+            ];
+            if ollama_cookie_url_allowed(&url, fixture_base.as_ref()) {
+                headers.insert(0, ("cookie", js_byte_string(cookie).ok_or("unavailable")?));
+            }
+            let response = http
+                .send_get_byte_headers(url.as_str(), &headers, context)
+                .await
+                .map_err(|_| "unavailable")?;
+            let status = response.status().as_u16();
+            if !(300..400).contains(&status) {
+                if status == 401 || status == 403 {
+                    return Err("unauthorized");
+                }
+                if status == 429 {
+                    return Err("sourceRateLimited");
+                }
+                if !response.status().is_success() {
+                    return Err("unavailable");
+                }
+                return ProbeHttp::read_text(response, context)
+                    .await
+                    .map_err(|_| "unavailable");
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or("unavailable")?;
+            let next = url.join(location).map_err(|_| "unavailable")?;
+            if ollama_auth_url(&next) {
+                return Err("unauthorized");
+            }
+            if !ollama_cookie_url_allowed(&next, fixture_base.as_ref()) {
+                return Err("unavailable");
+            }
+            url = next;
+        }
+        Err("unavailable")
+    };
+    tokio::time::timeout(std::time::Duration::from_millis(config.timeout_ms), task)
+        .await
+        .map_err(|_| "unavailable")?
+}
+
+fn ollama_reports_key(row: &Value, key: &str) -> bool {
+    row.get("accountKey").and_then(Value::as_str) == Some(key)
+        || row
+            .get("accountKeyAliases")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(key)))
+}
+
+fn ollama_scope_filter(rows: Vec<Value>, config: &Value) -> Vec<Value> {
+    let Some(scope) = config.get("limitRefreshScope") else {
+        return rows;
+    };
+    if scope.get("provider").and_then(Value::as_str) != Some("ollama") {
+        return rows;
+    }
+    let Some(key_value) = scope.get("accountKey").filter(|v| jssemantics::truthy(v)) else {
+        return rows;
+    };
+    let key = jssemantics::string_convert(key_value);
+    let keyless = config
+        .get("previousLimits")
+        .and_then(|p| p.get("providers"))
+        .and_then(Value::as_array)
+        .is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row.get("provider").and_then(Value::as_str) == Some("ollama")
+                    && ollama_reports_key(row, &key)
+            })
+        });
+    rows.into_iter()
+        .filter(|row| {
+            row.get("removed") != Some(&Value::Bool(true))
+                && if row.get("accountKey").is_some_and(jssemantics::truthy) {
+                    ollama_reports_key(row, &key)
+                } else {
+                    keyless
+                }
+        })
+        .collect()
+}
+
+async fn fetch_ollama(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    caches: OllamaCacheState,
+    config: OllamaProbeConfig,
+) -> ProbeOutcome {
+    let now = wall_now_ms().floor();
+    let updated_at = crate::runtime::iso_from_ms(now as i64);
+    let api_key = ollama_api_key(&env, &request.config);
+    let mut rows = Vec::new();
+    if !api_key.is_empty() {
+        let fallback = ollama_fallback_account_key(&api_key);
+        let body = match ollama_request_json(
+            &http,
+            "GET",
+            &config.balance_url,
+            &api_key,
+            &context,
+            config.timeout_ms,
+        )
+        .await
+        {
+            Ok(body) => body,
+            Err(status) => {
+                return ProbeOutcome::Rows(ollama_scope_filter(
+                    vec![ollama_row("api", status, &updated_at)],
+                    &request.config,
+                ));
+            }
+        };
+        let Some(windows) = parse_ollama_balance(&body) else {
+            return ProbeOutcome::Rows(ollama_scope_filter(
+                vec![ollama_row("api", "unavailable", &updated_at)],
+                &request.config,
+            ));
+        };
+        let identity =
+            resolve_ollama_api_identity(&http, &config, &api_key, &context, &caches).await;
+        let account_key = identity
+            .as_ref()
+            .map(|i| i.account_key.clone())
+            .unwrap_or_else(|| fallback.clone());
+        let mut input = Map::new();
+        input.insert("provider".into(), json!("ollama"));
+        input.insert("accountKey".into(), json!(account_key.clone()));
+        if let Some(identity) = &identity {
+            input.insert("accountKeyAliases".into(), json!([fallback.clone()]));
+            if !identity.email.is_empty() {
+                input.insert("accountEmail".into(), json!(identity.email));
+            }
+            if !identity.label.is_empty() {
+                input.insert("accountLabel".into(), json!(identity.label));
+            }
+        }
+        input.insert("source".into(), json!("api"));
+        input.insert("status".into(), json!("ok"));
+        input.insert("updatedAt".into(), json!(updated_at));
+        input.insert("windows".into(), Value::Array(windows));
+        rows.push(normalized_ollama_row(Value::Object(input)));
+        if let Some(previous) = request
+            .config
+            .get("previousLimits")
+            .and_then(|p| p.get("providers"))
+            .and_then(Value::as_array)
+        {
+            for old in previous.iter().filter(|row| {
+                row.get("provider").and_then(Value::as_str) == Some("ollama")
+                    && row
+                        .get("accountKey")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| !k.is_empty() && k != account_key)
+            }) {
+                if let Some(key) = old.get("accountKey").and_then(Value::as_str) {
+                    rows.push(json!({"provider":"ollama","accountKey":key,"removed":true}));
+                }
+            }
+        }
+    } else {
+        let cookie = ollama_session_cookie(&env, &request.config);
+        if cookie.is_empty() {
+            rows.push(ollama_row("web", "notConfigured", &updated_at));
+        } else {
+            let validation_key = hash_key(&["ollama-validation", &cookie]);
+            let cached = caches.lock().ok().and_then(|mut state| {
+                let cached = state.validation.clone()?;
+                if cached.expires_at < now {
+                    state.validation = None;
+                    return None;
+                }
+                if cached.key != validation_key {
+                    return None;
+                }
+                state.validation = None;
+                Some(cached.row)
+            });
+            if let Some(cached) = cached {
+                rows.push(cached);
+            } else {
+                match fetch_ollama_settings(&http, &config, &cookie, &context).await {
+                    Ok(html) => {
+                        let (windows, plan, email) = parse_ollama_usage_html(&html);
+                        if windows.is_empty() {
+                            rows.push(ollama_row(
+                                "web",
+                                if looks_signed_out_ollama(&html) {
+                                    "unauthorized"
+                                } else {
+                                    "unavailable"
+                                },
+                                &updated_at,
+                            ));
+                        } else {
+                            let fallback_key = ollama_cookie_account_key(&cookie);
+                            let mut input = Map::new();
+                            input.insert("provider".into(), json!("ollama"));
+                            input.insert(
+                                "accountKey".into(),
+                                json!(if email.is_empty() {
+                                    fallback_key.clone()
+                                } else {
+                                    hash_key(&["ollama", &email])
+                                }),
+                            );
+                            if !email.is_empty() {
+                                input.insert("accountKeyAliases".into(), json!([fallback_key]));
+                            }
+                            input.insert("accountEmail".into(), json!(email));
+                            input.insert("accountLabel".into(), json!(plan));
+                            input.insert("source".into(), json!("web"));
+                            input.insert("status".into(), json!("ok"));
+                            input.insert("updatedAt".into(), json!(updated_at));
+                            input.insert("windows".into(), Value::Array(windows));
+                            rows.push(normalized_ollama_row(Value::Object(input)));
+                        }
+                    }
+                    Err(status) => rows.push(ollama_row("web", status, &updated_at)),
+                }
+            }
+        }
+    }
+    ProbeOutcome::Rows(ollama_scope_filter(rows, &request.config))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12022,6 +13117,7 @@ mod tests {
         assert!(registry("kimi").is_some());
         assert!(registry("deepseek").is_some());
         assert!(registry("copilot").is_some());
+        assert!(registry("ollama").is_some());
         assert!(registry("claude").is_none());
     }
 }
