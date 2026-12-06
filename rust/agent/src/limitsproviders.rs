@@ -164,7 +164,8 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
         String::from(FACTORY_API_BASE_URL),
         String::from(FACTORY_APP_BASE_URL),
     );
-    let hark = hark_registry(env, String::from(HARK_SUMMARY_URL));
+    let hark = hark_registry(env.clone(), String::from(HARK_SUMMARY_URL));
+    let manus = manus_registry(env, String::from(MANUS_CREDITS_URL));
     Arc::new(move |provider| {
         openrouter(provider)
             .or_else(|| opendesign(provider))
@@ -186,6 +187,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| kiro(provider))
             .or_else(|| factory(provider))
             .or_else(|| hark(provider))
+            .or_else(|| manus(provider))
     })
 }
 
@@ -17503,6 +17505,1236 @@ async fn fetch_hark(
     ProbeOutcome::Rows(rows)
 }
 
+const MANUS_CREDITS_URL: &str = "https://api.manus.im/user.v1.UserService/GetAvailableCredits";
+const MANUS_FETCH_TIMEOUT_MS: u64 = 12_000;
+const MANUS_SESSION_COOKIE_HOST: &str = "api.manus.im";
+const MANUS_SESSION_COOKIE_NAME: &str = "session_id";
+
+pub fn manus_registry(env: HashMap<String, String>, credits_url: String) -> LimitsFetcherRegistry {
+    manus_registry_with_timeout(env, credits_url, MANUS_FETCH_TIMEOUT_MS)
+}
+
+pub fn manus_registry_with_timeout(
+    env: HashMap<String, String>,
+    credits_url: String,
+    fetch_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_no_redirect();
+    let state = Arc::new(std::sync::Mutex::new(
+        HashMap::<String, ManusIdentity>::new(),
+    ));
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let state = state.clone();
+        let credits_url = credits_url.clone();
+        Box::pin(async move {
+            fetch_manus(
+                request,
+                context,
+                env,
+                http,
+                credits_url,
+                fetch_timeout_ms,
+                state,
+            )
+            .await
+        })
+    });
+    registry_from_fetchers(vec![("manus", fetcher)])
+}
+
+fn manus_control(text: &str) -> bool {
+    text.chars().any(|c| c <= '\u{1f}' || c == '\u{7f}')
+}
+
+fn manus_valid_token(token: &str) -> bool {
+    let parts: Vec<&str> = token.split('.').collect();
+    parts.len() == 3
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
+fn manus_pair_value(segment: &str) -> Option<&str> {
+    let segment = segment.trim_start_matches(js_whitespace);
+    if !segment.starts_with(MANUS_SESSION_COOKIE_NAME) {
+        return None;
+    }
+    let mut index = MANUS_SESSION_COOKIE_NAME.len();
+    while segment[index..].chars().next().is_some_and(js_whitespace) {
+        index += segment[index..].chars().next().unwrap().len_utf8();
+    }
+    if !segment[index..].starts_with('=') {
+        return None;
+    }
+    index += 1;
+    while segment[index..].chars().next().is_some_and(js_whitespace) {
+        index += segment[index..].chars().next().unwrap().len_utf8();
+    }
+    Some(&segment[index..])
+}
+
+fn normalize_manus_session_token_value(value: &Value) -> String {
+    let converted = jssemantics::string_convert(value);
+    let raw = trim_js(&converted);
+    if manus_control(raw) {
+        return String::new();
+    }
+    let header = strip_cookie_prefix(raw);
+    let mut token = None;
+    for segment in header.split(';') {
+        if let Some(candidate) = manus_pair_value(segment) {
+            token = Some(trim_js(candidate));
+            break;
+        }
+    }
+    let token = token.unwrap_or(header);
+    if manus_valid_token(token) {
+        String::from(token)
+    } else {
+        String::new()
+    }
+}
+
+fn manus_session_value(config: &Value, env: &HashMap<String, String>) -> Option<Value> {
+    if let Some(value) = config
+        .get("manusSessionToken")
+        .filter(|v| jssemantics::truthy(v))
+    {
+        return Some(value.clone());
+    }
+    for name in [
+        "TOKEN_MONITOR_MANUS_SESSION_TOKEN",
+        "MANUS_SESSION_TOKEN",
+        "MANUS_COOKIE",
+    ] {
+        if let Some(value) = env.get(name).filter(|value| !value.is_empty()) {
+            return Some(Value::String(value.clone()));
+        }
+    }
+    None
+}
+
+fn manus_base64url_decode(text: &str) -> Option<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut accumulator = 0u32;
+    let mut bits = 0u32;
+    for byte in text.bytes() {
+        let value = stepfun_base64url_value(byte)?;
+        accumulator = (accumulator << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            output.push((accumulator >> bits) as u8);
+            accumulator &= (1u32 << bits) - 1;
+        }
+    }
+    Some(output)
+}
+
+#[derive(Clone, Default)]
+struct ManusSession {
+    token: String,
+    user_id: String,
+    email: String,
+}
+
+fn manus_session_claims(token: &str) -> (String, String) {
+    let Some(payload) = token.split('.').nth(1) else {
+        return Default::default();
+    };
+    let Some(decoded) = manus_base64url_decode(payload) else {
+        return Default::default();
+    };
+    let Ok(text) = String::from_utf8(decoded) else {
+        return Default::default();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return Default::default();
+    };
+    if !value.is_object() {
+        return Default::default();
+    }
+    let user_id = match value.get("user_id") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Number(number)) => {
+            jssemantics::number_to_string(number.as_f64().unwrap_or(f64::NAN))
+        }
+        _ => String::new(),
+    };
+    let email = value
+        .get("email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    (user_id, email)
+}
+
+fn manus_home_dir(config: &Value, env: &HashMap<String, String>) -> std::path::PathBuf {
+    if let Some(home) = config
+        .get("homeDir")
+        .and_then(Value::as_str)
+        .filter(|home| !home.is_empty())
+    {
+        return std::path::PathBuf::from(home);
+    }
+    for key in ["HOME", "USERPROFILE"] {
+        if let Some(value) = env.get(key).filter(|value| !value.is_empty()) {
+            return std::path::PathBuf::from(value);
+        }
+    }
+    std::path::PathBuf::new()
+}
+
+fn manus_cookie_candidates(
+    home: &std::path::Path,
+    env: &HashMap<String, String>,
+) -> Vec<std::path::PathBuf> {
+    if cfg!(target_os = "macos") {
+        return vec![
+            home.join("Library")
+                .join("Application Support")
+                .join("Manus")
+                .join("Cookies"),
+        ];
+    }
+    if cfg!(target_os = "windows") {
+        let app_data = env
+            .get("APPDATA")
+            .map(|v| trim_js(v).to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                home.join("AppData")
+                    .join("Roaming")
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        let local_data = env
+            .get("LOCALAPPDATA")
+            .map(|v| trim_js(v).to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                home.join("AppData")
+                    .join("Local")
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        return vec![
+            std::path::PathBuf::from(local_data)
+                .join("Packages")
+                .join("ManusAI.Manus_vajzd2mq3s8wj")
+                .join("LocalCache")
+                .join("Roaming")
+                .join("Manus")
+                .join("Network")
+                .join("Cookies"),
+            std::path::PathBuf::from(app_data)
+                .join("Manus")
+                .join("Network")
+                .join("Cookies"),
+        ];
+    }
+    Vec::new()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManusDiscoveryStatus {
+    NotConfigured,
+    Unauthorized,
+    Unavailable,
+}
+
+fn read_manus_cookie_row(db_path: &std::path::Path) -> Result<Option<(String, Vec<u8>)>, ()> {
+    use rusqlite::OptionalExtension;
+    let db =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|_| ())?;
+    let mut statement = db
+        .prepare(
+            "SELECT value, encrypted_value FROM cookies WHERE host_key = ? AND name = ? LIMIT 1",
+        )
+        .map_err(|_| ())?;
+    let row = statement
+        .query_row(
+            rusqlite::params![MANUS_SESSION_COOKIE_HOST, MANUS_SESSION_COOKIE_NAME],
+            |row| {
+                Ok((
+                    row.get::<_, rusqlite::types::Value>(0)?,
+                    row.get::<_, rusqlite::types::Value>(1)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| ())?;
+    Ok(row.map(|(value, encrypted)| {
+        let value = if let rusqlite::types::Value::Text(text) = value {
+            text
+        } else {
+            String::new()
+        };
+        let encrypted = match encrypted {
+            rusqlite::types::Value::Blob(bytes) => bytes,
+            rusqlite::types::Value::Text(text) => text.into_bytes(),
+            _ => Vec::new(),
+        };
+        (value, encrypted)
+    }))
+}
+
+#[cfg(target_os = "windows")]
+fn read_manus_cookie_row_snapshot(
+    db_path: &std::path::Path,
+) -> Result<Option<(String, Vec<u8>)>, ()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+    let scratch = std::env::temp_dir().join(format!(
+        "tm-manus-cookies-{}-{}",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir(&scratch).map_err(|_| ())?;
+    let result = (|| {
+        let copy = scratch.join("Cookies");
+        std::fs::copy(db_path, &copy).map_err(|_| ())?;
+        let wal_source = db_path.with_file_name("Cookies-wal");
+        match std::fs::copy(&wal_source, copy.with_file_name("Cookies-wal")) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(()),
+        }
+        read_manus_cookie_row(&copy)
+    })();
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
+}
+
+fn read_manus_desktop_session(
+    home: &std::path::Path,
+    env: &HashMap<String, String>,
+) -> Result<ManusSession, ManusDiscoveryStatus> {
+    let candidates = manus_cookie_candidates(home, env);
+    if candidates.is_empty() {
+        return Err(ManusDiscoveryStatus::NotConfigured);
+    }
+    let mut stat_failure = false;
+    let mut selected = None;
+    for candidate in candidates {
+        match std::fs::metadata(&candidate) {
+            Ok(metadata) if metadata.is_file() => {
+                selected = Some(candidate);
+                break;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => stat_failure = true,
+        }
+    }
+    let Some(db_path) = selected else {
+        return Err(if stat_failure {
+            ManusDiscoveryStatus::Unavailable
+        } else {
+            ManusDiscoveryStatus::NotConfigured
+        });
+    };
+    #[cfg(target_os = "windows")]
+    let row =
+        read_manus_cookie_row_snapshot(&db_path).map_err(|_| ManusDiscoveryStatus::Unavailable)?;
+    #[cfg(not(target_os = "windows"))]
+    let row = read_manus_cookie_row(&db_path).map_err(|_| ManusDiscoveryStatus::Unavailable)?;
+    let value = row
+        .as_ref()
+        .map(|(value, _)| trim_js(value).to_string())
+        .unwrap_or_default();
+    if value.is_empty() {
+        if row
+            .as_ref()
+            .is_some_and(|(_, encrypted)| !encrypted.is_empty())
+        {
+            return Err(ManusDiscoveryStatus::Unavailable);
+        }
+        return Err(ManusDiscoveryStatus::NotConfigured);
+    }
+    if !manus_valid_token(&value) {
+        return Err(ManusDiscoveryStatus::Unauthorized);
+    }
+    let (user_id, email) = manus_session_claims(&value);
+    Ok(ManusSession {
+        token: value,
+        user_id,
+        email,
+    })
+}
+
+fn manus_number_or_null(value: Option<&Value>) -> Option<f64> {
+    match value {
+        Some(Value::Number(_)) => {
+            let n = jssemantics::to_number(value?);
+            n.is_finite().then_some(n)
+        }
+        Some(Value::String(text)) if !trim_js(text).is_empty() => {
+            let n = jssemantics::to_number(value?);
+            n.is_finite().then_some(n)
+        }
+        _ => None,
+    }
+}
+
+fn manus_credit_count(body: &Value, key: &str) -> Result<f64, ()> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(0.0),
+        value => manus_number_or_null(value).ok_or(()),
+    }
+}
+
+fn parse_manus_credits(body: &Value) -> Result<(f64, Vec<Value>), ()> {
+    if !body.is_object() {
+        return Err(());
+    }
+    const FIELDS: [&str; 6] = [
+        "totalCredits",
+        "freeCredits",
+        "refreshCredits",
+        "maxRefreshCredits",
+        "proMonthlyCredits",
+        "periodicCredits",
+    ];
+    if !FIELDS
+        .iter()
+        .any(|key| body.get(key).is_some_and(|value| !value.is_null()))
+    {
+        return Err(());
+    }
+    let total = manus_credit_count(body, "totalCredits")?;
+    manus_credit_count(body, "freeCredits")?;
+    let refresh = manus_credit_count(body, "refreshCredits")?;
+    let max_refresh = manus_credit_count(body, "maxRefreshCredits")?;
+    let interval = body
+        .get("refreshInterval")
+        .and_then(Value::as_str)
+        .map(|v| trim_js(v).to_lowercase())
+        .unwrap_or_default();
+    let mut windows = Vec::new();
+    if max_refresh > 0.0 {
+        let remaining = refresh.clamp(0.0, max_refresh);
+        let used = max_refresh - remaining;
+        let used_percent = used / max_refresh * 100.0;
+        let daily = interval == "daily";
+        let mut window = Map::new();
+        window.insert(
+            String::from("kind"),
+            json!(if daily { "daily" } else { "billing" }),
+        );
+        window.insert(
+            String::from("label"),
+            json!(if daily { "Daily" } else { "Refresh" }),
+        );
+        window.insert(String::from("used"), number_json(used));
+        window.insert(String::from("limit"), number_json(max_refresh));
+        window.insert(String::from("remaining"), number_json(remaining));
+        window.insert(String::from("usedPercent"), number_json(used_percent));
+        window.insert(
+            String::from("remainingPercent"),
+            number_json(100.0 - used_percent),
+        );
+        window.insert(
+            String::from("resetsAt"),
+            zai_to_iso(body.get("nextRefreshTime")).map_or(Value::Null, Value::String),
+        );
+        if daily {
+            window.insert(String::from("windowMinutes"), number_json(1440.0));
+        }
+        windows.push(Value::Object(window));
+    }
+    let monthly_limit = manus_credit_count(body, "proMonthlyCredits")?;
+    let monthly_remaining = manus_credit_count(body, "periodicCredits")?;
+    if monthly_limit > 0.0 {
+        let remaining = monthly_remaining.clamp(0.0, monthly_limit);
+        let used = monthly_limit - remaining;
+        let mut window = Map::new();
+        window.insert(String::from("kind"), json!("billing"));
+        window.insert(String::from("label"), json!("Monthly"));
+        window.insert(String::from("used"), number_json(used));
+        window.insert(String::from("limit"), number_json(monthly_limit));
+        window.insert(String::from("remaining"), number_json(remaining));
+        window.insert(
+            String::from("usedPercent"),
+            number_json(used / monthly_limit * 100.0),
+        );
+        window.insert(
+            String::from("remainingPercent"),
+            number_json(remaining / monthly_limit * 100.0),
+        );
+        window.insert(String::from("resetsAt"), Value::Null);
+        windows.push(Value::Object(window));
+    }
+    let mut credits = Map::new();
+    credits.insert(String::from("kind"), json!("billing"));
+    credits.insert(String::from("label"), json!("Credits"));
+    credits.insert(String::from("metric"), json!("credits"));
+    credits.insert(String::from("currency"), json!("CREDITS"));
+    credits.insert(String::from("remaining"), number_json(total));
+    credits.insert(String::from("resetsAt"), Value::Null);
+    credits.insert(String::from("showMeter"), json!(false));
+    windows.push(Value::Object(credits));
+    Ok((total, windows))
+}
+
+fn normalized_manus_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed manus row must normalize")
+}
+
+fn manus_error_row(
+    status: &str,
+    updated_at: &str,
+    account_key: &str,
+    email: &str,
+    source_detail: &str,
+) -> Value {
+    let mut input = Map::new();
+    input.insert(String::from("provider"), json!("manus"));
+    input.insert(
+        String::from("source"),
+        json!(if source_detail == "app" {
+            "local"
+        } else {
+            "web"
+        }),
+    );
+    input.insert(String::from("sourceDetail"), json!(source_detail));
+    input.insert(String::from("updatedAt"), json!(updated_at));
+    input.insert(String::from("windows"), json!([]));
+    if !account_key.is_empty() {
+        input.insert(String::from("accountKey"), json!(account_key));
+    }
+    if !email.is_empty() {
+        input.insert(String::from("accountEmail"), json!(email));
+    }
+    input.insert(String::from("status"), json!(status));
+    normalized_manus_row(Value::Object(input))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_manus_with_token(
+    session: &ManusSession,
+    invalid_explicit: bool,
+    source_detail: &str,
+    context: &ProbeContext,
+    http: &ProbeHttp,
+    credits_url: &str,
+    timeout_ms: u64,
+    updated_at: &str,
+) -> Vec<Value> {
+    if invalid_explicit {
+        return vec![manus_error_row(
+            "unauthorized",
+            updated_at,
+            "",
+            "",
+            source_detail,
+        )];
+    }
+    if session.token.is_empty() {
+        return vec![manus_error_row(
+            "notConfigured",
+            updated_at,
+            "",
+            "",
+            source_detail,
+        )];
+    }
+    let seed = if session.user_id.is_empty() {
+        session.token.as_str()
+    } else {
+        session.user_id.as_str()
+    };
+    let account_key = hash_key(&["manus", seed]);
+    let headers = [
+        ("accept", String::from("application/json")),
+        ("content-type", String::from("application/json")),
+        ("connect-protocol-version", String::from("1")),
+        ("authorization", format!("Bearer {}", session.token)),
+        ("user-agent", String::from(BROWSER_USER_AGENT)),
+    ];
+    let result = tokio::time::timeout(tokio::time::Duration::from_millis(timeout_ms), async {
+        let response = http
+            .send_post_json(credits_url, &headers, String::from("{}"), context)
+            .await?;
+        if !response.status().is_success() {
+            return Err(HttpFailure::Status(response.status().as_u16()));
+        }
+        ProbeHttp::read_json(response, context).await
+    })
+    .await;
+    let body = match result {
+        Ok(Ok(body)) => body,
+        Ok(Err(HttpFailure::Status(status))) => {
+            return vec![manus_error_row(
+                status_for_http(status),
+                updated_at,
+                &account_key,
+                &session.email,
+                source_detail,
+            )];
+        }
+        Ok(Err(HttpFailure::Transport)) | Err(_) => {
+            return vec![manus_error_row(
+                "unavailable",
+                updated_at,
+                &account_key,
+                &session.email,
+                source_detail,
+            )];
+        }
+    };
+    let Ok((total, windows)) = parse_manus_credits(&body) else {
+        return vec![manus_error_row(
+            "unavailable",
+            updated_at,
+            &account_key,
+            &session.email,
+            source_detail,
+        )];
+    };
+    let mut input = Map::new();
+    input.insert(String::from("provider"), json!("manus"));
+    input.insert(
+        String::from("source"),
+        json!(if source_detail == "app" {
+            "local"
+        } else {
+            "web"
+        }),
+    );
+    input.insert(String::from("sourceDetail"), json!(source_detail));
+    input.insert(String::from("updatedAt"), json!(updated_at));
+    input.insert(String::from("windows"), Value::Array(windows));
+    input.insert(String::from("accountKey"), json!(account_key));
+    if !session.email.is_empty() {
+        input.insert(String::from("accountEmail"), json!(session.email));
+    }
+    input.insert(String::from("status"), json!("ok"));
+    input.insert(
+        String::from("balance"),
+        json!({"amount": number_json(total), "currency": "CREDITS"}),
+    );
+    vec![normalized_manus_row(Value::Object(input))]
+}
+
+fn manus_values_fingerprint(values: &[(String, Value)]) -> String {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|left, right| left.0.cmp(&right.0));
+    hash_key(&[&serde_json::to_string(&sorted).unwrap_or_else(|_| String::from("[]"))])
+}
+
+fn manus_state_key(namespace: &str, fingerprint: &str) -> String {
+    format!("account-slot:manus:{namespace}:{fingerprint}")
+}
+
+#[derive(Clone, Default)]
+struct ManusIdentity {
+    account_key: String,
+    aliases: Vec<String>,
+}
+
+#[derive(Clone)]
+struct ManusAccount {
+    id: String,
+    values: Option<HashMap<String, Value>>,
+    provisional: String,
+    account_key: String,
+    aliases: Vec<String>,
+    known: bool,
+    discovered: bool,
+    fingerprint: String,
+}
+
+fn describe_manus_account(
+    id: String,
+    values: Option<HashMap<String, Value>>,
+    stored_key: String,
+    fingerprint_values: Vec<(String, Value)>,
+    state: &std::sync::Mutex<HashMap<String, ManusIdentity>>,
+    previous_keys: &HashSet<String>,
+    discovered: bool,
+) -> ManusAccount {
+    let namespace = if values.is_some() {
+        format!("slot:{id}")
+    } else {
+        String::from("default")
+    };
+    let provisional = hash_key(&["manus", "account-slot", &namespace]);
+    let fingerprint = manus_values_fingerprint(&fingerprint_values);
+    let remembered = state
+        .lock()
+        .unwrap()
+        .get(&manus_state_key(&namespace, &fingerprint))
+        .cloned();
+    let (account_key, aliases, known) = if let Some(identity) = remembered {
+        (identity.account_key, identity.aliases, true)
+    } else if !stored_key.is_empty() {
+        (stored_key, Vec::new(), true)
+    } else if previous_keys.contains(&provisional) {
+        (provisional.clone(), Vec::new(), true)
+    } else {
+        (provisional.clone(), Vec::new(), false)
+    };
+    ManusAccount {
+        id,
+        values,
+        provisional,
+        account_key,
+        aliases,
+        known,
+        discovered,
+        fingerprint,
+    }
+}
+
+fn manus_default_pairs(config: &Value, env: &HashMap<String, String>) -> Vec<(String, Value)> {
+    let value = if let Some(value) = config
+        .get("manusSessionToken")
+        .filter(|value| jssemantics::truthy(value))
+    {
+        value.clone()
+    } else {
+        let mut resolved = Value::String(String::new());
+        for name in [
+            "TOKEN_MONITOR_MANUS_SESSION_TOKEN",
+            "MANUS_SESSION_TOKEN",
+            "MANUS_COOKIE",
+        ] {
+            if let Some(raw) = env.get(name).filter(|value| !value.is_empty()) {
+                let normalized = normalize_manus_session_token_value(&Value::String(raw.clone()));
+                resolved = Value::String(if normalized.is_empty() {
+                    raw.clone()
+                } else {
+                    normalized
+                });
+                break;
+            }
+        }
+        resolved
+    };
+    vec![(String::from("manusSessionToken"), value)]
+}
+
+fn manus_reports_key(row: &Value, key: &str) -> bool {
+    row.get("accountKey").and_then(Value::as_str) == Some(key)
+        || row
+            .get("accountKeyAliases")
+            .and_then(Value::as_array)
+            .is_some_and(|aliases| aliases.iter().any(|alias| alias.as_str() == Some(key)))
+}
+
+fn manus_scope_keyless(config: &Value, scope_key: &str) -> bool {
+    config
+        .get("previousLimits")
+        .and_then(|limits| limits.get("providers"))
+        .and_then(Value::as_array)
+        .is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row.get("provider").and_then(Value::as_str) == Some("manus")
+                    && manus_reports_key(row, scope_key)
+            })
+        })
+}
+
+fn manus_answers_scope(row: &Value, scope_key: &str, keyless: bool) -> bool {
+    let key = row
+        .get("accountKey")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if key.is_empty() {
+        keyless
+    } else {
+        manus_reports_key(row, scope_key)
+    }
+}
+
+fn manus_accounts(
+    config: &Value,
+    env: &HashMap<String, String>,
+    home: &std::path::Path,
+    state: &std::sync::Mutex<HashMap<String, ManusIdentity>>,
+) -> (Vec<ManusAccount>, bool) {
+    let previous_keys: HashSet<String> = config
+        .get("previousLimits")
+        .and_then(|limits| limits.get("providers"))
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| row.get("provider").and_then(Value::as_str) == Some("manus"))
+                .filter_map(|row| row.get("accountKey").and_then(Value::as_str))
+                .filter(|key| !key.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut accounts = Vec::new();
+    let mut discovery_failed = false;
+    match read_manus_desktop_session(home, env) {
+        Ok(session) => {
+            let seed = if session.user_id.is_empty() {
+                session.token.as_str()
+            } else {
+                session.user_id.as_str()
+            };
+            let stored = hash_key(&["manus", seed]);
+            let mut values = HashMap::new();
+            values.insert(
+                String::from("manusSessionToken"),
+                Value::String(session.token.clone()),
+            );
+            let pairs = vec![(
+                String::from("manusSessionToken"),
+                Value::String(session.token),
+            )];
+            let fingerprint = manus_values_fingerprint(&pairs);
+            accounts.push(describe_manus_account(
+                format!("discovered-{fingerprint}"),
+                Some(values),
+                stored,
+                pairs,
+                state,
+                &previous_keys,
+                true,
+            ));
+        }
+        Err(ManusDiscoveryStatus::NotConfigured) => {}
+        Err(_) => discovery_failed = true,
+    }
+    if manus_session_value(config, env).is_some() {
+        accounts.push(describe_manus_account(
+            String::from("environment"),
+            None,
+            String::new(),
+            manus_default_pairs(config, env),
+            state,
+            &previous_keys,
+            false,
+        ));
+    }
+    let current: HashSet<String> = accounts
+        .iter()
+        .map(|account| account.account_key.clone())
+        .collect();
+    for account in &mut accounts {
+        account.aliases.retain(|alias| !current.contains(alias));
+    }
+    (accounts, discovery_failed)
+}
+
+fn manus_scoped_accounts(
+    accounts: Vec<ManusAccount>,
+    scope_key: &str,
+    keyless: bool,
+) -> (Vec<ManusAccount>, bool, bool) {
+    if let Some(index) = accounts
+        .iter()
+        .position(|account| account.provisional == scope_key)
+    {
+        return (vec![accounts[index].clone()], keyless, keyless);
+    }
+    if let Some(index) = accounts
+        .iter()
+        .position(|account| account.account_key == scope_key)
+    {
+        return (vec![accounts[index].clone()], keyless, false);
+    }
+    if let Some(index) = accounts
+        .iter()
+        .position(|account| account.aliases.iter().any(|alias| alias == scope_key))
+    {
+        return (vec![accounts[index].clone()], false, false);
+    }
+    (
+        accounts
+            .into_iter()
+            .filter(|account| account.values.is_none() && !account.known)
+            .collect(),
+        keyless,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_manus_account(
+    account: &ManusAccount,
+    config: &Value,
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+    http: &ProbeHttp,
+    credits_url: &str,
+    timeout_ms: u64,
+    updated_at: &str,
+) -> Vec<Value> {
+    let mut account_config = config.clone();
+    if let Some(object) = account_config.as_object_mut() {
+        object.remove("manusAmbientAccounts");
+        object.remove("manusAccountSlots");
+        if let Some(values) = &account.values {
+            object.insert(String::from("manusSessionToken"), Value::Null);
+            for (key, value) in values {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    let supplied = manus_session_value(&account_config, env);
+    let normalized = supplied
+        .as_ref()
+        .map(normalize_manus_session_token_value)
+        .unwrap_or_default();
+    let source_detail = if account.discovered { "app" } else { "managed" };
+    if supplied.is_some() && normalized.is_empty() {
+        return fetch_manus_with_token(
+            &ManusSession::default(),
+            true,
+            source_detail,
+            context,
+            http,
+            credits_url,
+            timeout_ms,
+            updated_at,
+        )
+        .await;
+    }
+    if normalized.is_empty() {
+        return vec![manus_error_row(
+            "notConfigured",
+            updated_at,
+            "",
+            "",
+            source_detail,
+        )];
+    }
+    let (user_id, email) = manus_session_claims(&normalized);
+    let session = ManusSession {
+        token: normalized,
+        user_id,
+        email,
+    };
+    fetch_manus_with_token(
+        &session,
+        false,
+        source_detail,
+        context,
+        http,
+        credits_url,
+        timeout_ms,
+        updated_at,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_manus(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    credits_url: String,
+    timeout_ms: u64,
+    state: Arc<std::sync::Mutex<HashMap<String, ManusIdentity>>>,
+) -> ProbeOutcome {
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    let home = manus_home_dir(&request.config, &env);
+    let (accounts, discovery_failed) = manus_accounts(&request.config, &env, &home, &state);
+    let scope = request.config.get("limitRefreshScope");
+    let scope_key = scope
+        .filter(|scope| {
+            scope.get("provider").and_then(Value::as_str) == Some("manus")
+                && scope
+                    .get("accountKey")
+                    .and_then(Value::as_str)
+                    .is_some_and(|key| !key.is_empty())
+        })
+        .and_then(|scope| scope.get("accountKey"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let keyless = if scope_key.is_empty() {
+        false
+    } else {
+        manus_scope_keyless(&request.config, &scope_key)
+    };
+    let (accounts, scope_keyless, scope_filter_disabled) = if scope_key.is_empty() {
+        (accounts, false, false)
+    } else {
+        manus_scoped_accounts(accounts, &scope_key, keyless)
+    };
+    let mut answered = Vec::new();
+    let mut successful: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut complete = true;
+    for account in &accounts {
+        if context.cancel.is_cancelled() {
+            complete = false;
+            break;
+        }
+        let fingerprint = if account.values.is_some() {
+            account.fingerprint.clone()
+        } else {
+            manus_values_fingerprint(&manus_default_pairs(&request.config, &env))
+        };
+        let mut answers = if let Some(cached) = successful.get(&fingerprint) {
+            cached.clone()
+        } else {
+            fetch_manus_account(
+                account,
+                &request.config,
+                &env,
+                &context,
+                &http,
+                &credits_url,
+                timeout_ms,
+                &updated_at,
+            )
+            .await
+        };
+        if !scope_key.is_empty() && !scope_filter_disabled {
+            answers.retain(|row| manus_answers_scope(row, &scope_key, scope_keyless));
+        }
+        if answers
+            .iter()
+            .any(|row| row.get("status").and_then(Value::as_str) == Some("ok"))
+        {
+            successful.insert(fingerprint, answers.clone());
+        }
+        if answers.is_empty() && !scope_key.is_empty() && !scope_keyless {
+            continue;
+        }
+        if answers.is_empty() {
+            answers.push(manus_error_row(
+                "unavailable",
+                &updated_at,
+                "",
+                "",
+                "managed",
+            ));
+        }
+        for row in answers {
+            let mut row = row;
+            if account.discovered
+                && let Some(object) = row.as_object_mut()
+            {
+                object.insert(String::from("sourceDetail"), json!("app"));
+            }
+            let account_key = if !scope_key.is_empty() {
+                scope_key.clone()
+            } else {
+                row.get("accountKey")
+                    .and_then(Value::as_str)
+                    .filter(|key| !key.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| account.account_key.clone())
+            };
+            let moved = account.known && account_key != account.account_key;
+            answered.push((account.clone(), row, account_key, moved));
+        }
+    }
+    if context.cancel.is_cancelled() {
+        complete = false;
+    }
+    let live: HashSet<String> = answered.iter().map(|(_, _, key, _)| key.clone()).collect();
+    let mut rows: Vec<Value> = Vec::new();
+    let mut emitted: HashMap<String, usize> = HashMap::new();
+    for (account, row, account_key, moved) in &answered {
+        let mut aliases = account.aliases.clone();
+        if *moved && !aliases.contains(&account.account_key) {
+            aliases.push(account.account_key.clone());
+        }
+        aliases = aliases
+            .into_iter()
+            .filter(|alias| !live.contains(alias))
+            .fold(Vec::new(), |mut out, alias| {
+                if !out.contains(&alias) {
+                    out.push(alias);
+                }
+                out
+            });
+        if aliases.len() > 8 {
+            aliases = aliases.split_off(aliases.len() - 8);
+        }
+        if scope_key.is_empty() && complete {
+            let namespace = if account.values.is_some() {
+                format!("slot:{}", account.id)
+            } else {
+                String::from("default")
+            };
+            let pairs: Vec<(String, Value)> = account
+                .values
+                .as_ref()
+                .map(|values| {
+                    values
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect()
+                })
+                .unwrap_or_else(|| manus_default_pairs(&request.config, &env));
+            state.lock().unwrap().insert(
+                manus_state_key(&namespace, &manus_values_fingerprint(&pairs)),
+                ManusIdentity {
+                    account_key: account_key.clone(),
+                    aliases: aliases.clone(),
+                },
+            );
+        }
+        let mut emit = row.clone();
+        if let Some(object) = emit.as_object_mut() {
+            object.insert(String::from("accountKey"), json!(account_key));
+            object.remove("accountKeyAliases");
+            if !aliases.is_empty() {
+                object.insert(
+                    String::from("accountKeyAliases"),
+                    Value::Array(aliases.iter().map(|alias| json!(alias)).collect()),
+                );
+            }
+        }
+        emit = normalized_manus_row(emit);
+        if let Some(index) = emitted.get(account_key).copied().or_else(|| {
+            rows.iter().position(|existing| {
+                manus_reports_key(existing, account_key)
+                    || existing
+                        .get("accountKey")
+                        .and_then(Value::as_str)
+                        .is_some_and(|existing_key| manus_reports_key(&emit, existing_key))
+            })
+        }) {
+            let keep_new = rows[index].get("status").and_then(Value::as_str) != Some("ok")
+                && emit.get("status").and_then(Value::as_str) == Some("ok");
+            let (kept, dropped) = if keep_new {
+                (emit.clone(), rows[index].clone())
+            } else {
+                (rows[index].clone(), emit.clone())
+            };
+            let mut kept_aliases: Vec<String> = kept
+                .get("accountKeyAliases")
+                .and_then(Value::as_array)
+                .map(|aliases| {
+                    aliases
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(dropped_key) = dropped.get("accountKey").and_then(Value::as_str)
+                && dropped_key
+                    != kept
+                        .get("accountKey")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                && !kept_aliases.iter().any(|alias| alias == dropped_key)
+            {
+                kept_aliases.push(String::from(dropped_key));
+            }
+            if let Some(dropped_aliases) =
+                dropped.get("accountKeyAliases").and_then(Value::as_array)
+            {
+                for alias in dropped_aliases.iter().filter_map(Value::as_str) {
+                    if !kept_aliases.iter().any(|seen| seen == alias) {
+                        kept_aliases.push(String::from(alias));
+                    }
+                }
+            }
+            let kept_key = kept
+                .get("accountKey")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            kept_aliases.retain(|alias| alias != &kept_key);
+            if kept_aliases.len() > 8 {
+                kept_aliases = kept_aliases.split_off(kept_aliases.len() - 8);
+            }
+            let mut replacement = kept;
+            if let Some(object) = replacement.as_object_mut() {
+                object.remove("accountKeyAliases");
+                if !kept_aliases.is_empty() {
+                    object.insert(
+                        String::from("accountKeyAliases"),
+                        Value::Array(kept_aliases.iter().map(|alias| json!(alias)).collect()),
+                    );
+                }
+            }
+            rows[index] = normalized_manus_row(replacement);
+        } else {
+            emitted.insert(account_key.clone(), rows.len());
+            rows.push(emit);
+        }
+    }
+    if scope_key.is_empty() && complete {
+        let previous_rows: Vec<Value> = request
+            .config
+            .get("previousLimits")
+            .and_then(|limits| limits.get("providers"))
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter(|row| {
+                        row.get("provider").and_then(Value::as_str) == Some("manus")
+                            && row
+                                .get("accountKey")
+                                .and_then(Value::as_str)
+                                .is_some_and(|key| !key.is_empty())
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let emitted_keys: HashSet<String> = rows
+            .iter()
+            .filter_map(|row| row.get("accountKey").and_then(Value::as_str))
+            .map(String::from)
+            .collect();
+        let previous_app_keys: HashSet<String> = previous_rows
+            .iter()
+            .filter(|row| row.get("sourceDetail").and_then(Value::as_str) == Some("app"))
+            .filter_map(|row| row.get("accountKey").and_then(Value::as_str))
+            .map(String::from)
+            .collect();
+        let unresolved_discovery = answered.iter().any(|(account, row, account_key, _)| {
+            account.discovered
+                && row.get("status").and_then(Value::as_str) != Some("ok")
+                && !previous_rows
+                    .iter()
+                    .filter(|previous| {
+                        previous.get("sourceDetail").and_then(Value::as_str) == Some("app")
+                    })
+                    .any(|previous| {
+                        previous.get("accountKey").and_then(Value::as_str)
+                            == Some(account_key.as_str())
+                            && (previous.get("status").and_then(Value::as_str) == Some("ok")
+                                || previous
+                                    .get("windows")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|windows| !windows.is_empty()))
+                    })
+        });
+        let mut retired_keys = HashSet::new();
+        for previous in previous_rows {
+            let Some(key) = previous.get("accountKey").and_then(Value::as_str) else {
+                continue;
+            };
+            if !retired_keys.insert(String::from(key)) {
+                continue;
+            }
+            let app_reading = previous_app_keys.contains(key);
+            if !emitted_keys.contains(key)
+                && !(app_reading && (discovery_failed || unresolved_discovery))
+            {
+                rows.push(json!({"provider": "manus", "accountKey": key, "removed": true}));
+            }
+        }
+    }
+    ProbeOutcome::Rows(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -17895,6 +19127,7 @@ mod tests {
         assert!(registry("kiro").is_some());
         assert!(registry("factory").is_some());
         assert!(registry("hark").is_some());
+        assert!(registry("manus").is_some());
         assert!(registry("claude").is_none());
     }
 }
