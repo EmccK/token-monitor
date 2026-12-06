@@ -56,6 +56,12 @@ const MISTRAL_REQUEST_TIMEOUT_MS: u64 = 4_000;
 const QODER_GLOBAL_ORIGIN: &str = "https://qoder.com";
 const QODER_CN_ORIGIN: &str = "https://qoder.com.cn";
 const QODER_FETCH_TIMEOUT_MS: u64 = 12_000;
+const WORKBUDDY_CN_ENDPOINT: &str = "https://copilot.tencent.com";
+const WORKBUDDY_AI_ENDPOINT: &str = "https://www.workbuddy.ai";
+const WORKBUDDY_PERSONAL_PATH: &str = "/v2/billing/meter/get-user-resource";
+const WORKBUDDY_ENTERPRISE_PATH: &str = "/v2/billing/meter/get-enterprise-user-usage";
+const WORKBUDDY_FETCH_TIMEOUT_MS: u64 = 12_000;
+const WORKBUDDY_PERSONAL_RANGE_MS: i64 = 101 * 365 * 24 * 60 * 60 * 1000;
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
 pub fn production_registry() -> LimitsFetcherRegistry {
@@ -98,9 +104,14 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
         String::from(MISTRAL_VIBE_URL),
     );
     let qoder = qoder_registry(
-        env,
+        env.clone(),
         String::from(QODER_GLOBAL_ORIGIN),
         String::from(QODER_CN_ORIGIN),
+    );
+    let workbuddy = workbuddy_registry(
+        env,
+        String::from(WORKBUDDY_CN_ENDPOINT),
+        String::from(WORKBUDDY_AI_ENDPOINT),
     );
     Arc::new(move |provider| {
         openrouter(provider)
@@ -113,6 +124,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| stepfun(provider))
             .or_else(|| mistral(provider))
             .or_else(|| qoder(provider))
+            .or_else(|| workbuddy(provider))
     })
 }
 
@@ -6567,6 +6579,890 @@ async fn fetch_mistral(
     }
 }
 
+// ----- WorkBuddy -----
+
+pub fn workbuddy_registry(
+    env: HashMap<String, String>,
+    cn_endpoint: String,
+    ai_endpoint: String,
+) -> LimitsFetcherRegistry {
+    workbuddy_registry_with_timeout(env, cn_endpoint, ai_endpoint, WORKBUDDY_FETCH_TIMEOUT_MS)
+}
+
+pub fn workbuddy_registry_with_timeout(
+    env: HashMap<String, String>,
+    cn_endpoint: String,
+    ai_endpoint: String,
+    fetch_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_no_redirect();
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let cn_endpoint = cn_endpoint.clone();
+        let ai_endpoint = ai_endpoint.clone();
+        Box::pin(async move {
+            fetch_workbuddy(
+                request,
+                context,
+                env,
+                http,
+                WorkbuddyProbeConfig {
+                    cn_endpoint,
+                    ai_endpoint,
+                    fetch_timeout_ms,
+                },
+            )
+            .await
+        })
+    });
+    registry_from_fetchers(vec![("workbuddy", fetcher)])
+}
+
+struct WorkbuddyProbeConfig {
+    cn_endpoint: String,
+    ai_endpoint: String,
+    fetch_timeout_ms: u64,
+}
+
+#[derive(Clone, Copy)]
+enum WorkbuddyFailure {
+    Unauthorized,
+    SourceRateLimited,
+    Unavailable,
+    Error,
+    NotFound,
+}
+
+impl WorkbuddyFailure {
+    fn status(self) -> &'static str {
+        match self {
+            Self::Unauthorized => "unauthorized",
+            Self::SourceRateLimited => "sourceRateLimited",
+            Self::Unavailable => "unavailable",
+            Self::Error | Self::NotFound => "error",
+        }
+    }
+}
+
+fn workbuddy_clean_str(text: &str) -> String {
+    clean_secret(Some(text)).unwrap_or_default()
+}
+
+fn workbuddy_clean(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_str)
+        .map(workbuddy_clean_str)
+        .unwrap_or_default()
+}
+
+fn workbuddy_first_setting(
+    config: &Value,
+    env: &HashMap<String, String>,
+    key: &str,
+    env_names: &[&str],
+) -> String {
+    let explicit = workbuddy_clean(config.get(key));
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    for name in env_names {
+        let value = env
+            .get(*name)
+            .map(String::as_str)
+            .map(workbuddy_clean_str)
+            .unwrap_or_default();
+        if !value.is_empty() {
+            return value;
+        }
+    }
+    String::new()
+}
+
+fn strip_workbuddy_auth_prefixes(text: &str) -> String {
+    let mut rest = text;
+    let lower = rest.to_lowercase();
+    if lower.starts_with("authorization") {
+        let mut index = "authorization".len();
+        while rest[index..].chars().next().is_some_and(js_whitespace) {
+            index += rest[index..].chars().next().expect("char").len_utf8();
+        }
+        if rest[index..].starts_with(':') {
+            index += 1;
+            while rest[index..].chars().next().is_some_and(js_whitespace) {
+                index += rest[index..].chars().next().expect("char").len_utf8();
+            }
+            rest = &rest[index..];
+        }
+    }
+    let lower = rest.to_lowercase();
+    if lower.starts_with("bearer") {
+        let mut index = "bearer".len();
+        let mut count = 0usize;
+        while rest[index..].chars().next().is_some_and(js_whitespace) {
+            count += 1;
+            index += rest[index..].chars().next().expect("char").len_utf8();
+        }
+        if count > 0 {
+            rest = &rest[index..];
+        }
+    }
+    trim_js(rest).to_string()
+}
+
+fn workbuddy_token(config: &Value, env: &HashMap<String, String>) -> String {
+    strip_workbuddy_auth_prefixes(&workbuddy_first_setting(
+        config,
+        env,
+        "workbuddyAccessToken",
+        &[
+            "TOKEN_MONITOR_WORKBUDDY_ACCESS_TOKEN",
+            "WORKBUDDY_ACCESS_TOKEN",
+        ],
+    ))
+}
+
+fn workbuddy_user_id(config: &Value, env: &HashMap<String, String>) -> String {
+    workbuddy_first_setting(
+        config,
+        env,
+        "workbuddyUserId",
+        &["TOKEN_MONITOR_WORKBUDDY_USER_ID", "WORKBUDDY_USER_ID"],
+    )
+}
+
+fn workbuddy_enterprise_id(config: &Value, env: &HashMap<String, String>) -> String {
+    workbuddy_first_setting(
+        config,
+        env,
+        "workbuddyEnterpriseId",
+        &[
+            "TOKEN_MONITOR_WORKBUDDY_ENTERPRISE_ID",
+            "WORKBUDDY_ENTERPRISE_ID",
+        ],
+    )
+}
+
+fn workbuddy_domain(config: &Value, env: &HashMap<String, String>) -> String {
+    workbuddy_first_setting(
+        config,
+        env,
+        "workbuddyDomain",
+        &["TOKEN_MONITOR_WORKBUDDY_DOMAIN", "WORKBUDDY_DOMAIN"],
+    )
+}
+
+fn workbuddy_department_info(config: &Value, env: &HashMap<String, String>) -> String {
+    workbuddy_first_setting(
+        config,
+        env,
+        "workbuddyDepartmentInfo",
+        &[
+            "TOKEN_MONITOR_WORKBUDDY_DEPARTMENT_INFO",
+            "WORKBUDDY_DEPARTMENT_INFO",
+        ],
+    )
+}
+
+fn workbuddy_locale(config: &Value, env: &HashMap<String, String>) -> String {
+    let value = workbuddy_first_setting(
+        config,
+        env,
+        "workbuddyLocale",
+        &["TOKEN_MONITOR_WORKBUDDY_LOCALE", "WORKBUDDY_LOCALE"],
+    )
+    .to_lowercase();
+    if value.starts_with("en") {
+        String::from("en")
+    } else if value.starts_with("zh") {
+        String::from("zh")
+    } else {
+        String::new()
+    }
+}
+
+fn workbuddy_realm(config: &Value) -> String {
+    let Some(value) = config.get("workbuddyRealm") else {
+        return String::from("cn");
+    };
+    if !jssemantics::truthy(value) {
+        return String::from("cn");
+    }
+    value.as_str().unwrap_or("\0invalid").to_string()
+}
+
+fn workbuddy_domain_matches_realm(domain: &str, realm: &str) -> bool {
+    let value = workbuddy_clean_str(domain).to_lowercase();
+    if value.is_empty() {
+        return true;
+    }
+    let ai = value == "www.workbuddy.ai" || value == "workbuddy.ai";
+    let international = ai
+        || value.ends_with(".workbuddy.ai")
+        || value == "codebuddy.ai"
+        || value.ends_with(".codebuddy.ai");
+    if realm == "ai" {
+        ai
+    } else {
+        realm == "cn" && !international
+    }
+}
+
+fn workbuddy_account_key(
+    token: &str,
+    user_id: &str,
+    enterprise_id: &str,
+    identity: &str,
+    realm: &str,
+) -> String {
+    let prefix = if realm == "ai" { "ai:" } else { "" };
+    if !enterprise_id.is_empty() && !user_id.is_empty() {
+        hash_key(&[
+            "workbuddy",
+            &format!("{prefix}enterprise:{enterprise_id}:{user_id}"),
+        ])
+    } else if !user_id.is_empty() {
+        hash_key(&["workbuddy", &format!("{prefix}user:{user_id}")])
+    } else if !identity.is_empty() {
+        hash_key(&["workbuddy", &format!("{prefix}account:{identity}")])
+    } else {
+        hash_key(&[
+            "workbuddy",
+            &format!(
+                "{prefix}{}",
+                if token.is_empty() {
+                    String::from("local-app")
+                } else {
+                    format!("token:{token}")
+                }
+            ),
+        ])
+    }
+}
+
+fn workbuddy_number_or_null(value: Option<&Value>) -> Option<f64> {
+    let value = value?;
+    if let Some(number) = value.as_f64() {
+        return number.is_finite().then_some(number);
+    }
+    let text = value.as_str()?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    let parsed = jssemantics::to_number(value);
+    parsed.is_finite().then_some(parsed)
+}
+
+fn workbuddy_pick_value<'a>(source: Option<&'a Value>, keys: &[&str]) -> Option<&'a Value> {
+    let source = source.filter(|value| value.is_object())?;
+    for key in keys {
+        if let Some(value) = source.get(*key)
+            && !value.is_null()
+            && !value.as_str().is_some_and(str::is_empty)
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn workbuddy_account_identity(source: Option<&Value>) -> String {
+    trim_js(
+        &workbuddy_pick_value(
+            source,
+            &[
+                "AccountId",
+                "accountId",
+                "UserId",
+                "userId",
+                "Uid",
+                "uid",
+                "TenantId",
+                "tenantId",
+            ],
+        )
+        .map(jssemantics::string_convert)
+        .unwrap_or_default(),
+    )
+    .to_string()
+}
+
+fn workbuddy_pick_array<'a>(source: &'a Value, paths: &[&[&str]]) -> Option<&'a [Value]> {
+    for path in paths {
+        let mut value = source;
+        for key in *path {
+            value = value.get(*key)?;
+        }
+        if let Some(array) = value.as_array() {
+            return Some(array);
+        }
+    }
+    None
+}
+
+struct WorkbuddyUsage {
+    remaining: Option<f64>,
+    account_id: String,
+    window: Option<Value>,
+}
+
+fn parse_workbuddy_personal_usage(body: &Value) -> Result<WorkbuddyUsage, ()> {
+    let resources = workbuddy_pick_array(
+        body,
+        &[
+            &["data", "Accounts"],
+            &["data", "data", "Accounts"],
+            &["Accounts"],
+            &["data", "Response", "Data", "Accounts"],
+            &["data", "data", "Response", "Data", "Accounts"],
+            &["Response", "Data", "Accounts"],
+            &["data", "response", "data", "accounts"],
+            &["response", "data", "accounts"],
+        ],
+    )
+    .ok_or(())?;
+    let account_id = resources
+        .iter()
+        .map(|resource| workbuddy_account_identity(Some(resource)))
+        .find(|identity| !identity.is_empty())
+        .unwrap_or_default();
+    let (mut used, mut limit, mut remaining) = (0.0, 0.0, 0.0);
+    let (mut valid, mut candidate) = (0usize, 0usize);
+    for resource in resources {
+        if !resource.is_object() {
+            candidate += 1;
+            continue;
+        }
+        let status =
+            workbuddy_number_or_null(workbuddy_pick_value(Some(resource), &["Status", "status"]));
+        if status.is_some_and(|value| value != 0.0) {
+            continue;
+        }
+        candidate += 1;
+        let total = workbuddy_number_or_null(workbuddy_pick_value(
+            Some(resource),
+            &["CycleCapacitySizePrecise", "cycleCapacitySizePrecise"],
+        ));
+        let left = workbuddy_number_or_null(workbuddy_pick_value(
+            Some(resource),
+            &["CycleCapacityRemainPrecise", "cycleCapacityRemainPrecise"],
+        ));
+        let (Some(total), Some(left)) = (total, left) else {
+            continue;
+        };
+        if total < 0.0 || left < 0.0 {
+            continue;
+        }
+        let safe_remaining = total.min(left);
+        let reported = workbuddy_number_or_null(workbuddy_pick_value(
+            Some(resource),
+            &["CycleCapacityUsedPrecise", "cycleCapacityUsedPrecise"],
+        ));
+        let safe_used = reported.map_or((total - safe_remaining).max(0.0), |value| {
+            value.max(0.0).min(total)
+        });
+        limit += total;
+        remaining += safe_remaining;
+        used += safe_used;
+        valid += 1;
+    }
+    if candidate > valid {
+        return Err(());
+    }
+    if valid == 0 {
+        return Ok(WorkbuddyUsage {
+            remaining: Some(0.0),
+            account_id,
+            window: None,
+        });
+    }
+    let used_percent = (limit > 0.0).then_some(used / limit * 100.0);
+    Ok(WorkbuddyUsage {
+        remaining: Some(remaining),
+        account_id,
+        window: Some(json!({
+            "kind":"billing",
+            "label":"Credits",
+            "metric":"credits",
+            "currency":"CREDITS",
+            "used":number_json(used),
+            "limit":number_json(limit),
+            "remaining":number_json(remaining),
+            "usedPercent":optional_number_json(used_percent),
+            "resetsAt":null,
+            "showMeter":used_percent.is_some()
+        })),
+    })
+}
+
+fn workbuddy_to_iso(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    if value.is_null() || value.as_str().is_some_and(str::is_empty) {
+        return None;
+    }
+    let milliseconds = if value.is_number()
+        || value.as_str().is_some_and(|text| {
+            text.trim().chars().all(|char| char.is_ascii_digit()) && !text.trim().is_empty()
+        }) {
+        jssemantics::to_number(value)
+    } else {
+        let text = jssemantics::string_convert(value);
+        jssemantics::parse_lenient_date_ms(&text)? as f64
+    };
+    milliseconds
+        .is_finite()
+        .then(|| notion_reset_iso(milliseconds).ok())?
+}
+
+fn parse_workbuddy_enterprise_usage(body: &Value) -> Result<WorkbuddyUsage, ()> {
+    let usage = [
+        body.get("data").and_then(|data| data.get("data")),
+        body.get("data"),
+        body.get("Data"),
+        Some(body),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|value| value.is_object())
+    .ok_or(())?;
+    let limit = workbuddy_number_or_null(workbuddy_pick_value(
+        Some(usage),
+        &["limitNum", "limit_num"],
+    ))
+    .ok_or(())?;
+    if limit < 0.0 && limit != -1.0 {
+        return Err(());
+    }
+    let used = workbuddy_number_or_null(workbuddy_pick_value(
+        Some(usage),
+        &["credit", "used", "usedNum", "used_num"],
+    ))
+    .ok_or(())?;
+    if used < 0.0 {
+        return Err(());
+    }
+    let resets_at = workbuddy_to_iso(workbuddy_pick_value(
+        Some(usage),
+        &["cycleResetTime", "cycle_reset_time"],
+    ));
+    let account_id = workbuddy_account_identity(Some(usage));
+    if limit == -1.0 {
+        return Ok(WorkbuddyUsage {
+            remaining: None,
+            account_id,
+            window: Some(json!({
+                "kind":"billing","label":"Credits","metric":"credits","currency":"CREDITS",
+                "used":number_json(used),"detail":"unlimited","resetsAt":resets_at.map_or(Value::Null,Value::String),"showMeter":false
+            })),
+        });
+    }
+    let safe_limit = limit.max(0.0);
+    let remaining = (safe_limit - used).max(0.0);
+    Ok(WorkbuddyUsage {
+        remaining: Some(remaining),
+        account_id,
+        window: Some(json!({
+            "kind":"billing","label":"Credits","metric":"credits","currency":"CREDITS",
+            "used":number_json(used),"limit":number_json(safe_limit),"remaining":number_json(remaining),
+            "usedPercent":if safe_limit > 0.0 { number_json(used / safe_limit * 100.0) } else { Value::Null },
+            "resetsAt":resets_at.map_or(Value::Null,Value::String),"showMeter":safe_limit > 0.0
+        })),
+    })
+}
+
+fn workbuddy_http_status(status: u16) -> WorkbuddyFailure {
+    match status {
+        401 | 403 => WorkbuddyFailure::Unauthorized,
+        429 => WorkbuddyFailure::SourceRateLimited,
+        408 | 500..=599 => WorkbuddyFailure::Unavailable,
+        404 => WorkbuddyFailure::NotFound,
+        _ => WorkbuddyFailure::Error,
+    }
+}
+
+fn workbuddy_application_status(code: Option<f64>) -> WorkbuddyFailure {
+    match code {
+        Some(401.0) | Some(403.0) => WorkbuddyFailure::Unauthorized,
+        Some(429.0) => WorkbuddyFailure::SourceRateLimited,
+        Some(value) if value == 408.0 || value >= 500.0 => WorkbuddyFailure::Unavailable,
+        _ => WorkbuddyFailure::Error,
+    }
+}
+
+fn workbuddy_format_datetime(ms: i64) -> String {
+    let zoned = jiff::Timestamp::from_millisecond(ms)
+        .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+        .to_zoned(jiff::tz::TimeZone::system());
+    let datetime = zoned.datetime();
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        datetime.year(),
+        datetime.month(),
+        datetime.day(),
+        datetime.hour(),
+        datetime.minute(),
+        datetime.second()
+    )
+}
+
+fn workbuddy_headers(
+    token: &str,
+    user_id: &str,
+    enterprise_id: &str,
+    locale: &str,
+    domain: &str,
+    department_info: &str,
+) -> Option<Vec<(&'static str, Vec<u8>)>> {
+    let mut headers = vec![
+        ("accept", b"application/json".to_vec()),
+        ("content-type", b"application/json".to_vec()),
+    ];
+    if !token.is_empty() {
+        headers.push(("authorization", js_byte_string(&format!("Bearer {token}"))?));
+    }
+    if !user_id.is_empty() {
+        headers.push(("x-user-id", js_byte_string(user_id)?));
+    }
+    if !enterprise_id.is_empty() {
+        headers.push(("x-enterprise-id", js_byte_string(enterprise_id)?));
+        headers.push(("x-tenant-id", js_byte_string(enterprise_id)?));
+    }
+    if !domain.is_empty() {
+        headers.push(("x-domain", js_byte_string(domain)?));
+    }
+    if !department_info.is_empty()
+        && department_info
+            .bytes()
+            .all(|byte| (0x20..=0x7e).contains(&byte))
+    {
+        headers.push(("x-department-info", department_info.as_bytes().to_vec()));
+    }
+    if !locale.is_empty() {
+        headers.push(("accept-language", locale.as_bytes().to_vec()));
+    }
+    Some(headers)
+}
+
+async fn workbuddy_fetch_json(
+    http: &ProbeHttp,
+    url: &str,
+    headers: &[(&str, Vec<u8>)],
+    body: String,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<Value, WorkbuddyFailure> {
+    if context.cancel.is_cancelled() {
+        return Err(WorkbuddyFailure::Unavailable);
+    }
+    let task = async {
+        let response = http
+            .send_post_json_byte_headers(url, headers, body, context)
+            .await
+            .map_err(|_| WorkbuddyFailure::Unavailable)?;
+        let status = response.status().as_u16();
+        let text = tokio::select! {
+            () = context.cancel.cancelled() => return Err(WorkbuddyFailure::Unavailable),
+            result = response.text() => result.map_err(|_| WorkbuddyFailure::Unavailable)?,
+        };
+        let body = serde_json::from_str::<Value>(&text).ok();
+        if !(200..=299).contains(&status) {
+            return Err(if (300..=399).contains(&status) {
+                WorkbuddyFailure::Unavailable
+            } else {
+                workbuddy_http_status(status)
+            });
+        }
+        if let Some(object) = body.as_ref().and_then(Value::as_object)
+            && object.contains_key("code")
+        {
+            let code = workbuddy_number_or_null(object.get("code"));
+            if code != Some(0.0) && code != Some(200.0) {
+                return Err(workbuddy_application_status(code));
+            }
+        }
+        Ok(body.unwrap_or(Value::Null))
+    };
+    if context.cancel.is_cancelled() {
+        return Err(WorkbuddyFailure::Unavailable);
+    }
+    tokio::time::timeout(tokio::time::Duration::from_millis(timeout_ms), task)
+        .await
+        .map_err(|_| WorkbuddyFailure::Unavailable)?
+}
+
+fn workbuddy_row(
+    status: &str,
+    updated_at: &str,
+    realm: &str,
+    account_key: &str,
+    enterprise: bool,
+    windows: Vec<Value>,
+    balance: Option<Value>,
+) -> Value {
+    let mut input = Map::new();
+    input.insert(String::from("provider"), json!("workbuddy"));
+    input.insert(String::from("region"), json!(realm));
+    input.insert(String::from("source"), json!("api"));
+    input.insert(String::from("sourceDetail"), json!("unknown"));
+    input.insert(String::from("accountKey"), json!(account_key));
+    input.insert(String::from("accountName"), json!(""));
+    input.insert(String::from("accountEmail"), json!(""));
+    input.insert(
+        String::from("accountLabel"),
+        json!(if enterprise { "Enterprise" } else { "Personal" }),
+    );
+    input.insert(String::from("updatedAt"), json!(updated_at));
+    input.insert(String::from("windows"), Value::Array(windows));
+    input.insert(String::from("status"), json!(status));
+    if let Some(balance) = balance {
+        input.insert(String::from("balance"), balance);
+    }
+    let normalized = limitscore_rs::port::normalize_limit_provider(Value::Object(input))
+        .expect("internally constructed workbuddy row must normalize");
+    finish_workbuddy_row(normalized)
+}
+
+fn finish_workbuddy_row(mut row: Value) -> Value {
+    if let Some(windows) = row.get_mut("windows").and_then(Value::as_array_mut) {
+        for window in windows {
+            if let Some(object) = window.as_object_mut()
+                && !object.contains_key("productId")
+            {
+                object.insert(String::from("productId"), json!("workbuddy"));
+            }
+        }
+    }
+    row
+}
+
+fn workbuddy_paths(realm: &str, enterprise: bool) -> Vec<String> {
+    let path = if enterprise {
+        WORKBUDDY_ENTERPRISE_PATH
+    } else {
+        WORKBUDDY_PERSONAL_PATH
+    };
+    if realm == "ai" {
+        vec![String::from(&path[3..]), String::from(path)]
+    } else {
+        vec![String::from(path)]
+    }
+}
+
+fn workbuddy_scope_matches(config: &Value, key: &str) -> bool {
+    let Some(scope) = config
+        .get("limitRefreshScope")
+        .filter(|scope| scope.get("provider").and_then(Value::as_str) == Some("workbuddy"))
+    else {
+        return true;
+    };
+    let targeted = scope.get("accountId").is_some_and(jssemantics::truthy)
+        || scope.get("accountKey").is_some_and(jssemantics::truthy);
+    let names_only = [
+        "accountName",
+        "accountEmail",
+        "accountLabel",
+        "name",
+        "email",
+        "managedAccountId",
+        "id",
+    ]
+    .iter()
+    .any(|field| scope.get(*field).is_some_and(jssemantics::truthy));
+    if !targeted && !names_only {
+        return true;
+    }
+    let account_id = workbuddy_clean(scope.get("accountId"));
+    let account_key = workbuddy_clean(scope.get("accountKey"));
+    if account_id.is_empty() && account_key.is_empty() {
+        return false;
+    }
+    (!scope.get("accountId").is_some_and(jssemantics::truthy) || account_id.is_empty())
+        && (!scope.get("accountKey").is_some_and(jssemantics::truthy) || account_key == key)
+}
+
+fn workbuddy_removals(rows: &[Value], config: &Value, scoped: bool) -> Vec<Value> {
+    if scoped
+        || config
+            .get("workbuddyDesktopSessionEnabled")
+            .is_some_and(jssemantics::truthy)
+    {
+        return Vec::new();
+    }
+    let represented: std::collections::HashSet<&str> = rows
+        .iter()
+        .filter_map(|row| row.get("accountKey").and_then(Value::as_str))
+        .collect();
+    config
+        .get("previousLimits")
+        .and_then(|previous| previous.get("providers"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|previous| {
+            previous.get("provider").and_then(Value::as_str) == Some("workbuddy")
+                && previous.get("accountKey").is_some_and(jssemantics::truthy)
+                && !represented.contains(
+                    previous
+                        .get("accountKey")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                )
+                && previous.get("sourceDetail").and_then(Value::as_str) == Some("unknown")
+        })
+        .map(|previous| {
+            json!({
+                "provider":"workbuddy",
+                "accountKey":previous.get("accountKey").cloned().unwrap_or(Value::Null),
+                "removed":true
+            })
+        })
+        .collect()
+}
+
+async fn fetch_workbuddy(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    config: WorkbuddyProbeConfig,
+) -> ProbeOutcome {
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    let token = workbuddy_token(&request.config, &env);
+    let user_id = workbuddy_user_id(&request.config, &env);
+    let enterprise_id = workbuddy_enterprise_id(&request.config, &env);
+    let domain = workbuddy_domain(&request.config, &env);
+    let department_info = workbuddy_department_info(&request.config, &env);
+    let locale = workbuddy_locale(&request.config, &env);
+    let realm = workbuddy_realm(&request.config);
+    let enterprise = !enterprise_id.is_empty();
+    let initial_key = workbuddy_account_key(&token, &user_id, &enterprise_id, "", &realm);
+    let scoped = request
+        .config
+        .get("limitRefreshScope")
+        .is_some_and(|scope| {
+            scope.get("provider").and_then(Value::as_str) == Some("workbuddy")
+                && (scope.get("accountId").is_some_and(jssemantics::truthy)
+                    || scope.get("accountKey").is_some_and(jssemantics::truthy)
+                    || [
+                        "accountName",
+                        "accountEmail",
+                        "accountLabel",
+                        "name",
+                        "email",
+                        "managedAccountId",
+                        "id",
+                    ]
+                    .iter()
+                    .any(|field| scope.get(*field).is_some_and(jssemantics::truthy)))
+        });
+    if !workbuddy_scope_matches(&request.config, &initial_key) {
+        return ProbeOutcome::Rows(Vec::new());
+    }
+    let make_error = |status: &str| {
+        workbuddy_row(
+            status,
+            &updated_at,
+            &realm,
+            &initial_key,
+            enterprise,
+            Vec::new(),
+            None,
+        )
+    };
+    let finish_rows = |row: Value| {
+        let rows = vec![row];
+        let mut out = rows.clone();
+        out.extend(workbuddy_removals(&rows, &request.config, scoped));
+        ProbeOutcome::Rows(out)
+    };
+    if context.cancel.is_cancelled() {
+        return finish_rows(make_error("unavailable"));
+    }
+    if token.is_empty() {
+        return finish_rows(make_error("notConfigured"));
+    }
+    if !matches!(realm.as_str(), "cn" | "ai") || !workbuddy_domain_matches_realm(&domain, &realm) {
+        return finish_rows(make_error("unavailable"));
+    }
+    let Some(headers) = workbuddy_headers(
+        &workbuddy_clean_str(&token),
+        &user_id,
+        &enterprise_id,
+        &locale,
+        &domain,
+        &department_info,
+    ) else {
+        return finish_rows(make_error("unavailable"));
+    };
+    let body = if enterprise {
+        String::from("{}")
+    } else {
+        let now_ms = wall_now_ms() as i64;
+        json!({
+            "PageNumber":1,
+            "PageSize":100,
+            "ProductCode":"p_tcaca",
+            "Status":[0,3],
+            "PackageEndTimeRangeBegin":workbuddy_format_datetime(now_ms),
+            "PackageEndTimeRangeEnd":workbuddy_format_datetime(now_ms + WORKBUDDY_PERSONAL_RANGE_MS)
+        })
+        .to_string()
+    };
+    let endpoint = if realm == "ai" {
+        &config.ai_endpoint
+    } else {
+        &config.cn_endpoint
+    };
+    let paths = workbuddy_paths(&realm, enterprise);
+    let mut result = Err(WorkbuddyFailure::Unavailable);
+    for (index, path) in paths.iter().enumerate() {
+        result = workbuddy_fetch_json(
+            &http,
+            &format!("{endpoint}{path}"),
+            &headers,
+            body.clone(),
+            &context,
+            config.fetch_timeout_ms,
+        )
+        .await;
+        if !matches!(result, Err(WorkbuddyFailure::NotFound)) || index + 1 == paths.len() {
+            break;
+        }
+    }
+    let body = match result {
+        Ok(body) => body,
+        Err(error) => return finish_rows(make_error(error.status())),
+    };
+    let usage = if enterprise {
+        parse_workbuddy_enterprise_usage(&body)
+    } else {
+        parse_workbuddy_personal_usage(&body)
+    };
+    let Ok(usage) = usage else {
+        return finish_rows(make_error("unavailable"));
+    };
+    let final_key = if user_id.is_empty() {
+        workbuddy_account_key(&token, &user_id, &enterprise_id, &usage.account_id, &realm)
+    } else {
+        initial_key.clone()
+    };
+    let has_window = usage.window.is_some();
+    let windows = usage.window.into_iter().collect::<Vec<_>>();
+    let balance = has_window.then(
+        || json!({"amount":usage.remaining.map_or(Value::Null,number_json),"currency":"CREDITS"}),
+    );
+    finish_rows(workbuddy_row(
+        "ok",
+        &updated_at,
+        &realm,
+        &final_key,
+        enterprise,
+        windows,
+        balance,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6890,6 +7786,7 @@ mod tests {
         assert!(registry("stepfun").is_some());
         assert!(registry("mistral").is_some());
         assert!(registry("qoder").is_some());
+        assert!(registry("workbuddy").is_some());
         assert!(registry("claude").is_none());
     }
 }
