@@ -921,9 +921,7 @@ async fn qoder_dispatch_registry_regression_and_unported_ids_stay_not_configured
     ] {
         assert!(production(provider).is_some(), "{provider}");
     }
-    for provider in ["typesafe", "thirdparty"] {
-        assert!(production(provider).is_none(), "{provider}");
-    }
+    assert!(production("typesafe").is_none(), "typesafe");
 
     let empty = HashMap::new();
     assert!(

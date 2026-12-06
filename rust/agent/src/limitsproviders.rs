@@ -166,6 +166,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
     );
     let hark = hark_registry(env.clone(), String::from(HARK_SUMMARY_URL));
     let manus = manus_registry(env.clone(), String::from(MANUS_CREDITS_URL));
+    let thirdparty = thirdparty_registry(env.clone());
     let cline = cline_registry(env, String::from(CLINE_API_BASE));
     Arc::new(move |provider| {
         openrouter(provider)
@@ -190,6 +191,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| hark(provider))
             .or_else(|| manus(provider))
             .or_else(|| cline(provider))
+            .or_else(|| thirdparty(provider))
     })
 }
 
@@ -1433,6 +1435,63 @@ impl ProbeHttp {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|error| Arc::new(error.to_string())),
+        }
+    }
+
+    fn proxied_no_redirect(env: &HashMap<String, String>) -> Self {
+        let proxy_value = |lowercase: &str, uppercase: &str| {
+            let clean =
+                |key: &str| clean_secret(env.get(key).map(String::as_str)).unwrap_or_default();
+            let lower = clean(lowercase);
+            if lower.is_empty() {
+                clean(uppercase)
+            } else {
+                lower
+            }
+        };
+        let all_proxy = proxy_value("all_proxy", "ALL_PROXY");
+        let http_value = proxy_value("http_proxy", "HTTP_PROXY");
+        let http_proxy = if http_value.is_empty() {
+            all_proxy
+        } else {
+            http_value
+        };
+        let https_value = proxy_value("https_proxy", "HTTPS_PROXY");
+        let https_proxy = if https_value.is_empty() {
+            http_proxy.clone()
+        } else {
+            https_value
+        };
+        let http_proxy = (!http_proxy.is_empty()).then_some(http_proxy);
+        let https_proxy = (!https_proxy.is_empty()).then_some(https_proxy);
+        let no_proxy_text = proxy_value("no_proxy", "NO_PROXY");
+        let no_proxy = reqwest::NoProxy::from_string(&no_proxy_text);
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .referer(false)
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(http_proxy) = http_proxy {
+            match reqwest::Proxy::http(&http_proxy) {
+                Ok(proxy) => builder = builder.proxy(proxy.no_proxy(no_proxy.clone())),
+                Err(error) => {
+                    return Self {
+                        client: Err(Arc::new(error.to_string())),
+                    };
+                }
+            }
+        }
+        if let Some(https_proxy) = https_proxy {
+            match reqwest::Proxy::https(&https_proxy) {
+                Ok(proxy) => builder = builder.proxy(proxy.no_proxy(no_proxy)),
+                Err(error) => {
+                    return Self {
+                        client: Err(Arc::new(error.to_string())),
+                    };
+                }
+            }
+        }
+        Self {
+            client: builder.build().map_err(|error| Arc::new(error.to_string())),
         }
     }
 
@@ -19947,6 +20006,672 @@ async fn fetch_cline(
         }
     }
     ProbeOutcome::Rows(rows)
+}
+
+const THIRD_PARTY_PROVIDER_ID: &str = "thirdparty";
+const THIRD_PARTY_ENV_ACCOUNT_NAME: &str = "environment";
+const NEWAPI_STATUS_PATH: &str = "/api/status";
+const NEWAPI_ACCOUNT_PATH: &str = "/api/user/self";
+const NEWAPI_TOKEN_USAGE_PATH: &str = "/api/usage/token/";
+const NEWAPI_ENRICHMENT_DEADLINE_MS: u64 = 3_000;
+const THIRD_PARTY_DEFAULT_QUOTA_PER_UNIT: f64 = 500_000.0;
+
+/// Endpoint selection is itself the provider contract: NewAPI-compatible
+/// instances are configured through TOKEN_MONITOR_NEWAPI_BASE_URL.
+pub fn thirdparty_registry(env: HashMap<String, String>) -> LimitsFetcherRegistry {
+    thirdparty_registry_with_enrichment_timeout(env, NEWAPI_ENRICHMENT_DEADLINE_MS)
+}
+
+pub fn thirdparty_registry_with_enrichment_timeout(
+    env: HashMap<String, String>,
+    enrichment_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::proxied_no_redirect(&env);
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        Box::pin(async move {
+            fetch_thirdparty(request, context, env, http, enrichment_timeout_ms).await
+        })
+    });
+    registry_from_fetchers(vec![("thirdparty", fetcher)])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThirdpartyAdapter {
+    NewapiAccount,
+    NewapiToken,
+}
+
+impl ThirdpartyAdapter {
+    fn id(self) -> &'static str {
+        match self {
+            Self::NewapiAccount => "newapi-account",
+            Self::NewapiToken => "newapi-token",
+        }
+    }
+
+    fn plan_label(self) -> &'static str {
+        match self {
+            Self::NewapiAccount => "Account",
+            Self::NewapiToken => "API key",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ThirdpartyAccount {
+    adapter: ThirdpartyAdapter,
+    base_url: String,
+    access_token: String,
+    user_id: String,
+    api_key: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ThirdpartyRequestFailure {
+    Status(u16),
+    Transport,
+}
+
+impl ThirdpartyRequestFailure {
+    fn provider_status(self) -> &'static str {
+        match self {
+            Self::Status(status) => status_for_http(status),
+            Self::Transport => "unavailable",
+        }
+    }
+}
+
+fn thirdparty_base_url(raw: Option<&String>) -> Option<String> {
+    let raw = clean_secret(raw.map(String::as_str))?;
+    let mut url = reqwest::Url::parse(&raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some_and(|query| !query.is_empty())
+        || url.fragment().is_some_and(|fragment| !fragment.is_empty())
+    {
+        return None;
+    }
+    let mut path = url.path().trim_end_matches('/').to_string();
+    if path.len() >= 3 && path.as_bytes()[path.len() - 3..].eq_ignore_ascii_case(b"/v1") {
+        path.truncate(path.len() - 3);
+    }
+    if path.is_empty() {
+        path.push('/');
+    }
+    url.set_path(&path);
+    let mut text = url.to_string();
+    if text.ends_with('/') {
+        text.pop();
+    }
+    Some(text)
+}
+
+fn thirdparty_configured_account(env: &HashMap<String, String>) -> Option<ThirdpartyAccount> {
+    let base_url = thirdparty_base_url(env.get("TOKEN_MONITOR_NEWAPI_BASE_URL"));
+    let access_token = clean_secret(
+        env.get("TOKEN_MONITOR_NEWAPI_ACCESS_TOKEN")
+            .map(String::as_str),
+    );
+    if access_token.is_some() {
+        let access_token = access_token?;
+        return base_url.map(|base_url| ThirdpartyAccount {
+            adapter: ThirdpartyAdapter::NewapiAccount,
+            base_url,
+            access_token,
+            user_id: clean_secret(env.get("TOKEN_MONITOR_NEWAPI_USER_ID").map(String::as_str))
+                .unwrap_or_default(),
+            api_key: String::new(),
+        });
+    }
+    let api_key = clean_secret(env.get("TOKEN_MONITOR_NEWAPI_API_KEY").map(String::as_str))?;
+    base_url.map(|base_url| ThirdpartyAccount {
+        adapter: ThirdpartyAdapter::NewapiToken,
+        base_url,
+        access_token: String::new(),
+        user_id: String::new(),
+        api_key,
+    })
+}
+
+fn thirdparty_response_data(payload: &Value) -> Option<&Value> {
+    if payload.get("code") == Some(&Value::Bool(false))
+        || payload.get("success") == Some(&Value::Bool(false))
+    {
+        return None;
+    }
+    payload
+        .get("data")
+        .filter(|data| data.is_object() || data.is_array())
+}
+
+fn thirdparty_quota_per_unit(status_payload: Option<&Value>) -> f64 {
+    finite_number(
+        status_payload
+            .and_then(|payload| thirdparty_response_data(payload))
+            .and_then(|data| data.get("quota_per_unit")),
+    )
+    .filter(|value| *value > 0.0)
+    .unwrap_or(THIRD_PARTY_DEFAULT_QUOTA_PER_UNIT)
+}
+
+fn thirdparty_unix_iso(value: Option<&Value>) -> Option<String> {
+    let seconds = finite_number(value).filter(|value| *value > 0.0)?;
+    let ms = seconds * 1000.0;
+    ms.is_finite()
+        .then(|| crate::runtime::iso_from_ms(ms as i64))
+}
+
+struct ThirdpartyQuota {
+    window: Value,
+    balance: Map<String, Value>,
+}
+
+struct ThirdpartyQuotaSpec<'a> {
+    label: &'a str,
+    remaining: Option<f64>,
+    used: Option<f64>,
+    unlimited: bool,
+    request_count: Option<&'a Value>,
+    quota_group: Option<&'a Value>,
+    expires_at: Option<&'a Value>,
+}
+
+fn thirdparty_quota_result(spec: ThirdpartyQuotaSpec<'_>) -> Option<ThirdpartyQuota> {
+    let ThirdpartyQuotaSpec {
+        label,
+        remaining,
+        used,
+        unlimited,
+        request_count,
+        quota_group,
+        expires_at,
+    } = spec;
+    let remaining_amount = remaining;
+    let used_amount = used;
+    let explicit_total_amount = None;
+    let request_count = finite_number(request_count).map(|value| value.trunc().max(0.0));
+    let quota_group = quota_group
+        .and_then(|value| clean_secret(value.as_str()))
+        .map(|value| utf16_prefix(&value, 64))
+        .unwrap_or_default();
+    let mut balance = Map::new();
+    balance.insert(
+        "amount".into(),
+        if unlimited {
+            Value::Null
+        } else {
+            optional_number_json(remaining_amount)
+        },
+    );
+    balance.insert("currency".into(), json!("USD"));
+    balance.insert("allTimeSpend".into(), optional_number_json(used_amount));
+    balance.insert("requestCount".into(), optional_number_json(request_count));
+    balance.insert("quotaGroup".into(), json!(quota_group));
+    balance.insert(
+        "expiresAt".into(),
+        thirdparty_unix_iso(expires_at).map_or(Value::Null, Value::String),
+    );
+    if unlimited {
+        return Some(ThirdpartyQuota {
+            window: json!({
+                "kind":"billing",
+                "metric":"credits",
+                "label":label,
+                "detail":"Unlimited",
+                "showMeter":false
+            }),
+            balance,
+        });
+    }
+    let remaining_amount = remaining_amount?;
+    if explicit_total_amount.is_some_and(|total| total < remaining_amount) {
+        return None;
+    }
+    let total_amount = explicit_total_amount.or(used_amount.map(|used| remaining_amount + used));
+    let meter_used_amount =
+        used_amount.or(total_amount.map(|total| (total - remaining_amount).max(0.0)));
+    let mut window = Map::new();
+    window.insert("kind".into(), json!("billing"));
+    window.insert("metric".into(), json!("credits"));
+    window.insert("label".into(), json!(label));
+    if let Some(used) = meter_used_amount {
+        window.insert("used".into(), number_json(used));
+    }
+    if let Some(total) = total_amount {
+        window.insert("limit".into(), number_json(total));
+    }
+    window.insert("remaining".into(), number_json(remaining_amount));
+    if let Some(total) = total_amount {
+        let used = meter_used_amount.unwrap_or(0.0);
+        window.insert(
+            "usedPercent".into(),
+            number_json(if total > 0.0 {
+                (used / total * 100.0).clamp(0.0, 100.0)
+            } else {
+                100.0
+            }),
+        );
+    }
+    window.insert("showMeter".into(), json!(total_amount.is_some()));
+    Some(ThirdpartyQuota {
+        window: Value::Object(window),
+        balance,
+    })
+}
+
+fn thirdparty_usage_spend(payload: Option<&Value>, unit: f64) -> Option<f64> {
+    let rows = payload.and_then(thirdparty_response_data)?.as_array()?;
+    let mut quota = 0.0;
+    for row in rows {
+        let value = finite_number(row.get("quota")).filter(|value| *value >= 0.0)?;
+        quota += value;
+        if !quota.is_finite() {
+            return None;
+        }
+    }
+    let spend = quota / unit;
+    spend.is_finite().then_some(spend)
+}
+
+fn thirdparty_account_quota(
+    data: &Value,
+    unit: f64,
+    enrichments: Option<&HashMap<String, Value>>,
+) -> Option<ThirdpartyQuota> {
+    let raw_quota = finite_number(data.get("quota"));
+    let unlimited =
+        data.get("unlimited_quota") == Some(&Value::Bool(true)) || raw_quota == Some(-1.0);
+    let mut quota = thirdparty_quota_result(ThirdpartyQuotaSpec {
+        label: "Balance",
+        remaining: if unlimited {
+            None
+        } else {
+            raw_quota.map(|value| value.max(0.0) / unit)
+        },
+        used: finite_number(data.get("used_quota")).map(|value| value.max(0.0) / unit),
+        unlimited,
+        request_count: data.get("request_count"),
+        quota_group: data.get("group"),
+        expires_at: None,
+    })?;
+    if let Some(enrichments) = enrichments {
+        for (key, field) in [
+            ("today", "todaySpend"),
+            ("week", "weekSpend"),
+            ("month", "monthSpend"),
+        ] {
+            if let Some(spend) = thirdparty_usage_spend(enrichments.get(key), unit) {
+                quota.balance.insert(field.into(), number_json(spend));
+            }
+        }
+    }
+    Some(quota)
+}
+
+fn thirdparty_token_quota(data: &Value, unit: f64) -> Option<ThirdpartyQuota> {
+    thirdparty_quota_result(ThirdpartyQuotaSpec {
+        label: "Token quota",
+        remaining: finite_number(data.get("total_available")).map(|value| value.max(0.0) / unit),
+        used: finite_number(data.get("total_used")).map(|value| value.max(0.0) / unit),
+        unlimited: data.get("unlimited_quota") == Some(&Value::Bool(true)),
+        request_count: None,
+        quota_group: None,
+        expires_at: data.get("expires_at"),
+    })
+}
+
+fn thirdparty_account_key(account: &ThirdpartyAccount) -> String {
+    let identity = match account.adapter {
+        ThirdpartyAdapter::NewapiAccount => format!(
+            "{}\0{}\0{}\0{}",
+            account.adapter.id(),
+            account.base_url,
+            account.user_id,
+            account.access_token
+        ),
+        ThirdpartyAdapter::NewapiToken => format!(
+            "{}\0{}\0{}",
+            account.adapter.id(),
+            account.base_url,
+            account.api_key
+        ),
+    };
+    hash_key(&["thirdparty", &identity])
+}
+
+fn normalized_thirdparty_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed thirdparty row must normalize")
+}
+
+fn finish_thirdparty_row(mut row: Value) -> Value {
+    if let Some(object) = row.as_object_mut()
+        && let Some(Value::Array(windows)) = object.get_mut("windows")
+    {
+        for window in windows {
+            if let Some(window_object) = window.as_object_mut() {
+                window_object
+                    .entry("productId")
+                    .or_insert(json!("thirdparty"));
+            }
+        }
+    }
+    row
+}
+
+fn thirdparty_row(
+    account: &ThirdpartyAccount,
+    status: &str,
+    updated_at: &str,
+    windows: Vec<Value>,
+    balance: Option<Value>,
+) -> Value {
+    finish_thirdparty_row(normalized_thirdparty_row(json!({
+        "provider":"thirdparty",
+        "adapterId":account.adapter.id(),
+        "accountKey":thirdparty_account_key(account),
+        "accountName":THIRD_PARTY_ENV_ACCOUNT_NAME,
+        "accountLabel":THIRD_PARTY_ENV_ACCOUNT_NAME,
+        "source":"api",
+        "updatedAt":updated_at,
+        "status":status,
+        "windows":windows,
+        "balance":balance.unwrap_or(Value::Null)
+    })))
+}
+
+fn thirdparty_success_row(
+    account: &ThirdpartyAccount,
+    updated_at: &str,
+    windows: Vec<Value>,
+    balance: Value,
+) -> Value {
+    finish_thirdparty_row(normalized_thirdparty_row(json!({
+        "provider":"thirdparty",
+        "adapterId":account.adapter.id(),
+        "accountKey":thirdparty_account_key(account),
+        "accountName":THIRD_PARTY_ENV_ACCOUNT_NAME,
+        "accountLabel":THIRD_PARTY_ENV_ACCOUNT_NAME,
+        "planLabel":account.adapter.plan_label(),
+        "source":"api",
+        "updatedAt":updated_at,
+        "status":"ok",
+        "windows":windows,
+        "balance":balance
+    })))
+}
+
+fn thirdparty_error_row(account: &ThirdpartyAccount, status: &str, updated_at: &str) -> Value {
+    thirdparty_row(account, status, updated_at, Vec::new(), None)
+}
+
+fn thirdparty_not_configured_row(updated_at: &str) -> Value {
+    finish_thirdparty_row(normalized_thirdparty_row(json!({
+        "provider":"thirdparty",
+        "source":"api",
+        "status":"notConfigured",
+        "updatedAt":updated_at,
+        "windows":[]
+    })))
+}
+
+async fn thirdparty_get_json(
+    http: ProbeHttp,
+    url: String,
+    headers: Vec<(String, String)>,
+    context: ProbeContext,
+) -> Result<Value, ThirdpartyRequestFailure> {
+    let borrowed = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.clone()))
+        .collect::<Vec<_>>();
+    let response = http
+        .send_get(&url, &borrowed, &context)
+        .await
+        .map_err(|error| match error {
+            HttpFailure::Status(status) => ThirdpartyRequestFailure::Status(status),
+            HttpFailure::Transport => ThirdpartyRequestFailure::Transport,
+        })?;
+    if !response.status().is_success() {
+        return Err(ThirdpartyRequestFailure::Status(response.status().as_u16()));
+    }
+    ProbeHttp::read_json(response, &context)
+        .await
+        .map_err(|_| ThirdpartyRequestFailure::Transport)
+}
+
+fn thirdparty_headers(account: &ThirdpartyAccount) -> Vec<(String, String)> {
+    let mut headers = vec![(String::from("accept"), String::from("application/json"))];
+    match account.adapter {
+        ThirdpartyAdapter::NewapiAccount => {
+            headers.push((
+                String::from("authorization"),
+                format!("Bearer {}", account.access_token),
+            ));
+            if !account.user_id.is_empty() {
+                headers.push((String::from("new-api-user"), account.user_id.clone()));
+            }
+        }
+        ThirdpartyAdapter::NewapiToken => {
+            headers.push((
+                String::from("authorization"),
+                format!("Bearer {}", account.api_key),
+            ));
+        }
+    }
+    headers
+}
+
+fn thirdparty_midnight(date: jiff::civil::Date, timezone: &jiff::tz::TimeZone) -> Option<f64> {
+    Some(
+        date.at(0, 0, 0, 0)
+            .to_zoned(timezone.clone())
+            .ok()?
+            .timestamp()
+            .as_millisecond() as f64,
+    )
+}
+
+fn thirdparty_local_starts(now_ms: f64, timezone: &jiff::tz::TimeZone) -> Vec<(&'static str, f64)> {
+    let Some(zoned) = deepseek_zoned(now_ms, timezone) else {
+        return Vec::new();
+    };
+    let date = zoned.date();
+    let mut out = Vec::new();
+    if let Some(start) = thirdparty_midnight(date, timezone) {
+        out.push(("today", start));
+    }
+    if let Some(week_date) = date.checked_sub(jiff::Span::new().days(6)).ok()
+        && let Some(start) = thirdparty_midnight(week_date, timezone)
+    {
+        out.push(("week", start));
+    }
+    if let Some(start) =
+        thirdparty_midnight(jiff::civil::date(date.year(), date.month(), 1), timezone)
+    {
+        out.push(("month", start));
+    }
+    out.into_iter()
+        .filter(|(_, start)| *start % 3_600_000.0 == 0.0)
+        .collect()
+}
+
+fn thirdparty_usage_path(start_ms: f64, end_ms: f64) -> String {
+    let start = (start_ms / 1000.0).floor() as i64;
+    let end = ((end_ms / 1000.0).floor() as i64).max(start);
+    format!("/api/data/self?start_timestamp={start}&end_timestamp={end}&default_time=day")
+}
+
+async fn thirdparty_fetch_enrichments(
+    account: ThirdpartyAccount,
+    http: ProbeHttp,
+    context: ProbeContext,
+    env: HashMap<String, String>,
+    timeout_ms: u64,
+    now_ms: f64,
+) -> HashMap<String, Value> {
+    let timezone = deepseek_timezone(&env);
+    let mut set = tokio::task::JoinSet::new();
+    for (key, start) in thirdparty_local_starts(now_ms, &timezone) {
+        let url = format!(
+            "{}{}",
+            account.base_url,
+            thirdparty_usage_path(start, now_ms)
+        );
+        let headers = thirdparty_headers(&account);
+        let http = http.clone();
+        let context = clone_probe_context(&context);
+        let key = String::from(key);
+        set.spawn(async move {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_millis(timeout_ms),
+                thirdparty_get_json(http, url, headers, context),
+            )
+            .await;
+            let value = match result {
+                Ok(Ok(value)) => Some(value),
+                _ => None,
+            };
+            (key, value)
+        });
+    }
+    let mut out = HashMap::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((key, Some(value))) = joined {
+            out.insert(key, value);
+        }
+    }
+    out
+}
+
+async fn fetch_thirdparty_account(
+    account: ThirdpartyAccount,
+    http: ProbeHttp,
+    context: ProbeContext,
+    env: HashMap<String, String>,
+    enrichment_timeout_ms: u64,
+) -> Value {
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    let status_url = format!("{}{}", account.base_url, NEWAPI_STATUS_PATH);
+    let status_headers = vec![(String::from("accept"), String::from("application/json"))];
+    let status_handle = {
+        let http = http.clone();
+        let context = clone_probe_context(&context);
+        tokio::spawn(
+            async move { thirdparty_get_json(http, status_url, status_headers, context).await },
+        )
+    };
+    let enrichment_now_ms = wall_now_ms();
+    let enrichment_handle = {
+        let account = account.clone();
+        let http = http.clone();
+        let context = clone_probe_context(&context);
+        let env = env.clone();
+        tokio::spawn(async move {
+            if account.adapter == ThirdpartyAdapter::NewapiAccount {
+                thirdparty_fetch_enrichments(
+                    account,
+                    http,
+                    context,
+                    env,
+                    enrichment_timeout_ms,
+                    enrichment_now_ms,
+                )
+                .await
+            } else {
+                HashMap::new()
+            }
+        })
+    };
+    let quota_path = match account.adapter {
+        ThirdpartyAdapter::NewapiAccount => NEWAPI_ACCOUNT_PATH,
+        ThirdpartyAdapter::NewapiToken => NEWAPI_TOKEN_USAGE_PATH,
+    };
+    let quota_url = format!("{}{}", account.base_url, quota_path);
+    let quota_result = thirdparty_get_json(
+        http.clone(),
+        quota_url,
+        thirdparty_headers(&account),
+        clone_probe_context(&context),
+    )
+    .await;
+    let quota_payload = match quota_result {
+        Ok(payload) => payload,
+        Err(error) => return thirdparty_error_row(&account, error.provider_status(), &updated_at),
+    };
+    let status_payload = match status_handle.await {
+        Ok(Ok(payload)) => Some(payload),
+        Ok(Err(_)) => None,
+        Err(_) => None,
+    };
+    let enrichments = enrichment_handle.await.unwrap_or_default();
+    if status_payload.is_none() {
+        return thirdparty_error_row(&account, "unavailable", &updated_at);
+    }
+    let status_payload = status_payload.as_ref();
+    let export_enabled = status_payload
+        .and_then(thirdparty_response_data)
+        .and_then(|data| data.get("enable_data_export"))
+        != Some(&Value::Bool(false));
+    let unit = thirdparty_quota_per_unit(status_payload);
+    let data = thirdparty_response_data(&quota_payload);
+    let quota = data.and_then(|data| match account.adapter {
+        ThirdpartyAdapter::NewapiAccount => {
+            thirdparty_account_quota(data, unit, export_enabled.then_some(&enrichments))
+        }
+        ThirdpartyAdapter::NewapiToken => thirdparty_token_quota(data, unit),
+    });
+    let Some(quota) = quota else {
+        return thirdparty_error_row(&account, "unavailable", &updated_at);
+    };
+    thirdparty_success_row(
+        &account,
+        &updated_at,
+        vec![quota.window],
+        Value::Object(quota.balance),
+    )
+}
+
+async fn fetch_thirdparty(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    enrichment_timeout_ms: u64,
+) -> ProbeOutcome {
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    let Some(account) = thirdparty_configured_account(&env) else {
+        return ProbeOutcome::Rows(vec![thirdparty_not_configured_row(&updated_at)]);
+    };
+    if let Some(scope) = request.config.get("limitRefreshScope")
+        && scope.get("provider").and_then(Value::as_str) == Some(THIRD_PARTY_PROVIDER_ID)
+    {
+        let raw_name = [scope.get("accountName"), scope.get("accountLabel")]
+            .into_iter()
+            .flatten()
+            .find(|value| jssemantics::truthy(value));
+        let converted_name = raw_name
+            .map(jssemantics::string_convert)
+            .unwrap_or_default();
+        let name = trim_js(&converted_name);
+        if name != THIRD_PARTY_ENV_ACCOUNT_NAME {
+            return ProbeOutcome::Rows(vec![thirdparty_not_configured_row(&updated_at)]);
+        }
+    }
+    ProbeOutcome::Rows(vec![
+        fetch_thirdparty_account(
+            account,
+            http,
+            context,
+            (*env).clone(),
+            enrichment_timeout_ms,
+        )
+        .await,
+    ])
 }
 
 #[cfg(test)]

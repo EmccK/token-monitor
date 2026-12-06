@@ -875,9 +875,7 @@ async fn mistral_dispatch_registry_regression_and_unported_ids_stay_not_configur
     assert!(production("copilot").is_some());
     assert!(production("muse").is_some());
     assert!(production("factory").is_some());
-    for provider in ["typesafe", "thirdparty"] {
-        assert!(production(provider).is_none(), "{provider}");
-    }
+    assert!(production("typesafe").is_none(), "typesafe");
 
     let empty = HashMap::new();
     assert!(
