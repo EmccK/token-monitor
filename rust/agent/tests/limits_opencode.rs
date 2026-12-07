@@ -413,12 +413,67 @@ async fn console_manual_redirect_is_not_followed() {
 }
 
 #[tokio::test]
+async fn console_rate_limit_falls_back_to_legacy_once_per_probe_context() {
+    let fixture = start_fixture(|request| {
+        if request.path == "/console/api/orgs" {
+            answer(429, "{}")
+        } else if request.path.starts_with("/_server?id=def399") {
+            answer(200, r#"{"rows":[{"id":"wrk_fallback"}]}"#)
+        } else if request.path == "/workspace/wrk_fallback/go" {
+            answer(
+                200,
+                "rollingUsage:{usagePercent:33,resetInSec:90} weeklyUsage:{usagePercent:44,resetInSec:900}",
+            )
+        } else if request.path.starts_with("/_server?id=7abe") {
+            answer(200, "null")
+        } else {
+            answer(404, "{}")
+        }
+    });
+    let reg = registry(&fixture, HashMap::new());
+    let row = row(
+        &reg,
+        json!({"opencodeCookie":"__Host-console_session=console-secret; auth=legacy-secret"}),
+    )
+    .await;
+    assert_eq!(row["status"], json!("ok"));
+    assert_eq!(row["source"], json!("web"));
+    assert_eq!(
+        row["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["kind"] == json!("session"))
+            .unwrap()["usedPercent"],
+        json!(33)
+    );
+    let requests = fixture.requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.path == "/console/api/orgs")
+            .count(),
+        1
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.path.starts_with("/_server?id=def399"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn legacy_cookie_success_dedupes_workspace_and_supplements_zen_windows() {
     let fixture = start_fixture(|request| {
         if request.path.starts_with("/_server?id=def399") {
             answer(200, r#"{"rows":[{"id":"wrk_legacy"}]}"#)
         } else if request.path == "/workspace/wrk_legacy/go" {
-            answer(200, "rollingUsage:{usagePercent:42,resetInSec:1800}")
+            answer(
+                200,
+                "rollingUsage:{usagePercent:42,resetInSec:1800} weeklyUsage:{usagePercent:21,resetInSec:3600} monthlyUsage:{usagePercent:7,resetInSec:7200}",
+            )
         } else if request.path.starts_with("/_server?id=7abe") {
             answer(
                 200,
@@ -457,7 +512,7 @@ async fn legacy_cookie_success_dedupes_workspace_and_supplements_zen_windows() {
             .iter()
             .find(|w| w["kind"] == json!("weekly"))
             .unwrap()["usedPercent"],
-        json!(12)
+        json!(21)
     );
     let requests = fixture.requests.lock().unwrap();
     assert_eq!(
@@ -515,6 +570,86 @@ async fn local_sqlite_estimate_is_opt_in_and_no_write_occurs() {
     assert_eq!(row["windows"][0]["used"], json!(3.5));
     assert_eq!(std::fs::read(&db_path).unwrap(), before);
     let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test]
+async fn malformed_success_body_is_unavailable() {
+    let fixture = start_fixture(|_| answer(200, "{not-json"));
+    let env = HashMap::from([(
+        String::from("TOKEN_MONITOR_OPENCODE_API_KEY"),
+        String::from("secret"),
+    )]);
+    let row = row(&registry(&fixture, env), json!({})).await;
+    assert_eq!(row["status"], json!("unavailable"));
+    assert!(row["accountKey"].as_str().unwrap().starts_with("sha256:"));
+}
+
+#[tokio::test]
+async fn ambient_key_and_cookie_are_multi_account_and_scope_preserves_profile_shape() {
+    let fixture = start_fixture(|request| {
+        if request.path == "/zen/go/v1/usage" {
+            answer(200, go_usage())
+        } else if request.path.starts_with("/_server?id=def399") {
+            answer(200, r#"{"rows":[{"id":"wrk_scoped"}]}"#)
+        } else if request.path == "/workspace/wrk_scoped/go" {
+            answer(
+                200,
+                "rollingUsage:{usagePercent:10,resetInSec:60} weeklyUsage:{usagePercent:20,resetInSec:600}",
+            )
+        } else if request.path.starts_with("/_server?id=7abe") {
+            answer(200, "null")
+        } else {
+            answer(404, "{}")
+        }
+    });
+    let cookie = "auth=scoped-secret";
+    let env = HashMap::from([
+        (
+            String::from("TOKEN_MONITOR_OPENCODE_API_KEY"),
+            String::from("ambient-secret"),
+        ),
+        (
+            String::from("TOKEN_MONITOR_OPENCODE_COOKIE"),
+            String::from(cookie),
+        ),
+    ]);
+    let reg = registry(&fixture, env);
+    let unscoped = rows(
+        &reg,
+        json!({"opencodeCookie":cookie}),
+        Arc::new(Mutex::new(Vec::new())),
+    )
+    .await;
+    assert_eq!(unscoped.len(), 2);
+    assert!(
+        unscoped
+            .iter()
+            .any(|row| row["accountName"] == json!("default"))
+    );
+    assert!(
+        unscoped
+            .iter()
+            .any(|row| row["accountName"] == json!("Auto-detected"))
+    );
+
+    let scoped = rows(
+        &reg,
+        json!({
+            "opencodeCookie": cookie,
+            "limitRefreshScope": {"provider":"opencode","accountName":"default"}
+        }),
+        Arc::new(Mutex::new(Vec::new())),
+    )
+    .await;
+    assert_eq!(scoped.len(), 1);
+    assert_eq!(scoped[0]["accountName"], json!("default"));
+    assert_eq!(scoped[0]["accountLabel"], json!("default"));
+    assert_eq!(scoped[0]["planLabel"], json!("Go"));
+    assert!(
+        !scoped
+            .iter()
+            .any(|row| row["accountName"] == json!("Auto-detected"))
+    );
 }
 
 #[tokio::test]

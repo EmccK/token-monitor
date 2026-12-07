@@ -24136,7 +24136,6 @@ async fn fetch_volcengine(
 // ledger are reproduced here.
 
 const OPENCODE_ORIGIN: &str = "https://opencode.ai";
-const OPENCODE_FETCH_TIMEOUT_MS: u64 = 12_000;
 const OPENCODE_PROFILE_TIMEOUT_MS: u64 = 15_000;
 const OPENCODE_WORKSPACES_SERVER_ID: &str =
     "def39973159c7f0483d8793a822b8dbb10d067e12c65455fcb4608459ba0234f";
@@ -24178,20 +24177,6 @@ struct OpenCodeHttp {
 /// Endpoint-injectable construction used by the local HTTP fixture tests.
 /// Production uses the constant origin above; this is not a user-facing override.
 pub fn opencode_registry(env: HashMap<String, String>, origin: String) -> LimitsFetcherRegistry {
-    opencode_registry_with_timeouts(
-        env,
-        origin,
-        OPENCODE_FETCH_TIMEOUT_MS,
-        OPENCODE_PROFILE_TIMEOUT_MS,
-    )
-}
-
-pub fn opencode_registry_with_timeouts(
-    env: HashMap<String, String>,
-    origin: String,
-    fetch_timeout_ms: u64,
-    profile_timeout_ms: u64,
-) -> LimitsFetcherRegistry {
     let env = Arc::new(env);
     let http = OpenCodeHttp {
         proxied_follow: ProbeHttp::new(&env),
@@ -24203,18 +24188,7 @@ pub fn opencode_registry_with_timeouts(
         let env = env.clone();
         let http = http.clone();
         let endpoints = endpoints.clone();
-        Box::pin(async move {
-            fetch_opencode(
-                request,
-                context,
-                env,
-                http,
-                endpoints,
-                fetch_timeout_ms,
-                profile_timeout_ms,
-            )
-            .await
-        })
+        Box::pin(async move { fetch_opencode(request, context, env, http, endpoints).await })
     });
     registry_from_fetchers(vec![("opencode", fetcher)])
 }
@@ -24292,6 +24266,7 @@ fn opencode_balance_window(balance: Option<f64>) -> Option<Value> {
         json!({
             "kind":"billing",
             "metric":"credits",
+            "source":"web",
             "productId":"zen",
             "label":"Balance",
             "remaining":number_json(value),
@@ -24576,7 +24551,7 @@ fn opencode_collect_go_local(env: &HashMap<String, String>, now_ms: f64) -> Open
         .and_then(|raw| {
             let parts: Vec<f64> = raw
                 .split(',')
-                .filter_map(|part| part.trim().parse::<f64>().ok())
+                .map(|part| jssemantics::to_number(&Value::String(String::from(part))))
                 .collect();
             (parts.len() == 3 && parts.iter().all(|n| n.is_finite() && *n > 0.0))
                 .then_some((parts[0], parts[1], parts[2]))
@@ -24697,7 +24672,10 @@ fn opencode_parse_go_usage(body: &Value) -> Vec<Value> {
         let Some(entry) = usage.get(key) else {
             continue;
         };
-        let mut percent = opencode_number(entry.get("percent"));
+        let mut percent = entry
+            .get("percent")
+            .map(jssemantics::to_number)
+            .filter(|number| number.is_finite());
         if percent.is_none() && entry.get("status").and_then(Value::as_str) == Some("rate-limited")
         {
             percent = Some(100.0);
@@ -24731,7 +24709,6 @@ async fn opencode_fetch_go_api(
     endpoints: &OpenCodeEndpoints,
     api_key: &str,
     context: &ProbeContext,
-    timeout_ms: u64,
 ) -> Result<OpenCodeSourceProbe, HttpFailure> {
     if api_key.is_empty() {
         return Ok(OpenCodeSourceProbe::empty("notConfigured"));
@@ -24742,13 +24719,24 @@ async fn opencode_fetch_go_api(
     ];
     let usage_url = endpoints.usage();
     let send = http.send_get(&usage_url, &headers, context);
-    let response =
-        match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), send).await {
-            Ok(result) => result?,
-            Err(_) => return Err(HttpFailure::transport("opencode timeout")),
-        };
+    let response = match send.await {
+        Ok(response) => response,
+        Err(_) => {
+            return Ok(OpenCodeSourceProbe {
+                status: String::from("unavailable"),
+                identity: opencode_go_identity(api_key),
+                ..OpenCodeSourceProbe::empty("unavailable")
+            });
+        }
+    };
     let status = response.status().as_u16();
-    let text = ProbeHttp::read_text(response, context).await?;
+    let Ok(text) = ProbeHttp::read_text(response, context).await else {
+        return Ok(OpenCodeSourceProbe {
+            status: String::from("unavailable"),
+            identity: opencode_go_identity(api_key),
+            ..OpenCodeSourceProbe::empty("unavailable")
+        });
+    };
     let body = serde_json::from_str::<Value>(&text).ok();
     let probe = match status {
         200 => {
@@ -24852,6 +24840,8 @@ fn opencode_normalize_workspace(raw: &str, origin: &str) -> String {
 #[derive(Default)]
 struct OpenCodeWebCache {
     workspace: Option<String>,
+    console_resolution: Option<(String, String)>,
+    legacy_resolution: Option<(String, String)>,
 }
 
 type OpenCodeWebContext = Arc<tokio::sync::Mutex<OpenCodeWebCache>>;
@@ -24915,14 +24905,28 @@ async fn opencode_fetch_server_text(
 
 fn opencode_parse_workspace_ids(text: &str) -> Vec<String> {
     let mut ids = Vec::new();
-    for part in text.split("wrk_").skip(1) {
-        let id: String = "wrk_"
-            .chars()
-            .chain(
-                part.chars()
-                    .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')),
-            )
-            .collect();
+    for (index, _) in text.match_indices("wrk_") {
+        let bytes = text.as_bytes();
+        if index == 0 || bytes[index - 1] != b'"' {
+            continue;
+        }
+        let mut cursor = index - 1;
+        while cursor > 0 && bytes[cursor - 1].is_ascii_whitespace() {
+            cursor -= 1;
+        }
+        if cursor == 0 || !matches!(bytes[cursor - 1], b':' | b'=') {
+            continue;
+        }
+        cursor -= 1;
+        while cursor > 0 && bytes[cursor - 1].is_ascii_whitespace() {
+            cursor -= 1;
+        }
+        if cursor < 2 || &text[cursor - 2..cursor] != "id" {
+            continue;
+        }
+        let tail = &text[index..];
+        let end = tail.find('"').unwrap_or(tail.len());
+        let id = String::from(&tail[..end]);
         if id.len() > 4 && !ids.contains(&id) {
             ids.push(id);
         }
@@ -24976,7 +24980,7 @@ async fn opencode_resolve_legacy_workspace(
     }
     let mut ids = opencode_parse_workspace_ids(&text);
     if ids.is_empty() {
-        let (status, text) = opencode_fetch_server_text(
+        let (_status, text) = opencode_fetch_server_text(
             http,
             endpoints,
             OPENCODE_WORKSPACES_SERVER_ID,
@@ -24987,7 +24991,7 @@ async fn opencode_resolve_legacy_workspace(
             context,
         )
         .await?;
-        if opencode_looks_signed_out(&text) || status == 401 || status == 403 {
+        if opencode_looks_signed_out(&text) {
             return Ok((String::from("unauthorized"), String::new()));
         }
         ids = opencode_parse_workspace_ids(&text);
@@ -25025,17 +25029,19 @@ async fn opencode_console_request(
 
 fn opencode_integer(value: Option<&Value>, signed: bool) -> Option<f64> {
     match value? {
-        Value::Number(number) => number
-            .as_f64()
-            .filter(|n| n.fract() == 0.0 && (signed || *n >= 0.0)),
-        Value::String(text)
-            if if signed {
-                text.parse::<i64>().is_ok()
+        Value::Number(number) => number.as_f64().filter(|n| {
+            n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0 && (signed || *n >= 0.0)
+        }),
+        Value::String(text) => {
+            let digits = text.strip_prefix('-').unwrap_or(text);
+            if digits.is_empty()
+                || !digits.bytes().all(|byte| byte.is_ascii_digit())
+                || (!signed && text.starts_with('-'))
+            {
+                None
             } else {
-                text.parse::<u64>().is_ok()
-            } =>
-        {
-            text.parse::<f64>().ok()
+                text.parse::<f64>().ok()
+            }
         }
         _ => None,
     }
@@ -25065,10 +25071,10 @@ async fn opencode_resolve_console_workspace(
     }
     let mut guard = cache.lock().await;
     if let Some(workspace) = &guard.workspace {
-        if workspace.is_empty() {
-            return Ok((String::from("unavailable"), String::new()));
-        }
         return Ok((String::from("ok"), workspace.clone()));
+    }
+    if let Some((status, workspace)) = &guard.console_resolution {
+        return Ok((status.clone(), workspace.clone()));
     }
     let (status, body) =
         opencode_console_request(http, endpoints, "orgs", cookie, "", context).await?;
@@ -25093,7 +25099,10 @@ async fn opencode_resolve_console_workspace(
             (String::from("ok"), id)
         }
     };
-    guard.workspace = Some(result.1.clone());
+    if result.0 == "ok" && !result.1.is_empty() {
+        guard.workspace = Some(result.1.clone());
+    }
+    guard.console_resolution = Some((result.0.clone(), result.1.clone()));
     drop(guard);
     Ok(result)
 }
@@ -25337,39 +25346,128 @@ fn opencode_parse_window_object(
 }
 
 fn opencode_find_keyword<'a>(value: &'a Value, keyword: &str, depth: usize) -> Option<&'a Value> {
-    if depth > 4 || !value.is_object() {
+    if depth > 4 {
         return None;
     }
-    for (key, child) in value.as_object()? {
-        if key.to_ascii_lowercase().contains(keyword) && child.is_object() {
-            return Some(child);
+    if let Some(object) = value.as_object() {
+        for (key, child) in object {
+            if key.to_ascii_lowercase().contains(keyword) && child.is_object() {
+                return Some(child);
+            }
+        }
+        for child in object.values() {
+            if let Some(found) = opencode_find_keyword(child, keyword, depth + 1) {
+                return Some(found);
+            }
+        }
+    } else if let Some(items) = value.as_array() {
+        for child in items {
+            if let Some(found) = opencode_find_keyword(child, keyword, depth + 1) {
+                return Some(found);
+            }
         }
     }
-    value
-        .as_object()?
-        .values()
-        .find_map(|child| opencode_find_keyword(child, keyword, depth + 1))
+    None
 }
 
 fn opencode_find_balance(value: &Value, depth: usize) -> Option<f64> {
-    if depth > 4 || !value.is_object() {
+    if depth > 4 {
         return None;
     }
-    for key in [
-        "balanceUSD",
-        "balanceUsd",
-        "currentBalance",
-        "zenBalance",
-        "currentBalanceUSD",
-    ] {
-        if let Some(number) = opencode_number(value.get(key)) {
-            return Some(number);
+    if let Some(object) = value.as_object() {
+        for key in [
+            "balanceUSD",
+            "balanceUsd",
+            "currentBalance",
+            "zenBalance",
+            "currentBalanceUSD",
+        ] {
+            if let Some(number) = opencode_number(object.get(key)) {
+                return Some(number);
+            }
+        }
+        for child in object.values() {
+            if let Some(found) = opencode_find_balance(child, depth + 1) {
+                return Some(found);
+            }
+        }
+    } else if let Some(items) = value.as_array() {
+        for child in items {
+            if let Some(found) = opencode_find_balance(child, depth + 1) {
+                return Some(found);
+            }
         }
     }
-    value
-        .as_object()?
-        .values()
-        .find_map(|child| opencode_find_balance(child, depth + 1))
+    None
+}
+
+fn opencode_extract_legacy_go_window(
+    text: &str,
+    key: &str,
+    kind: &str,
+    minutes: f64,
+    now_ms: f64,
+) -> Option<Value> {
+    let at = text.find(key)?;
+    let tail = text.get(at..)?;
+    fn number_after(text: &str, key: &str) -> Option<f64> {
+        let at = text.find(key)? + key.len();
+        let object_end = text.find('}').unwrap_or(text.len());
+        if at > object_end {
+            return None;
+        }
+        let bytes = text.as_bytes();
+        let mut start = at;
+        while start < object_end && !bytes[start].is_ascii_digit() {
+            if bytes[start] == b'}' {
+                return None;
+            }
+            start += 1;
+        }
+        if start >= object_end {
+            return None;
+        }
+        let end = bytes[start..]
+            .iter()
+            .position(|byte| !(byte.is_ascii_digit() || *byte == b'.'))
+            .map(|pos| start + pos)
+            .unwrap_or(bytes.len());
+        text.get(start..end)?.parse::<f64>().ok()
+    }
+    let percent = number_after(tail, "usagePercent")?;
+    let reset = number_after(tail, "resetInSec").unwrap_or(0.0).max(0.0);
+    Some(opencode_window(
+        kind,
+        opencode_round1(percent),
+        Some(opencode_iso(now_ms + reset * 1000.0)),
+        minutes,
+    ))
+}
+
+fn opencode_parse_legacy_go_usage(text: &str, now_ms: f64) -> Vec<Value> {
+    if let Ok(root) = serde_json::from_str::<Value>(text)
+        && root.is_object()
+    {
+        let rolling = opencode_find_keyword(&root, "rolling", 0)
+            .and_then(|value| opencode_parse_window_object(value, "session", 300.0, now_ms));
+        let weekly = opencode_find_keyword(&root, "weekly", 0)
+            .or_else(|| opencode_find_keyword(&root, "week", 0))
+            .and_then(|value| opencode_parse_window_object(value, "weekly", 10080.0, now_ms));
+        let monthly = opencode_find_keyword(&root, "monthly", 0)
+            .or_else(|| opencode_find_keyword(&root, "month", 0))
+            .and_then(|value| opencode_parse_window_object(value, "monthly", 43200.0, now_ms));
+        if rolling.is_some() && weekly.is_some() {
+            return [rolling, weekly, monthly].into_iter().flatten().collect();
+        }
+    }
+    let rolling = opencode_extract_legacy_go_window(text, "rollingUsage", "session", 300.0, now_ms);
+    let weekly = opencode_extract_legacy_go_window(text, "weeklyUsage", "weekly", 10080.0, now_ms);
+    if rolling.is_none() || weekly.is_none() {
+        return Vec::new();
+    }
+    let monthly =
+        opencode_extract_legacy_go_window(text, "monthlyUsage", "monthly", 43200.0, now_ms);
+    [rolling, weekly, monthly].into_iter().flatten().collect()
 }
 
 fn opencode_parse_subscription(text: &str, now_ms: f64) -> (Vec<Value>, Option<f64>) {
@@ -25430,24 +25528,25 @@ fn opencode_parse_subscription(text: &str, now_ms: f64) -> (Vec<Value>, Option<f
         }
     }
     if balance.is_none() {
-        for key in ["balanceUSD", "currentBalance", "zenBalance", "balanceUsd"] {
-            if let Some(at) = text.find(key) {
-                let tail = &text[at + key.len()..];
-                let bytes = tail.as_bytes();
-                let mut start = 0usize;
-                while start < bytes.len()
-                    && !(bytes[start].is_ascii_digit() || bytes[start] == b'-')
-                {
-                    start += 1;
-                }
+        let found = ["balanceUSD", "currentBalance", "zenBalance", "balanceUsd"]
+            .iter()
+            .filter_map(|key| text.find(key).map(|at| (at, key)))
+            .min_by_key(|(at, _)| *at);
+        if let Some((at, key)) = found {
+            let tail = &text[at + key.len()..];
+            let bytes = tail.as_bytes();
+            let mut start = 0usize;
+            while start < bytes.len() && start <= 20 && !bytes[start].is_ascii_digit() {
+                start += 1;
+            }
+            if start <= 20 && start < bytes.len() {
                 let end = bytes[start..]
                     .iter()
-                    .position(|byte| !(byte.is_ascii_digit() || matches!(byte, b'.' | b'-')))
+                    .position(|byte| !(byte.is_ascii_digit() || *byte == b'.'))
                     .map(|pos| start + pos)
                     .unwrap_or(bytes.len());
                 if let Ok(number) = tail[start..end].parse::<f64>() {
                     balance = Some(number);
-                    break;
                 }
             }
         }
@@ -25479,15 +25578,16 @@ async fn opencode_fetch_legacy(
     } else {
         let mut guard = cache.lock().await;
         if let Some(workspace) = guard.workspace.clone() {
-            if workspace.is_empty() {
-                (String::from("unavailable"), workspace)
-            } else {
-                (String::from("ok"), workspace)
-            }
+            (String::from("ok"), workspace)
+        } else if let Some((status, workspace)) = guard.legacy_resolution.clone() {
+            (status, workspace)
         } else {
             match opencode_resolve_legacy_workspace(http, endpoints, &cookie, context).await {
                 Ok((status, workspace)) => {
-                    guard.workspace = Some(workspace.clone());
+                    if status == "ok" && !workspace.is_empty() {
+                        guard.workspace = Some(workspace.clone());
+                    }
+                    guard.legacy_resolution = Some((status.clone(), workspace.clone()));
                     (status, workspace)
                 }
                 Err(_) => (String::from("unavailable"), String::new()),
@@ -25538,7 +25638,7 @@ async fn opencode_fetch_legacy(
         if status != 200 {
             return fail("unavailable");
         }
-        let (windows, _) = opencode_parse_subscription(&text, now_ms);
+        let windows = opencode_parse_legacy_go_usage(&text, now_ms);
         if windows.is_empty() {
             fail("unavailable")
         } else {
@@ -25676,7 +25776,7 @@ async fn opencode_fetch_web(
             context,
         )
         .await;
-        if probe.status != "unavailable" && probe.status != "unauthorized" {
+        if !["unavailable", "unauthorized", "sourceRateLimited"].contains(&probe.status.as_str()) {
             return probe;
         }
         if !opencode_has_cookie(&sanitized, &["auth", "__Host-auth"]) {
@@ -25823,58 +25923,63 @@ async fn opencode_probe_profile(
     context: &ProbeContext,
     now_ms: f64,
     updated_at: &str,
-    timeout_ms: u64,
 ) -> Value {
     let cache: OpenCodeWebContext = Arc::new(tokio::sync::Mutex::new(OpenCodeWebCache::default()));
     let probe = async {
-        let go_api = if credential.api_key.is_empty() {
-            None
-        } else {
-            opencode_fetch_go_api(
-                &http.proxied_follow,
-                endpoints,
-                &credential.api_key,
-                context,
-                timeout_ms,
-            )
-            .await
-            .ok()
-        };
-        let go_web = if credential.cookie.is_empty() {
-            None
-        } else {
-            Some(
-                opencode_fetch_web(
-                    "go",
-                    http,
+        let go_api = async {
+            if credential.api_key.is_empty() {
+                None
+            } else {
+                opencode_fetch_go_api(
+                    &http.proxied_follow,
                     endpoints,
-                    &credential.cookie,
-                    cache.clone(),
-                    env,
+                    &credential.api_key,
                     context,
-                    now_ms,
                 )
-                .await,
-            )
+                .await
+                .ok()
+            }
         };
-        let zen = if credential.cookie.is_empty() {
-            None
-        } else {
-            Some(
-                opencode_fetch_web(
-                    "zen",
-                    http,
-                    endpoints,
-                    &credential.cookie,
-                    cache,
-                    env,
-                    context,
-                    now_ms,
+        let go_web = async {
+            if credential.cookie.is_empty() {
+                None
+            } else {
+                Some(
+                    opencode_fetch_web(
+                        "go",
+                        http,
+                        endpoints,
+                        &credential.cookie,
+                        cache.clone(),
+                        env,
+                        context,
+                        now_ms,
+                    )
+                    .await,
                 )
-                .await,
-            )
+            }
         };
-        (go_api, go_web, zen)
+        let zen_cache = cache.clone();
+        let zen = async {
+            if credential.cookie.is_empty() {
+                None
+            } else {
+                Some(
+                    opencode_fetch_web(
+                        "zen",
+                        http,
+                        endpoints,
+                        &credential.cookie,
+                        zen_cache,
+                        env,
+                        context,
+                        now_ms,
+                    )
+                    .await,
+                )
+            }
+        };
+        tokio::join!(go_api, go_web, zen)
     };
     let (go_api, go_web, zen) = match tokio::time::timeout(
         std::time::Duration::from_millis(OPENCODE_PROFILE_TIMEOUT_MS),
@@ -26023,8 +26128,6 @@ async fn fetch_opencode(
     env: Arc<HashMap<String, String>>,
     http: OpenCodeHttp,
     endpoints: OpenCodeEndpoints,
-    fetch_timeout_ms: u64,
-    _profile_timeout_ms: u64,
 ) -> ProbeOutcome {
     let now_ms = wall_now_ms();
     let updated_at = opencode_iso(now_ms);
@@ -26066,17 +26169,26 @@ async fn fetch_opencode(
             ambient: true,
         });
     }
-    let has_scope = request.scope.get("provider").and_then(Value::as_str) == Some("opencode");
-    if has_scope && credentials.len() > 1 {
-        let name = request
-            .scope
+    let multi_account_mode = credentials.len() > 1;
+    let scope = config.get("limitRefreshScope").unwrap_or(&Value::Null);
+    let has_scope = scope.get("provider").and_then(Value::as_str) == Some("opencode");
+    if has_scope && multi_account_mode {
+        let account_name = scope
             .get("accountName")
-            .or_else(|| request.scope.get("accountLabel"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        let account_label = scope
+            .get("accountLabel")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let name = if account_name.is_empty() {
+            account_label
+        } else {
+            account_name
+        };
         credentials.retain(|entry| !entry.ambient && !name.is_empty() && entry.name == name);
     }
-    if credentials.len() > 1 {
+    if multi_account_mode {
         let mut rows = Vec::new();
         if credentials.len() == 2 {
             let first = opencode_probe_profile(
@@ -26087,7 +26199,6 @@ async fn fetch_opencode(
                 &context,
                 now_ms,
                 &updated_at,
-                fetch_timeout_ms,
             );
             let second = opencode_probe_profile(
                 &credentials[1],
@@ -26097,7 +26208,6 @@ async fn fetch_opencode(
                 &context,
                 now_ms,
                 &updated_at,
-                fetch_timeout_ms,
             );
             let (first, second) = tokio::join!(first, second);
             rows.push(first);
@@ -26113,7 +26223,6 @@ async fn fetch_opencode(
                         &context,
                         now_ms,
                         &updated_at,
-                        fetch_timeout_ms,
                     )
                     .await,
                 );
@@ -26149,13 +26258,8 @@ async fn fetch_opencode(
         OpenCodeSourceProbe::empty("notConfigured")
     };
     let cache: OpenCodeWebContext = Arc::new(tokio::sync::Mutex::new(OpenCodeWebCache::default()));
-    let api_future = opencode_fetch_go_api(
-        &http.proxied_follow,
-        &endpoints,
-        &primary.api_key,
-        &context,
-        fetch_timeout_ms,
-    );
+    let api_future =
+        opencode_fetch_go_api(&http.proxied_follow, &endpoints, &primary.api_key, &context);
     let go_web_future = async {
         if primary.cookie.is_empty() {
             None
