@@ -617,7 +617,6 @@ fn production_registry_dispatches_manus_and_unported_stay_missing() {
         "antigravity",
         "claude",
         "codex",
-        "grok",
         "mimo",
         "minimax",
         "typesafe",

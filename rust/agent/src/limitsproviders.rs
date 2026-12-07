@@ -86,6 +86,10 @@ const MUSE_WEB_FETCH_TIMEOUT_MS: u64 = 20_000;
 const MUSE_CLI_TIMEOUT_MS: u64 = 15_000;
 const KIRO_CLI_TIMEOUT_MS: u64 = 20_000;
 const KIRO_DAY_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
+const GROK_WEB_BILLING_GRPC_URL: &str =
+    "https://grok.com/grok_api_v2.GrokBuildBilling/GetGrokCreditsConfig";
+const GROK_WEB_FETCH_TIMEOUT_MS: u64 = 12_000;
+const GROK_RPC_TIMEOUT_MS: u64 = 5_000;
 const WORKBUDDY_PERSONAL_RANGE_MS: i64 = 101 * 365 * 24 * 60 * 60 * 1000;
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
@@ -170,6 +174,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
     let cursor = cursor_registry(env.clone(), CursorEndpoints::production());
     let volcengine = volcengine_registry(env.clone(), VolcengineEndpoints::production());
     let opencode = opencode_registry(env.clone(), String::from(OPENCODE_ORIGIN));
+    let grok = grok_registry(env.clone(), String::from(GROK_WEB_BILLING_GRPC_URL));
     let cline = cline_registry(env, String::from(CLINE_API_BASE));
     Arc::new(move |provider| {
         openrouter(provider)
@@ -198,6 +203,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| cursor(provider))
             .or_else(|| volcengine(provider))
             .or_else(|| opencode(provider))
+            .or_else(|| grok(provider))
     })
 }
 
@@ -26429,6 +26435,1240 @@ async fn fetch_opencode(
     )])
 }
 
+/// Endpoint-injectable construction used by the local HTTP fixture tests.
+/// Production uses the constant above; this is not a user-facing override.
+pub fn grok_registry(env: HashMap<String, String>, grpc_url: String) -> LimitsFetcherRegistry {
+    grok_registry_with_timeouts(
+        env,
+        grpc_url,
+        GROK_WEB_FETCH_TIMEOUT_MS,
+        GROK_RPC_TIMEOUT_MS,
+    )
+}
+
+pub fn grok_registry_with_timeouts(
+    env: HashMap<String, String>,
+    grpc_url: String,
+    web_timeout_ms: u64,
+    rpc_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::new(&env);
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let grpc_url = grpc_url.clone();
+        Box::pin(async move {
+            fetch_grok(
+                request,
+                context,
+                env,
+                http,
+                grpc_url,
+                web_timeout_ms,
+                rpc_timeout_ms,
+            )
+            .await
+        })
+    });
+    registry_from_fetchers(vec![("grok", fetcher)])
+}
+
+#[derive(Clone, Debug)]
+struct GrokCredential {
+    token: String,
+    source: String,
+    email: String,
+    wsl: bool,
+}
+
+fn grok_home(env: &HashMap<String, String>) -> std::path::PathBuf {
+    if let Some(home) = clean_secret(env.get("GROK_HOME").map(String::as_str)) {
+        let path = std::path::PathBuf::from(home);
+        return if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| std::path::PathBuf::from("."))
+                .join(path)
+        };
+    }
+    let home = if cfg!(windows) {
+        env.get("USERPROFILE").or_else(|| env.get("HOME"))
+    } else {
+        env.get("HOME")
+    };
+    std::path::PathBuf::from(home.map(String::as_str).unwrap_or("")).join(".grok")
+}
+
+fn read_grok_auth_json(home: &std::path::Path) -> Option<GrokCredential> {
+    let raw = std::fs::read_to_string(home.join("auth.json")).ok()?;
+    let root: Value = serde_json::from_str(&raw).ok()?;
+    let object = root.as_object()?;
+    let entries: Vec<(&String, &serde_json::Map<String, Value>)> = object
+        .iter()
+        .filter_map(|(scope, value)| {
+            let entry = value.as_object()?;
+            entry
+                .get("key")
+                .and_then(Value::as_str)
+                .filter(|key| !key.trim().is_empty())?;
+            Some((scope, entry))
+        })
+        .collect();
+    let (_scope, entry, source) = entries
+        .iter()
+        .find(|(scope, _)| scope.starts_with("https://auth.x.ai::"))
+        .map(|(scope, entry)| (*scope, *entry, String::from("auth.json-oidc")))
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|(scope, _)| {
+                    scope.as_str() == "https://accounts.x.ai/sign-in" || scope.contains("/sign-in")
+                })
+                .map(|(scope, entry)| (*scope, *entry, String::from("auth.json-legacy")))
+        })
+        .or_else(|| {
+            entries
+                .first()
+                .map(|(scope, entry)| (*scope, *entry, format!("auth.json:{scope}")))
+        })?;
+    Some(GrokCredential {
+        token: String::from(entry.get("key")?.as_str()?.trim()),
+        source,
+        email: entry
+            .get("email")
+            .and_then(Value::as_str)
+            .map(|email| String::from(email.trim()))
+            .unwrap_or_default(),
+        wsl: false,
+    })
+}
+
+fn explicit_grok_credential(
+    env: &HashMap<String, String>,
+    explicit: Option<&str>,
+) -> Option<GrokCredential> {
+    if let Some(token) = clean_secret(explicit) {
+        return Some(GrokCredential {
+            token,
+            source: String::from("settings"),
+            email: String::new(),
+            wsl: false,
+        });
+    }
+    clean_secret(env.get("GROK_BEARER_TOKEN").map(String::as_str)).map(|token| GrokCredential {
+        token,
+        source: String::from("env"),
+        email: String::new(),
+        wsl: false,
+    })
+}
+
+#[cfg(windows)]
+async fn grok_windows_output(command: &str, args: &[&str]) -> Option<Vec<u8>> {
+    let run = tokio::process::Command::new(command)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output();
+    tokio::time::timeout(std::time::Duration::from_millis(5_000), run)
+        .await
+        .ok()?
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| output.stdout)
+}
+
+#[cfg(windows)]
+async fn grok_running_wsl_distros() -> Vec<String> {
+    if grok_windows_output(
+        "reg",
+        &[
+            "query",
+            "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss",
+        ],
+    )
+    .await
+    .is_none()
+    {
+        return Vec::new();
+    }
+    let Some(output) = grok_windows_output("wsl.exe", &["--list", "--quiet", "--running"]).await
+    else {
+        return Vec::new();
+    };
+    let text = if output.contains(&0) || output.starts_with(&[0xff, 0xfe]) {
+        let units: Vec<u16> = output
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(&output).to_string()
+    };
+    text.lines()
+        .map(|line| line.replace('\0', "").trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+async fn resolve_grok_credential(
+    env: &HashMap<String, String>,
+    explicit: Option<&str>,
+) -> Option<GrokCredential> {
+    if let Some(credential) = explicit_grok_credential(env, explicit) {
+        return Some(credential);
+    }
+    let home = grok_home(env);
+    if env.contains_key("GROK_HOME") || !cfg!(windows) {
+        return read_grok_auth_json(&home);
+    }
+    #[cfg(windows)]
+    {
+        let mut candidates = vec![(home.clone(), false)];
+        for distro in grok_running_wsl_distros().await {
+            let root = format!("\\\\wsl$\\{distro}\\home");
+            if let Ok(users) = std::fs::read_dir(&root) {
+                for user in users.flatten() {
+                    candidates.push((
+                        std::path::PathBuf::from(format!(
+                            "{}\\{}\\.grok",
+                            root,
+                            user.file_name().to_string_lossy()
+                        )),
+                        true,
+                    ));
+                }
+            }
+            candidates.push((
+                std::path::PathBuf::from(format!("\\\\wsl$\\{distro}\\root\\.grok")),
+                true,
+            ));
+        }
+        let mut ranked = Vec::new();
+        for (candidate, wsl) in candidates {
+            if let Ok(metadata) = std::fs::metadata(candidate.join("auth.json")) {
+                ranked.push((candidate, wsl, metadata.modified().ok()));
+            }
+        }
+        ranked.sort_by(|left, right| right.2.cmp(&left.2));
+        for (candidate, wsl, _) in ranked {
+            if let Some(mut credential) = read_grok_auth_json(&candidate) {
+                credential.wsl = wsl;
+                return Some(credential);
+            }
+        }
+        return None;
+    }
+    #[cfg(not(windows))]
+    read_grok_auth_json(&home)
+}
+
+fn grok_number_or_null(value: Option<&Value>) -> Option<f64> {
+    let value = value?;
+    if value.is_null() || value.as_str() == Some("") {
+        return None;
+    }
+    if let Some(object) = value.as_object()
+        && object.contains_key("val")
+    {
+        return grok_number_or_null(object.get("val"));
+    }
+    let number = jssemantics::to_number(value);
+    number.is_finite().then_some(number)
+}
+
+fn grok_iso_reset(value: Option<&Value>) -> Option<String> {
+    let text = value?.as_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let ms = jssemantics::parse_lenient_date_ms(text)?;
+    (ms > 0).then(|| crate::runtime::iso_from_ms(ms))
+}
+
+fn grok_date_ms(value: Option<&Value>) -> Option<f64> {
+    jssemantics::parse_lenient_date_ms(&grok_iso_reset(value)?).map(|ms| ms as f64)
+}
+
+fn grok_cycle_minutes(start: Option<&Value>, end: Option<&Value>) -> Option<f64> {
+    let start = grok_date_ms(start)?;
+    let end = grok_date_ms(end)?;
+    (end > start).then(|| ((end - start) / 60_000.0).round())
+}
+
+fn grok_window_label(minutes: Option<f64>) -> &'static str {
+    let Some(minutes) = minutes.filter(|minutes| minutes.is_finite() && *minutes > 0.0) else {
+        return "Monthly";
+    };
+    let days = (minutes / 1440.0).round();
+    if (4.0..=12.0).contains(&days) {
+        "Weekly"
+    } else if (20.0..=45.0).contains(&days) {
+        "Monthly"
+    } else {
+        "Billing"
+    }
+}
+
+fn grok_build_window(
+    label: &str,
+    used: Option<f64>,
+    limit: Option<f64>,
+    resets_at: Option<String>,
+    minutes: Option<f64>,
+) -> Option<Value> {
+    let (used, limit) = (used?, limit?);
+    if !used.is_finite() || !limit.is_finite() || limit <= 0.0 {
+        return None;
+    }
+    Some(json!({
+        "kind": "billing",
+        "label": label,
+        "usedPercent": (used / limit * 100.0).clamp(0.0, 100.0),
+        "resetsAt": resets_at,
+        "windowMinutes": minutes,
+        "showMeter": true
+    }))
+}
+
+fn parse_grok_billing(body: &Value) -> Result<Vec<Value>, ()> {
+    let config = body
+        .get("config")
+        .filter(|value| value.is_object())
+        .unwrap_or(body);
+    if !config.is_object() {
+        return Err(());
+    }
+    let credit_percent = grok_number_or_null(
+        config
+            .get("creditUsagePercent")
+            .or_else(|| config.get("credit_usage_percent")),
+    );
+    let period = config
+        .get("currentPeriod")
+        .filter(|value| value.is_object())
+        .or_else(|| {
+            config
+                .get("current_period")
+                .filter(|value| value.is_object())
+        });
+    if let Some(percent) = credit_percent {
+        let start = period.and_then(|period| {
+            period
+                .get("start")
+                .or_else(|| period.get("billingPeriodStart"))
+        });
+        let end =
+            period.and_then(|period| period.get("end").or_else(|| period.get("billingPeriodEnd")));
+        let minutes = grok_cycle_minutes(start, end);
+        let period_type = period
+            .and_then(|period| {
+                period
+                    .get("type")
+                    .or_else(|| period.get("period_type"))
+                    .or_else(|| period.get("periodType"))
+            })
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_uppercase();
+        let label = if period_type.contains("WEEK") {
+            "Weekly"
+        } else if period_type.contains("MONTH") {
+            "Monthly"
+        } else {
+            grok_window_label(minutes)
+        };
+        if let Some(window) = grok_build_window(
+            label,
+            Some(percent),
+            Some(100.0),
+            grok_iso_reset(end),
+            minutes,
+        ) {
+            return Ok(vec![window]);
+        }
+    }
+    let usage = config.get("usage").filter(|value| value.is_object());
+    let used = grok_number_or_null(
+        config
+            .get("used")
+            .or_else(|| config.get("totalUsed"))
+            .or_else(|| usage.and_then(|usage| usage.get("totalUsed")))
+            .or_else(|| usage.and_then(|usage| usage.get("includedUsed"))),
+    );
+    let monthly_limit = grok_number_or_null(config.get("monthlyLimit"));
+    let cycle = config.get("billingCycle").filter(|value| value.is_object());
+    let start = config
+        .get("billingPeriodStart")
+        .or_else(|| cycle.and_then(|cycle| cycle.get("billingPeriodStart")));
+    let end = config
+        .get("billingPeriodEnd")
+        .or_else(|| cycle.and_then(|cycle| cycle.get("billingPeriodEnd")));
+    let minutes = grok_cycle_minutes(start, end);
+    grok_build_window(
+        grok_window_label(minutes),
+        used,
+        monthly_limit,
+        grok_iso_reset(end),
+        minutes,
+    )
+    .map(|window| vec![window])
+    .ok_or(())
+}
+
+fn grok_data_frames(data: &[u8]) -> Vec<&[u8]> {
+    let mut frames = Vec::new();
+    let mut offset = 0usize;
+    while offset < data.len() {
+        if offset + 5 > data.len() {
+            return Vec::new();
+        }
+        let flags = data[offset];
+        let length = u32::from_be_bytes(data[offset + 1..offset + 5].try_into().unwrap()) as usize;
+        let end = offset + 5 + length;
+        if end > data.len() {
+            return Vec::new();
+        }
+        if flags & 0x80 == 0 {
+            frames.push(&data[offset + 5..end]);
+        }
+        offset = end;
+    }
+    frames
+}
+
+fn grok_trailer_fields(data: &[u8]) -> HashMap<String, String> {
+    let mut fields = HashMap::new();
+    let mut offset = 0usize;
+    while offset + 5 <= data.len() {
+        let flags = data[offset];
+        let length = u32::from_be_bytes(data[offset + 1..offset + 5].try_into().unwrap()) as usize;
+        let end = offset + 5 + length;
+        if end > data.len() {
+            break;
+        }
+        if flags & 0x80 != 0 {
+            for line in String::from_utf8_lossy(&data[offset + 5..end]).split(['\r', '\n']) {
+                if let Some((name, value)) = line.split_once(':')
+                    && !name.trim().is_empty()
+                {
+                    fields.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+                }
+            }
+        }
+        offset = end;
+    }
+    fields
+}
+
+fn grok_percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
+        {
+            out.push(high * 16 + low);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| String::from(value))
+}
+
+fn grok_grpc_status_error(fields: &HashMap<String, String>) -> Option<&'static str> {
+    let raw = fields.get("grpc-status")?;
+    if raw.is_empty() || raw == "0" {
+        return None;
+    }
+    let status = raw.parse::<u32>().unwrap_or(0);
+    let message = grok_percent_decode(fields.get("grpc-message").map(String::as_str).unwrap_or(""));
+    let lower = message.to_ascii_lowercase();
+    let auth = status == 16
+        || (status == 7
+            && (lower.contains("bad-credentials")
+                || lower.contains("unauthenticated")
+                || (lower.contains("oauth2") && lower.contains("could not be validated"))
+                || (lower.contains("access token")
+                    && (lower.contains("invalid")
+                        || lower.contains("expired")
+                        || lower.contains("could not be validated")))));
+    Some(if auth { "unauthorized" } else { "unavailable" })
+}
+
+fn grok_proto_varint(bytes: &[u8], start: usize) -> Option<(u64, usize)> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    let mut offset = start;
+    while offset < bytes.len() && shift <= 63 {
+        let byte = bytes[offset];
+        value |= u64::from(byte & 0x7f) << shift;
+        offset += 1;
+        if byte & 0x80 == 0 {
+            return Some((value, offset));
+        }
+        shift += 7;
+    }
+    None
+}
+
+#[derive(Default)]
+struct GrokProtoScan {
+    fixed32: Vec<(Vec<u64>, f32, usize)>,
+    varint: Vec<(Vec<u64>, u64, usize)>,
+    order: usize,
+}
+
+fn scan_grok_proto(bytes: &[u8], depth: usize, path: &mut Vec<u64>, out: &mut GrokProtoScan) {
+    if bytes.is_empty() || depth > 8 {
+        return;
+    }
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let Some((key, after_key)) = grok_proto_varint(bytes, offset) else {
+            return;
+        };
+        offset = after_key;
+        let field = key / 8;
+        if field == 0 {
+            return;
+        }
+        path.push(field);
+        match key % 8 {
+            0 => {
+                let Some((value, after)) = grok_proto_varint(bytes, offset) else {
+                    path.pop();
+                    return;
+                };
+                out.varint.push((path.clone(), value, out.order));
+                out.order += 1;
+                offset = after;
+            }
+            1 => {
+                if offset + 8 > bytes.len() {
+                    path.pop();
+                    return;
+                }
+                offset += 8;
+            }
+            2 => {
+                let Some((length, after)) = grok_proto_varint(bytes, offset) else {
+                    path.pop();
+                    return;
+                };
+                offset = after;
+                let end = offset.saturating_add(length as usize);
+                if end > bytes.len() {
+                    path.pop();
+                    return;
+                }
+                scan_grok_proto(&bytes[offset..end], depth + 1, path, out);
+                offset = end;
+            }
+            5 => {
+                if offset + 4 > bytes.len() {
+                    path.pop();
+                    return;
+                }
+                out.fixed32.push((
+                    path.clone(),
+                    f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()),
+                    out.order,
+                ));
+                out.order += 1;
+                offset += 4;
+            }
+            _ => {
+                path.pop();
+                return;
+            }
+        }
+        path.pop();
+    }
+}
+
+fn proto_path(path: &[u64]) -> String {
+    path.iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn parse_grok_grpc_web_billing(data: &[u8], now_ms: f64) -> Result<Vec<Value>, ()> {
+    let mut scan = GrokProtoScan::default();
+    let frames = grok_data_frames(data);
+    let payloads: Vec<&[u8]> = if frames.is_empty()
+        && data
+            .first()
+            .is_some_and(|first| first >> 3 > 0 && matches!(first & 7, 0 | 1 | 2 | 5))
+    {
+        vec![data]
+    } else {
+        frames
+    };
+    if payloads.is_empty() {
+        return Err(());
+    }
+    for payload in payloads {
+        scan_grok_proto(payload, 0, &mut Vec::new(), &mut scan);
+    }
+    let percent_field = scan
+        .fixed32
+        .iter()
+        .filter(|(path, value, _)| {
+            path.last() == Some(&1) && value.is_finite() && *value >= 0.0 && *value <= 100.0
+        })
+        .min_by(|left, right| left.0.len().cmp(&right.0.len()).then(left.2.cmp(&right.2)));
+    let timestamps: Vec<(Vec<u64>, f64, usize)> = scan
+        .varint
+        .iter()
+        .filter(|(_, value, _)| (1_700_000_000..=2_100_000_000).contains(value))
+        .map(|(path, value, order)| (path.clone(), *value as f64 * 1000.0, *order))
+        .collect();
+    let future: Vec<_> = timestamps
+        .iter()
+        .filter(|(_, ms, _)| *ms > now_ms)
+        .collect();
+    let preferred_start = timestamps
+        .iter()
+        .filter(|(path, _, _)| proto_path(path) == "1.4.1")
+        .max_by(|left, right| left.1.total_cmp(&right.1));
+    let preferred_reset = future
+        .iter()
+        .filter(|(path, _, _)| proto_path(path) == "1.5.1")
+        .min_by(|left, right| left.1.total_cmp(&right.1))
+        .or_else(|| {
+            future
+                .iter()
+                .min_by(|left, right| left.1.total_cmp(&right.1))
+        });
+    let has_usage_period = scan.varint.iter().any(|(path, value, _)| {
+        let key = proto_path(path);
+        key.starts_with("1.6") || (key == "1.8.1" && (*value == 1 || *value == 2))
+    });
+    let percent = percent_field
+        .map(|(_, value, _)| f64::from(*value))
+        .or_else(|| {
+            (scan.fixed32.is_empty() && preferred_reset.is_some() && has_usage_period)
+                .then_some(0.0)
+        });
+    let Some(percent) = percent else {
+        return Err(());
+    };
+    let reset_ms = preferred_reset.map(|(_, ms, _)| *ms);
+    let minutes = match (preferred_start, reset_ms) {
+        (Some((_, start, _)), Some(reset)) if reset > *start => {
+            Some(((reset - start) / 60_000.0).round())
+        }
+        _ => None,
+    };
+    let until_reset = reset_ms.map(|ms| ((ms - now_ms) / 60_000.0).round());
+    Ok(vec![
+        grok_build_window(
+            grok_window_label(minutes.or(until_reset)),
+            Some(percent),
+            Some(100.0),
+            reset_ms.map(|ms| crate::runtime::iso_from_ms(ms as i64)),
+            minutes,
+        )
+        .ok_or(())?,
+    ])
+}
+
+fn grok_base64url_decode(text: &str) -> Option<Vec<u8>> {
+    if !text
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for byte in text.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            _ => 63,
+        };
+        acc = (acc << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn grok_account_key(credential: &GrokCredential) -> String {
+    let parts: Vec<&str> = credential.token.split('.').collect();
+    if parts.len() == 3
+        && let (Some(header_raw), Some(claims_raw)) = (
+            grok_base64url_decode(parts[0]),
+            grok_base64url_decode(parts[1]),
+        )
+        && let (Ok(header), Ok(claims)) = (
+            serde_json::from_slice::<Value>(&header_raw),
+            serde_json::from_slice::<Value>(&claims_raw),
+        )
+    {
+        let alg = header.get("alg").and_then(Value::as_str).unwrap_or("");
+        let iss = claims.get("iss").and_then(Value::as_str).unwrap_or("");
+        let sub = claims.get("sub").and_then(Value::as_str).unwrap_or("");
+        if header.is_object()
+            && !header.is_array()
+            && !alg.trim().is_empty()
+            && alg == alg.trim()
+            && alg != "none"
+            && iss == "https://auth.x.ai"
+            && !sub.trim().is_empty()
+            && sub == sub.trim()
+        {
+            return hash_key(&["grok", "oidc", iss, sub]);
+        }
+    }
+    hash_key(&["grok", &credential.token])
+}
+
+#[derive(Debug)]
+enum GrokRpcOutcome {
+    Result(Value),
+    Status(&'static str),
+    Cancelled,
+}
+
+fn grok_path_env(env: &HashMap<String, String>, explicit_command: bool) -> HashMap<String, String> {
+    if explicit_command {
+        return env.clone();
+    }
+    let windows = cfg!(windows);
+    let delimiter = if windows { ";" } else { ":" };
+    let keys: Vec<String> = env
+        .keys()
+        .filter(|key| {
+            if windows {
+                key.eq_ignore_ascii_case("path")
+            } else {
+                key.as_str() == "PATH"
+            }
+        })
+        .cloned()
+        .collect();
+    let key = keys
+        .first()
+        .cloned()
+        .unwrap_or_else(|| String::from("PATH"));
+    let current = keys
+        .first()
+        .and_then(|key| env.get(key))
+        .cloned()
+        .unwrap_or_else(|| {
+            if windows {
+                std::env::var("PATH").unwrap_or_default()
+            } else {
+                String::from("/usr/bin:/bin")
+            }
+        });
+    let home = if windows {
+        env.get("USERPROFILE").or_else(|| env.get("HOME"))
+    } else {
+        env.get("HOME")
+    };
+    let mut hints = Vec::new();
+    if let Some(home) = home.filter(|home| !home.is_empty()) {
+        hints.push(format!("{home}/.grok/bin"));
+        hints.push(format!("{home}/.local/bin"));
+    }
+    if !windows {
+        hints.push(String::from("/opt/homebrew/bin"));
+        hints.push(String::from("/usr/local/bin"));
+    }
+    let mut child = env.clone();
+    for key in keys {
+        child.remove(&key);
+    }
+    let mut parts = vec![current];
+    for hint in hints {
+        if !parts.contains(&hint) {
+            parts.push(hint);
+        }
+    }
+    child.insert(key, parts.join(delimiter));
+    child
+}
+
+async fn grok_write_json_line(
+    stdin: &mut tokio::process::ChildStdin,
+    value: Value,
+) -> Result<(), ()> {
+    use tokio::io::AsyncWriteExt;
+    let mut raw = serde_json::to_string(&value).map_err(|_| ())?;
+    raw.push('\n');
+    stdin.write_all(raw.as_bytes()).await.map_err(|_| ())?;
+    stdin.flush().await.map_err(|_| ())
+}
+
+fn resolve_grok_rpc_command(command: &str, env: &HashMap<String, String>) -> String {
+    if command.contains('/')
+        || command.contains('\\')
+        || std::path::Path::new(command).is_absolute()
+    {
+        return String::from(command);
+    }
+    let windows = cfg!(windows);
+    let delimiter = if windows { ';' } else { ':' };
+    let path = env
+        .iter()
+        .find(|(key, _)| {
+            if windows {
+                key.eq_ignore_ascii_case("path")
+            } else {
+                key.as_str() == "PATH"
+            }
+        })
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("");
+    for directory in path.split(delimiter) {
+        let root = if directory.is_empty() {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        } else {
+            std::path::PathBuf::from(directory)
+        };
+        let names: Vec<String> = if windows && !command.to_ascii_lowercase().ends_with(".exe") {
+            vec![String::from(command), format!("{command}.exe")]
+        } else {
+            vec![String::from(command)]
+        };
+        for name in names {
+            let candidate = root.join(name);
+            let Ok(metadata) = std::fs::metadata(&candidate) else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o111 == 0 {
+                    continue;
+                }
+            }
+            return candidate.to_string_lossy().to_string();
+        }
+    }
+    String::from(command)
+}
+
+async fn run_grok_rpc_billing(
+    command: &str,
+    args: &[String],
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> GrokRpcOutcome {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    if context.cancel.is_cancelled() {
+        return GrokRpcOutcome::Cancelled;
+    }
+    let resolved_command = resolve_grok_rpc_command(command, env);
+    let mut builder = tokio::process::Command::new(resolved_command);
+    builder
+        .args(args)
+        .env_clear()
+        .envs(env.iter())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = match builder.spawn() {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return GrokRpcOutcome::Status("notConfigured");
+        }
+        Err(_) => return GrokRpcOutcome::Status("unavailable"),
+    };
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return GrokRpcOutcome::Status("unavailable");
+    };
+    let initialize = json!({
+        "jsonrpc":"2.0","id":1,"method":"initialize",
+        "params":{"protocolVersion":"1","clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}
+    });
+    if grok_write_json_line(&mut stdin, initialize).await.is_err() {
+        let _ = child.kill().await;
+        return GrokRpcOutcome::Status("unavailable");
+    }
+    let mut lines = BufReader::new(stdout).lines();
+    let timeout = tokio::time::sleep(std::time::Duration::from_millis(timeout_ms));
+    tokio::pin!(timeout);
+    let mut initialized = false;
+    let outcome = loop {
+        tokio::select! {
+            () = context.cancel.cancelled() => break GrokRpcOutcome::Cancelled,
+            _ = &mut timeout => break GrokRpcOutcome::Status("unavailable"),
+            line = lines.next_line() => {
+                let Ok(Some(line)) = line else { break GrokRpcOutcome::Status("unavailable") };
+                let trimmed = line.trim();
+                if trimmed.is_empty() { continue }
+                let Ok(message) = serde_json::from_str::<Value>(trimmed) else { continue };
+                let id = message.get("id").and_then(Value::as_i64);
+                if id != Some(1) && id != Some(2) { continue }
+                if let Some(error) = message.get("error").filter(|error| error.is_object()) {
+                    let text = error.get("message").and_then(Value::as_str).unwrap_or("Grok RPC request failed").to_ascii_lowercase();
+                    break GrokRpcOutcome::Status(if text.contains("authentication required") || text.contains("grok login") || text.contains("not authenticated") { "unauthorized" } else { "unavailable" });
+                }
+                if id == Some(1) && !initialized {
+                    initialized = true;
+                    let billing = json!({"jsonrpc":"2.0","id":2,"method":"x.ai/billing","params":{}});
+                    if grok_write_json_line(&mut stdin, billing).await.is_err() {
+                        break GrokRpcOutcome::Status("unavailable");
+                    }
+                    continue;
+                }
+                if id == Some(2) {
+                    if let Some(result) = message.get("result").filter(|result| result.is_object()) {
+                        break GrokRpcOutcome::Result(result.clone());
+                    }
+                    break GrokRpcOutcome::Status("unavailable");
+                }
+            }
+        }
+    };
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    outcome
+}
+
+#[derive(Debug)]
+enum GrokWebFailure {
+    Status(&'static str),
+    Transport { retryable: bool },
+    Timeout,
+    Cancelled,
+}
+
+fn grok_retryable_reqwest_error(error: &reqwest::Error) -> bool {
+    let mut source: Option<&dyn std::error::Error> = Some(error);
+    while let Some(error) = source {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::ConnectionAborted
+            );
+        }
+        source = error.source();
+    }
+    let message = error.to_string().to_ascii_lowercase();
+    !message.contains("refused")
+        && (message.contains("connection reset")
+            || message.contains("timed out")
+            || message.contains("socket disconnected"))
+}
+
+async fn grok_web_once(
+    http: &ProbeHttp,
+    grpc_url: &str,
+    token: &str,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<Vec<Value>, GrokWebFailure> {
+    let work = async {
+        let client = http
+            .client
+            .as_ref()
+            .map_err(|_| GrokWebFailure::Transport { retryable: false })?
+            .clone();
+        let response = tokio::select! {
+            () = context.cancel.cancelled() => return Err(GrokWebFailure::Cancelled),
+            result = client
+                .post(grpc_url)
+                .header("authorization", format!("Bearer {token}"))
+                .header("x-xai-token-auth", "xai-grok-cli")
+                .header("accept", "*/*")
+                .header("content-type", "application/grpc-web+proto")
+                .header("user-agent", "Grok Build")
+                .header("origin", "https://grok.com")
+                .header("referer", "https://grok.com/?_s=usage")
+                .header("x-grpc-web", "1")
+                .header("x-user-agent", "connect-es/2.1.1")
+                .body(vec![0u8; 5])
+                .send() => result.map_err(|error| GrokWebFailure::Transport { retryable: grok_retryable_reqwest_error(&error) })?,
+        };
+        if response.status().as_u16() >= 400
+            && let Some(raw) = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+            && let Some(delay_ms) = parse_retry_after_header(raw, wall_now_ms())
+        {
+            (context.report_retry_after)(delay_ms);
+        }
+        let status = response.status().as_u16();
+        if status == 401 || status == 403 {
+            return Err(GrokWebFailure::Status("unauthorized"));
+        }
+        if !(200..300).contains(&status) {
+            return Err(GrokWebFailure::Status("unavailable"));
+        }
+        let headers: HashMap<String, String> = response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .to_str()
+                    .ok()
+                    .map(|value| (name.as_str().to_ascii_lowercase(), String::from(value)))
+            })
+            .collect();
+        if let Some(status) = grok_grpc_status_error(&headers) {
+            return Err(GrokWebFailure::Status(status));
+        }
+        let bytes = tokio::select! {
+            () = context.cancel.cancelled() => return Err(GrokWebFailure::Cancelled),
+            result = response.bytes() => result.map_err(|error| GrokWebFailure::Transport { retryable: grok_retryable_reqwest_error(&error) })?,
+        };
+        if let Some(status) = grok_grpc_status_error(&grok_trailer_fields(&bytes)) {
+            return Err(GrokWebFailure::Status(status));
+        }
+        parse_grok_grpc_web_billing(&bytes, wall_now_ms())
+            .map_err(|_| GrokWebFailure::Status("unavailable"))
+    };
+    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), work)
+        .await
+        .map_err(|_| GrokWebFailure::Timeout)?
+}
+
+async fn grok_web_billing(
+    http: &ProbeHttp,
+    grpc_url: &str,
+    token: &str,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<Vec<Value>, GrokWebFailure> {
+    match grok_web_once(http, grpc_url, token, context, timeout_ms).await {
+        Err(GrokWebFailure::Transport { retryable: true }) => {
+            grok_web_once(http, grpc_url, token, context, timeout_ms).await
+        }
+        result => result,
+    }
+}
+
+fn normalized_grok_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed grok row must normalize")
+}
+
+fn finish_grok_row(mut row: Value) -> Value {
+    if let Some(windows) = row.get_mut("windows").and_then(Value::as_array_mut) {
+        for window in windows {
+            if let Some(object) = window.as_object_mut()
+                && !object.contains_key("productId")
+            {
+                object.insert(String::from("productId"), json!("grok"));
+            }
+        }
+    }
+    row
+}
+
+fn grok_row(
+    status: &str,
+    updated_at: &str,
+    source: &str,
+    detail: &str,
+    credential: Option<&GrokCredential>,
+    windows: Vec<Value>,
+) -> Value {
+    let mut input = Map::new();
+    input.insert(String::from("provider"), json!("grok"));
+    if let Some(credential) = credential.filter(|_| status == "ok") {
+        input.insert(
+            String::from("accountKey"),
+            json!(grok_account_key(credential)),
+        );
+        input.insert(String::from("accountLabel"), json!("SuperGrok"));
+        if !credential.email.is_empty() {
+            input.insert(String::from("accountEmail"), json!(credential.email));
+        }
+    }
+    input.insert(String::from("source"), json!(source));
+    if !detail.is_empty() {
+        input.insert(String::from("sourceDetail"), json!(detail));
+    }
+    input.insert(String::from("status"), json!(status));
+    input.insert(String::from("updatedAt"), json!(updated_at));
+    input.insert(String::from("windows"), json!(windows));
+    finish_grok_row(normalized_grok_row(Value::Object(input)))
+}
+
+async fn fetch_grok(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    grpc_url: String,
+    web_timeout_ms: u64,
+    rpc_timeout_ms: u64,
+) -> ProbeOutcome {
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    let explicit = request
+        .config
+        .get("grokBearerToken")
+        .and_then(Value::as_str);
+    let credential = resolve_grok_credential(&env, explicit).await;
+    if context.cancel.is_cancelled() {
+        return ProbeOutcome::Rows(vec![grok_row(
+            "unavailable",
+            &updated_at,
+            "web",
+            "",
+            None,
+            Vec::new(),
+        )]);
+    }
+    let try_rpc = credential.as_ref().is_some_and(|credential| {
+        env.get("GROK_AUTH")
+            .is_none_or(|value| value.trim().is_empty())
+            && !credential.wsl
+            && credential.source.starts_with("auth.json")
+    });
+    if try_rpc {
+        let explicit_command = clean_secret(
+            request
+                .config
+                .get("grokCommand")
+                .and_then(Value::as_str)
+                .or_else(|| env.get("GROK_CLI_PATH").map(String::as_str)),
+        );
+        let command = explicit_command
+            .clone()
+            .unwrap_or_else(|| String::from("grok"));
+        let args = request
+            .config
+            .get("grokRpcArgs")
+            .and_then(Value::as_array)
+            .filter(|args| !args.is_empty())
+            .map(|args| {
+                args.iter()
+                    .map(jssemantics::string_convert)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|| vec![String::from("agent"), String::from("stdio")]);
+        let child_env = grok_path_env(&env, explicit_command.is_some());
+        match run_grok_rpc_billing(&command, &args, &child_env, &context, rpc_timeout_ms).await {
+            GrokRpcOutcome::Result(body) => {
+                if let Ok(windows) = parse_grok_billing(&body) {
+                    return ProbeOutcome::Rows(vec![grok_row(
+                        "ok",
+                        &updated_at,
+                        "rpc",
+                        "cli",
+                        credential.as_ref(),
+                        windows,
+                    )]);
+                }
+            }
+            GrokRpcOutcome::Cancelled => {
+                return ProbeOutcome::Rows(vec![grok_row(
+                    "unavailable",
+                    &updated_at,
+                    "rpc",
+                    "cli",
+                    None,
+                    Vec::new(),
+                )]);
+            }
+            GrokRpcOutcome::Status(status) => {
+                if credential.is_none() || status == "unauthorized" {
+                    return ProbeOutcome::Rows(vec![grok_row(
+                        status,
+                        &updated_at,
+                        "rpc",
+                        "cli",
+                        None,
+                        Vec::new(),
+                    )]);
+                }
+            }
+        }
+    }
+    let Some(credential) = credential else {
+        return ProbeOutcome::Rows(vec![grok_row(
+            "notConfigured",
+            &updated_at,
+            "web",
+            "",
+            None,
+            Vec::new(),
+        )]);
+    };
+    match grok_web_billing(
+        &http,
+        &grpc_url,
+        &credential.token,
+        &context,
+        web_timeout_ms,
+    )
+    .await
+    {
+        Ok(windows) if !context.cancel.is_cancelled() => ProbeOutcome::Rows(vec![grok_row(
+            "ok",
+            &updated_at,
+            "web",
+            "credits-config",
+            Some(&credential),
+            windows,
+        )]),
+        Ok(_) => ProbeOutcome::Rows(vec![grok_row(
+            "unavailable",
+            &updated_at,
+            "web",
+            "",
+            None,
+            Vec::new(),
+        )]),
+        Err(GrokWebFailure::Status(status)) => ProbeOutcome::Rows(vec![grok_row(
+            status,
+            &updated_at,
+            "web",
+            "credits-config",
+            None,
+            Vec::new(),
+        )]),
+        Err(
+            GrokWebFailure::Transport { .. } | GrokWebFailure::Timeout | GrokWebFailure::Cancelled,
+        ) => ProbeOutcome::Rows(vec![grok_row(
+            "unavailable",
+            &updated_at,
+            "web",
+            "credits-config",
+            None,
+            Vec::new(),
+        )]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -26998,6 +28238,7 @@ mod tests {
         assert!(registry("cursor").is_some());
         assert!(registry("volcengine").is_some());
         assert!(registry("opencode").is_some());
+        assert!(registry("grok").is_some());
         assert!(registry("claude").is_none());
     }
 }

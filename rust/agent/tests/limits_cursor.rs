@@ -917,7 +917,7 @@ async fn out_of_range_plan_timestamps_stay_unknown_without_failing_account() {
 fn production_registry_dispatches_cursor_and_unported_providers_stay_missing() {
     let registry = production_registry();
     assert!(registry("cursor").is_some());
-    for provider in ["claude", "codex", "typesafe", "grok"] {
+    for provider in ["claude", "codex", "typesafe"] {
         assert!(
             registry(provider).is_none(),
             "{provider} must stay missing-fetcher"
