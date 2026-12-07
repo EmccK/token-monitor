@@ -169,6 +169,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
     let thirdparty = thirdparty_registry(env.clone());
     let cursor = cursor_registry(env.clone(), CursorEndpoints::production());
     let volcengine = volcengine_registry(env.clone(), VolcengineEndpoints::production());
+    let opencode = opencode_registry(env.clone(), String::from(OPENCODE_ORIGIN));
     let cline = cline_registry(env, String::from(CLINE_API_BASE));
     Arc::new(move |provider| {
         openrouter(provider)
@@ -196,6 +197,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| thirdparty(provider))
             .or_else(|| cursor(provider))
             .or_else(|| volcengine(provider))
+            .or_else(|| opencode(provider))
     })
 }
 
@@ -24126,6 +24128,2203 @@ async fn fetch_volcengine(
     }
 }
 
+// ---- OpenCode ---------------------------------------------------------------
+//
+// Headless port of src/shared/providers/opencode/{limits,goApi,goLimits,web,console}.js.
+// The GUI profile editor is outside the headless injection surface; ambient
+// auth.json / OPENCODE_AUTH_CONTENT, cookie lanes and the opt-in local SQLite
+// ledger are reproduced here.
+
+const OPENCODE_ORIGIN: &str = "https://opencode.ai";
+const OPENCODE_FETCH_TIMEOUT_MS: u64 = 12_000;
+const OPENCODE_PROFILE_TIMEOUT_MS: u64 = 15_000;
+const OPENCODE_WORKSPACES_SERVER_ID: &str =
+    "def39973159c7f0483d8793a822b8dbb10d067e12c65455fcb4608459ba0234f";
+const OPENCODE_SUBSCRIPTION_SERVER_ID: &str =
+    "7abeebee372f304e050aaaf92be863f4a86490e382f8c79db68fd94040d691b4";
+const OPENCODE_SESSION_MS: f64 = 5.0 * 60.0 * 60.0 * 1000.0;
+const OPENCODE_WEEK_MS: f64 = 7.0 * 24.0 * 60.0 * 60.0 * 1000.0;
+
+#[derive(Clone)]
+struct OpenCodeEndpoints {
+    origin: String,
+}
+
+impl OpenCodeEndpoints {
+    fn usage(&self) -> String {
+        format!("{}/zen/go/v1/usage", self.origin)
+    }
+    fn console(&self, path: &str) -> String {
+        format!("{}/console/api/{path}", self.origin)
+    }
+    fn server(&self) -> String {
+        format!("{}/_server", self.origin)
+    }
+    fn go_page(&self, workspace: &str) -> String {
+        format!("{}/workspace/{workspace}/go", self.origin)
+    }
+    fn billing_page(&self, workspace: &str) -> String {
+        format!("{}/workspace/{workspace}/billing", self.origin)
+    }
+}
+
+#[derive(Clone)]
+struct OpenCodeHttp {
+    proxied_follow: ProbeHttp,
+    direct_follow: ProbeHttp,
+    direct_manual: ProbeHttp,
+}
+
+/// Endpoint-injectable construction used by the local HTTP fixture tests.
+/// Production uses the constant origin above; this is not a user-facing override.
+pub fn opencode_registry(env: HashMap<String, String>, origin: String) -> LimitsFetcherRegistry {
+    opencode_registry_with_timeouts(
+        env,
+        origin,
+        OPENCODE_FETCH_TIMEOUT_MS,
+        OPENCODE_PROFILE_TIMEOUT_MS,
+    )
+}
+
+pub fn opencode_registry_with_timeouts(
+    env: HashMap<String, String>,
+    origin: String,
+    fetch_timeout_ms: u64,
+    profile_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = OpenCodeHttp {
+        proxied_follow: ProbeHttp::new(&env),
+        direct_follow: ProbeHttp::direct_follow_redirect(),
+        direct_manual: ProbeHttp::direct_no_redirect(),
+    };
+    let endpoints = OpenCodeEndpoints { origin };
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let endpoints = endpoints.clone();
+        Box::pin(async move {
+            fetch_opencode(
+                request,
+                context,
+                env,
+                http,
+                endpoints,
+                fetch_timeout_ms,
+                profile_timeout_ms,
+            )
+            .await
+        })
+    });
+    registry_from_fetchers(vec![("opencode", fetcher)])
+}
+
+fn normalized_opencode_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed opencode row must normalize")
+}
+
+fn opencode_iso(ms: f64) -> String {
+    crate::runtime::iso_from_ms(ms as i64)
+}
+
+fn opencode_number(value: Option<&Value>) -> Option<f64> {
+    finite_number(value)
+}
+
+fn opencode_round1(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
+}
+
+fn opencode_window(
+    kind: &str,
+    used_percent: f64,
+    resets_at: Option<String>,
+    window_minutes: f64,
+) -> Value {
+    json!({
+        "kind": kind,
+        "usedPercent": number_json(used_percent.clamp(0.0, 100.0)),
+        "used": Value::Null,
+        "limit": Value::Null,
+        "resetsAt": resets_at,
+        "windowMinutes": number_json(window_minutes)
+    })
+}
+
+fn opencode_tag_windows(windows: &[Value], source: &str, product: &str) -> Vec<Value> {
+    windows
+        .iter()
+        .cloned()
+        .map(|mut window| {
+            if let Some(object) = window.as_object_mut() {
+                object.insert(String::from("source"), json!(source));
+                object.insert(String::from("productId"), json!(product));
+            }
+            window
+        })
+        .collect()
+}
+
+fn opencode_window_key(window: &Value) -> String {
+    [
+        window.get("kind").and_then(Value::as_str).unwrap_or(""),
+        window.get("metric").and_then(Value::as_str).unwrap_or(""),
+        window.get("label").and_then(Value::as_str).unwrap_or(""),
+    ]
+    .join(":")
+}
+
+fn opencode_supplemental_zen_windows(taken: &[Value], zen: &OpenCodeSourceProbe) -> Vec<Value> {
+    let keys: HashSet<String> = taken.iter().map(opencode_window_key).collect();
+    zen.windows
+        .iter()
+        .filter(|window| {
+            let key = opencode_window_key(window);
+            key.is_empty() || !keys.contains(&key)
+        })
+        .cloned()
+        .collect()
+}
+
+fn opencode_balance_window(balance: Option<f64>) -> Option<Value> {
+    balance.filter(|value| value.is_finite()).map(|value| {
+        json!({
+            "kind":"billing",
+            "metric":"credits",
+            "productId":"zen",
+            "label":"Balance",
+            "remaining":number_json(value),
+            "currency":"USD",
+            "showMeter":false
+        })
+    })
+}
+
+fn opencode_sha256_hex(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+fn opencode_go_identity(api_key: &str) -> String {
+    format!("go-api:{}", opencode_sha256_hex(api_key))
+}
+
+fn opencode_cookie_account_key(cookie: &str) -> String {
+    if cookie.is_empty() {
+        return String::new();
+    }
+    let short = &opencode_sha256_hex(cookie)[..12];
+    hash_key(&["opencode", &format!("cookie:{short}")])
+}
+
+fn opencode_data_dir(env: &HashMap<String, String>) -> String {
+    if let Some(xdg) = env.get("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+        return std::path::Path::new(xdg)
+            .join("opencode")
+            .to_string_lossy()
+            .into_owned();
+    }
+    let home = env
+        .get("HOME")
+        .or_else(|| env.get("USERPROFILE"))
+        .cloned()
+        .or_else(|| std::env::var("HOME").ok())
+        .unwrap_or_default();
+    std::path::Path::new(&home)
+        .join(".local/share/opencode")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn opencode_read_go_api_key(env: &HashMap<String, String>) -> String {
+    if let Some(explicit) = clean_secret(
+        env.get("TOKEN_MONITOR_OPENCODE_API_KEY")
+            .map(String::as_str),
+    ) {
+        return explicit;
+    }
+    let inline = env
+        .get("OPENCODE_AUTH_CONTENT")
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default();
+    if !inline.is_empty()
+        && let Ok(document) = serde_json::from_str::<Value>(&inline)
+    {
+        let entry = document.get("opencode-go");
+        let type_text = entry
+            .and_then(|entry| entry.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if entry.is_some() && (type_text.is_empty() || type_text == "api") {
+            return entry
+                .and_then(|entry| entry.get("key"))
+                .and_then(Value::as_str)
+                .and_then(|key| clean_secret(Some(key)))
+                .unwrap_or_default();
+        }
+        return String::new();
+    }
+    let path = std::path::Path::new(&opencode_data_dir(env)).join("auth.json");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let Ok(document) = serde_json::from_str::<Value>(&raw) else {
+        return String::new();
+    };
+    let Some(entry) = document.get("opencode-go") else {
+        return String::new();
+    };
+    if entry.get("type").and_then(Value::as_str) != Some("api") {
+        return String::new();
+    }
+    entry
+        .get("key")
+        .and_then(Value::as_str)
+        .and_then(|key| clean_secret(Some(key)))
+        .unwrap_or_default()
+}
+
+fn opencode_is_db_filename(name: &str) -> bool {
+    if !name.ends_with(".db") {
+        return false;
+    }
+    let stem = &name[..name.len() - 3];
+    if stem == "opencode" {
+        return true;
+    }
+    stem.strip_prefix("opencode-").is_some_and(|channel| {
+        !channel.is_empty()
+            && channel
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+    })
+}
+
+fn opencode_db_paths(env: &HashMap<String, String>) -> Vec<String> {
+    let override_path = env
+        .get("OPENCODE_DB")
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default();
+    if !override_path.is_empty()
+        && std::fs::metadata(&override_path).is_ok_and(|metadata| metadata.is_file())
+    {
+        return vec![override_path];
+    }
+    let directory = opencode_data_dir(env);
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| opencode_is_db_filename(name))
+        .collect();
+    names.sort();
+    names
+        .into_iter()
+        .map(|name| {
+            std::path::Path::new(&directory)
+                .join(name)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+struct OpenCodeLocalRow {
+    created_ms: f64,
+    cost: f64,
+}
+
+fn opencode_read_local_rows(path: &str) -> Result<Vec<OpenCodeLocalRow>, ()> {
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|_| ())?;
+    db.execute_batch("PRAGMA busy_timeout = 250")
+        .map_err(|_| ())?;
+    let mut statement = db
+        .prepare(
+            "SELECT CAST(COALESCE(json_extract(data,'$.time.created'), time_created) AS INTEGER) AS createdMs, CAST(json_extract(data,'$.cost') AS REAL) AS cost FROM message WHERE json_valid(data) AND json_extract(data,'$.providerID') = 'opencode-go' AND json_extract(data,'$.role') = 'assistant' AND json_type(data,'$.cost') IN ('integer','real')",
+        )
+        .map_err(|_| ())?;
+    let rows = statement
+        .query_map([], |row| Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?)))
+        .map_err(|_| ())?
+        .filter_map(Result::ok)
+        .filter(|(created, cost)| {
+            created.is_finite() && *created > 0.0 && cost.is_finite() && *cost >= 0.0
+        })
+        .map(|(created_ms, cost)| OpenCodeLocalRow { created_ms, cost })
+        .collect();
+    Ok(rows)
+}
+
+fn opencode_utc_parts(ms: f64) -> (i32, u32, u32, u32) {
+    let zoned = jiff::Timestamp::from_millisecond(ms as i64)
+        .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+        .to_zoned(jiff::tz::TimeZone::UTC);
+    let date = zoned.date();
+    (
+        date.year().into(),
+        date.month() as u32,
+        date.day() as u32,
+        zoned.weekday().to_monday_zero_offset() as u32,
+    )
+}
+
+fn opencode_utc_ms(
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    milli: u32,
+) -> f64 {
+    jiff::civil::datetime(
+        year as i16,
+        month as i8,
+        day as i8,
+        hour as i8,
+        minute as i8,
+        second as i8,
+        (milli * 1_000_000) as i32,
+    )
+    .to_zoned(jiff::tz::TimeZone::UTC)
+    .map(|zoned| zoned.timestamp().as_millisecond() as f64)
+    .unwrap_or(0.0)
+}
+
+fn opencode_days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        _ => 28,
+    }
+}
+
+fn opencode_month_bounds(now_ms: f64, anchor_ms: Option<f64>) -> (f64, f64) {
+    let (year, month, _, _) = opencode_utc_parts(now_ms);
+    let Some(anchor) = anchor_ms else {
+        let start = opencode_utc_ms(year, month, 1, 0, 0, 0, 0);
+        let (ny, nm) = if month == 12 {
+            (year + 1, 1)
+        } else {
+            (year, month + 1)
+        };
+        return (start, opencode_utc_ms(ny, nm, 1, 0, 0, 0, 0));
+    };
+    let zoned = jiff::Timestamp::from_millisecond(anchor as i64)
+        .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+        .to_zoned(jiff::tz::TimeZone::UTC);
+    let dt = zoned.datetime();
+    let anchored = |year: i32, month: u32| {
+        let day = (dt.day() as u32).min(opencode_days_in_month(year, month));
+        opencode_utc_ms(
+            year,
+            month,
+            day,
+            dt.hour() as u32,
+            dt.minute() as u32,
+            dt.second() as u32,
+            dt.millisecond() as u32,
+        )
+    };
+    let mut start = anchored(year, month);
+    let (mut end_year, mut end_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    if start > now_ms {
+        let (py, pm) = if month == 1 {
+            (year - 1, 12)
+        } else {
+            (year, month - 1)
+        };
+        start = anchored(py, pm);
+        end_year = year;
+        end_month = month;
+    }
+    (start, anchored(end_year, end_month))
+}
+
+fn opencode_collect_go_local(env: &HashMap<String, String>, now_ms: f64) -> OpenCodeSourceProbe {
+    let paths = opencode_db_paths(env);
+    if paths.is_empty() {
+        return OpenCodeSourceProbe::empty("notConfigured");
+    }
+    let mut rows = Vec::new();
+    let mut read = false;
+    for path in &paths {
+        if let Ok(mut part) = opencode_read_local_rows(path) {
+            rows.append(&mut part);
+            read = true;
+        }
+    }
+    if !read {
+        return OpenCodeSourceProbe::empty("unavailable");
+    }
+    if rows.is_empty() {
+        return OpenCodeSourceProbe::empty("notConfigured");
+    }
+    let limits = env
+        .get("TOKEN_MONITOR_OPENCODE_GO_LIMITS")
+        .and_then(|raw| {
+            let parts: Vec<f64> = raw
+                .split(',')
+                .filter_map(|part| part.trim().parse::<f64>().ok())
+                .collect();
+            (parts.len() == 3 && parts.iter().all(|n| n.is_finite() && *n > 0.0))
+                .then_some((parts[0], parts[1], parts[2]))
+        })
+        .unwrap_or((12.0, 30.0, 60.0));
+    let earliest = rows
+        .iter()
+        .map(|row| row.created_ms)
+        .fold(f64::INFINITY, f64::min);
+    let session_start = now_ms - OPENCODE_SESSION_MS;
+    let (year, month, day, weekday) = opencode_utc_parts(now_ms);
+    let _ = (year, month, day);
+    let midnight = {
+        let zoned = jiff::Timestamp::from_millisecond(now_ms as i64)
+            .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+            .to_zoned(jiff::tz::TimeZone::UTC);
+        let date = zoned.date();
+        opencode_utc_ms(
+            date.year().into(),
+            date.month() as u32,
+            date.day() as u32,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    let week_start = midnight - weekday as f64 * 86_400_000.0;
+    let (month_start, month_end) =
+        opencode_month_bounds(now_ms, earliest.is_finite().then_some(earliest));
+    let sum = |start: f64, end: f64| {
+        rows.iter()
+            .filter(|row| row.created_ms >= start && row.created_ms < end)
+            .map(|row| row.cost)
+            .sum::<f64>()
+    };
+    let session_oldest = rows
+        .iter()
+        .filter(|row| row.created_ms >= session_start && row.created_ms < now_ms)
+        .map(|row| row.created_ms)
+        .fold(now_ms, f64::min);
+    let make = |kind: &str, used: f64, limit: f64, reset: f64, minutes: f64| {
+        json!({
+            "kind": kind,
+            "used": number_json(opencode_round1(used)),
+            "limit": number_json(limit),
+            "usedPercent": if limit > 0.0 { number_json(opencode_round1((used / limit * 100.0).clamp(0.0, 100.0))) } else { Value::Null },
+            "resetsAt": opencode_iso(reset),
+            "windowMinutes": number_json(minutes)
+        })
+    };
+    let windows = vec![
+        make(
+            "session",
+            sum(session_start, now_ms),
+            limits.0,
+            session_oldest + OPENCODE_SESSION_MS,
+            300.0,
+        ),
+        make(
+            "weekly",
+            sum(week_start, week_start + OPENCODE_WEEK_MS),
+            limits.1,
+            week_start + OPENCODE_WEEK_MS,
+            10080.0,
+        ),
+        make(
+            "monthly",
+            sum(month_start, month_end),
+            limits.2,
+            month_end,
+            ((month_end - month_start) / 60_000.0).round(),
+        ),
+    ];
+    OpenCodeSourceProbe {
+        status: String::from("ok"),
+        windows,
+        workspace_id: String::new(),
+        balance_usd: None,
+        entitled: None,
+        identity: format!("opencode-go:{}", paths[0]),
+    }
+}
+
+#[derive(Clone)]
+struct OpenCodeSourceProbe {
+    status: String,
+    windows: Vec<Value>,
+    workspace_id: String,
+    balance_usd: Option<f64>,
+    entitled: Option<bool>,
+    identity: String,
+}
+
+impl OpenCodeSourceProbe {
+    fn empty(status: &str) -> Self {
+        Self {
+            status: String::from(status),
+            windows: Vec::new(),
+            workspace_id: String::new(),
+            balance_usd: None,
+            entitled: None,
+            identity: String::new(),
+        }
+    }
+}
+
+fn opencode_parse_go_usage(body: &Value) -> Vec<Value> {
+    let Some(usage) = body.get("usage").filter(|value| value.is_object()) else {
+        return Vec::new();
+    };
+    let mut windows = Vec::new();
+    for (key, kind, minutes) in [
+        ("rolling", "session", 300.0),
+        ("weekly", "weekly", 10080.0),
+        ("monthly", "monthly", 43200.0),
+    ] {
+        let Some(entry) = usage.get(key) else {
+            continue;
+        };
+        let mut percent = opencode_number(entry.get("percent"));
+        if percent.is_none() && entry.get("status").and_then(Value::as_str) == Some("rate-limited")
+        {
+            percent = Some(100.0);
+        }
+        let Some(percent) = percent else { continue };
+        let resets = entry
+            .get("resetsAt")
+            .and_then(Value::as_str)
+            .and_then(jssemantics::parse_lenient_date_ms)
+            .map(|ms| opencode_iso(ms as f64));
+        windows.push(opencode_window(
+            kind,
+            percent.clamp(0.0, 100.0),
+            resets,
+            minutes,
+        ));
+    }
+    let kinds: HashSet<&str> = windows
+        .iter()
+        .filter_map(|w| w.get("kind").and_then(Value::as_str))
+        .collect();
+    if !kinds.contains("session") || !kinds.contains("weekly") {
+        Vec::new()
+    } else {
+        windows
+    }
+}
+
+async fn opencode_fetch_go_api(
+    http: &ProbeHttp,
+    endpoints: &OpenCodeEndpoints,
+    api_key: &str,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<OpenCodeSourceProbe, HttpFailure> {
+    if api_key.is_empty() {
+        return Ok(OpenCodeSourceProbe::empty("notConfigured"));
+    }
+    let headers = [
+        ("authorization", format!("Bearer {api_key}")),
+        ("accept", String::from("application/json")),
+    ];
+    let usage_url = endpoints.usage();
+    let send = http.send_get(&usage_url, &headers, context);
+    let response =
+        match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), send).await {
+            Ok(result) => result?,
+            Err(_) => return Err(HttpFailure::transport("opencode timeout")),
+        };
+    let status = response.status().as_u16();
+    let text = ProbeHttp::read_text(response, context).await?;
+    let body = serde_json::from_str::<Value>(&text).ok();
+    let probe = match status {
+        200 => {
+            let windows = body
+                .as_ref()
+                .map(opencode_parse_go_usage)
+                .unwrap_or_default();
+            if windows.is_empty() {
+                OpenCodeSourceProbe::empty("unavailable")
+            } else {
+                OpenCodeSourceProbe {
+                    status: "ok".into(),
+                    windows,
+                    ..OpenCodeSourceProbe::empty("ok")
+                }
+            }
+        }
+        401 => OpenCodeSourceProbe::empty("unauthorized"),
+        429 => OpenCodeSourceProbe::empty("sourceRateLimited"),
+        403 if body
+            .as_ref()
+            .and_then(|b| b.get("error"))
+            .and_then(|e| e.get("type"))
+            .and_then(Value::as_str)
+            == Some("EntitlementError") =>
+        {
+            OpenCodeSourceProbe {
+                status: "notConfigured".into(),
+                entitled: Some(false),
+                ..OpenCodeSourceProbe::empty("notConfigured")
+            }
+        }
+        _ => OpenCodeSourceProbe::empty("unavailable"),
+    };
+    Ok(OpenCodeSourceProbe {
+        identity: opencode_go_identity(api_key),
+        ..probe
+    })
+}
+
+fn opencode_sanitize_cookie(raw: &str, bare_name: &str) -> String {
+    let mut text = raw.trim().to_string();
+    if text.is_empty() {
+        return String::new();
+    }
+    if text.len() >= 7 && text[..7].eq_ignore_ascii_case("cookie:") {
+        text = text[7..].trim().to_string();
+    }
+    let cleaned = text
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+    if !cleaned.is_empty() && !cleaned.contains('=') {
+        format!("{bare_name}={cleaned}")
+    } else {
+        cleaned
+    }
+}
+
+fn opencode_has_cookie(cookie: &str, names: &[&str]) -> bool {
+    cookie.split(';').any(|pair| {
+        let Some((name, value)) = pair.split_once('=') else {
+            return false;
+        };
+        names.contains(&name.trim()) && !value.trim().is_empty()
+    })
+}
+
+fn opencode_normalize_workspace(raw: &str, origin: &str) -> String {
+    let text = raw.trim();
+    if !text.is_empty()
+        && (text.starts_with("wrk_") || text.starts_with("org_"))
+        && text
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+    {
+        return String::from(text);
+    }
+    if let Ok(url) = reqwest::Url::parse(text)
+        && url.origin().ascii_serialization() == origin
+    {
+        let path = url.path();
+        for prefix in ["/workspace/", "/console/"] {
+            if let Some(rest) = path.strip_prefix(prefix) {
+                let id = rest.split('/').next().unwrap_or("");
+                if (id.starts_with("wrk_") || id.starts_with("org_"))
+                    && id
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+                {
+                    return String::from(id);
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+#[derive(Default)]
+struct OpenCodeWebCache {
+    workspace: Option<String>,
+}
+
+type OpenCodeWebContext = Arc<tokio::sync::Mutex<OpenCodeWebCache>>;
+
+fn opencode_server_url(base: &str, id: &str, args: Option<&Value>, method: &str) -> String {
+    if method != "GET" {
+        return String::from(base);
+    }
+    let mut url = reqwest::Url::parse(base).expect("opencode server endpoint");
+    url.query_pairs_mut().append_pair("id", id);
+    if let Some(args) = args.filter(|args| args.as_array().is_some_and(|a| !a.is_empty())) {
+        url.query_pairs_mut()
+            .append_pair("args", &serde_json::to_string(args).unwrap_or_default());
+    }
+    url.to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn opencode_fetch_server_text(
+    http: &ProbeHttp,
+    endpoints: &OpenCodeEndpoints,
+    server_id: &str,
+    args: Option<&Value>,
+    method: &str,
+    referer: &str,
+    cookie: &str,
+    context: &ProbeContext,
+) -> Result<(u16, String), HttpFailure> {
+    let base = endpoints.server();
+    let url = opencode_server_url(&base, server_id, args, method);
+    let mut headers = vec![
+        ("cookie", cookie.to_string()),
+        ("x-server-id", server_id.to_string()),
+        (
+            "x-server-instance",
+            format!("server-fn:{}", crate::random::uuid_v4()),
+        ),
+        ("user-agent", String::from(BROWSER_USER_AGENT)),
+        ("origin", endpoints.origin.clone()),
+        ("referer", String::from(referer)),
+        (
+            "accept",
+            String::from("text/javascript, application/json;q=0.9, */*;q=0.8"),
+        ),
+    ];
+    let body = if method != "GET" && args.is_some() {
+        headers.push(("content-type", String::from("application/json")));
+        serde_json::to_string(args.unwrap_or(&Value::Null)).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let response = if method == "GET" {
+        http.send_get(&url, &headers, context).await?
+    } else {
+        http.send_post_json(&url, &headers, body, context).await?
+    };
+    let status = response.status().as_u16();
+    let text = ProbeHttp::read_text(response, context).await?;
+    Ok((status, text))
+}
+
+fn opencode_parse_workspace_ids(text: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for part in text.split("wrk_").skip(1) {
+        let id: String = "wrk_"
+            .chars()
+            .chain(
+                part.chars()
+                    .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')),
+            )
+            .collect();
+        if id.len() > 4 && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty()
+        && let Ok(root) = serde_json::from_str::<Value>(text)
+    {
+        fn walk(value: &Value, ids: &mut Vec<String>) {
+            match value {
+                Value::String(text) if text.starts_with("wrk_") && !ids.contains(text) => {
+                    ids.push(text.clone())
+                }
+                Value::Array(items) => items.iter().for_each(|item| walk(item, ids)),
+                Value::Object(map) => map.values().for_each(|item| walk(item, ids)),
+                _ => {}
+            }
+        }
+        walk(&root, &mut ids);
+    }
+    ids
+}
+
+fn opencode_looks_signed_out(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("login")
+        || lower.contains("sign in")
+        || lower.contains("auth/authorize")
+        || lower.contains("not associated with an account")
+        || lower.contains("actor of type \"public\"")
+}
+
+async fn opencode_resolve_legacy_workspace(
+    http: &ProbeHttp,
+    endpoints: &OpenCodeEndpoints,
+    cookie: &str,
+    context: &ProbeContext,
+) -> Result<(String, String), HttpFailure> {
+    let (status, text) = opencode_fetch_server_text(
+        http,
+        endpoints,
+        OPENCODE_WORKSPACES_SERVER_ID,
+        None,
+        "GET",
+        &endpoints.origin,
+        cookie,
+        context,
+    )
+    .await?;
+    if status == 401 || status == 403 || opencode_looks_signed_out(&text) {
+        return Ok((String::from("unauthorized"), String::new()));
+    }
+    let mut ids = opencode_parse_workspace_ids(&text);
+    if ids.is_empty() {
+        let (status, text) = opencode_fetch_server_text(
+            http,
+            endpoints,
+            OPENCODE_WORKSPACES_SERVER_ID,
+            Some(&json!([])),
+            "POST",
+            &endpoints.origin,
+            cookie,
+            context,
+        )
+        .await?;
+        if opencode_looks_signed_out(&text) || status == 401 || status == 403 {
+            return Ok((String::from("unauthorized"), String::new()));
+        }
+        ids = opencode_parse_workspace_ids(&text);
+    }
+    if ids.is_empty() {
+        Ok((String::from("unavailable"), String::new()))
+    } else {
+        Ok((String::from("ok"), ids[0].clone()))
+    }
+}
+
+async fn opencode_console_request(
+    http: &ProbeHttp,
+    endpoints: &OpenCodeEndpoints,
+    path: &str,
+    cookie: &str,
+    workspace: &str,
+    context: &ProbeContext,
+) -> Result<(u16, Value), HttpFailure> {
+    let mut headers = vec![
+        ("cookie", cookie.to_string()),
+        ("accept", String::from("application/json")),
+        ("user-agent", String::from(BROWSER_USER_AGENT)),
+    ];
+    if !workspace.is_empty() {
+        headers.push(("x-org-id", String::from(workspace)));
+    }
+    let response = http
+        .send_get(&endpoints.console(path), &headers, context)
+        .await?;
+    let status = response.status().as_u16();
+    let text = ProbeHttp::read_text(response, context).await?;
+    Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
+}
+
+fn opencode_integer(value: Option<&Value>, signed: bool) -> Option<f64> {
+    match value? {
+        Value::Number(number) => number
+            .as_f64()
+            .filter(|n| n.fract() == 0.0 && (signed || *n >= 0.0)),
+        Value::String(text)
+            if if signed {
+                text.parse::<i64>().is_ok()
+            } else {
+                text.parse::<u64>().is_ok()
+            } =>
+        {
+            text.parse::<f64>().ok()
+        }
+        _ => None,
+    }
+}
+
+fn opencode_timestamp(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .and_then(jssemantics::parse_lenient_date_ms)
+        .map(|ms| opencode_iso(ms as f64))
+}
+
+async fn opencode_resolve_console_workspace(
+    http: &ProbeHttp,
+    endpoints: &OpenCodeEndpoints,
+    cookie: &str,
+    cache: OpenCodeWebContext,
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+) -> Result<(String, String), HttpFailure> {
+    let override_id = env
+        .get("TOKEN_MONITOR_OPENCODE_WORKSPACE_ID")
+        .map(|v| opencode_normalize_workspace(v, &endpoints.origin))
+        .unwrap_or_default();
+    if !override_id.is_empty() {
+        return Ok((String::from("ok"), override_id));
+    }
+    let mut guard = cache.lock().await;
+    if let Some(workspace) = &guard.workspace {
+        if workspace.is_empty() {
+            return Ok((String::from("unavailable"), String::new()));
+        }
+        return Ok((String::from("ok"), workspace.clone()));
+    }
+    let (status, body) =
+        opencode_console_request(http, endpoints, "orgs", cookie, "", context).await?;
+    let result = if status == 401 {
+        (String::from("unauthorized"), String::new())
+    } else if status == 429 {
+        (String::from("sourceRateLimited"), String::new())
+    } else if status != 200 {
+        (String::from("unavailable"), String::new())
+    } else {
+        let id = body
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row.get("id").and_then(Value::as_str))
+            .map(|id| opencode_normalize_workspace(id, &endpoints.origin))
+            .find(|id| !id.is_empty())
+            .unwrap_or_default();
+        if id.is_empty() {
+            (String::from("unavailable"), String::new())
+        } else {
+            (String::from("ok"), id)
+        }
+    };
+    guard.workspace = Some(result.1.clone());
+    drop(guard);
+    Ok(result)
+}
+
+fn opencode_parse_console_go(body: &Value) -> Result<OpenCodeSourceProbe, ()> {
+    if body.is_null() || body.get("access") == Some(&Value::Null) {
+        return Ok(OpenCodeSourceProbe {
+            status: "notConfigured".into(),
+            entitled: Some(false),
+            ..OpenCodeSourceProbe::empty("notConfigured")
+        });
+    }
+    let access = body.get("access").ok_or(())?;
+    let meters = access.get("meters").filter(|v| v.is_object()).ok_or(())?;
+    if meters.get("fiveHour").is_none() {
+        return Err(());
+    }
+    let mut windows = Vec::new();
+    for (key, kind, minutes) in [
+        ("fiveHour", "session", 300.0),
+        ("week", "weekly", 10080.0),
+        ("month", "monthly", 43200.0),
+    ] {
+        let Some(meter) = meters.get(key) else {
+            if key == "fiveHour" {
+                return Err(());
+            };
+            continue;
+        };
+        let used = opencode_integer(meter.get("usedMicroCents"), false).ok_or(())?;
+        let limit = opencode_integer(meter.get("limitMicroCents"), false).ok_or(())?;
+        if limit <= 0.0 {
+            return Err(());
+        }
+        let reset = opencode_timestamp(meter.get("resetsAt")).or_else(|| {
+            if key == "month" {
+                opencode_timestamp(access.get("endsAt"))
+            } else {
+                None
+            }
+        });
+        windows.push(opencode_window(
+            kind,
+            opencode_round1(used / limit * 100.0),
+            reset,
+            minutes,
+        ));
+    }
+    Ok(OpenCodeSourceProbe {
+        status: "ok".into(),
+        windows,
+        ..OpenCodeSourceProbe::empty("ok")
+    })
+}
+
+fn opencode_parse_console_billing(body: &Value) -> Result<OpenCodeSourceProbe, ()> {
+    let billing = body
+        .get("billingMode")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mode = body.get("mode").and_then(Value::as_str).unwrap_or("");
+    if !["prepaid", "legacy", "seat", "credit"].contains(&billing)
+        || !["pay-as-you-go", "invoiceable"].contains(&mode)
+    {
+        return Err(());
+    }
+    if billing != "prepaid" || mode != "pay-as-you-go" {
+        return Ok(OpenCodeSourceProbe::empty("notConfigured"));
+    }
+    let balance = opencode_integer(body.get("balanceMicroCents"), true).ok_or(())? / 100_000_000.0;
+    Ok(OpenCodeSourceProbe {
+        status: "ok".into(),
+        balance_usd: Some(balance),
+        ..OpenCodeSourceProbe::empty("ok")
+    })
+}
+
+async fn opencode_fetch_console(
+    kind: &str,
+    http: &ProbeHttp,
+    endpoints: &OpenCodeEndpoints,
+    cookie: &str,
+    cache: OpenCodeWebContext,
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+) -> OpenCodeSourceProbe {
+    let cookie = opencode_sanitize_cookie(cookie, "__Host-console_session");
+    if cookie.is_empty() {
+        return OpenCodeSourceProbe::empty("notConfigured");
+    }
+    let Ok((status, workspace)) =
+        opencode_resolve_console_workspace(http, endpoints, &cookie, cache, env, context).await
+    else {
+        return OpenCodeSourceProbe::empty("unavailable");
+    };
+    if status != "ok" {
+        return OpenCodeSourceProbe::empty(&status);
+    }
+    let path = if kind == "go" {
+        "go/status"
+    } else {
+        "billing/status"
+    };
+    match opencode_console_request(http, endpoints, path, &cookie, &workspace, context).await {
+        Ok((200, body)) => {
+            let parsed = if kind == "go" {
+                opencode_parse_console_go(&body)
+            } else {
+                opencode_parse_console_billing(&body)
+            };
+            match parsed {
+                Ok(mut probe) => {
+                    probe.workspace_id = workspace;
+                    probe
+                }
+                Err(_) => OpenCodeSourceProbe {
+                    status: "unavailable".into(),
+                    workspace_id: workspace,
+                    ..OpenCodeSourceProbe::empty("unavailable")
+                },
+            }
+        }
+        Ok((401, _)) => OpenCodeSourceProbe {
+            status: "unauthorized".into(),
+            workspace_id: workspace,
+            ..OpenCodeSourceProbe::empty("unauthorized")
+        },
+        Ok((429, _)) => OpenCodeSourceProbe {
+            status: "sourceRateLimited".into(),
+            workspace_id: workspace,
+            ..OpenCodeSourceProbe::empty("sourceRateLimited")
+        },
+        _ => OpenCodeSourceProbe {
+            status: "unavailable".into(),
+            workspace_id: workspace,
+            ..OpenCodeSourceProbe::empty("unavailable")
+        },
+    }
+}
+
+fn opencode_parse_window_object(
+    object: &Value,
+    kind: &str,
+    minutes: f64,
+    now_ms: f64,
+) -> Option<Value> {
+    if !object.is_object() {
+        return None;
+    }
+    let keys = [
+        "usagePercent",
+        "usedPercent",
+        "percentUsed",
+        "percent",
+        "usage_percent",
+        "used_percent",
+        "utilization",
+        "utilizationPercent",
+        "utilization_percent",
+        "usage",
+    ];
+    let mut percent = keys
+        .iter()
+        .find_map(|key| opencode_number(object.get(*key)));
+    if percent.is_none() {
+        let used = opencode_number(object.get("used").or_else(|| object.get("consumed")));
+        let limit = opencode_number(
+            object
+                .get("limit")
+                .or_else(|| object.get("total"))
+                .or_else(|| object.get("quota"))
+                .or_else(|| object.get("max"))
+                .or_else(|| object.get("cap")),
+        );
+        if let (Some(used), Some(limit)) = (used, limit)
+            && limit > 0.0
+        {
+            percent = Some(used / limit * 100.0)
+        }
+    }
+    let mut percent = percent?;
+    if (0.0..=1.0).contains(&percent) {
+        percent *= 100.0
+    }
+    percent = opencode_round1(percent.clamp(0.0, 100.0));
+    let reset_keys = [
+        "resetInSec",
+        "resetInSeconds",
+        "resetSeconds",
+        "reset_sec",
+        "reset_in_sec",
+        "resetsInSec",
+        "resetsInSeconds",
+        "resetIn",
+        "resetSec",
+    ];
+    let mut reset_sec = reset_keys
+        .iter()
+        .find_map(|key| opencode_number(object.get(*key)));
+    if reset_sec.is_none() {
+        for key in [
+            "resetAt",
+            "resetsAt",
+            "reset_at",
+            "resets_at",
+            "nextReset",
+            "next_reset",
+            "renewAt",
+            "renew_at",
+        ] {
+            if let Some(value) = object.get(key) {
+                let ms = if let Some(n) = opencode_number(Some(value)) {
+                    if n > 1e12 {
+                        Some(n)
+                    } else if n > 1e9 {
+                        Some(n * 1000.0)
+                    } else {
+                        None
+                    }
+                } else {
+                    value
+                        .as_str()
+                        .and_then(jssemantics::parse_lenient_date_ms)
+                        .map(|ms| ms as f64)
+                };
+                if let Some(ms) = ms {
+                    reset_sec = Some(((ms - now_ms) / 1000.0).round().max(0.0));
+                    break;
+                }
+            }
+        }
+    }
+    Some(opencode_window(
+        kind,
+        percent,
+        Some(opencode_iso(
+            now_ms + reset_sec.unwrap_or(0.0).max(0.0) * 1000.0,
+        )),
+        minutes,
+    ))
+}
+
+fn opencode_find_keyword<'a>(value: &'a Value, keyword: &str, depth: usize) -> Option<&'a Value> {
+    if depth > 4 || !value.is_object() {
+        return None;
+    }
+    for (key, child) in value.as_object()? {
+        if key.to_ascii_lowercase().contains(keyword) && child.is_object() {
+            return Some(child);
+        }
+    }
+    value
+        .as_object()?
+        .values()
+        .find_map(|child| opencode_find_keyword(child, keyword, depth + 1))
+}
+
+fn opencode_find_balance(value: &Value, depth: usize) -> Option<f64> {
+    if depth > 4 || !value.is_object() {
+        return None;
+    }
+    for key in [
+        "balanceUSD",
+        "balanceUsd",
+        "currentBalance",
+        "zenBalance",
+        "currentBalanceUSD",
+    ] {
+        if let Some(number) = opencode_number(value.get(key)) {
+            return Some(number);
+        }
+    }
+    value
+        .as_object()?
+        .values()
+        .find_map(|child| opencode_find_balance(child, depth + 1))
+}
+
+fn opencode_parse_subscription(text: &str, now_ms: f64) -> (Vec<Value>, Option<f64>) {
+    if text.trim().eq_ignore_ascii_case("null") {
+        return (Vec::new(), None);
+    }
+    let mut windows = Vec::new();
+    let mut balance = None;
+    if let Ok(root) = serde_json::from_str::<Value>(text)
+        && !root.is_null()
+    {
+        if let Some(object) = opencode_find_keyword(&root, "rolling", 0)
+            .and_then(|v| opencode_parse_window_object(v, "session", 300.0, now_ms))
+        {
+            windows.push(object)
+        }
+        let weekly = opencode_find_keyword(&root, "weekly", 0)
+            .or_else(|| opencode_find_keyword(&root, "week", 0));
+        if let Some(object) =
+            weekly.and_then(|v| opencode_parse_window_object(v, "weekly", 10080.0, now_ms))
+        {
+            windows.push(object)
+        }
+        balance = opencode_find_balance(&root, 0);
+    }
+    // Regex fallback for the text/javascript server-function shape.
+    if windows.is_empty() {
+        fn number_after(text: &str, start: usize, key: &str) -> Option<f64> {
+            let tail = text.get(start..)?;
+            let at = tail.find(key)? + key.len();
+            let bytes = tail.as_bytes();
+            let mut index = at;
+            while index < bytes.len() && !bytes[index].is_ascii_digit() {
+                index += 1;
+            }
+            let end = bytes[index..]
+                .iter()
+                .position(|byte| !(byte.is_ascii_digit() || *byte == b'.'))
+                .map(|pos| index + pos)
+                .unwrap_or(bytes.len());
+            tail.get(index..end)?.parse::<f64>().ok()
+        }
+        for (key, kind, minutes) in [
+            ("rollingUsage", "session", 300.0),
+            ("weeklyUsage", "weekly", 10080.0),
+        ] {
+            let Some(at) = text.find(key) else { continue };
+            let Some(percent) = number_after(text, at, "usagePercent") else {
+                continue;
+            };
+            let reset = number_after(text, at, "resetInSec").unwrap_or(0.0);
+            windows.push(opencode_window(
+                kind,
+                percent,
+                Some(opencode_iso(now_ms + reset * 1000.0)),
+                minutes,
+            ));
+        }
+    }
+    if balance.is_none() {
+        for key in ["balanceUSD", "currentBalance", "zenBalance", "balanceUsd"] {
+            if let Some(at) = text.find(key) {
+                let tail = &text[at + key.len()..];
+                let bytes = tail.as_bytes();
+                let mut start = 0usize;
+                while start < bytes.len()
+                    && !(bytes[start].is_ascii_digit() || bytes[start] == b'-')
+                {
+                    start += 1;
+                }
+                let end = bytes[start..]
+                    .iter()
+                    .position(|byte| !(byte.is_ascii_digit() || matches!(byte, b'.' | b'-')))
+                    .map(|pos| start + pos)
+                    .unwrap_or(bytes.len());
+                if let Ok(number) = tail[start..end].parse::<f64>() {
+                    balance = Some(number);
+                    break;
+                }
+            }
+        }
+    }
+    (windows, balance)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn opencode_fetch_legacy(
+    kind: &str,
+    http: &ProbeHttp,
+    endpoints: &OpenCodeEndpoints,
+    cookie_raw: &str,
+    cache: OpenCodeWebContext,
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+    now_ms: f64,
+) -> OpenCodeSourceProbe {
+    let cookie = opencode_sanitize_cookie(cookie_raw, "auth");
+    if cookie.is_empty() {
+        return OpenCodeSourceProbe::empty("notConfigured");
+    }
+    let override_id = env
+        .get("TOKEN_MONITOR_OPENCODE_WORKSPACE_ID")
+        .map(|v| opencode_normalize_workspace(v, &endpoints.origin))
+        .unwrap_or_default();
+    let (status, workspace) = if !override_id.is_empty() {
+        (String::from("ok"), override_id)
+    } else {
+        let mut guard = cache.lock().await;
+        if let Some(workspace) = guard.workspace.clone() {
+            if workspace.is_empty() {
+                (String::from("unavailable"), workspace)
+            } else {
+                (String::from("ok"), workspace)
+            }
+        } else {
+            match opencode_resolve_legacy_workspace(http, endpoints, &cookie, context).await {
+                Ok((status, workspace)) => {
+                    guard.workspace = Some(workspace.clone());
+                    (status, workspace)
+                }
+                Err(_) => (String::from("unavailable"), String::new()),
+            }
+        }
+    };
+    if status != "ok" {
+        return OpenCodeSourceProbe::empty(&status);
+    }
+    if kind == "go" {
+        let headers = [
+            ("cookie", cookie.clone()),
+            ("user-agent", String::from(BROWSER_USER_AGENT)),
+            (
+                "accept",
+                String::from("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+            ),
+        ];
+        let Ok(response) = http
+            .send_get(&endpoints.go_page(&workspace), &headers, context)
+            .await
+        else {
+            return OpenCodeSourceProbe {
+                status: "unavailable".into(),
+                workspace_id: workspace,
+                ..OpenCodeSourceProbe::empty("unavailable")
+            };
+        };
+        let status = response.status().as_u16();
+        let Ok(text) = ProbeHttp::read_text(response, context).await else {
+            return OpenCodeSourceProbe {
+                status: "unavailable".into(),
+                workspace_id: workspace,
+                ..OpenCodeSourceProbe::empty("unavailable")
+            };
+        };
+        let fail = |status: &str| OpenCodeSourceProbe {
+            status: status.into(),
+            workspace_id: workspace.clone(),
+            ..OpenCodeSourceProbe::empty(status)
+        };
+        if status == 429 {
+            return fail("sourceRateLimited");
+        }
+        if status == 401 || status == 403 || opencode_looks_signed_out(&text) {
+            return fail("unauthorized");
+        }
+        if status != 200 {
+            return fail("unavailable");
+        }
+        let (windows, _) = opencode_parse_subscription(&text, now_ms);
+        if windows.is_empty() {
+            fail("unavailable")
+        } else {
+            OpenCodeSourceProbe {
+                status: "ok".into(),
+                windows,
+                workspace_id: workspace,
+                ..OpenCodeSourceProbe::empty("ok")
+            }
+        }
+    } else {
+        let referer = endpoints.billing_page(&workspace);
+        let mut result = opencode_fetch_server_text(
+            http,
+            endpoints,
+            OPENCODE_SUBSCRIPTION_SERVER_ID,
+            Some(&json!([workspace])),
+            "GET",
+            &referer,
+            &cookie,
+            context,
+        )
+        .await;
+        if let Ok((status, text)) = &result {
+            let bad = if *status == 429 {
+                Some("sourceRateLimited")
+            } else if *status == 401 || *status == 403 || opencode_looks_signed_out(text) {
+                Some("unauthorized")
+            } else {
+                None
+            };
+            if let Some(bad) = bad {
+                return OpenCodeSourceProbe {
+                    status: bad.into(),
+                    workspace_id: workspace,
+                    ..OpenCodeSourceProbe::empty(bad)
+                };
+            }
+            let (windows, balance) = opencode_parse_subscription(text, now_ms);
+            if windows.is_empty() && balance.is_none() && !text.trim().eq_ignore_ascii_case("null")
+            {
+                result = opencode_fetch_server_text(
+                    http,
+                    endpoints,
+                    OPENCODE_SUBSCRIPTION_SERVER_ID,
+                    Some(&json!([workspace])),
+                    "POST",
+                    &referer,
+                    &cookie,
+                    context,
+                )
+                .await;
+            } else {
+                return OpenCodeSourceProbe {
+                    status: "ok".into(),
+                    windows,
+                    workspace_id: workspace,
+                    balance_usd: balance,
+                    ..OpenCodeSourceProbe::empty("ok")
+                };
+            }
+        }
+        match result {
+            Ok((status, text)) => {
+                if status == 429 {
+                    return OpenCodeSourceProbe {
+                        status: "sourceRateLimited".into(),
+                        workspace_id: workspace,
+                        ..OpenCodeSourceProbe::empty("sourceRateLimited")
+                    };
+                }
+                if status == 401 || status == 403 || opencode_looks_signed_out(&text) {
+                    return OpenCodeSourceProbe {
+                        status: "unauthorized".into(),
+                        workspace_id: workspace,
+                        ..OpenCodeSourceProbe::empty("unauthorized")
+                    };
+                }
+                let (windows, balance) = opencode_parse_subscription(&text, now_ms);
+                if windows.is_empty() && balance.is_none() {
+                    OpenCodeSourceProbe {
+                        status: "unavailable".into(),
+                        workspace_id: workspace,
+                        ..OpenCodeSourceProbe::empty("unavailable")
+                    }
+                } else {
+                    OpenCodeSourceProbe {
+                        status: "ok".into(),
+                        windows,
+                        workspace_id: workspace,
+                        balance_usd: balance,
+                        ..OpenCodeSourceProbe::empty("ok")
+                    }
+                }
+            }
+            Err(_) => OpenCodeSourceProbe {
+                status: "unavailable".into(),
+                workspace_id: workspace,
+                ..OpenCodeSourceProbe::empty("unavailable")
+            },
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn opencode_fetch_web(
+    kind: &str,
+    http: &OpenCodeHttp,
+    endpoints: &OpenCodeEndpoints,
+    cookie: &str,
+    cache: OpenCodeWebContext,
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+    now_ms: f64,
+) -> OpenCodeSourceProbe {
+    let sanitized = opencode_sanitize_cookie(
+        cookie,
+        if opencode_has_cookie(
+            &opencode_sanitize_cookie(cookie, "auth"),
+            &["__Host-console_session"],
+        ) {
+            "__Host-console_session"
+        } else {
+            "auth"
+        },
+    );
+    if opencode_has_cookie(&sanitized, &["__Host-console_session"]) {
+        let probe = opencode_fetch_console(
+            kind,
+            &http.direct_manual,
+            endpoints,
+            &sanitized,
+            cache.clone(),
+            env,
+            context,
+        )
+        .await;
+        if probe.status != "unavailable" && probe.status != "unauthorized" {
+            return probe;
+        }
+        if !opencode_has_cookie(&sanitized, &["auth", "__Host-auth"]) {
+            return probe;
+        }
+        let fallback = opencode_fetch_legacy(
+            kind,
+            &http.direct_follow,
+            endpoints,
+            &sanitized,
+            cache,
+            env,
+            context,
+            now_ms,
+        )
+        .await;
+        if fallback.status == "ok"
+            && (!fallback.windows.is_empty() || fallback.balance_usd.is_some())
+        {
+            return fallback;
+        }
+        return if probe.status == "unauthorized" && fallback.status != "ok" {
+            fallback
+        } else {
+            probe
+        };
+    }
+    opencode_fetch_legacy(
+        kind,
+        &http.direct_follow,
+        endpoints,
+        &sanitized,
+        cache,
+        env,
+        context,
+        now_ms,
+    )
+    .await
+}
+
+struct OpenCodeWebIdentity {
+    account_key: String,
+    aliases: Vec<String>,
+    include_zen: bool,
+}
+
+fn opencode_web_identity(
+    go: Option<&OpenCodeSourceProbe>,
+    zen: Option<&OpenCodeSourceProbe>,
+    cookie: &str,
+) -> OpenCodeWebIdentity {
+    let go_ws = go
+        .filter(|p| p.status == "ok")
+        .map(|p| p.workspace_id.clone())
+        .unwrap_or_default();
+    let zen_ws = zen
+        .filter(|p| p.status == "ok")
+        .map(|p| p.workspace_id.clone())
+        .unwrap_or_default();
+    let conflict = !go_ws.is_empty() && !zen_ws.is_empty() && go_ws != zen_ws;
+    let include_zen = zen.is_some_and(|p| p.status == "ok") && !conflict;
+    let success = go.is_some_and(|p| p.status == "ok") || include_zen;
+    let workspace = if !go_ws.is_empty() {
+        go_ws
+    } else if include_zen {
+        zen_ws
+    } else {
+        String::new()
+    };
+    if success && !workspace.is_empty() {
+        let cookie_key = opencode_cookie_account_key(cookie);
+        return OpenCodeWebIdentity {
+            account_key: hash_key(&["opencode", &format!("workspace:{workspace}")]),
+            aliases: [
+                hash_key(&["opencode", &format!("go:{workspace}")]),
+                hash_key(&["opencode", &format!("zen:{workspace}")]),
+                cookie_key,
+            ]
+            .into_iter()
+            .filter(|v| !v.is_empty())
+            .collect(),
+            include_zen,
+        };
+    }
+    if !cookie.is_empty() && success {
+        return OpenCodeWebIdentity {
+            account_key: opencode_cookie_account_key(cookie),
+            aliases: vec![],
+            include_zen,
+        };
+    }
+    OpenCodeWebIdentity {
+        account_key: String::new(),
+        aliases: vec![],
+        include_zen,
+    }
+}
+
+#[derive(Clone)]
+struct OpenCodeCredential {
+    name: String,
+    api_key: String,
+    cookie: String,
+    ambient: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn opencode_row(
+    account_name: &str,
+    account_key: String,
+    web_account_key: String,
+    aliases: Vec<String>,
+    account_label: &str,
+    plan_label: &str,
+    source: &str,
+    status: &str,
+    updated_at: &str,
+    windows: Vec<Value>,
+    balance_usd: Option<f64>,
+) -> Value {
+    normalized_opencode_row(json!({
+        "provider":"opencode",
+        "accountName":account_name,
+        "accountKey":account_key,
+        "webAccountKey":web_account_key,
+        "accountKeyAliases":aliases,
+        "accountLabel":account_label,
+        "planLabel":plan_label,
+        "source":source,
+        "sourceDetail":"managed",
+        "status":status,
+        "updatedAt":updated_at,
+        "windows":windows,
+        "balanceUsd":balance_usd
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn opencode_probe_profile(
+    credential: &OpenCodeCredential,
+    http: &OpenCodeHttp,
+    endpoints: &OpenCodeEndpoints,
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+    now_ms: f64,
+    updated_at: &str,
+    timeout_ms: u64,
+) -> Value {
+    let cache: OpenCodeWebContext = Arc::new(tokio::sync::Mutex::new(OpenCodeWebCache::default()));
+    let probe = async {
+        let go_api = if credential.api_key.is_empty() {
+            None
+        } else {
+            opencode_fetch_go_api(
+                &http.proxied_follow,
+                endpoints,
+                &credential.api_key,
+                context,
+                timeout_ms,
+            )
+            .await
+            .ok()
+        };
+        let go_web = if credential.cookie.is_empty() {
+            None
+        } else {
+            Some(
+                opencode_fetch_web(
+                    "go",
+                    http,
+                    endpoints,
+                    &credential.cookie,
+                    cache.clone(),
+                    env,
+                    context,
+                    now_ms,
+                )
+                .await,
+            )
+        };
+        let zen = if credential.cookie.is_empty() {
+            None
+        } else {
+            Some(
+                opencode_fetch_web(
+                    "zen",
+                    http,
+                    endpoints,
+                    &credential.cookie,
+                    cache,
+                    env,
+                    context,
+                    now_ms,
+                )
+                .await,
+            )
+        };
+        (go_api, go_web, zen)
+    };
+    let (go_api, go_web, zen) = match tokio::time::timeout(
+        std::time::Duration::from_millis(OPENCODE_PROFILE_TIMEOUT_MS),
+        probe,
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(_) => {
+            let key_identity = if credential.api_key.is_empty() {
+                String::new()
+            } else {
+                hash_key(&["opencode", &opencode_go_identity(&credential.api_key)])
+            };
+            let account_key = if !key_identity.is_empty() {
+                key_identity
+            } else {
+                opencode_cookie_account_key(&credential.cookie)
+            };
+            return opencode_row(
+                &credential.name,
+                account_key,
+                String::new(),
+                vec![],
+                &credential.name,
+                "",
+                if !credential.api_key.is_empty() && credential.cookie.is_empty() {
+                    "api"
+                } else {
+                    "web"
+                },
+                "unavailable",
+                updated_at,
+                vec![],
+                None,
+            );
+        }
+    };
+    let mut windows = Vec::new();
+    let mut status = "notConfigured";
+    let mut plan_label = String::new();
+    let mut source = "web";
+    let mut balance_usd = None;
+    if let Some(api) = go_api
+        .as_ref()
+        .filter(|api| api.status == "ok" && !api.windows.is_empty())
+    {
+        windows.extend(opencode_tag_windows(&api.windows, "web", "go"));
+        status = "ok";
+        plan_label = String::from("Go");
+        source = "api";
+    } else if let Some(web) = go_web
+        .as_ref()
+        .filter(|web| web.status == "ok" && !web.windows.is_empty())
+    {
+        windows.extend(opencode_tag_windows(&web.windows, "web", "go"));
+        status = "ok";
+        plan_label = String::from("Go");
+    }
+    let identity = opencode_web_identity(go_web.as_ref(), zen.as_ref(), &credential.cookie);
+    if let Some(zen_probe) = zen.as_ref().filter(|_| identity.include_zen) {
+        let supplement = opencode_supplemental_zen_windows(&windows, zen_probe);
+        windows.extend(opencode_tag_windows(&supplement, "web", "zen"));
+        status = "ok";
+        if plan_label.is_empty() {
+            plan_label = String::from("Zen")
+        }
+        balance_usd = zen_probe.balance_usd;
+        if let Some(balance) = opencode_balance_window(balance_usd) {
+            windows.push(balance)
+        }
+    }
+    if status != "ok" {
+        let failure = go_api
+            .as_ref()
+            .filter(|p| {
+                ["unauthorized", "sourceRateLimited", "unavailable"].contains(&p.status.as_str())
+            })
+            .map(|p| (p.status.clone(), "api"))
+            .or_else(|| {
+                go_web
+                    .as_ref()
+                    .filter(|p| {
+                        ["unauthorized", "sourceRateLimited", "unavailable"]
+                            .contains(&p.status.as_str())
+                    })
+                    .map(|p| (p.status.clone(), "web"))
+            })
+            .or_else(|| {
+                zen.as_ref()
+                    .filter(|p| {
+                        ["unauthorized", "sourceRateLimited", "unavailable"]
+                            .contains(&p.status.as_str())
+                    })
+                    .map(|p| (p.status.clone(), "web"))
+            })
+            .or_else(|| go_web.as_ref().map(|p| (p.status.clone(), "web")))
+            .or_else(|| zen.as_ref().map(|p| (p.status.clone(), "web")))
+            .or_else(|| go_api.as_ref().map(|p| (p.status.clone(), "api")))
+            .unwrap_or((
+                String::from("unauthorized"),
+                if !credential.api_key.is_empty() && credential.cookie.is_empty() {
+                    "api"
+                } else {
+                    "web"
+                },
+            ));
+        status = Box::leak(failure.0.into_boxed_str());
+        source = failure.1;
+    }
+    let key_identity = if credential.api_key.is_empty() {
+        String::new()
+    } else {
+        hash_key(&["opencode", &opencode_go_identity(&credential.api_key)])
+    };
+    let mut account_key = if !identity.account_key.is_empty() {
+        identity.account_key.clone()
+    } else {
+        key_identity.clone()
+    };
+    if account_key.is_empty() && !credential.cookie.is_empty() {
+        account_key = opencode_cookie_account_key(&credential.cookie)
+    }
+    let mut aliases = identity.aliases.clone();
+    if account_key != key_identity && !key_identity.is_empty() {
+        aliases.push(key_identity)
+    }
+    opencode_row(
+        &credential.name,
+        account_key,
+        identity.account_key,
+        aliases,
+        &credential.name,
+        &plan_label,
+        source,
+        status,
+        updated_at,
+        windows,
+        balance_usd,
+    )
+}
+
+async fn fetch_opencode(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: OpenCodeHttp,
+    endpoints: OpenCodeEndpoints,
+    fetch_timeout_ms: u64,
+    _profile_timeout_ms: u64,
+) -> ProbeOutcome {
+    let now_ms = wall_now_ms();
+    let updated_at = opencode_iso(now_ms);
+    let config = &request.config;
+    let explicit_cookie = config
+        .get("opencodeCookie")
+        .filter(|v| jssemantics::truthy(v))
+        .map(jssemantics::string_convert)
+        .unwrap_or_default();
+    let env_cookie = env
+        .get("TOKEN_MONITOR_OPENCODE_COOKIE")
+        .cloned()
+        .unwrap_or_default();
+    let ambient_key = opencode_read_go_api_key(&env);
+    let ambient_enabled = config.get("opencodeAmbientEnabled") != Some(&Value::Bool(false));
+    let local_enabled = config.get("opencodeLocalLimitsEnabled") == Some(&Value::Bool(true));
+    let mut credentials = Vec::new();
+    if !explicit_cookie.is_empty() {
+        credentials.push(OpenCodeCredential {
+            name: "default".into(),
+            api_key: String::new(),
+            cookie: explicit_cookie,
+            ambient: false,
+        })
+    }
+    if !env_cookie.is_empty() && !credentials.iter().any(|entry| entry.cookie == env_cookie) {
+        credentials.push(OpenCodeCredential {
+            name: "default (env)".into(),
+            api_key: String::new(),
+            cookie: env_cookie,
+            ambient: false,
+        });
+    }
+    if !ambient_key.is_empty() && ambient_enabled {
+        credentials.push(OpenCodeCredential {
+            name: "Auto-detected".into(),
+            api_key: ambient_key,
+            cookie: String::new(),
+            ambient: true,
+        });
+    }
+    let has_scope = request.scope.get("provider").and_then(Value::as_str) == Some("opencode");
+    if has_scope && credentials.len() > 1 {
+        let name = request
+            .scope
+            .get("accountName")
+            .or_else(|| request.scope.get("accountLabel"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        credentials.retain(|entry| !entry.ambient && !name.is_empty() && entry.name == name);
+    }
+    if credentials.len() > 1 {
+        let mut rows = Vec::new();
+        if credentials.len() == 2 {
+            let first = opencode_probe_profile(
+                &credentials[0],
+                &http,
+                &endpoints,
+                &env,
+                &context,
+                now_ms,
+                &updated_at,
+                fetch_timeout_ms,
+            );
+            let second = opencode_probe_profile(
+                &credentials[1],
+                &http,
+                &endpoints,
+                &env,
+                &context,
+                now_ms,
+                &updated_at,
+                fetch_timeout_ms,
+            );
+            let (first, second) = tokio::join!(first, second);
+            rows.push(first);
+            rows.push(second);
+        } else {
+            for credential in &credentials {
+                rows.push(
+                    opencode_probe_profile(
+                        credential,
+                        &http,
+                        &endpoints,
+                        &env,
+                        &context,
+                        now_ms,
+                        &updated_at,
+                        fetch_timeout_ms,
+                    )
+                    .await,
+                );
+            }
+        }
+        if rows.is_empty() {
+            rows.push(opencode_row(
+                "",
+                String::new(),
+                String::new(),
+                vec![],
+                "",
+                "",
+                "local",
+                "notConfigured",
+                &updated_at,
+                vec![],
+                None,
+            ))
+        }
+        return ProbeOutcome::Rows(rows);
+    }
+
+    let primary = credentials.first().cloned().unwrap_or(OpenCodeCredential {
+        name: String::new(),
+        api_key: String::new(),
+        cookie: String::new(),
+        ambient: false,
+    });
+    let local = if local_enabled {
+        opencode_collect_go_local(&env, now_ms)
+    } else {
+        OpenCodeSourceProbe::empty("notConfigured")
+    };
+    let cache: OpenCodeWebContext = Arc::new(tokio::sync::Mutex::new(OpenCodeWebCache::default()));
+    let api_future = opencode_fetch_go_api(
+        &http.proxied_follow,
+        &endpoints,
+        &primary.api_key,
+        &context,
+        fetch_timeout_ms,
+    );
+    let go_web_future = async {
+        if primary.cookie.is_empty() {
+            None
+        } else {
+            Some(
+                opencode_fetch_web(
+                    "go",
+                    &http,
+                    &endpoints,
+                    &primary.cookie,
+                    cache.clone(),
+                    &env,
+                    &context,
+                    now_ms,
+                )
+                .await,
+            )
+        }
+    };
+    let zen_cache = cache.clone();
+    let zen_future = async {
+        if primary.cookie.is_empty() {
+            None
+        } else {
+            Some(
+                opencode_fetch_web(
+                    "zen",
+                    &http,
+                    &endpoints,
+                    &primary.cookie,
+                    zen_cache,
+                    &env,
+                    &context,
+                    now_ms,
+                )
+                .await,
+            )
+        }
+    };
+    let (go_api_result, go_web, zen) = tokio::join!(api_future, go_web_future, zen_future);
+    let go_api = go_api_result.ok();
+    let identity = opencode_web_identity(go_web.as_ref(), zen.as_ref(), &primary.cookie);
+    let mut windows = Vec::new();
+    let mut status = "notConfigured";
+    let mut source = "local";
+    let mut account_label = String::new();
+    let mut account_key = String::new();
+    let mut balance_usd = None;
+    if let Some(api) = go_api
+        .as_ref()
+        .filter(|api| api.status == "ok" && !api.windows.is_empty())
+    {
+        windows.extend(opencode_tag_windows(&api.windows, "web", "go"));
+        status = "ok";
+        source = "api";
+        account_label = String::from("Go");
+        account_key = hash_key(&[
+            "opencode",
+            if api.identity.is_empty() {
+                "go-api"
+            } else {
+                &api.identity
+            },
+        ]);
+    } else if let Some(web) = go_web
+        .as_ref()
+        .filter(|web| web.status == "ok" && !web.windows.is_empty())
+    {
+        windows.extend(opencode_tag_windows(&web.windows, "web", "go"));
+        status = "ok";
+        source = "web";
+        account_label = String::from("Go");
+        account_key = hash_key(&["opencode", &format!("go:{}", web.workspace_id)]);
+    } else if local.status == "ok"
+        && go_api.as_ref().and_then(|p| p.entitled) != Some(false)
+        && go_web.as_ref().and_then(|p| p.entitled) != Some(false)
+    {
+        windows.extend(opencode_tag_windows(&local.windows, "local", "go"));
+        status = "ok";
+        account_label = String::from("Go");
+        account_key = hash_key(&[
+            "opencode",
+            if local.identity.is_empty() {
+                "go"
+            } else {
+                &local.identity
+            },
+        ]);
+    } else if local.status == "unavailable"
+        && go_api.as_ref().and_then(|p| p.entitled) != Some(false)
+        && go_web.as_ref().and_then(|p| p.entitled) != Some(false)
+    {
+        status = "unavailable";
+    }
+    if let Some(zen_probe) = zen.as_ref().filter(|_| identity.include_zen) {
+        let supplement = opencode_supplemental_zen_windows(&windows, zen_probe);
+        windows.extend(opencode_tag_windows(&supplement, "web", "zen"));
+        status = "ok";
+        if source != "api"
+            && !windows
+                .iter()
+                .any(|window| window.get("source") == Some(&json!("local")))
+        {
+            source = "web"
+        }
+        balance_usd = zen_probe.balance_usd;
+        if let Some(balance) = opencode_balance_window(balance_usd) {
+            windows.push(balance)
+        }
+        if account_label.is_empty() {
+            account_label = String::from("Zen")
+        }
+        if account_key.is_empty() {
+            account_key = hash_key(&["opencode", &format!("zen:{}", zen_probe.workspace_id)])
+        }
+    } else if status != "ok" {
+        let failure = go_api
+            .as_ref()
+            .filter(|p| {
+                ["unauthorized", "sourceRateLimited", "unavailable"].contains(&p.status.as_str())
+            })
+            .map(|p| (p.status.as_str(), "api"))
+            .or_else(|| {
+                go_web
+                    .as_ref()
+                    .filter(|p| {
+                        ["unauthorized", "sourceRateLimited", "unavailable"]
+                            .contains(&p.status.as_str())
+                    })
+                    .map(|p| (p.status.as_str(), "web"))
+            })
+            .or_else(|| {
+                zen.as_ref()
+                    .filter(|p| {
+                        ["unauthorized", "sourceRateLimited", "unavailable"]
+                            .contains(&p.status.as_str())
+                    })
+                    .map(|p| (p.status.as_str(), "web"))
+            });
+        if let Some((failure_status, failure_source)) = failure {
+            status = failure_status;
+            source = failure_source;
+        }
+    }
+    if account_key.is_empty() && go_api.as_ref().is_some_and(|api| !api.identity.is_empty()) {
+        account_key = hash_key(&["opencode", &go_api.as_ref().unwrap().identity]);
+    }
+    if !identity.account_key.is_empty() {
+        account_key = identity.account_key.clone();
+    }
+    let mut aliases = identity.aliases.clone();
+    if let Some(api) = go_api.as_ref().filter(|api| !api.identity.is_empty()) {
+        aliases.push(hash_key(&["opencode", &api.identity]));
+    }
+    ProbeOutcome::Rows(vec![opencode_row(
+        &primary.name,
+        account_key,
+        identity.account_key,
+        aliases,
+        &account_label,
+        "",
+        source,
+        status,
+        &updated_at,
+        windows,
+        balance_usd,
+    )])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -24694,6 +26893,7 @@ mod tests {
         assert!(registry("cline").is_some());
         assert!(registry("cursor").is_some());
         assert!(registry("volcengine").is_some());
+        assert!(registry("opencode").is_some());
         assert!(registry("claude").is_none());
     }
 }

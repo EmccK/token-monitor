@@ -693,7 +693,7 @@ async fn factory_follows_same_origin_redirect_and_ignores_proxy_environment() {
 fn production_registry_dispatches_factory_and_unported_stay_missing() {
     let registry = production_registry();
     assert!(registry("factory").is_some());
-    for provider in ["claude", "codex", "opencode", "mimo", "typesafe"] {
+    for provider in ["claude", "codex", "mimo", "typesafe"] {
         assert!(
             registry(provider).is_none(),
             "{provider} must stay missing-fetcher"
