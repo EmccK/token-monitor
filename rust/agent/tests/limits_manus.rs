@@ -622,7 +622,6 @@ fn production_registry_dispatches_manus_and_unported_stay_missing() {
         "minimax",
         "opencode",
         "typesafe",
-        "volcengine",
         "zai",
     ] {
         assert!(

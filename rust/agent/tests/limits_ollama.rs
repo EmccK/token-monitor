@@ -413,5 +413,6 @@ async fn production_registry_dispatches_ollama_and_unported_stay_missing() {
     assert!(reg("kiro").is_some());
     assert!(reg("devin").is_some());
     assert!(reg("deepseek").is_some());
+    assert!(reg("volcengine").is_some());
     assert!(reg("typesafe").is_none());
 }

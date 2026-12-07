@@ -501,5 +501,6 @@ async fn production_registry_dispatches_devin_but_leaves_other_unported_missing(
     assert!(registry("ollama").is_some());
     assert!(registry("muse").is_some());
     assert!(registry("factory").is_some());
+    assert!(registry("volcengine").is_some());
     assert!(registry("typesafe").is_none());
 }

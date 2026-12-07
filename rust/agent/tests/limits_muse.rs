@@ -459,5 +459,6 @@ async fn production_registry_dispatches_muse_and_unported_stay_missing() {
     assert!(reg("kiro").is_some());
     assert!(reg("ollama").is_some());
     assert!(reg("deepseek").is_some());
+    assert!(reg("volcengine").is_some());
     assert!(reg("typesafe").is_none());
 }

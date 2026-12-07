@@ -210,6 +210,7 @@ async fn no_binary_stays_not_configured_and_production_registry_dispatch_is_boun
     assert!(reg("kiro").is_some());
     assert!(reg("muse").is_some());
     assert!(reg("factory").is_some());
+    assert!(reg("volcengine").is_some());
     assert!(reg("typesafe").is_none());
     assert!(reg("claude").is_none());
 }

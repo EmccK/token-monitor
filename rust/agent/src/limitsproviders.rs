@@ -168,6 +168,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
     let manus = manus_registry(env.clone(), String::from(MANUS_CREDITS_URL));
     let thirdparty = thirdparty_registry(env.clone());
     let cursor = cursor_registry(env.clone(), CursorEndpoints::production());
+    let volcengine = volcengine_registry(env.clone(), VolcengineEndpoints::production());
     let cline = cline_registry(env, String::from(CLINE_API_BASE));
     Arc::new(move |provider| {
         openrouter(provider)
@@ -194,6 +195,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| cline(provider))
             .or_else(|| thirdparty(provider))
             .or_else(|| cursor(provider))
+            .or_else(|| volcengine(provider))
     })
 }
 
@@ -22222,6 +22224,1908 @@ async fn fetch_cursor(
     ProbeOutcome::Rows(rows.into_iter().map(|(_, row)| row).collect())
 }
 
+const VOLCENGINE_FETCH_TIMEOUT_MS: u64 = 12_000;
+const VOLCENGINE_CODING_PLAN_URL: &str =
+    "https://open.volcengineapi.com/?Action=GetCodingPlanUsage&Version=2024-01-01";
+const VOLCENGINE_AGENT_PLAN_URL: &str =
+    "https://open.volcengineapi.com/?Action=GetAFPUsage&Version=2024-01-01";
+const VOLCENGINE_ARK_CHAT_COMPLETIONS_URL: &str =
+    "https://ark.cn-beijing.volces.com/api/coding/v3/chat/completions";
+const VOLCENGINE_DEFAULT_REGION: &str = "cn-beijing";
+const VOLCENGINE_SERVICE: &str = "ark";
+const VOLCENGINE_SIGNED_HEADERS: &str = "content-type;host;x-content-sha256;x-date";
+const VOLCENGINE_ARK_PROBE_MODELS: [&str; 3] = [
+    "doubao-seed-2.0-code",
+    "doubao-1.5-pro-32k",
+    "doubao-lite-32k",
+];
+
+#[derive(Clone)]
+pub struct VolcengineEndpoints {
+    pub coding_plan_url: String,
+    pub agent_plan_url: String,
+    pub ark_chat_completions_url: String,
+}
+
+impl VolcengineEndpoints {
+    fn production() -> Self {
+        Self {
+            coding_plan_url: String::from(VOLCENGINE_CODING_PLAN_URL),
+            agent_plan_url: String::from(VOLCENGINE_AGENT_PLAN_URL),
+            ark_chat_completions_url: String::from(VOLCENGINE_ARK_CHAT_COMPLETIONS_URL),
+        }
+    }
+}
+
+/// Endpoint-injectable construction used by the local HTTP fixture tests.
+/// Production uses the constant endpoints above; this is not a user-facing override.
+pub fn volcengine_registry(
+    env: HashMap<String, String>,
+    endpoints: VolcengineEndpoints,
+) -> LimitsFetcherRegistry {
+    volcengine_registry_with_timeout(env, endpoints, VOLCENGINE_FETCH_TIMEOUT_MS)
+}
+
+pub fn volcengine_registry_with_timeout(
+    env: HashMap<String, String>,
+    endpoints: VolcengineEndpoints,
+    fetch_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_follow_redirect();
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let endpoints = endpoints.clone();
+        Box::pin(async move {
+            fetch_volcengine(request, context, env, http, endpoints, fetch_timeout_ms).await
+        })
+    });
+    registry_from_fetchers(vec![("volcengine", fetcher)])
+}
+
+#[derive(Clone)]
+struct VolcengineCredentials {
+    signed: bool,
+    access_key_id: String,
+    secret_access_key: String,
+    api_key: String,
+    region: String,
+    explicit: bool,
+    unusable: bool,
+}
+
+fn volcengine_pick_first(env: &HashMap<String, String>, names: &[&str]) -> String {
+    names
+        .iter()
+        .find_map(|name| clean_secret(env.get(*name).map(String::as_str)))
+        .unwrap_or_default()
+}
+
+fn volcengine_config_secret(config: &Value, key: &str) -> Option<String> {
+    clean_secret(config.get(key).and_then(Value::as_str))
+}
+
+fn volcengine_is_access_key_id(value: &str) -> bool {
+    let bytes = value.trim().as_bytes();
+    bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"AKLT")
+}
+
+fn volcengine_credentials(
+    env: &HashMap<String, String>,
+    config: &Value,
+) -> Option<VolcengineCredentials> {
+    let input_key = volcengine_config_secret(config, "volcengineAccessKeyId").unwrap_or_default();
+    let secret_access_key = volcengine_config_secret(config, "volcengineSecretAccessKey")
+        .unwrap_or_else(|| {
+            volcengine_pick_first(
+                env,
+                &[
+                    "VOLCENGINE_SECRET_ACCESS_KEY",
+                    "VOLCENGINE_SECRET_KEY",
+                    "VOLCENGINE_ACCESS_KEY_SECRET",
+                    "VOLC_SECRETKEY",
+                    "VOLC_SECRET_ACCESS_KEY",
+                    "DOUBAO_SECRET_ACCESS_KEY",
+                ],
+            )
+        });
+    let region = volcengine_config_secret(config, "volcengineRegion").unwrap_or_else(|| {
+        volcengine_pick_first(
+            env,
+            &[
+                "VOLCENGINE_REGION",
+                "VOLCENGINE_REGION_ID",
+                "VOLC_REGION",
+                "DOUBAO_REGION",
+            ],
+        )
+    });
+    let region = if region.is_empty() {
+        String::from(VOLCENGINE_DEFAULT_REGION)
+    } else {
+        region
+    };
+    let env_access_key_id = volcengine_pick_first(
+        env,
+        &[
+            "VOLCENGINE_ACCESS_KEY_ID",
+            "VOLCENGINE_ACCESS_KEY",
+            "VOLC_ACCESSKEY",
+            "VOLC_ACCESS_KEY_ID",
+            "DOUBAO_ACCESS_KEY_ID",
+        ],
+    );
+    let env_api_key = volcengine_config_secret(config, "volcengineApiKey").unwrap_or_else(|| {
+        volcengine_pick_first(
+            env,
+            &["ARK_API_KEY", "VOLCENGINE_API_KEY", "DOUBAO_API_KEY"],
+        )
+    });
+    let combined_key = if input_key.is_empty() {
+        env_access_key_id
+    } else {
+        input_key
+    };
+    if !combined_key.is_empty() && !volcengine_is_access_key_id(&combined_key) {
+        return Some(VolcengineCredentials {
+            signed: false,
+            access_key_id: String::new(),
+            secret_access_key: String::new(),
+            api_key: combined_key,
+            region,
+            explicit: false,
+            unusable: false,
+        });
+    }
+    if !combined_key.is_empty() && !secret_access_key.is_empty() {
+        return Some(VolcengineCredentials {
+            signed: true,
+            access_key_id: combined_key,
+            secret_access_key,
+            api_key: env_api_key,
+            region,
+            explicit: false,
+            unusable: false,
+        });
+    }
+    if !env_api_key.is_empty() {
+        return Some(VolcengineCredentials {
+            signed: false,
+            access_key_id: String::new(),
+            secret_access_key: String::new(),
+            api_key: env_api_key,
+            region,
+            explicit: false,
+            unusable: false,
+        });
+    }
+    None
+}
+
+fn volcengine_agent_override_filled(env: &HashMap<String, String>, config: &Value) -> bool {
+    volcengine_config_secret(config, "volcengineAgentAccessKeyId").is_some()
+        || volcengine_config_secret(config, "volcengineAgentSecretAccessKey").is_some()
+        || !volcengine_pick_first(
+            env,
+            &["VOLCENGINE_AGENT_ACCESS_KEY_ID", "VOLC_AGENT_ACCESS_KEY_ID"],
+        )
+        .is_empty()
+        || !volcengine_pick_first(
+            env,
+            &[
+                "VOLCENGINE_AGENT_SECRET_ACCESS_KEY",
+                "VOLC_AGENT_SECRET_ACCESS_KEY",
+            ],
+        )
+        .is_empty()
+}
+
+fn volcengine_agent_credentials(
+    env: &HashMap<String, String>,
+    config: &Value,
+) -> Option<VolcengineCredentials> {
+    let access_key_id = volcengine_config_secret(config, "volcengineAgentAccessKeyId")
+        .unwrap_or_else(|| {
+            volcengine_pick_first(
+                env,
+                &["VOLCENGINE_AGENT_ACCESS_KEY_ID", "VOLC_AGENT_ACCESS_KEY_ID"],
+            )
+        });
+    let secret_access_key = volcengine_config_secret(config, "volcengineAgentSecretAccessKey")
+        .unwrap_or_else(|| {
+            volcengine_pick_first(
+                env,
+                &[
+                    "VOLCENGINE_AGENT_SECRET_ACCESS_KEY",
+                    "VOLC_AGENT_SECRET_ACCESS_KEY",
+                ],
+            )
+        });
+    let region = volcengine_config_secret(config, "volcengineAgentRegion")
+        .unwrap_or_else(|| volcengine_pick_first(env, &["VOLCENGINE_AGENT_REGION"]));
+    let region = if region.is_empty() {
+        String::from(VOLCENGINE_DEFAULT_REGION)
+    } else {
+        region
+    };
+    if !access_key_id.is_empty()
+        && !secret_access_key.is_empty()
+        && volcengine_is_access_key_id(&access_key_id)
+    {
+        return Some(VolcengineCredentials {
+            signed: true,
+            access_key_id,
+            secret_access_key,
+            api_key: String::new(),
+            region,
+            explicit: true,
+            unusable: false,
+        });
+    }
+    if volcengine_agent_override_filled(env, config) {
+        return Some(VolcengineCredentials {
+            signed: false,
+            access_key_id: String::new(),
+            secret_access_key: String::new(),
+            api_key: String::new(),
+            region,
+            explicit: true,
+            unusable: true,
+        });
+    }
+    volcengine_credentials(env, config).and_then(|mut shared| {
+        if !shared.signed {
+            return None;
+        }
+        shared.explicit = false;
+        Some(shared)
+    })
+}
+
+fn volcengine_number(value: Option<&Value>) -> Option<f64> {
+    match value? {
+        Value::Number(number) => number.as_f64().filter(|v| v.is_finite()),
+        Value::String(text) if !text.trim().is_empty() => {
+            let number = jssemantics::to_number(value?);
+            number.is_finite().then_some(number)
+        }
+        _ => None,
+    }
+}
+
+fn volcengine_clamp_percent(value: Option<&Value>) -> Option<f64> {
+    volcengine_number(value).map(|v| v.clamp(0.0, 100.0))
+}
+
+fn volcengine_epoch_to_iso(value: Option<&Value>) -> Option<String> {
+    let parsed = volcengine_number(value)?;
+    if parsed <= 0.0 {
+        return None;
+    }
+    let ms = if parsed < 20_000_000_000.0 {
+        parsed * 1000.0
+    } else {
+        parsed
+    };
+    if !ms.is_finite() || !(-8_640_000_000_000_000.0..=8_640_000_000_000_000.0).contains(&ms) {
+        return None;
+    }
+    Some(crate::runtime::iso_from_ms(ms as i64))
+}
+
+fn volcengine_parse_date_text(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(timestamp) = jiff::Timestamp::from_str(text) {
+        return Some(crate::runtime::iso_from_ms(timestamp.as_millisecond()));
+    }
+    jiff::civil::DateTime::from_str(text)
+        .ok()
+        .and_then(|dt| dt.to_zoned(jiff::tz::TimeZone::system()).ok())
+        .map(|z| crate::runtime::iso_from_ms(z.timestamp().as_millisecond()))
+}
+
+fn volcengine_reset_header_to_iso(raw: &str, now_ms: f64) -> Option<String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(parsed) = volcengine_number(Some(&json!(text))).filter(|parsed| *parsed > 0.0) {
+        return volcengine_epoch_to_iso(Some(&json!(parsed)));
+    }
+    if let Some(iso) = volcengine_parse_date_text(text) {
+        return Some(iso);
+    }
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut index = 0;
+    let mut seconds = 0.0;
+    while index < bytes.len() {
+        let start = index;
+        while index < bytes.len() && (bytes[index].is_ascii_digit() || bytes[index] == b'.') {
+            index += 1;
+        }
+        if start == index || index >= bytes.len() {
+            index += 1;
+            continue;
+        }
+        let amount = lower[start..index].parse::<f64>().unwrap_or(f64::NAN);
+        let unit = bytes[index];
+        index += 1;
+        if !amount.is_finite() {
+            continue;
+        }
+        seconds += match unit {
+            b'd' => amount * 86_400.0,
+            b'h' => amount * 3_600.0,
+            b'm' => amount * 60.0,
+            b's' => amount,
+            _ => 0.0,
+        };
+    }
+    (seconds > 0.0).then(|| crate::runtime::iso_from_ms((now_ms + seconds * 1000.0) as i64))
+}
+
+fn volcengine_quota_window(quota: &Value) -> Option<Value> {
+    let level = js_string_or_empty(quota.get("Level").or_else(|| quota.get("level")))
+        .trim()
+        .to_ascii_lowercase();
+    let used_percent =
+        volcengine_clamp_percent(quota.get("Percent").or_else(|| quota.get("percent")))?;
+    let resets_at = volcengine_epoch_to_iso(
+        quota
+            .get("ResetTimestamp")
+            .or_else(|| quota.get("resetTimestamp"))
+            .or_else(|| quota.get("reset_time")),
+    );
+    let (kind, label, minutes) = match level.as_str() {
+        "session" | "5-hour" | "five_hour" | "5h" => ("session", "5-hour", 300),
+        "weekly" | "week" => ("weekly", "Weekly", 10_080),
+        "monthly" | "month" => ("billing", "Monthly", 43_200),
+        _ => return None,
+    };
+    Some(json!({
+        "kind": kind,
+        "label": label,
+        "usedPercent": number_json(used_percent),
+        "remainingPercent": number_json((100.0-used_percent).clamp(0.0,100.0)),
+        "resetsAt": resets_at,
+        "windowMinutes": minutes,
+        "showMeter": true
+    }))
+}
+
+fn volcengine_display_plan_text(value: Option<&Value>) -> String {
+    let mut raw = js_string_or_empty(value).trim().to_string();
+    if raw.is_empty() {
+        return String::new();
+    }
+    if raw.len() >= 10 && raw[..10].eq_ignore_ascii_case("PLAN_TIER_") {
+        raw = raw[10..].to_string();
+    }
+    let raw = raw.replace(['_', '-'], " ");
+    let mut out = String::new();
+    let mut word_start = true;
+    let mut last_space = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() && !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+            word_start = true;
+            continue;
+        }
+        let word_char = ch.is_ascii_alphanumeric() || ch == '_';
+        out.push(if word_start && word_char {
+            ch.to_ascii_uppercase()
+        } else {
+            ch
+        });
+        word_start = !word_char;
+        last_space = false;
+    }
+    out.split_whitespace()
+        .map(|word| if word == "Ai" { "AI" } else { word })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn volcengine_plan_label(result: &Value) -> String {
+    [
+        "PlanName",
+        "planName",
+        "PlanTier",
+        "planTier",
+        "ProductName",
+        "productName",
+        "PackageName",
+        "packageName",
+    ]
+    .iter()
+    .map(|field| volcengine_display_plan_text(result.get(*field)))
+    .find(|label| !label.is_empty())
+    .unwrap_or_default()
+}
+
+fn volcengine_parse_coding_plan(body: Option<&Value>) -> (String, Option<String>, Vec<Value>) {
+    let empty = Value::Object(Map::new());
+    let result = body
+        .and_then(|body| body.get("Result").or_else(|| body.get("result")))
+        .unwrap_or(&empty);
+    let quotas = result
+        .get("QuotaUsage")
+        .or_else(|| result.get("quotaUsage"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let windows = quotas
+        .iter()
+        .filter_map(volcengine_quota_window)
+        .collect::<Vec<_>>();
+    (
+        volcengine_plan_label(result),
+        volcengine_epoch_to_iso(
+            result
+                .get("UpdateTimestamp")
+                .or_else(|| result.get("updateTimestamp")),
+        ),
+        windows,
+    )
+}
+
+fn volcengine_agent_plan_label(result: &Value) -> String {
+    [
+        "PlanType",
+        "planType",
+        "PlanName",
+        "planName",
+        "ProductName",
+        "productName",
+    ]
+    .iter()
+    .map(|field| volcengine_display_plan_text(result.get(*field)))
+    .find(|label| !label.is_empty())
+    .unwrap_or_default()
+}
+
+fn volcengine_parse_agent_plan(body: Option<&Value>) -> (String, Vec<Value>) {
+    let empty = Value::Object(Map::new());
+    let result = body
+        .and_then(|body| body.get("Result").or_else(|| body.get("result")))
+        .unwrap_or(&empty);
+    let mut windows = Vec::new();
+    for (field, kind, label, minutes) in [
+        ("AFPFiveHour", "session", "5-hour", 300),
+        ("AFPDaily", "daily", "Daily", 1_440),
+        ("AFPWeekly", "weekly", "Weekly", 10_080),
+        ("AFPMonthly", "billing", "Monthly", 43_200),
+    ] {
+        let Some(window) = result
+            .get(field)
+            .or_else(|| result.get(field.to_ascii_lowercase()))
+        else {
+            continue;
+        };
+        let quota = volcengine_number(window.get("Quota").or_else(|| window.get("quota")));
+        let Some(quota) = quota.filter(|quota| *quota > 0.0) else {
+            continue;
+        };
+        let used = volcengine_number(window.get("Used").or_else(|| window.get("used")));
+        let used_percent = used.map(|used| ((used / quota) * 100.0).clamp(0.0, 100.0));
+        windows.push(json!({
+            "kind": kind,
+            "label": label,
+            "used": used,
+            "limit": quota,
+            "remaining": used.map(|used| (quota-used).max(0.0)),
+            "usedPercent": used_percent,
+            "resetsAt": volcengine_epoch_to_iso(window.get("ResetTime").or_else(|| window.get("resetTime")).or_else(|| window.get("resetTimestamp"))),
+            "windowMinutes": minutes,
+            "showMeter": used_percent.is_some()
+        }));
+    }
+    (volcengine_agent_plan_label(result), windows)
+}
+
+fn volcengine_hmac_sha256(key: &[u8], message: &str) -> Vec<u8> {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for index in 0..64 {
+        ipad[index] ^= key_block[index];
+        opad[index] ^= key_block[index];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message.as_bytes());
+    let inner = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner);
+    outer.finalize().to_vec()
+}
+
+fn volcengine_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn volcengine_percent_encode(value: &str, encode_slash: bool) -> String {
+    let mut out = String::new();
+    for byte in value.as_bytes() {
+        let keep = byte.is_ascii_alphanumeric()
+            || matches!(*byte, b'-' | b'.' | b'_' | b'~')
+            || (!encode_slash && *byte == b'/');
+        if keep {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn volcengine_canonical_query(url: &reqwest::Url) -> String {
+    let mut pairs = url
+        .query_pairs()
+        .map(|(key, value)| {
+            (
+                volcengine_percent_encode(&key, true),
+                volcengine_percent_encode(&value, true),
+            )
+        })
+        .collect::<Vec<_>>();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    pairs
+        .into_iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn volcengine_utc_parts(now_ms: f64) -> (String, String) {
+    let seconds = (now_ms / 1000.0).floor() as i64;
+    let timestamp = jiff::Timestamp::from_second(seconds).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    let zoned = timestamp.to_zoned(jiff::tz::TimeZone::UTC);
+    let year = zoned.year();
+    let month = zoned.month();
+    let day = zoned.day();
+    let date = format!("{year:04}{month:02}{day:02}");
+    let datetime = format!(
+        "{date}T{:02}{:02}{:02}Z",
+        zoned.hour(),
+        zoned.minute(),
+        zoned.second()
+    );
+    (datetime, date)
+}
+
+fn volcengine_sign_request(
+    url: &str,
+    credentials: &VolcengineCredentials,
+    now_ms: f64,
+) -> (String, Vec<(&'static str, String)>) {
+    let parsed = reqwest::Url::parse(url).expect("volcengine endpoint must be a URL");
+    let payload = String::new();
+    let payload_hash = volcengine_hex(&Sha256::digest(payload.as_bytes()));
+    let (timestamp, date_stamp) = volcengine_utc_parts(now_ms);
+    let host = parsed.host_str().unwrap_or_default().to_string();
+    let host = if let Some(port) = parsed.port() {
+        format!("{host}:{port}")
+    } else {
+        host
+    };
+    let content_type = "application/x-www-form-urlencoded; charset=utf-8";
+    let path = if parsed.path().is_empty() {
+        "/"
+    } else {
+        parsed.path()
+    };
+    let canonical_request = [
+        "POST",
+        &volcengine_percent_encode(path, false),
+        &volcengine_canonical_query(&parsed),
+        &format!("content-type:{content_type}"),
+        &format!("host:{host}"),
+        &format!("x-content-sha256:{payload_hash}"),
+        &format!("x-date:{timestamp}"),
+        "",
+        VOLCENGINE_SIGNED_HEADERS,
+        &payload_hash,
+    ]
+    .join("\n");
+    let credential_scope = format!(
+        "{date_stamp}/{}/{VOLCENGINE_SERVICE}/request",
+        credentials.region
+    );
+    let string_to_sign = [
+        "HMAC-SHA256",
+        &timestamp,
+        &credential_scope,
+        &volcengine_hex(&Sha256::digest(canonical_request.as_bytes())),
+    ]
+    .join("\n");
+    let date_key = volcengine_hmac_sha256(credentials.secret_access_key.as_bytes(), &date_stamp);
+    let region_key = volcengine_hmac_sha256(&date_key, &credentials.region);
+    let service_key = volcengine_hmac_sha256(&region_key, VOLCENGINE_SERVICE);
+    let signing_key = volcengine_hmac_sha256(&service_key, "request");
+    let signature = volcengine_hex(&volcengine_hmac_sha256(&signing_key, &string_to_sign));
+    let authorization = format!(
+        "HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={VOLCENGINE_SIGNED_HEADERS}, Signature={signature}",
+        credentials.access_key_id
+    );
+    (
+        payload,
+        vec![
+            ("Accept", String::from("application/json")),
+            ("Content-Type", String::from(content_type)),
+            ("X-Date", timestamp),
+            ("X-Content-Sha256", payload_hash),
+            ("Authorization", authorization),
+        ],
+    )
+}
+
+#[derive(Clone, Debug)]
+struct VolcengineFailure {
+    status: &'static str,
+    http_status: Option<u16>,
+}
+
+impl VolcengineFailure {
+    fn unavailable() -> Self {
+        Self {
+            status: "unavailable",
+            http_status: None,
+        }
+    }
+
+    fn http(status: u16) -> Self {
+        Self {
+            status: status_for_http(status),
+            http_status: Some(status),
+        }
+    }
+}
+
+async fn volcengine_post_json(
+    http: &ProbeHttp,
+    url: &str,
+    headers: Vec<(&'static str, String)>,
+    body: String,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<(u16, HashMap<String, String>, Option<Value>), VolcengineFailure> {
+    if context.cancel.is_cancelled() {
+        return Err(VolcengineFailure::unavailable());
+    }
+    let work = async {
+        let response = http
+            .send_post_json(url, &headers, body, context)
+            .await
+            .map_err(|_| VolcengineFailure::unavailable())?;
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .to_str()
+                    .ok()
+                    .map(|value| (name.as_str().to_ascii_lowercase(), value.to_string()))
+            })
+            .collect::<HashMap<_, _>>();
+        let text = ProbeHttp::read_text(response, context)
+            .await
+            .map_err(|_| VolcengineFailure::unavailable())?;
+        Ok::<_, VolcengineFailure>((status, headers, serde_json::from_str(&text).ok()))
+    };
+    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), work)
+        .await
+        .map_err(|_| VolcengineFailure::unavailable())?
+}
+
+fn normalized_volcengine_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed volcengine row must normalize")
+}
+
+fn volcengine_status_row(status: &str, updated_at: &str, region: Option<&str>) -> Value {
+    let mut row = json!({
+        "provider":"volcengine",
+        "source":"api",
+        "status":status,
+        "updatedAt":updated_at,
+        "windows":[]
+    });
+    if let Some(region) = region.filter(|region| !region.is_empty()) {
+        row["region"] = json!(region);
+    }
+    normalized_volcengine_row(row)
+}
+
+fn volcengine_agent_account_key(credentials: &VolcengineCredentials) -> String {
+    hash_key(&[
+        "volcengine",
+        &credentials.access_key_id,
+        &credentials.region,
+        "agent-plan",
+    ])
+}
+
+fn volcengine_agent_failure_row(
+    credentials: &VolcengineCredentials,
+    error: &VolcengineFailure,
+    updated_at: &str,
+) -> Value {
+    normalized_volcengine_row(json!({
+        "provider":"volcengine",
+        "accountKey":volcengine_agent_account_key(credentials),
+        "accountLabel":"Agent Plan",
+        "source":"api",
+        "status":error.status,
+        "updatedAt":updated_at,
+        "windows":[],
+        "region":credentials.region
+    }))
+}
+
+fn volcengine_attach_product(mut row: Value, product: &str) -> Value {
+    if let Some(windows) = row.get_mut("windows").and_then(Value::as_array_mut) {
+        for window in windows {
+            if let Some(object) = window.as_object_mut() {
+                object.insert(String::from("productId"), json!(product));
+            }
+        }
+    }
+    row
+}
+
+async fn fetch_volcengine_coding_plan(
+    credentials: &VolcengineCredentials,
+    http: &ProbeHttp,
+    endpoints: &VolcengineEndpoints,
+    context: &ProbeContext,
+    now_ms: f64,
+    updated_at: &str,
+    timeout_ms: u64,
+) -> Result<Value, VolcengineFailure> {
+    let (body, headers) = volcengine_sign_request(&endpoints.coding_plan_url, credentials, now_ms);
+    let (status, _, body) = volcengine_post_json(
+        http,
+        &endpoints.coding_plan_url,
+        headers,
+        body,
+        context,
+        timeout_ms,
+    )
+    .await?;
+    if !(200..300).contains(&status) {
+        return Err(VolcengineFailure::http(status));
+    }
+    let (plan, response_updated_at, windows) = volcengine_parse_coding_plan(body.as_ref());
+    let row = normalized_volcengine_row(json!({
+        "provider":"volcengine",
+        "accountKey":hash_key(&["volcengine",&credentials.access_key_id,&credentials.region]),
+        "accountLabel":if plan.is_empty(){"Coding Plan"}else{&plan},
+        "source":"api",
+        "status":if windows.is_empty(){"unavailable"}else{"ok"},
+        "updatedAt":response_updated_at.as_deref().unwrap_or(updated_at),
+        "windows":windows,
+        "region":credentials.region
+    }));
+    Ok(volcengine_attach_product(row, "coding-plan"))
+}
+
+async fn fetch_volcengine_agent_plan(
+    credentials: &VolcengineCredentials,
+    http: &ProbeHttp,
+    endpoints: &VolcengineEndpoints,
+    context: &ProbeContext,
+    now_ms: f64,
+    updated_at: &str,
+    timeout_ms: u64,
+) -> Result<Option<Value>, VolcengineFailure> {
+    let (body, headers) = volcengine_sign_request(&endpoints.agent_plan_url, credentials, now_ms);
+    let (status, _, body) = volcengine_post_json(
+        http,
+        &endpoints.agent_plan_url,
+        headers,
+        body,
+        context,
+        timeout_ms,
+    )
+    .await?;
+    if !(200..300).contains(&status) {
+        return Err(VolcengineFailure::http(status));
+    }
+    let (plan, windows) = volcengine_parse_agent_plan(body.as_ref());
+    if windows.is_empty() {
+        return Ok(None);
+    }
+    let row = normalized_volcengine_row(json!({
+        "provider":"volcengine",
+        "accountKey":volcengine_agent_account_key(credentials),
+        "accountLabel":if plan.is_empty(){String::from("Agent Plan")}else{format!("Agent Plan {plan}")},
+        "source":"api",
+        "status":"ok",
+        "updatedAt":updated_at,
+        "windows":windows,
+        "region":credentials.region
+    }));
+    Ok(Some(volcengine_attach_product(row, "agent-plan")))
+}
+
+fn volcengine_parse_ark_usage(
+    headers: &HashMap<String, String>,
+    body: Option<&Value>,
+    now_ms: f64,
+) -> (String, Vec<Value>) {
+    let header = |name: &str| headers.get(name).cloned().unwrap_or_default();
+    let remaining = volcengine_number(Some(&json!(header("x-ratelimit-remaining-requests"))));
+    let limit = volcengine_number(Some(&json!(header("x-ratelimit-limit-requests"))));
+    let reset = volcengine_reset_header_to_iso(&header("x-ratelimit-reset-requests"), now_ms);
+    let updated_at = crate::runtime::iso_from_ms(now_ms as i64);
+    if let (Some(remaining), Some(limit)) = (remaining, limit)
+        && limit > 0.0
+    {
+        let remaining = remaining.max(0.0);
+        return (
+            updated_at,
+            vec![json!({
+                "kind":"session",
+                "label":"Requests",
+                "used":(limit-remaining).max(0.0),
+                "limit":limit,
+                "remaining":remaining,
+                "resetsAt":reset,
+                "windowMinutes":null,
+                "showMeter":true
+            })],
+        );
+    }
+    let total_tokens = body.and_then(|body| {
+        body.get("usage").and_then(|usage| {
+            volcengine_number(
+                usage
+                    .get("total_tokens")
+                    .or_else(|| usage.get("totalTokens")),
+            )
+        })
+    });
+    if let Some(total_tokens) = total_tokens {
+        return (
+            updated_at,
+            vec![json!({
+                "kind":"session",
+                "label":"Requests",
+                "used":total_tokens,
+                "limit":null,
+                "remaining":null,
+                "resetsAt":reset,
+                "windowMinutes":null,
+                "showMeter":false
+            })],
+        );
+    }
+    (updated_at, Vec::new())
+}
+
+fn volcengine_ark_ambiguous_exhausted(status: u16, windows: &[Value]) -> bool {
+    if status != 200 {
+        return false;
+    }
+    let Some(window) = windows.first() else {
+        return false;
+    };
+    window.get("showMeter") != Some(&Value::Bool(false))
+        && volcengine_number(window.get("limit")).is_some_and(|limit| limit > 0.0)
+        && volcengine_number(window.get("remaining")) == Some(0.0)
+}
+
+async fn probe_volcengine_ark_model(
+    credentials: &VolcengineCredentials,
+    http: &ProbeHttp,
+    endpoints: &VolcengineEndpoints,
+    context: &ProbeContext,
+    now_ms: f64,
+    timeout_ms: u64,
+    model: &str,
+) -> Result<(u16, String, Vec<Value>), VolcengineFailure> {
+    let body = json!({
+        "model":model,
+        "max_tokens":1,
+        "messages":[{"role":"user","content":"hi"}]
+    })
+    .to_string();
+    let (status, headers, body) = volcengine_post_json(
+        http,
+        &endpoints.ark_chat_completions_url,
+        vec![
+            ("Accept", String::from("application/json")),
+            ("Authorization", format!("Bearer {}", credentials.api_key)),
+            ("Content-Type", String::from("application/json")),
+        ],
+        body,
+        context,
+        timeout_ms,
+    )
+    .await?;
+    let (updated_at, windows) = volcengine_parse_ark_usage(&headers, body.as_ref(), now_ms);
+    Ok((status, updated_at, windows))
+}
+
+async fn fetch_volcengine_ark_limits(
+    credentials: &VolcengineCredentials,
+    http: &ProbeHttp,
+    endpoints: &VolcengineEndpoints,
+    context: &ProbeContext,
+    now_ms: f64,
+    _updated_at: &str,
+    timeout_ms: u64,
+) -> Result<Value, VolcengineFailure> {
+    if credentials.api_key.is_empty() {
+        return Err(VolcengineFailure::unavailable());
+    }
+    let mut last_error = None;
+    for model in VOLCENGINE_ARK_PROBE_MODELS {
+        let (status, response_updated_at, mut windows) = probe_volcengine_ark_model(
+            credentials,
+            http,
+            endpoints,
+            context,
+            now_ms,
+            timeout_ms,
+            model,
+        )
+        .await?;
+        if status == 403 || status == 404 {
+            last_error = Some(VolcengineFailure::unavailable());
+            continue;
+        }
+        if status != 200 && status != 429 {
+            return Err(VolcengineFailure::http(status));
+        }
+        let mut usage_updated_at = response_updated_at;
+        if volcengine_ark_ambiguous_exhausted(status, &windows)
+            && let Ok((confirm_status, confirm_updated, confirm_windows)) =
+                probe_volcengine_ark_model(
+                    credentials,
+                    http,
+                    endpoints,
+                    context,
+                    now_ms,
+                    timeout_ms,
+                    model,
+                )
+                .await
+        {
+            if confirm_status == 429 {
+                if !confirm_windows.is_empty() {
+                    windows = confirm_windows;
+                    usage_updated_at = confirm_updated;
+                }
+            } else if volcengine_ark_ambiguous_exhausted(confirm_status, &confirm_windows) {
+                windows = Vec::new();
+                usage_updated_at = confirm_updated;
+            } else {
+                windows = confirm_windows;
+                usage_updated_at = confirm_updated;
+            }
+        }
+        let row = normalized_volcengine_row(json!({
+            "provider":"volcengine",
+            "accountKey":hash_key(&["volcengine",&credentials.api_key,&credentials.region]),
+            "accountLabel":"Ark API",
+            "source":"api",
+            "status":if windows.is_empty(){"unavailable"}else{"ok"},
+            "updatedAt":usage_updated_at,
+            "windows":windows,
+            "region":credentials.region
+        }));
+        return Ok(volcengine_attach_product(row, "ark"));
+    }
+    Err(last_error.unwrap_or_else(VolcengineFailure::unavailable))
+}
+
+fn volcengine_utc_now() -> (f64, String) {
+    let now_ms = wall_now_ms();
+    (now_ms, crate::runtime::iso_from_ms(now_ms as i64))
+}
+
+fn volcengine_has_explicit_credential(env: &HashMap<String, String>, config: &Value) -> bool {
+    if let Some(object) = config.as_object() {
+        for (key, value) in object {
+            let lower = key.to_ascii_lowercase();
+            if lower.contains("volcengine")
+                && (lower.contains("key") || lower.contains("secret"))
+                && value.as_str().and_then(|v| clean_secret(Some(v))).is_some()
+            {
+                return true;
+            }
+        }
+    }
+    env.iter().any(|(key, value)| {
+        clean_secret(Some(value)).is_some()
+            && (key.starts_with("VOLCENGINE_")
+                || key.starts_with("VOLC_")
+                || key.starts_with("DOUBAO_")
+                || key.starts_with("ARK_"))
+            && (key.contains("KEY") || key.contains("SECRET"))
+    })
+}
+
+fn volcengine_js_string(value: Option<&Value>) -> String {
+    value
+        .filter(|value| jssemantics::truthy(value))
+        .map(jssemantics::string_convert)
+        .unwrap_or_default()
+}
+
+fn volcengine_arkcli_account_key(viewer: &Value, product: &str) -> String {
+    hash_key(&[
+        "volcengine",
+        "arkcli",
+        &volcengine_js_string(viewer.get("account_id")),
+        &volcengine_js_string(viewer.get("user_id")),
+        &volcengine_js_string(viewer.get("region")),
+        product,
+    ])
+}
+
+fn volcengine_cli_status_row(status: &str, updated_at: &str) -> Value {
+    normalized_volcengine_row(json!({
+        "provider":"volcengine",
+        "source":"cli",
+        "status":status,
+        "updatedAt":updated_at,
+        "windows":[]
+    }))
+}
+
+fn volcengine_cli_window(period: &Value, label: &str) -> Result<Option<Value>, ()> {
+    let (kind, title, minutes) = match label {
+        "5h" => ("session", "5-hour", 300),
+        "daily" => ("daily", "Daily", 1_440),
+        "weekly" => ("weekly", "Weekly", 10_080),
+        "monthly" => ("billing", "Monthly", 43_200),
+        _ => return Ok(None),
+    };
+    let resets_at = period
+        .get("reset_at")
+        .and_then(Value::as_str)
+        .and_then(volcengine_parse_date_text);
+    let mut window = json!({
+        "kind":kind,
+        "label":title,
+        "windowMinutes":minutes,
+        "resetsAt":resets_at,
+        "showMeter":true
+    });
+    let total_present = period.get("total").is_some();
+    let used_present = period.get("used").is_some();
+    if !total_present && !used_present {
+        let percent = period
+            .get("percent")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .ok_or(())?;
+        let used_percent = percent.min(100.0);
+        window["usedPercent"] = number_json(used_percent);
+        window["remainingPercent"] = number_json(100.0 - used_percent);
+        return Ok(Some(window));
+    }
+    let used = if used_present {
+        period
+            .get("used")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .ok_or(())?
+    } else if period.get("percent").and_then(Value::as_f64) == Some(0.0) {
+        0.0
+    } else {
+        return Err(());
+    };
+    let total = period
+        .get("total")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .ok_or(())?;
+    if total == 0.0 {
+        return Ok(None);
+    }
+    window["used"] = number_json(used);
+    window["limit"] = number_json(total);
+    window["remaining"] = number_json((total - used).max(0.0));
+    window["usedPercent"] = number_json((used / total * 100.0).min(100.0));
+    Ok(Some(window))
+}
+
+fn volcengine_parse_arkcli_plan(
+    body: &Value,
+    updated_at: &str,
+    product: &str,
+) -> Result<Option<Value>, ()> {
+    let viewer = body.get("viewer").ok_or(())?;
+    if !viewer.get("account_id").is_some_and(jssemantics::truthy)
+        || !body.get("items").is_some_and(Value::is_array)
+        || !matches!(product, "agent-plan" | "coding-plan")
+    {
+        return Err(());
+    }
+    let item = body
+        .get("items")
+        .and_then(Value::as_array)
+        .expect("checked")
+        .iter()
+        .find(|entry| entry.get("product") == Some(&json!(product)))
+        .ok_or(())?;
+    if item.get("error").is_some_and(jssemantics::truthy)
+        || !item.get("subscribed").is_some_and(Value::is_boolean)
+    {
+        return Err(());
+    }
+    if item.get("subscribed") == Some(&Value::Bool(false)) {
+        return Ok(None);
+    }
+    let periods = item.get("periods").and_then(Value::as_array).ok_or(())?;
+    let mut windows = Vec::new();
+    for label in ["5h", "daily", "weekly", "monthly"] {
+        let period = periods.iter().find(|entry| {
+            entry.get("label") == Some(&json!(label))
+                || (label == "5h" && entry.get("label") == Some(&json!("session")))
+        });
+        if let Some(period) = period
+            && let Some(window) = volcengine_cli_window(period, label)?
+        {
+            let mut window = window;
+            window["productId"] = json!(product);
+            windows.push(window);
+        }
+    }
+    if windows.is_empty() {
+        return Err(());
+    }
+    let label = if product == "agent-plan" {
+        "Agent Plan"
+    } else {
+        "Coding Plan"
+    };
+    Ok(Some(normalized_volcengine_row(json!({
+        "provider":"volcengine",
+        "source":"cli",
+        "status":"ok",
+        "updatedAt":updated_at,
+        "accountKey":volcengine_arkcli_account_key(viewer,product),
+        "accountLabel":label,
+        "planLabel":item.get("tier").and_then(Value::as_str).unwrap_or(""),
+        "region":viewer.get("region").cloned().unwrap_or(Value::Null),
+        "windows":windows
+    }))))
+}
+
+fn volcengine_path_join(dir: &str, name: &str) -> String {
+    if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+fn resolve_arkcli_command(env: &HashMap<String, String>) -> String {
+    let command = env
+        .get("TOKEN_MONITOR_ARKCLI_COMMAND")
+        .filter(|v| !v.is_empty())
+        .cloned()
+        .unwrap_or_else(|| String::from("arkcli"));
+    if command.contains('/') || command.contains('\\') {
+        return command;
+    }
+    let windows = cfg!(windows);
+    let delimiter = if windows { ';' } else { ':' };
+    let suffixes: &[&str] = if windows {
+        &["", ".exe", ".cmd"]
+    } else {
+        &[""]
+    };
+    let mut directories = env
+        .get("PATH")
+        .or_else(|| env.get("Path"))
+        .cloned()
+        .unwrap_or_default()
+        .split(delimiter)
+        .filter(|part| !part.is_empty())
+        .map(String::from)
+        .collect::<Vec<_>>();
+    if windows {
+        for key in ["APPDATA", "LOCALAPPDATA"] {
+            if let Some(dir) = env.get(key).filter(|v| !v.is_empty()) {
+                directories.push(volcengine_path_join(dir, "npm"));
+            }
+        }
+        if let Some(dir) = env.get("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            directories.push(volcengine_path_join(dir, "pnpm"));
+        }
+        if let Some(dir) = env.get("USERPROFILE").filter(|v| !v.is_empty()) {
+            directories.push(volcengine_path_join(dir, ".npm-global"));
+        }
+    } else {
+        directories.extend(
+            ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+                .into_iter()
+                .map(String::from),
+        );
+        if let Some(home) = env.get("HOME").filter(|v| !v.is_empty()) {
+            directories.push(volcengine_path_join(home, ".npm-global/bin"));
+            directories.push(volcengine_path_join(home, ".bun/bin"));
+            directories.push(volcengine_path_join(home, ".local/bin"));
+        }
+    }
+    let mut seen = HashSet::new();
+    directories.retain(|dir| seen.insert(dir.clone()));
+    for dir in directories {
+        for suffix in suffixes {
+            let candidate = volcengine_path_join(&dir, &format!("{command}{suffix}"));
+            let Ok(real) = std::fs::canonicalize(&candidate) else {
+                continue;
+            };
+            let real_text = real.to_string_lossy().to_string();
+            if real_text.to_ascii_lowercase().ends_with(".cmd")
+                || real_text.to_ascii_lowercase().ends_with(".bat")
+            {
+                continue;
+            }
+            let platform = match std::env::consts::OS {
+                "macos" => "darwin",
+                "windows" => "windows",
+                _ => "linux",
+            };
+            let arch = match std::env::consts::ARCH {
+                "x86_64" => "amd64",
+                "aarch64" => "arm64",
+                other => other,
+            };
+            let extension = if windows { ".exe" } else { "" };
+            let mut roots = Vec::new();
+            if let Some(parent) = real.parent().and_then(|p| p.parent()) {
+                roots.push(parent.to_path_buf());
+            }
+            roots.push(
+                std::path::Path::new(&dir)
+                    .join("node_modules")
+                    .join("@volcengine")
+                    .join("ark-cli"),
+            );
+            roots.dedup();
+            for root in roots {
+                if !root.file_name().is_some_and(|name| name == "ark-cli") {
+                    continue;
+                }
+                let binary = root
+                    .join("bin")
+                    .join(format!("arkcli-{platform}-{arch}{extension}"));
+                if binary.exists() {
+                    return binary.to_string_lossy().to_string();
+                }
+            }
+            return real_text;
+        }
+    }
+    command
+}
+
+#[derive(Debug)]
+enum ArkcliFailure {
+    NotConfigured,
+    Unavailable,
+    Cancelled,
+}
+
+async fn run_arkcli(
+    args: &[&str],
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<Value, ArkcliFailure> {
+    use tokio::io::AsyncReadExt;
+    if context.cancel.is_cancelled() {
+        return Err(ArkcliFailure::Cancelled);
+    }
+    let command = resolve_arkcli_command(env);
+    let mut builder = tokio::process::Command::new(command);
+    builder
+        .args(args)
+        .env_clear()
+        .envs(env.iter())
+        .env("ARKCLI_NO_UPDATE_NOTIFIER", "1")
+        .env("ARKCLI_CALLER_TYPE", "ai_agent")
+        .env("ARKCLI_CALLER_NAME", "token-monitor")
+        .env("ARKCLI_SKILL_NAME", "arkcli-usage")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let mut child = match builder.spawn() {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ArkcliFailure::NotConfigured);
+        }
+        Err(_) => return Err(ArkcliFailure::Unavailable),
+    };
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let read_stdout = tokio::spawn(async move {
+        let mut output = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match stdout.read(&mut buf).await {
+                Ok(0) => return Ok::<Vec<u8>, std::io::Error>(output),
+                Ok(n) => {
+                    if output.len() + n > 1024 * 1024 {
+                        return Err(std::io::Error::other("maxBuffer"));
+                    }
+                    output.extend_from_slice(&buf[..n]);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    });
+    enum Exit {
+        Finished(std::io::Result<std::process::ExitStatus>),
+        Timeout,
+        Cancelled,
+    }
+    let timeout = tokio::time::sleep(std::time::Duration::from_millis(timeout_ms));
+    tokio::pin!(timeout);
+    let exit = tokio::select! {
+        result = child.wait() => Exit::Finished(result),
+        _ = &mut timeout => Exit::Timeout,
+        () = context.cancel.cancelled() => Exit::Cancelled,
+    };
+    let cancelled = matches!(exit, Exit::Cancelled) || context.cancel.is_cancelled();
+    if cancelled || matches!(exit, Exit::Timeout) {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    let stdout = read_stdout
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("join")));
+    if cancelled {
+        return Err(ArkcliFailure::Cancelled);
+    }
+    if matches!(exit, Exit::Timeout) {
+        return Err(ArkcliFailure::Unavailable);
+    }
+    let stdout = stdout.map_err(|_| ArkcliFailure::Unavailable)?;
+    match exit {
+        Exit::Finished(Ok(status)) if status.success() => {
+            serde_json::from_slice(&stdout).map_err(|_| ArkcliFailure::Unavailable)
+        }
+        _ => Err(ArkcliFailure::Unavailable),
+    }
+}
+
+fn volcengine_push_unique(items: &mut Vec<String>, value: &str) {
+    if !items.iter().any(|item| item == value) {
+        items.push(String::from(value));
+    }
+}
+
+async fn fetch_arkcli_plan_keys(
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+    timeout_ms: u64,
+    profile: Option<&str>,
+) -> Result<(HashSet<String>, Vec<String>), ArkcliFailure> {
+    let mut args = vec!["plans", "get", "--format", "json"];
+    if let Some(profile) = profile.filter(|v| !v.is_empty()) {
+        args.push("--profile");
+        args.push(profile);
+    }
+    let body = run_arkcli(&args, env, context, timeout_ms).await?;
+    let plans = body
+        .get("plans")
+        .and_then(Value::as_array)
+        .ok_or(ArkcliFailure::Unavailable)?;
+    let mut subscribed = HashSet::new();
+    let mut unknown = Vec::new();
+    for plan in plans {
+        let Some(key) = plan.get("key").and_then(Value::as_str) else {
+            return Err(ArkcliFailure::Unavailable);
+        };
+        if !matches!(key, "agent-plan" | "coding-plan") {
+            continue;
+        }
+        let status = plan.get("status").and_then(Value::as_str).unwrap_or("");
+        if plan.get("scope") != Some(&json!("personal"))
+            || plan.get("error").is_some()
+            || status.is_empty()
+        {
+            volcengine_push_unique(&mut unknown, key);
+        } else if matches!(status, "Effective" | "Running") {
+            subscribed.insert(String::from(key));
+        } else if !matches!(status, "Pending" | "Expired") {
+            volcengine_push_unique(&mut unknown, key);
+        }
+    }
+    for product in &unknown {
+        subscribed.remove(product);
+    }
+    Ok((subscribed, unknown))
+}
+
+async fn fetch_volcengine_arkcli_limits(
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+    updated_at: &str,
+    previous_limits: Option<&Value>,
+    timeout_ms: u64,
+) -> Vec<Value> {
+    let status_row = |status: &str| volcengine_cli_status_row(status, updated_at);
+    let previous = previous_limits
+        .and_then(|value| value.get("providers"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row.get("provider") == Some(&json!("volcengine")))
+        .collect::<Vec<_>>();
+    let previous_cli_keys = previous
+        .iter()
+        .filter(|row| row.get("source") == Some(&json!("cli")))
+        .filter_map(|row| {
+            row.get("accountKey")
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
+        .collect::<HashSet<_>>();
+    let mut authenticated = false;
+    let result: Result<Vec<Value>, ArkcliFailure> = async {
+        let auth = run_arkcli(
+            &["auth", "status", "--format", "json"],
+            env,
+            context,
+            timeout_ms,
+        )
+        .await?;
+        let Some(logged_in) = auth.get("logged_in").and_then(Value::as_bool) else {
+            return Err(ArkcliFailure::Unavailable);
+        };
+        let method = auth
+            .get("auth_method")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !logged_in || !matches!(method, "sso" | "sts" | "aksk") {
+            return Ok(vec![status_row("notConfigured")]);
+        }
+        authenticated = true;
+        let profile = auth
+            .get("active_profile")
+            .and_then(|profile| profile.get("name"))
+            .and_then(Value::as_str)
+            .map(String::from);
+        let (subscribed, unknown) =
+            fetch_arkcli_plan_keys(env, context, timeout_ms, profile.as_deref()).await?;
+        let products = ["agent-plan", "coding-plan"]
+            .into_iter()
+            .filter(|product| subscribed.contains(*product))
+            .collect::<Vec<_>>();
+        let absent = ["agent-plan", "coding-plan"]
+            .into_iter()
+            .filter(|product| {
+                !subscribed.contains(*product) && !unknown.iter().any(|item| item == product)
+            })
+            .collect::<Vec<_>>();
+        let mut set = tokio::task::JoinSet::new();
+        for (index, product) in products.iter().enumerate() {
+            let env = env.clone();
+            let context = clone_probe_context(context);
+            let profile = profile.clone();
+            let product = String::from(*product);
+            set.spawn(async move {
+                let mut args = vec![
+                    "usage",
+                    "plan",
+                    "--product",
+                    product.as_str(),
+                    "--format",
+                    "json",
+                ];
+                if let Some(profile) = profile.as_deref().filter(|v| !v.is_empty()) {
+                    args.push("--profile");
+                    args.push(profile);
+                }
+                let result = run_arkcli(&args, &env, &context, timeout_ms).await;
+                (index, product, result)
+            });
+        }
+        let mut results = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok(item) = joined {
+                results.push(item);
+            }
+        }
+        results.sort_by_key(|(index, _, _)| *index);
+        if context.cancel.is_cancelled() {
+            return Err(ArkcliFailure::Cancelled);
+        }
+        let mut rows = Vec::new();
+        let mut fulfilled = Vec::new();
+        let mut failed_products = unknown.clone();
+        for (_, product, result) in results {
+            match result {
+                Ok(body) => {
+                    let viewer = body.get("viewer").cloned().unwrap_or(Value::Null);
+                    match volcengine_parse_arkcli_plan(&body, updated_at, &product) {
+                        Ok(row) => fulfilled.push((product, viewer, row)),
+                        Err(()) => {
+                            volcengine_push_unique(&mut failed_products, &product);
+                        }
+                    }
+                }
+                Err(_) => {
+                    volcengine_push_unique(&mut failed_products, &product);
+                }
+            }
+        }
+        let mut removals: Vec<(String, Value)> = Vec::new();
+        let mut remove = |viewer: &Value, product: &str| {
+            let key = volcengine_arkcli_account_key(viewer, product);
+            if previous_cli_keys.contains(&key) && !removals.iter().any(|(seen, _)| seen == &key) {
+                removals.push((
+                    key.clone(),
+                    json!({"provider":"volcengine","accountKey":key,"removed":true}),
+                ));
+            }
+        };
+        for (product, viewer, row) in &fulfilled {
+            if row.is_none() {
+                remove(viewer, product);
+            }
+            for absent_product in &absent {
+                remove(viewer, absent_product);
+            }
+        }
+        let mut viewer = fulfilled.first().map(|(_, viewer, _)| viewer.clone());
+        if fulfilled.is_empty() && !absent.is_empty() && !previous_cli_keys.is_empty() {
+            let product = absent[0];
+            let mut args = vec!["usage", "plan", "--product", product, "--format", "json"];
+            if let Some(profile) = profile.as_deref().filter(|v| !v.is_empty()) {
+                args.push("--profile");
+                args.push(profile);
+            }
+            let body = run_arkcli(&args, env, context, timeout_ms).await?;
+            if body
+                .get("viewer")
+                .and_then(|v| v.get("account_id"))
+                .is_none()
+                || !body.get("items").is_some_and(Value::is_array)
+            {
+                return Err(ArkcliFailure::Unavailable);
+            }
+            let body_viewer = body.get("viewer").cloned().unwrap_or(Value::Null);
+            for product in &absent {
+                remove(&body_viewer, product);
+            }
+            viewer = Some(body_viewer);
+        }
+        if context.cancel.is_cancelled() {
+            return Err(ArkcliFailure::Cancelled);
+        }
+        for (_, _, row) in fulfilled {
+            if let Some(row) = row {
+                rows.push(row);
+            }
+        }
+        if let Some(viewer) = viewer {
+            for product in failed_products {
+                if !matches!(product.as_str(), "agent-plan" | "coding-plan") {
+                    continue;
+                }
+                let label = if product == "agent-plan" {
+                    "Agent Plan"
+                } else {
+                    "Coding Plan"
+                };
+                rows.push(normalized_volcengine_row(json!({
+                    "provider":"volcengine",
+                    "source":"cli",
+                    "status":"unavailable",
+                    "updatedAt":updated_at,
+                    "accountKey":volcengine_arkcli_account_key(&viewer,&product),
+                    "accountLabel":label,
+                    "region":viewer.get("region").cloned().unwrap_or(Value::Null),
+                    "windows":[]
+                })));
+            }
+        }
+        if !rows.is_empty() || !removals.is_empty() {
+            rows.extend(removals.into_iter().map(|(_, row)| row));
+            return Ok(rows);
+        }
+        let unavailable =
+            !unknown.is_empty() || previous.iter().any(|row| row.get("accountKey").is_some());
+        Ok(vec![status_row(if unavailable {
+            "unavailable"
+        } else {
+            "notConfigured"
+        })])
+    }
+    .await;
+    match result {
+        Ok(rows) => rows,
+        Err(ArkcliFailure::NotConfigured) => vec![status_row(if authenticated {
+            "unavailable"
+        } else {
+            "notConfigured"
+        })],
+        Err(_) => vec![status_row("unavailable")],
+    }
+}
+
+fn volcengine_scope_filter(rows: Vec<Value>, config: &Value, updated_at: &str) -> Vec<Value> {
+    let Some(scope) = config
+        .get("limitRefreshScope")
+        .filter(|scope| scope.get("provider") == Some(&json!("volcengine")))
+    else {
+        return rows;
+    };
+    let fields = [
+        ("accountKey", scope.get("accountKey").cloned()),
+        (
+            "accountId",
+            scope
+                .get("accountId")
+                .or_else(|| scope.get("managedAccountId"))
+                .or_else(|| scope.get("id"))
+                .cloned(),
+        ),
+        (
+            "accountEmail",
+            scope
+                .get("accountEmail")
+                .or_else(|| scope.get("email"))
+                .cloned(),
+        ),
+        (
+            "accountName",
+            scope
+                .get("accountName")
+                .or_else(|| scope.get("name"))
+                .cloned(),
+        ),
+        ("accountLabel", scope.get("accountLabel").cloned()),
+    ];
+    let Some((field, value)) = fields.iter().find_map(|(field, value)| {
+        value
+            .as_ref()
+            .filter(|value| jssemantics::truthy(value))
+            .map(jssemantics::string_convert)
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| (*field, v.trim().to_ascii_lowercase()))
+    }) else {
+        return rows;
+    };
+    let selected = rows
+        .iter()
+        .filter(|row| {
+            row.get(field)
+                .filter(|row_value| jssemantics::truthy(row_value))
+                .map(jssemantics::string_convert)
+                .is_some_and(|row_value| row_value.trim().to_ascii_lowercase() == value)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if !selected.is_empty() {
+        return selected;
+    }
+    vec![normalized_volcengine_row(json!({
+        "provider":"volcengine",
+        "source":"cli",
+        "status":"unavailable",
+        "updatedAt":updated_at,
+        "windows":[]
+    }))]
+}
+
+async fn fetch_volcengine(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    endpoints: VolcengineEndpoints,
+    fetch_timeout_ms: u64,
+) -> ProbeOutcome {
+    let (now_ms, updated_at) = volcengine_utc_now();
+    let config = request.config;
+    let Some(credentials) = volcengine_credentials(&env, &config) else {
+        if volcengine_has_explicit_credential(&env, &config)
+            || env.get("TOKEN_MONITOR_VOLCENGINE_ARKCLI") == Some(&String::from("0"))
+        {
+            return ProbeOutcome::Rows(vec![volcengine_status_row(
+                "notConfigured",
+                &updated_at,
+                None,
+            )]);
+        }
+        let rows = fetch_volcengine_arkcli_limits(
+            &env,
+            &context,
+            &updated_at,
+            config.get("previousLimits"),
+            5_000,
+        )
+        .await;
+        return ProbeOutcome::Rows(volcengine_scope_filter(rows, &config, &updated_at));
+    };
+
+    let result: Result<Vec<Value>, VolcengineFailure> = async {
+        if !credentials.signed {
+            return fetch_volcengine_ark_limits(
+                &credentials,
+                &http,
+                &endpoints,
+                &context,
+                now_ms,
+                &updated_at,
+                fetch_timeout_ms,
+            )
+            .await
+            .map(|row| vec![row]);
+        }
+        let agent_credentials = volcengine_agent_credentials(&env, &config);
+        let coding_future = fetch_volcengine_coding_plan(
+            &credentials,
+            &http,
+            &endpoints,
+            &context,
+            now_ms,
+            &updated_at,
+            fetch_timeout_ms,
+        );
+        let agent_future = async {
+            if let Some(agent) = agent_credentials.clone().filter(|agent| !agent.unusable) {
+                fetch_volcengine_agent_plan(
+                    &agent,
+                    &http,
+                    &endpoints,
+                    &context,
+                    now_ms,
+                    &updated_at,
+                    fetch_timeout_ms,
+                )
+                .await
+            } else {
+                Ok(None)
+            }
+        };
+        let (coding, agent) = tokio::join!(coding_future, agent_future);
+        let agent_row = if let Some(agent_credentials) = agent_credentials.as_ref() {
+            if agent_credentials.unusable {
+                Some(volcengine_agent_failure_row(
+                    agent_credentials,
+                    &VolcengineFailure {
+                        status: "unauthorized",
+                        http_status: None,
+                    },
+                    &updated_at,
+                ))
+            } else {
+                match agent {
+                    Ok(row) => row,
+                    Err(error) => {
+                        let unseen = matches!(error.http_status, Some(401 | 403 | 404));
+                        if agent_credentials.explicit || !unseen {
+                            Some(volcengine_agent_failure_row(
+                                agent_credentials,
+                                &error,
+                                &updated_at,
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        let coding_row = coding.as_ref().ok().and_then(|row| {
+            row.get("windows")
+                .and_then(Value::as_array)
+                .is_some_and(|windows| !windows.is_empty())
+                .then(|| row.clone())
+        });
+        if let Some(coding_row) = coding_row {
+            let mut rows = vec![coding_row];
+            if let Some(agent_row) = agent_row {
+                rows.push(agent_row);
+            }
+            return Ok(rows);
+        }
+        if let Some(agent_row) = agent_row {
+            if coding.is_err()
+                && !credentials.api_key.is_empty()
+                && let Ok(ark_row) = fetch_volcengine_ark_limits(
+                    &credentials,
+                    &http,
+                    &endpoints,
+                    &context,
+                    now_ms,
+                    &updated_at,
+                    fetch_timeout_ms,
+                )
+                .await
+            {
+                return Ok(vec![ark_row, agent_row]);
+            }
+            let coding_key = hash_key(&[
+                "volcengine",
+                &credentials.access_key_id,
+                &credentials.region,
+            ]);
+            let previous_coding = config
+                .get("previousLimits")
+                .and_then(|value| value.get("providers"))
+                .and_then(Value::as_array)
+                .is_some_and(|rows| {
+                    rows.iter().any(|row| {
+                        row.get("provider") == Some(&json!("volcengine"))
+                            && row.get("accountKey") == Some(&json!(coding_key.clone()))
+                    })
+                });
+            if previous_coding {
+                let status = coding
+                    .as_ref()
+                    .err()
+                    .map_or("unavailable", |error| error.status);
+                let mut failure =
+                    volcengine_status_row(status, &updated_at, Some(&credentials.region));
+                failure["accountKey"] = json!(coding_key);
+                failure["accountLabel"] = json!("Coding Plan");
+                return Ok(vec![failure, agent_row]);
+            }
+            return Ok(vec![agent_row]);
+        }
+        match coding {
+            Err(error) => {
+                if credentials.api_key.is_empty() {
+                    return Err(error);
+                }
+                fetch_volcengine_ark_limits(
+                    &credentials,
+                    &http,
+                    &endpoints,
+                    &context,
+                    now_ms,
+                    &updated_at,
+                    fetch_timeout_ms,
+                )
+                .await
+                .map(|row| vec![row])
+            }
+            Ok(row) => Ok(vec![row]),
+        }
+    }
+    .await;
+    match result {
+        Ok(rows) => ProbeOutcome::Rows(rows),
+        Err(error) => ProbeOutcome::Rows(vec![volcengine_status_row(
+            error.status,
+            &updated_at,
+            Some(&credentials.region),
+        )]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -22724,6 +24628,47 @@ mod tests {
     }
 
     #[test]
+    fn volcengine_signature_matches_js_pinned_vector_without_host_wire_header() {
+        let credentials = VolcengineCredentials {
+            signed: true,
+            access_key_id: String::from("ak"),
+            secret_access_key: String::from("sk"),
+            api_key: String::new(),
+            region: String::from("cn-beijing"),
+            explicit: false,
+            unusable: false,
+        };
+        let (body, headers) = volcengine_sign_request(
+            VOLCENGINE_CODING_PLAN_URL,
+            &credentials,
+            1_783_296_000_000.0,
+        );
+        assert_eq!(body, "");
+        assert!(
+            headers
+                .iter()
+                .all(|(name, _)| !name.eq_ignore_ascii_case("host"))
+        );
+        let x_date = headers
+            .iter()
+            .find(|(name, _)| *name == "X-Date")
+            .map(|(_, value)| value.as_str());
+        let authorization = headers
+            .iter()
+            .find(|(name, _)| *name == "Authorization")
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_default();
+        assert_eq!(x_date, Some("20260706T000000Z"));
+        assert!(authorization.starts_with(
+            "HMAC-SHA256 Credential=ak/20260706/cn-beijing/ark/request, SignedHeaders=content-type;host;x-content-sha256;x-date, Signature="
+        ));
+        assert_eq!(
+            authorization.split("Signature=").nth(1),
+            Some("68ffeb3bf30b0dc6b2bf535890a9dea4390245346b12a8035b940b83043cf7c0")
+        );
+    }
+
+    #[test]
     fn production_shape_registry_dispatches_only_ported_providers() {
         let registry = registry_from_env(HashMap::new());
         assert!(registry("openrouter").is_some());
@@ -22748,6 +24693,7 @@ mod tests {
         assert!(registry("manus").is_some());
         assert!(registry("cline").is_some());
         assert!(registry("cursor").is_some());
+        assert!(registry("volcengine").is_some());
         assert!(registry("claude").is_none());
     }
 }
