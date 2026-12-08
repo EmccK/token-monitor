@@ -175,6 +175,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
     let volcengine = volcengine_registry(env.clone(), VolcengineEndpoints::production());
     let opencode = opencode_registry(env.clone(), String::from(OPENCODE_ORIGIN));
     let grok = grok_registry(env.clone(), String::from(GROK_WEB_BILLING_GRPC_URL));
+    let zai = zai_registry(env.clone(), ZaiEndpoints::production());
     let cline = cline_registry(env, String::from(CLINE_API_BASE));
     Arc::new(move |provider| {
         openrouter(provider)
@@ -204,6 +205,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| volcengine(provider))
             .or_else(|| opencode(provider))
             .or_else(|| grok(provider))
+            .or_else(|| zai(provider))
     })
 }
 
@@ -27669,6 +27671,1726 @@ async fn fetch_grok(
     }
 }
 
+const ZAI_GLOBAL_BASE: &str = "https://api.z.ai";
+const ZAI_BIGMODEL_BASE: &str = "https://open.bigmodel.cn";
+const ZAI_ZCODE_BALANCE_URL: &str = "https://zcode.z.ai/api/v1/zcode-plan/billing/balance";
+const ZAI_FETCH_TIMEOUT_MS: u64 = 12_000;
+const ZAI_SPEND_RETENTION_MS: f64 = 40.0 * 24.0 * 60.0 * 60.0 * 1000.0;
+
+#[derive(Clone)]
+pub struct ZaiEndpoints {
+    pub global_base: String,
+    pub bigmodel_base: String,
+    pub zcode_balance_url: String,
+}
+
+impl ZaiEndpoints {
+    fn production() -> Self {
+        Self {
+            global_base: String::from(ZAI_GLOBAL_BASE),
+            bigmodel_base: String::from(ZAI_BIGMODEL_BASE),
+            zcode_balance_url: String::from(ZAI_ZCODE_BALANCE_URL),
+        }
+    }
+}
+
+/// Endpoint-injectable construction used by the local HTTP fixture tests.
+/// Production uses the constants above; this is not a user-facing override.
+pub fn zai_registry(
+    env: HashMap<String, String>,
+    endpoints: ZaiEndpoints,
+) -> LimitsFetcherRegistry {
+    zai_registry_with_timeout(env, endpoints, ZAI_FETCH_TIMEOUT_MS)
+}
+
+pub fn zai_registry_with_timeout(
+    env: HashMap<String, String>,
+    endpoints: ZaiEndpoints,
+    fetch_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    // zai has no fetchDep/resolveFetch override: probeLimitProvider wraps the
+    // headless global fetch contract. That lane does not read proxy env and
+    // follows redirects; createProbeFetch still observes Retry-After.
+    let http = ProbeHttp::direct_follow_redirect();
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let endpoints = endpoints.clone();
+        Box::pin(async move {
+            fetch_zai(request, context, env, http, endpoints, fetch_timeout_ms).await
+        })
+    });
+    registry_from_fetchers(vec![("zai", fetcher)])
+}
+
+fn zai_token(env: &HashMap<String, String>, explicit: Option<&str>) -> Option<String> {
+    clean_secret(explicit).or_else(|| {
+        [
+            "ZAI_API_KEY",
+            "Z_AI_API_KEY",
+            "GLM_API_KEY",
+            "ZHIPU_API_KEY",
+        ]
+        .iter()
+        .find_map(|name| clean_secret(env.get(*name).map(String::as_str)))
+    })
+}
+
+fn zai_region(config: &Value, env: &HashMap<String, String>) -> &'static str {
+    let raw = config
+        .get("zaiApiRegion")
+        .filter(|value| jssemantics::truthy(value))
+        .map(jssemantics::string_convert)
+        .or_else(|| env.get("TOKEN_MONITOR_ZAI_API_REGION").cloned())
+        .or_else(|| env.get("ZAI_API_REGION").cloned())
+        .or_else(|| env.get("Z_AI_API_HOST").cloned())
+        .or_else(|| env.get("ZAI_API_HOST").cloned())
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    if raw == "bigmodel-cn"
+        || raw == "bigmodel"
+        || raw == "cn"
+        || raw == "china"
+        || raw.contains("open.bigmodel.cn")
+        || raw.contains("bigmodel.cn")
+    {
+        "bigmodel-cn"
+    } else {
+        "global"
+    }
+}
+
+fn zai_base_url<'a>(endpoints: &'a ZaiEndpoints, region: &str) -> &'a str {
+    if region == "bigmodel-cn" {
+        &endpoints.bigmodel_base
+    } else {
+        &endpoints.global_base
+    }
+}
+
+fn zai_url(endpoints: &ZaiEndpoints, region: &str, path: &str) -> String {
+    format!("{}{}", zai_base_url(endpoints, region), path)
+}
+
+fn zai_read_json_file(path: &std::path::Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+fn zcode_data_base(env: &HashMap<String, String>) -> std::path::PathBuf {
+    let explicit = env
+        .get("ZCODE_DATA_BASE_DIR")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty());
+    let base = explicit
+        .map(String::from)
+        .or_else(|| {
+            env.get("HOME")
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| {
+            env.get("USERPROFILE")
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_default();
+    std::path::Path::new(&base).join(".zcode").join("v2")
+}
+
+#[cfg(unix)]
+fn zcode_username() -> String {
+    unsafe {
+        let entry = libc::getpwuid(libc::getuid());
+        if !entry.is_null() && !(*entry).pw_name.is_null() {
+            return std::ffi::CStr::from_ptr((*entry).pw_name)
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    String::from("unknown")
+}
+
+#[cfg(not(unix))]
+fn zcode_username() -> String {
+    std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| String::from("unknown"))
+}
+
+fn zcode_credential_secret(env: &HashMap<String, String>) -> String {
+    if let Some(explicit) = env
+        .get("ZCODE_CREDENTIAL_SECRET")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        return String::from(explicit);
+    }
+    let home = env
+        .get("HOME")
+        .or_else(|| env.get("USERPROFILE"))
+        .cloned()
+        .unwrap_or_default();
+    format!(
+        "zcode-credential-fallback:{}:{}:{}",
+        if std::env::consts::OS == "macos" {
+            "darwin"
+        } else if std::env::consts::OS == "windows" {
+            "win32"
+        } else {
+            std::env::consts::OS
+        },
+        home,
+        zcode_username()
+    )
+}
+
+fn decrypt_zcode_credential(
+    value: Option<&Value>,
+    env: &HashMap<String, String>,
+) -> Option<String> {
+    let text = value?.as_str()?;
+    let encoded = text.strip_prefix("enc:v1:")?;
+    let parts: Vec<&str> = encoded.split('.').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let iv = stepfun_base64url_decode(parts[0])?;
+    let tag = stepfun_base64url_decode(parts[1])?;
+    let cipher = stepfun_base64url_decode(parts[2])?;
+    if iv.len() != 12 || tag.len() != 16 {
+        return None;
+    }
+    let secret = zcode_credential_secret(env);
+    let digest = Sha256::digest(secret.as_bytes());
+    let unbound = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &digest).ok()?;
+    let key = ring::aead::LessSafeKey::new(unbound);
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&iv);
+    let mut sealed = cipher;
+    sealed.extend(tag);
+    let plain = key
+        .open_in_place(
+            ring::aead::Nonce::assume_unique_for_key(nonce),
+            ring::aead::Aad::empty(),
+            &mut sealed,
+        )
+        .ok()?;
+    let text = String::from_utf8(plain.to_vec()).ok()?;
+    (!text.is_empty()).then_some(text)
+}
+
+#[derive(Clone, Default)]
+struct ZaiCredential {
+    token: String,
+}
+
+#[derive(Clone, Default)]
+struct ZaiDiscovery {
+    kind: String,
+    family: String,
+    entitled: bool,
+    reason: String,
+    credential: Option<ZaiCredential>,
+    billing: Option<ZaiCredential>,
+}
+
+fn zcode_selected_provider(settings: &Value, family: &str) -> String {
+    let kind = settings
+        .get("providerFamilyConnectionSelections")
+        .and_then(|value| value.get(family))
+        .and_then(|value| value.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !kind.is_empty() {
+        let slot = match kind {
+            "start-plan" => "start",
+            "individual-coding-plan" | "team-coding-plan" => "coding",
+            _ => return String::new(),
+        };
+        return format!(
+            "builtin:{family}-{}",
+            if slot == "start" {
+                "start-plan"
+            } else {
+                "coding-plan"
+            }
+        );
+    }
+    let selected = settings
+        .get("modelProviderFamilySelectedKeys")
+        .and_then(|value| value.get(family))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    selected
+        .split_once(':')
+        .map(|(_, rest)| rest.trim().to_string())
+        .filter(|rest| {
+            !rest.is_empty()
+                && (selected.starts_with("coding-plan:") || selected.starts_with("preset:"))
+        })
+        .unwrap_or_default()
+}
+
+fn zcode_store_identity(
+    store: Option<&Value>,
+    env: &HashMap<String, String>,
+    family: &str,
+) -> Option<String> {
+    let encrypted = store?.get(format!("oauth:{family}:user_info"));
+    let plain = decrypt_zcode_credential(encrypted, env)?;
+    let profile: Value = serde_json::from_str(&plain).ok()?;
+    let normalized = profile.get("id").and_then(Value::as_str).is_some()
+        && profile.get("username").and_then(Value::as_str).is_some()
+        && profile.get("displayName").and_then(Value::as_str).is_some();
+    let value = if normalized {
+        profile.get("id").and_then(Value::as_str)
+    } else if family == "zai" {
+        profile.get("user_id").and_then(Value::as_str)
+    } else {
+        None
+    }?;
+    let identity = value.trim();
+    (!identity.is_empty()).then_some(String::from(identity))
+}
+
+fn zcode_mirror(provider: Option<&Value>) -> Option<ZaiCredential> {
+    let token = provider?
+        .get("options")
+        .and_then(|value| value.get("apiKey"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    (!token.is_empty()).then(|| ZaiCredential {
+        token: String::from(token),
+    })
+}
+
+fn zcode_live_jwt(store: Option<&Value>, env: &HashMap<String, String>) -> Option<ZaiCredential> {
+    decrypt_zcode_credential(store?.get("zcodejwttoken"), env).map(|token| ZaiCredential { token })
+}
+
+fn zcode_account_key_credential(
+    store: Option<&Value>,
+    env: &HashMap<String, String>,
+    family: &str,
+    selection_kind: &str,
+) -> (Option<ZaiCredential>, Option<String>) {
+    if selection_kind.is_empty() {
+        return (None, None);
+    }
+    let Some(identity) = zcode_store_identity(store, env, family) else {
+        return (None, None);
+    };
+    let encoded_identity = urlencoding_encode(&identity);
+    let key = format!(
+        "account-provider:coding-plan:account:{family}-{selection_kind}:account:{encoded_identity}:api-key"
+    );
+    let Some(store) = store else {
+        return (None, None);
+    };
+    if store.get(&key).is_none() {
+        return (None, Some(identity));
+    }
+    (
+        decrypt_zcode_credential(store.get(&key), env).map(|token| ZaiCredential { token }),
+        None,
+    )
+}
+
+fn urlencoding_encode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.as_bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'_' | b'.' | b'~' | b'!' | b'\'' | b'(' | b')' | b'*'
+            )
+        {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn discover_zcode(env: &HashMap<String, String>) -> ZaiDiscovery {
+    let base = zcode_data_base(env);
+    let Some(settings) = zai_read_json_file(&base.join("setting.json")) else {
+        return ZaiDiscovery {
+            kind: String::from("none"),
+            ..Default::default()
+        };
+    };
+    let Some(registry) = zai_read_json_file(&base.join("config.json")) else {
+        return ZaiDiscovery {
+            kind: String::from("none"),
+            ..Default::default()
+        };
+    };
+    let domain = settings
+        .get("providerFamilyDomain")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if domain != "zai" && domain != "bigmodel" {
+        return ZaiDiscovery {
+            kind: String::from("none"),
+            ..Default::default()
+        };
+    }
+    let family = String::from(domain);
+    let provider_id = zcode_selected_provider(&settings, &family);
+    if provider_id.is_empty() {
+        return ZaiDiscovery {
+            kind: String::from("none"),
+            ..Default::default()
+        };
+    }
+    let provider = registry
+        .get("provider")
+        .and_then(|value| value.get(&provider_id))
+        .cloned();
+    let Some(provider) = provider else {
+        return ZaiDiscovery {
+            kind: String::from("none"),
+            ..Default::default()
+        };
+    };
+    if provider.get("enabled") == Some(&Value::Bool(false)) {
+        let reason = provider
+            .get("systemDisabledReason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if reason.is_empty() || reason == "oauth_provider_inactive" {
+            return ZaiDiscovery {
+                kind: String::from("none"),
+                ..Default::default()
+            };
+        }
+    }
+    let start_id = format!("builtin:{family}-start-plan");
+    let coding_id = format!("builtin:{family}-coding-plan");
+    if provider_id != start_id && provider_id != coding_id {
+        return ZaiDiscovery {
+            kind: String::from("api-unsupported"),
+            family,
+            reason: String::from("api_balance_not_supported"),
+            ..Default::default()
+        };
+    }
+    let kind = if provider_id == start_id {
+        "start-billing"
+    } else {
+        "coding-quota"
+    }
+    .to_string();
+    let selection_kind = settings
+        .get("providerFamilyConnectionSelections")
+        .and_then(|value| value.get(&family))
+        .and_then(|value| value.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let store = zai_read_json_file(&base.join("credentials.json"));
+    let live = zcode_live_jwt(store.as_ref(), env);
+    let identity = zcode_store_identity(store.as_ref(), env, &family);
+    let coding_billing = || -> Option<ZaiCredential> {
+        if let Some(live) = zcode_live_jwt(store.as_ref(), env) {
+            return Some(live);
+        }
+        let mirror = zcode_mirror(
+            registry
+                .get("provider")
+                .and_then(|value| value.get(&start_id)),
+        );
+        if mirror.is_none() || identity.is_some() {
+            None
+        } else {
+            mirror
+        }
+    };
+    if kind == "start-billing" {
+        if live.is_none() && identity.is_some() {
+            return ZaiDiscovery {
+                kind,
+                family,
+                reason: String::from("billing_jwt_unavailable"),
+                ..Default::default()
+            };
+        }
+        let credential = live.or_else(|| zcode_mirror(Some(&provider)));
+        return if let Some(credential) = credential {
+            ZaiDiscovery {
+                kind,
+                family,
+                entitled: true,
+                credential: Some(credential),
+                ..Default::default()
+            }
+        } else {
+            ZaiDiscovery {
+                kind,
+                family,
+                reason: String::from("coding_plan_not_authenticated"),
+                ..Default::default()
+            }
+        };
+    }
+    let (account_key, missing_identity) =
+        zcode_account_key_credential(store.as_ref(), env, &family, &selection_kind);
+    let billing = coding_billing();
+    if missing_identity.is_some() {
+        return ZaiDiscovery {
+            kind,
+            family,
+            reason: String::from("coding_plan_key_missing"),
+            billing,
+            ..Default::default()
+        };
+    }
+    let credential = account_key.or_else(|| zcode_mirror(Some(&provider)));
+    if let Some(credential) = credential {
+        ZaiDiscovery {
+            kind,
+            family,
+            entitled: true,
+            credential: Some(credential),
+            billing,
+            ..Default::default()
+        }
+    } else {
+        ZaiDiscovery {
+            kind,
+            family,
+            reason: String::from("coding_plan_not_authenticated"),
+            billing,
+            ..Default::default()
+        }
+    }
+}
+
+struct ZaiLane {
+    windows: Vec<Value>,
+    plan: String,
+    account_key: String,
+    balance: Option<Value>,
+    error: Option<&'static str>,
+    has_anything: bool,
+    attempted: bool,
+}
+
+impl ZaiLane {
+    fn empty(attempted: bool) -> Self {
+        Self {
+            windows: Vec::new(),
+            plan: String::new(),
+            account_key: String::new(),
+            balance: None,
+            error: None,
+            has_anything: false,
+            attempted,
+        }
+    }
+}
+
+fn zai_error_status(error: &HttpFailure) -> &'static str {
+    match error {
+        HttpFailure::Status(401) | HttpFailure::Status(403) => "unauthorized",
+        HttpFailure::Status(429) => "sourceRateLimited",
+        _ => "unavailable",
+    }
+}
+
+async fn zai_get_json(
+    http: &ProbeHttp,
+    url: &str,
+    key: &str,
+    context: &ProbeContext,
+    timeout_ms: u64,
+    extra_headers: &[(&str, String)],
+) -> Result<Value, &'static str> {
+    let task = async {
+        let mut headers = vec![
+            ("authorization", format!("Bearer {key}")),
+            ("accept", String::from("application/json")),
+        ];
+        headers.extend(extra_headers.iter().cloned());
+        let body = http
+            .get_json(url, &headers, context)
+            .await
+            .map_err(|error| zai_error_status(&error))?;
+        match body.get("code").and_then(Value::as_f64) {
+            Some(401.0) | Some(403.0) => Err("unauthorized"),
+            _ => Ok(body),
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), task)
+        .await
+        .map_err(|_| "timeout")?
+}
+
+fn zai_first_subscription(subscription: Option<&Value>) -> Option<&Value> {
+    let rows = subscription?.get("data")?.as_array()?;
+    rows.iter()
+        .find(|row| {
+            row.get("inCurrentPeriod") == Some(&Value::Bool(true))
+                && row.get("status") == Some(&Value::String(String::from("VALID")))
+        })
+        .or_else(|| {
+            rows.iter()
+                .find(|row| row.get("inCurrentPeriod") == Some(&Value::Bool(true)))
+        })
+        .or_else(|| {
+            rows.iter()
+                .find(|row| row.get("status") == Some(&Value::String(String::from("VALID"))))
+        })
+        .or_else(|| rows.first())
+}
+
+fn zai_first_plan_field(source: Option<&Value>, fields: &[&str]) -> String {
+    let Some(source) = source else {
+        return String::new();
+    };
+    for field in fields {
+        let value = zai_string_or_empty(zai_field(source, field));
+        if !trim_js(&value).is_empty() {
+            return zai_display_plan_text(Some(&Value::String(value)));
+        }
+    }
+    String::new()
+}
+
+fn parse_zai_usage_with_subscription(
+    quota: &Value,
+    subscription: Option<&Value>,
+) -> (String, Vec<Value>) {
+    const FIELDS: [&str; 10] = [
+        "product_name",
+        "productName",
+        "plan_name",
+        "planName",
+        "package_name",
+        "packageName",
+        "plan",
+        "plan_type",
+        "planType",
+        "level",
+    ];
+    let sub = zai_first_subscription(subscription);
+    let mut plan = zai_first_plan_field(sub, &FIELDS);
+    if plan.is_empty() {
+        plan = zai_plan_from_quota(quota);
+    }
+    let fallback_reset = zai_to_iso(sub.and_then(|row| {
+        let direct = zai_field(row, "next_renew_time");
+        if zai_nullish(direct) {
+            zai_field(row, "nextRenewTime")
+        } else {
+            direct
+        }
+    }));
+    // parse_zai_usage already implements the token-limit selection; rebuild the
+    // MCP window here only when subscription enrichment supplies its reset.
+    let (quota_plan, mut windows) = parse_zai_usage(quota);
+    if plan.is_empty() {
+        plan = quota_plan;
+    }
+    if fallback_reset.is_some() {
+        let empty = Vec::new();
+        let limits = zai_field(quota, "data")
+            .and_then(|data| zai_field(data, "limits"))
+            .and_then(Value::as_array)
+            .unwrap_or(&empty);
+        if let Some(time_limit) = limits.iter().find(|limit| {
+            zai_limit_type(limit) == "TIME_LIMIT" && zai_used_percent(limit).is_some()
+        }) && let Some(enriched) = zai_window(
+            time_limit,
+            "billing",
+            "MCP",
+            fallback_reset,
+            false,
+            Some("Monthly"),
+        ) {
+            for window in &mut windows {
+                if window.get("kind") == Some(&json!("billing"))
+                    && window.get("label") == Some(&json!("MCP"))
+                {
+                    *window = enriched;
+                    break;
+                }
+            }
+        }
+    }
+    (plan, windows)
+}
+
+fn zai_cash_balance_window(payload: &Value, region: &str) -> Option<Value> {
+    let remaining = zai_number_or_null(
+        payload
+            .get("data")
+            .and_then(|data| data.get("availableBalance")),
+    )?;
+    Some(json!({
+        "kind":"billing",
+        "metric":"credits",
+        "label":"Balance",
+        "remaining": number_json(remaining.max(0.0)),
+        "currency": if region == "bigmodel-cn" { "CNY" } else { "USD" }
+    }))
+}
+
+fn zai_round2(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+fn zai_shared_store_path(env: &HashMap<String, String>) -> std::path::PathBuf {
+    let home = env
+        .get("HOME")
+        .or_else(|| env.get("USERPROFILE"))
+        .cloned()
+        .unwrap_or_default();
+    let platform = if std::env::consts::OS == "macos" {
+        "darwin"
+    } else if std::env::consts::OS == "windows" {
+        "win32"
+    } else {
+        std::env::consts::OS
+    };
+    crate::paths::shared_data_dir(env, platform, &home).join("zai-balance.json")
+}
+
+fn zai_write_json_atomic(path: &std::path::Path, value: &Value) -> Result<(), ()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).map_err(|_| ())?;
+    }
+    let temp = path.with_file_name(format!(
+        "{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+    ));
+    let mut text = serde_json::to_string_pretty(value).map_err(|_| ())?;
+    text.push('\n');
+    std::fs::write(&temp, text).map_err(|_| ())?;
+    std::fs::rename(&temp, path).map_err(|_| ())
+}
+
+fn record_zai_spend(
+    account_key: &str,
+    total_spent: Option<f64>,
+    now: f64,
+    env: &HashMap<String, String>,
+) -> Option<Map<String, Value>> {
+    let total = total_spent
+        .filter(|value| value.is_finite())
+        .map(|value| value.max(0.0))?;
+    if account_key.is_empty() {
+        return None;
+    }
+    let timezone = deepseek_timezone(env);
+    let path = zai_shared_store_path(env);
+    let mut store = zai_read_json_file(&path).unwrap_or_else(|| json!({"version":1,"accounts":{}}));
+    if !store.is_object() || !store.get("accounts").is_some_and(Value::is_object) {
+        store = json!({"version":1,"accounts":{}});
+    }
+    let accounts = store.get_mut("accounts")?.as_object_mut()?;
+    let mut entry = accounts.remove(account_key).unwrap_or_else(|| json!({"lastTotal":null,"allTimeSpend":0,"dailySpend":{},"trackingSince":number_json(now)}));
+    if !entry.is_object() {
+        entry = json!({"lastTotal":null,"allTimeSpend":0,"dailySpend":{},"trackingSince":number_json(now)});
+    }
+    if !entry.get("dailySpend").is_some_and(Value::is_object) {
+        entry["dailySpend"] = json!({});
+    }
+    let mut changed = false;
+    let last_total = zai_number_or_null(entry.get("lastTotal").filter(|value| !value.is_null()));
+    if last_total.is_none() {
+        entry["lastTotal"] = number_json(total);
+        changed = true;
+    } else if last_total != Some(total) {
+        let consumed = (total - last_total.unwrap_or(0.0)).max(0.0);
+        let day = deepseek_local_day_key(now, &timezone);
+        let old_day = zai_number_or_null(entry["dailySpend"].get(&day)).unwrap_or(0.0);
+        entry["dailySpend"][day] = number_json(zai_round2(old_day + consumed));
+        let old_all = zai_number_or_null(entry.get("allTimeSpend")).unwrap_or(0.0);
+        entry["allTimeSpend"] = number_json(zai_round2(old_all + consumed));
+        entry["lastTotal"] = number_json(total);
+        changed = true;
+    }
+    let cutoff_key = deepseek_local_day_key(now - ZAI_SPEND_RETENTION_MS, &timezone);
+    if let Some(days) = entry.get_mut("dailySpend").and_then(Value::as_object_mut) {
+        let before = days.len();
+        days.retain(|key, _| key.as_str() >= cutoff_key.as_str());
+        changed |= days.len() != before;
+    }
+    accounts.insert(String::from(account_key), entry.clone());
+    if changed {
+        let _ = zai_write_json_atomic(&path, &store);
+    }
+    let today = deepseek_local_day_key(now, &timezone);
+    let month = today.get(..7).unwrap_or("").to_string();
+    let week_start = deepseek_zoned(now, &timezone)
+        .and_then(|zoned| zoned.date().checked_sub(jiff::Span::new().days(6)).ok())
+        .map(|date| format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day()))
+        .unwrap_or_default();
+    let mut week = 0.0;
+    let mut month_sum = 0.0;
+    if let Some(days) = entry.get("dailySpend").and_then(Value::as_object) {
+        for (key, value) in days {
+            let amount = zai_number_or_null(Some(value)).unwrap_or(0.0);
+            if key.as_str() >= week_start.as_str() {
+                week += amount;
+            }
+            if key.starts_with(&month) {
+                month_sum += amount;
+            }
+        }
+    }
+    let mut out = Map::new();
+    out.insert(
+        String::from("todaySpend"),
+        number_json(zai_number_or_null(entry["dailySpend"].get(&today)).unwrap_or(0.0)),
+    );
+    out.insert(String::from("weekSpend"), number_json(zai_round2(week)));
+    out.insert(
+        String::from("monthSpend"),
+        number_json(zai_round2(month_sum)),
+    );
+    out.insert(
+        String::from("allTimeSpend"),
+        number_json(zai_number_or_null(entry.get("allTimeSpend")).unwrap_or(0.0)),
+    );
+    out.insert(
+        String::from("trackingSince"),
+        entry
+            .get("trackingSince")
+            .cloned()
+            .unwrap_or(number_json(now)),
+    );
+    let tracking_since = zai_number_or_null(entry.get("trackingSince")).unwrap_or(now);
+    out.insert(
+        String::from("monthSinceTracking"),
+        json!(
+            deepseek_start_of_local_month(now, &timezone)
+                .is_some_and(|start| tracking_since > start)
+        ),
+    );
+    Some(out)
+}
+
+fn zai_billing_timestamp(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    if let Some(text) = value.as_str() {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+            let number = trimmed.parse::<f64>().ok()?;
+            if number <= 0.0 || !number.is_finite() {
+                return None;
+            }
+            let numeric = Value::Number(serde_json::Number::from_f64(number)?);
+            return zai_to_iso(Some(&numeric));
+        }
+    } else if let Some(number) = value.as_f64() {
+        return (number > 0.0).then(|| zai_to_iso(Some(value))).flatten();
+    }
+    zai_to_iso(Some(value))
+}
+
+fn zcode_period_map(payload: &Value) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for plan in payload
+        .get("data")
+        .and_then(|data| data.get("plans"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+    {
+        let keys: Vec<String> = ["user_plan_id", "plan_id"]
+            .iter()
+            .filter_map(|key| {
+                plan.get(*key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(String::from)
+            })
+            .collect();
+        for entitlement in plan
+            .get("entitlements")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+        {
+            let id = entitlement
+                .get("entitlement_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let period = entitlement
+                .get("period")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if id.is_empty() || period.is_empty() {
+                continue;
+            }
+            for key in &keys {
+                out.insert(
+                    serde_json::to_string(&json!([key, id])).unwrap_or_default(),
+                    String::from(period),
+                );
+            }
+        }
+    }
+    out
+}
+
+fn zcode_period_for(map: &HashMap<String, String>, balance: &Value) -> String {
+    let entitlement = balance
+        .get("entitlement_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if entitlement.is_empty() {
+        return String::new();
+    }
+    for key in ["user_plan_id", "plan_id"] {
+        let plan_key = balance
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if plan_key.is_empty() {
+            continue;
+        }
+        if let Some(period) =
+            map.get(&serde_json::to_string(&json!([plan_key, entitlement])).unwrap_or_default())
+        {
+            return period.clone();
+        }
+    }
+    String::new()
+}
+
+fn zcode_bucket_window(balance: &Value, periods: &HashMap<String, String>) -> Option<Value> {
+    let total = zai_number_or_null(balance.get("total_units"));
+    let mut used = zai_number_or_null(balance.get("used_units"));
+    let mut remaining = zai_number_or_null(balance.get("remaining_units"));
+    if used.is_none() && total.is_some() && remaining.is_some() {
+        used = Some((total? - remaining?).max(0.0));
+    }
+    if remaining.is_none() && total.is_some() && used.is_some() {
+        remaining = Some((total? - used?).max(0.0));
+    }
+    if total.is_none() && used.is_none() && remaining.is_none() {
+        return None;
+    }
+    let mut percent = if total.is_some_and(|total| total > 0.0) {
+        if let Some(remaining) = remaining {
+            clamp_percent(Some(100.0 - remaining / total.unwrap_or(1.0) * 100.0))
+        } else {
+            used.and_then(|used| clamp_percent(Some(used / total.unwrap_or(1.0) * 100.0)))
+        }
+    } else {
+        None
+    };
+    if percent.is_none() {
+        percent = clamp_percent(zai_number_or_null(balance.get("percentage")));
+    }
+    let period = {
+        let mapped = zcode_period_for(periods, balance);
+        if mapped.is_empty() {
+            balance
+                .get("period")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        } else {
+            mapped
+        }
+    };
+    let label = balance
+        .get("show_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("Start Plan");
+    let resets = zai_billing_timestamp(balance.get("expires_at"))
+        .or_else(|| zai_billing_timestamp(balance.get("period_end")));
+    let mut window = Map::new();
+    window.insert(
+        String::from("kind"),
+        json!(if period == "daily" {
+            "daily"
+        } else {
+            "billing"
+        }),
+    );
+    window.insert(String::from("label"), json!(label));
+    window.insert(
+        String::from("limitId"),
+        json!(
+            balance
+                .get("plan_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+        ),
+    );
+    if let Some(percent) = percent {
+        window.insert(String::from("usedPercent"), number_json(percent));
+        window.insert(
+            String::from("remainingPercent"),
+            number_json((100.0 - percent).clamp(0.0, 100.0)),
+        );
+        window.insert(String::from("showMeter"), json!(true));
+    } else {
+        window.insert(String::from("showMeter"), json!(false));
+    }
+    if period == "daily" {
+        window.insert(String::from("windowMinutes"), json!(1440));
+    }
+    if let Some(used) = used {
+        window.insert(String::from("used"), number_json(used));
+    }
+    if let Some(remaining) = remaining {
+        window.insert(String::from("remaining"), number_json(remaining));
+    }
+    if let Some(total) = total {
+        window.insert(String::from("limit"), number_json(total));
+    }
+    if let Some(resets) = resets {
+        window.insert(String::from("resetsAt"), json!(resets));
+        if period == "daily" {
+            window.insert(String::from("boundaryKind"), json!("reset"));
+        } else if period == "one_time" {
+            window.insert(String::from("boundaryKind"), json!("expiry"));
+        }
+    }
+    Some(Value::Object(window))
+}
+
+fn parse_zcode_start_plan_balances(payload: &Value) -> (String, Vec<Value>) {
+    let periods = zcode_period_map(payload);
+    let mut grouped: Vec<(String, Vec<(Value, String)>)> = Vec::new();
+    for (index, balance) in payload
+        .get("data")
+        .and_then(|data| data.get("balances"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+    {
+        let Some(window) = zcode_bucket_window(&balance, &periods) else {
+            continue;
+        };
+        // The API model name is the aggregation grain. Incomplete quantities
+        // and anonymous buckets stay separate instead of diluting a group.
+        let identity = window
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let complete = zai_number_or_null(window.get("limit")).is_some_and(|limit| limit > 0.0)
+            && zai_number_or_null(window.get("remaining")).is_some();
+        let key = if !identity.is_empty() && complete {
+            serde_json::to_string(&json!([identity, ""])).unwrap_or_default()
+        } else {
+            serde_json::to_string(&json!([identity, index])).unwrap_or_default()
+        };
+        let period = zcode_period_for(&periods, &balance);
+        let period = if period.is_empty() {
+            balance
+                .get("period")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        } else {
+            period
+        };
+        if let Some((_, entries)) = grouped.iter_mut().find(|(existing, _)| existing == &key) {
+            entries.push((window, period));
+        } else {
+            grouped.push((key, vec![(window, period)]));
+        }
+    }
+
+    let mut final_windows = Vec::new();
+    for (key, mut entries) in grouped {
+        // Sort before picking the representative so payload order changes no UI.
+        entries.sort_by(|(left, _), (right, _)| {
+            zai_string_or_empty(left.get("label"))
+                .cmp(&zai_string_or_empty(right.get("label")))
+                .then(
+                    zai_string_or_empty(left.get("limitId"))
+                        .cmp(&zai_string_or_empty(right.get("limitId"))),
+                )
+        });
+        let mut window = entries[0].0.clone();
+        if entries.len() > 1 {
+            let limit: f64 = entries
+                .iter()
+                .filter_map(|(entry, _)| zai_number_or_null(entry.get("limit")))
+                .sum();
+            let remaining: f64 = entries
+                .iter()
+                .filter_map(|(entry, _)| zai_number_or_null(entry.get("remaining")))
+                .sum();
+            let used: f64 = entries
+                .iter()
+                .filter_map(|(entry, _)| zai_number_or_null(entry.get("used")))
+                .sum();
+            let percent = clamp_percent((limit > 0.0).then_some(used / limit * 100.0));
+            window["limit"] = number_json(limit);
+            window["remaining"] = number_json(remaining);
+            window["used"] = number_json(used);
+            if let Some(percent) = percent {
+                window["usedPercent"] = number_json(percent);
+                window["remainingPercent"] = number_json((100.0 - percent).clamp(0.0, 100.0));
+            }
+            window["limitId"] = json!(format!("zcode-model:{}", hash_key(&[key.as_str()])));
+        } else if window
+            .get("limitId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty()
+        {
+            window["limitId"] = json!(format!("zcode-bucket:{}", hash_key(&[key.as_str()])));
+        }
+
+        let mut period_values: Vec<String> = entries
+            .iter()
+            .map(|(_, period)| period.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        period_values.sort();
+        let mut boundary_map: Vec<(String, Option<String>)> = Vec::new();
+        for (entry, _) in &entries {
+            let Some(at) = entry.get("resetsAt").and_then(Value::as_str) else {
+                continue;
+            };
+            let kind = entry
+                .get("boundaryKind")
+                .and_then(Value::as_str)
+                .map(String::from);
+            if !boundary_map
+                .iter()
+                .any(|(existing_at, existing_kind)| existing_at == at && *existing_kind == kind)
+            {
+                boundary_map.push((String::from(at), kind));
+            }
+        }
+        boundary_map.sort_by(|(left_at, left_kind), (right_at, right_kind)| {
+            left_at.cmp(right_at).then(
+                left_kind
+                    .clone()
+                    .unwrap_or_default()
+                    .cmp(&right_kind.clone().unwrap_or_default()),
+            )
+        });
+        if let Some((next_at, _)) = boundary_map.first() {
+            window["resetsAt"] = json!(next_at);
+            let next: Vec<(String, Option<String>)> = boundary_map
+                .iter()
+                .filter(|(at, _)| at == next_at)
+                .cloned()
+                .collect();
+            if next.iter().all(|(_, kind)| kind.is_some()) {
+                let mut kinds: Vec<String> = next
+                    .iter()
+                    .filter_map(|(_, kind)| kind.clone())
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .collect();
+                kinds.sort();
+                window["boundaryKind"] = json!(if kinds.len() > 1 {
+                    "mixed"
+                } else {
+                    kinds.first().map(String::as_str).unwrap_or("")
+                });
+            } else if let Some(object) = window.as_object_mut() {
+                object.remove("boundaryKind");
+            }
+        }
+        let uniform_daily = period_values.len() == 1
+            && period_values[0] == "daily"
+            && boundary_map
+                .iter()
+                .map(|(at, _)| at)
+                .collect::<HashSet<_>>()
+                .len()
+                == 1;
+        if !uniform_daily {
+            window["kind"] = json!("billing");
+            if let Some(object) = window.as_object_mut() {
+                object.remove("windowMinutes");
+            }
+        }
+        final_windows.push(window);
+    }
+    final_windows.sort_by(|a, b| {
+        zai_string_or_empty(a.get("label"))
+            .cmp(&zai_string_or_empty(b.get("label")))
+            .then(zai_string_or_empty(a.get("limitId")).cmp(&zai_string_or_empty(b.get("limitId"))))
+    });
+
+    // Prefer renewing daily entitlements, then a stable identity as a tie-break.
+    let mut plans: Vec<&Value> = payload
+        .get("data")
+        .and_then(|data| data.get("plans"))
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| row.get("status") == Some(&json!("active")))
+                .collect()
+        })
+        .unwrap_or_default();
+    plans.sort_by(|a, b| {
+        let daily = |row: &Value| {
+            row.get("entitlements")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item.get("period") == Some(&json!("daily")))
+                })
+        };
+        (daily(b) as u8).cmp(&(daily(a) as u8)).then(
+            zai_string_or_empty(
+                a.get("plan_id")
+                    .filter(|v| jssemantics::truthy(v))
+                    .or_else(|| a.get("name")),
+            )
+            .cmp(&zai_string_or_empty(
+                b.get("plan_id")
+                    .filter(|v| jssemantics::truthy(v))
+                    .or_else(|| b.get("name")),
+            )),
+        )
+    });
+    let plan = plans
+        .first()
+        .and_then(|row| row.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    (plan, final_windows)
+}
+
+fn zcode_device_mid(env: &HashMap<String, String>) -> Option<String> {
+    let path = zcode_data_base(env).join("telemetry-state.json");
+    zai_read_json_file(&path)?
+        .get("deviceMid")?
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(String::from)
+}
+
+async fn fetch_zcode_billing(
+    http: &ProbeHttp,
+    endpoints: &ZaiEndpoints,
+    token: &str,
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<ZaiLane, &'static str> {
+    let extra: Vec<(&str, String)> = zcode_device_mid(env)
+        .map(|mid| vec![("x-device-mid", mid)])
+        .unwrap_or_default();
+    let payload = zai_get_json(
+        http,
+        &endpoints.zcode_balance_url,
+        token,
+        context,
+        timeout_ms,
+        &extra,
+    )
+    .await?;
+    let (plan, windows) = parse_zcode_start_plan_balances(&payload);
+    Ok(ZaiLane {
+        has_anything: !windows.is_empty(),
+        attempted: true,
+        windows,
+        plan,
+        account_key: hash_key(&["zai", token]),
+        ..ZaiLane::empty(true)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn zai_key_lane(
+    key: &str,
+    region: &str,
+    endpoints: &ZaiEndpoints,
+    http: &ProbeHttp,
+    context: &ProbeContext,
+    timeout_ms: u64,
+    env: &HashMap<String, String>,
+    now: f64,
+) -> ZaiLane {
+    let quota_url = zai_url(endpoints, region, "/api/monitor/usage/quota/limit");
+    let balance_url = zai_url(
+        endpoints,
+        region,
+        "/api/biz/account/query-customer-account-report",
+    );
+    let empty: &[(&str, String)] = &[];
+    let quota_future = zai_get_json(http, &quota_url, key, context, timeout_ms, empty);
+    let balance_future = zai_get_json(http, &balance_url, key, context, timeout_ms, empty);
+    let (quota_result, balance_result) = tokio::join!(quota_future, balance_future);
+    let mut usage = quota_result
+        .as_ref()
+        .ok()
+        .map(|quota| parse_zai_usage_with_subscription(quota, None))
+        .unwrap_or_default();
+    if !usage.1.is_empty() {
+        let subscription_url = zai_url(endpoints, region, "/api/biz/subscription/list");
+        if let (Ok(quota), Ok(subscription)) = (
+            quota_result.as_ref(),
+            zai_get_json(http, &subscription_url, key, context, timeout_ms, empty).await,
+        ) {
+            usage = parse_zai_usage_with_subscription(quota, Some(&subscription));
+        }
+    }
+    let balance_window = balance_result
+        .as_ref()
+        .ok()
+        .and_then(|body| zai_cash_balance_window(body, region));
+    let mut balance = None;
+    if let Some(window) = balance_window {
+        let account_key = hash_key(&["zai", key]);
+        let total = balance_result.as_ref().ok().and_then(|body| {
+            zai_number_or_null(
+                body.get("data")
+                    .and_then(|data| data.get("totalSpendAmount")),
+            )
+        });
+        let mut object = Map::new();
+        object.insert(
+            String::from("amount"),
+            window.get("remaining").cloned().unwrap_or(Value::Null),
+        );
+        object.insert(
+            String::from("currency"),
+            window.get("currency").cloned().unwrap_or(Value::Null),
+        );
+        if let Some(spend) = record_zai_spend(&account_key, total, now, env) {
+            for (key, value) in spend {
+                object.insert(key, value);
+            }
+        }
+        balance = Some(Value::Object(object));
+        usage.1.push(window);
+    }
+    ZaiLane {
+        has_anything: !usage.1.is_empty(),
+        windows: usage.1,
+        plan: usage.0,
+        account_key: hash_key(&["zai", key]),
+        balance,
+        error: quota_result.err(),
+        attempted: true,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn zai_plan_lane(
+    discovery: &ZaiDiscovery,
+    console_key: Option<&str>,
+    region: &str,
+    endpoints: &ZaiEndpoints,
+    http: &ProbeHttp,
+    context: &ProbeContext,
+    timeout_ms: u64,
+    env: &HashMap<String, String>,
+) -> Result<ZaiLane, &'static str> {
+    if discovery.kind == "coding-quota" && discovery.entitled {
+        let Some(credential) = discovery.credential.clone() else {
+            return Ok(ZaiLane::empty(true));
+        };
+        let mirror_region = if discovery.family == "bigmodel" {
+            "bigmodel-cn"
+        } else {
+            "global"
+        };
+        let same = console_key == Some(credential.token.as_str()) && mirror_region == region;
+        let empty: &[(&str, String)] = &[];
+        let quota_future = async {
+            if same {
+                Ok(None)
+            } else {
+                zai_get_json(
+                    http,
+                    &zai_url(endpoints, mirror_region, "/api/monitor/usage/quota/limit"),
+                    &credential.token,
+                    context,
+                    timeout_ms,
+                    empty,
+                )
+                .await
+                .map(Some)
+            }
+        };
+        let billing_future = async {
+            if let Some(billing) = discovery.billing.clone() {
+                Some(
+                    fetch_zcode_billing(http, endpoints, &billing.token, env, context, timeout_ms)
+                        .await,
+                )
+            } else {
+                None
+            }
+        };
+        let (quota_result, billing_result) = tokio::join!(quota_future, billing_future);
+        let mut usage = (String::new(), Vec::new());
+        if let Ok(Some(quota)) = quota_result.as_ref() {
+            usage = parse_zai_usage_with_subscription(quota, None);
+            if !usage.1.is_empty() {
+                let sub_url = zai_url(endpoints, mirror_region, "/api/biz/subscription/list");
+                if let Ok(subscription) = zai_get_json(
+                    http,
+                    &sub_url,
+                    &credential.token,
+                    context,
+                    timeout_ms,
+                    empty,
+                )
+                .await
+                {
+                    usage = parse_zai_usage_with_subscription(quota, Some(&subscription));
+                }
+            }
+        }
+        let billing = billing_result.and_then(Result::ok);
+        let mut windows = usage.1;
+        let mut has = !windows.is_empty();
+        if let Some(billing) = billing {
+            has |= billing.has_anything;
+            if usage.0.is_empty() {
+                usage.0 = billing.plan;
+            }
+            windows.extend(billing.windows);
+        }
+        return Ok(ZaiLane {
+            windows,
+            plan: usage.0,
+            account_key: if same {
+                String::new()
+            } else {
+                hash_key(&["zai", &credential.token])
+            },
+            error: quota_result.err(),
+            has_anything: has,
+            attempted: true,
+            balance: None,
+        });
+    }
+    if discovery.kind == "coding-quota" && discovery.reason == "coding_plan_key_missing" {
+        if let Some(billing) = discovery.billing.clone() {
+            return fetch_zcode_billing(http, endpoints, &billing.token, env, context, timeout_ms)
+                .await;
+        }
+        return Ok(ZaiLane::empty(true));
+    }
+    if discovery.kind == "start-billing" && discovery.reason == "billing_jwt_unavailable" {
+        return Ok(ZaiLane::empty(true));
+    }
+    if discovery.kind != "start-billing" {
+        return Ok(ZaiLane::empty(false));
+    }
+    let Some(credential) = discovery.credential.clone() else {
+        return Ok(ZaiLane::empty(false));
+    };
+    fetch_zcode_billing(http, endpoints, &credential.token, env, context, timeout_ms).await
+}
+
+fn normalized_zai_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed zai row must normalize")
+}
+
+fn finish_zai_row(mut row: Value) -> Value {
+    if let Some(windows) = row.get_mut("windows").and_then(Value::as_array_mut) {
+        for window in windows {
+            if let Some(object) = window.as_object_mut()
+                && !object.contains_key("productId")
+            {
+                object.insert(String::from("productId"), json!("zai"));
+            }
+        }
+    }
+    row
+}
+
+fn zai_row(
+    key_lane: ZaiLane,
+    plan_lane: Result<ZaiLane, &'static str>,
+    key_present: bool,
+    updated_at: &str,
+    region: &str,
+    source_detail: &str,
+) -> Value {
+    let mut lanes = vec![key_lane];
+    let plan_error = match plan_lane {
+        Ok(lane) => {
+            let error = lane.error;
+            lanes.push(lane);
+            error
+        }
+        Err(error) => Some(error),
+    };
+    let key_error = lanes[0].error;
+    let mut windows = Vec::new();
+    let mut account_key = String::new();
+    let mut account_label = String::new();
+    let mut balance = None;
+    let mut has_anything = false;
+    let mut plan_attempted = false;
+    for (index, lane) in lanes.iter().enumerate() {
+        windows.extend(lane.windows.clone());
+        if account_key.is_empty() && !lane.account_key.is_empty() {
+            account_key = lane.account_key.clone();
+        }
+        if account_label.is_empty() && !lane.plan.is_empty() {
+            account_label = lane.plan.clone();
+        }
+        if balance.is_none() && lane.balance.is_some() {
+            balance = lane.balance.clone();
+        }
+        has_anything |= lane.has_anything;
+        if index == 1 {
+            plan_attempted = lane.attempted;
+        }
+    }
+    let status = if let Some(error) = key_error {
+        if error == "timeout" {
+            "unavailable"
+        } else {
+            error
+        }
+    } else if let Some(error) = plan_error {
+        if error == "sourceRateLimited" {
+            "sourceRateLimited"
+        } else {
+            "unavailable"
+        }
+    } else if has_anything {
+        "ok"
+    } else if key_present || plan_attempted {
+        "unavailable"
+    } else {
+        "notConfigured"
+    };
+    let source = if key_present {
+        "api"
+    } else if has_anything || plan_error.is_some() || plan_attempted {
+        "oauth"
+    } else {
+        ""
+    };
+    let mut input = Map::new();
+    input.insert(String::from("provider"), json!("zai"));
+    if !account_key.is_empty() {
+        input.insert(String::from("accountKey"), json!(account_key));
+    }
+    if !account_label.is_empty() {
+        input.insert(String::from("accountLabel"), json!(account_label));
+    }
+    if let Some(balance) = balance {
+        input.insert(String::from("balance"), balance);
+    }
+    input.insert(String::from("source"), json!(source));
+    if !source_detail.is_empty() {
+        input.insert(String::from("sourceDetail"), json!(source_detail));
+    }
+    input.insert(String::from("status"), json!(status));
+    input.insert(String::from("updatedAt"), json!(updated_at));
+    input.insert(String::from("windows"), Value::Array(windows));
+    input.insert(String::from("region"), json!(region));
+    finish_zai_row(normalized_zai_row(Value::Object(input)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_zai_core(
+    key: Option<String>,
+    discovery: Option<ZaiDiscovery>,
+    suppress_plan_lane: bool,
+    source_detail: &str,
+    request_config: &Value,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    endpoints: ZaiEndpoints,
+    timeout_ms: u64,
+) -> Value {
+    let now = wall_now_ms();
+    let updated_at = crate::runtime::iso_from_ms(now as i64);
+    let region = zai_region(request_config, &env);
+    let discovery = if suppress_plan_lane {
+        ZaiDiscovery::default()
+    } else {
+        discovery.unwrap_or_else(|| discover_zcode(&env))
+    };
+    let key_present = key.is_some();
+    let key_future = async {
+        if let Some(key) = key.clone() {
+            zai_key_lane(
+                &key, region, &endpoints, &http, &context, timeout_ms, &env, now,
+            )
+            .await
+        } else {
+            ZaiLane::empty(false)
+        }
+    };
+    let plan_future = zai_plan_lane(
+        &discovery,
+        key.as_deref(),
+        region,
+        &endpoints,
+        &http,
+        &context,
+        timeout_ms,
+        &env,
+    );
+    let (key_lane, plan_lane) = tokio::join!(key_future, plan_future);
+    zai_row(
+        key_lane,
+        plan_lane,
+        key_present,
+        &updated_at,
+        region,
+        source_detail,
+    )
+}
+
+async fn fetch_zai(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    endpoints: ZaiEndpoints,
+    timeout_ms: u64,
+) -> ProbeOutcome {
+    let explicit = request.config.get("zaiApiKey").and_then(Value::as_str);
+    let key = zai_token(&env, explicit);
+    let discovery = discover_zcode(&env);
+    if discovery.credential.is_none() && discovery.billing.is_none() {
+        if key.is_none() {
+            // createAccountSlotFetcher publishes no row at all when zai has
+            // neither a default credential nor a discovered ZCode account.
+            return ProbeOutcome::Rows(Vec::new());
+        }
+        let row = fetch_zai_core(
+            key,
+            Some(discovery),
+            true,
+            "",
+            &request.config,
+            context,
+            env,
+            http,
+            endpoints,
+            timeout_ms,
+        )
+        .await;
+        return ProbeOutcome::Rows(vec![row]);
+    }
+    // ZCode's discovered account is a separate app-owned lane. When its coding
+    // key is exactly the console key on the same region, JS combines the lanes
+    // under that credential instead of querying quota twice.
+    let mirror_region = if discovery.family == "bigmodel" {
+        "bigmodel-cn"
+    } else {
+        "global"
+    };
+    let configured_region = zai_region(&request.config, &env);
+    let discovered_token = discovery
+        .credential
+        .as_ref()
+        .map(|credential| credential.token.as_str())
+        .unwrap_or("");
+    let combined = discovery.kind == "coding-quota"
+        && key.as_deref() == Some(discovered_token)
+        && configured_region == mirror_region;
+    let discovered_key = if combined { key.clone() } else { None };
+    let discovered_future = fetch_zai_core(
+        discovered_key,
+        Some(discovery.clone()),
+        false,
+        "app",
+        &request.config,
+        clone_probe_context(&context),
+        env.clone(),
+        http.clone(),
+        endpoints.clone(),
+        timeout_ms,
+    );
+    if combined {
+        let row = discovered_future.await;
+        return ProbeOutcome::Rows(vec![row]);
+    }
+    if let Some(key) = key {
+        // accountSlotFetcher answers accounts serially. The environment lane
+        // also re-reads ZCode discovery for itself; only the discovered lane
+        // receives the already-resolved descriptor as an injected dependency.
+        let mut discovered_row = discovered_future.await;
+        let environment_row = fetch_zai_core(
+            Some(key),
+            None,
+            true,
+            "",
+            &request.config,
+            context,
+            env,
+            http,
+            endpoints,
+            timeout_ms,
+        )
+        .await;
+        let mut rows = Vec::new();
+        // Generic account dispatch keeps the first reading for one upstream
+        // key; equality is enough for the headless discovery/default pair.
+        if discovered_row.get("accountKey") == environment_row.get("accountKey")
+            && discovered_row
+                .get("accountKey")
+                .is_some_and(jssemantics::truthy)
+        {
+            if discovered_row.get("status") != Some(&json!("ok"))
+                && environment_row.get("status") == Some(&json!("ok"))
+            {
+                rows.push(environment_row);
+            } else {
+                rows.push(discovered_row);
+            }
+        } else {
+            if discovered_row
+                .get("accountKey")
+                .is_some_and(jssemantics::truthy)
+                || discovered_row.get("status") != Some(&json!("notConfigured"))
+            {
+                rows.push(std::mem::take(&mut discovered_row));
+            }
+            rows.push(environment_row);
+        }
+        return ProbeOutcome::Rows(rows);
+    }
+    ProbeOutcome::Rows(vec![discovered_future.await])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -28239,6 +29961,7 @@ mod tests {
         assert!(registry("volcengine").is_some());
         assert!(registry("opencode").is_some());
         assert!(registry("grok").is_some());
+        assert!(registry("zai").is_some());
         assert!(registry("claude").is_none());
     }
 }

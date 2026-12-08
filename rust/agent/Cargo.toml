@@ -40,6 +40,7 @@ jiff = "0.2"
 jssemantics = { path = "../jssemantics" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 sha2 = "0.10"
+ring = "0.17.14"
 libc = "0.2"
 dotenvy = "0.15"
 notify = "9.0.0"

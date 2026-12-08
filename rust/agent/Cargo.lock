@@ -1686,6 +1686,7 @@ dependencies = [
  "reasonixpaths-rs",
  "reasonixsessionguard-rs",
  "reqwest",
+ "ring",
  "rusqlite",
  "selfsynccore-rs",
  "serde_json",

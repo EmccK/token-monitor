@@ -620,7 +620,6 @@ fn production_registry_dispatches_manus_and_unported_stay_missing() {
         "mimo",
         "minimax",
         "typesafe",
-        "zai",
     ] {
         assert!(
             registry(provider).is_none(),
