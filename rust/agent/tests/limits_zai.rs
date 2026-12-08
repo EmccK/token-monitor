@@ -668,7 +668,6 @@ async fn zai_production_registry_dispatches_zai_and_other_unported_remain_missin
     assert!(registry("zai").is_some());
     assert!(registry("claude").is_none());
     assert!(registry("typesafe").is_none());
-    assert!(registry("minimax").is_none());
 }
 
 #[tokio::test]

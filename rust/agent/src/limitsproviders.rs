@@ -178,6 +178,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
     let zai = zai_registry(env.clone(), ZaiEndpoints::production());
     let alibaba = alibaba_registry(env.clone(), AlibabaEndpoints::production());
     let mimo = mimo_registry(env.clone(), MimoEndpoints::production());
+    let minimax = minimax_registry(env.clone(), MinimaxEndpoints::production());
     let cline = cline_registry(env, String::from(CLINE_API_BASE));
     Arc::new(move |provider| {
         openrouter(provider)
@@ -210,6 +211,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| zai(provider))
             .or_else(|| alibaba(provider))
             .or_else(|| mimo(provider))
+            .or_else(|| minimax(provider))
     })
 }
 
@@ -33252,6 +33254,2374 @@ async fn fetch_mimo(
     ))
 }
 
+const MINIMAX_FETCH_TIMEOUT_MS: u64 = 12_000;
+const MINIMAX_OPTIONAL_TIMEOUT_MS: u64 = 4_000;
+const MINIMAX_OPTIONAL_CACHE_TTL_MS: f64 = 5.0 * 60_000.0;
+const MINIMAX_PLAN_NAME_TTL_MS: f64 = 60.0 * 60_000.0;
+const MINIMAX_MCODE_CLI_TIMEOUT_MS: u64 = 12_000;
+const MINIMAX_MCODE_MAX_OUTPUT: usize = 256 * 1024;
+
+#[derive(Clone)]
+pub struct MinimaxEndpoints {
+    pub api_en: String,
+    pub api_cn: String,
+    pub agent_en: String,
+    pub agent_cn: String,
+    pub platform_en: String,
+    pub platform_cn: String,
+}
+
+impl MinimaxEndpoints {
+    fn production() -> Self {
+        Self {
+            api_en: String::from("https://api.minimax.io"),
+            api_cn: String::from("https://api.minimaxi.com"),
+            agent_en: String::from("https://agent.minimax.io"),
+            agent_cn: String::from("https://agent.minimax.cn"),
+            platform_en: String::from("https://platform.minimax.io"),
+            platform_cn: String::from("https://www.minimaxi.com"),
+        }
+    }
+
+    fn api(&self, region: &str) -> &str {
+        if region == "cn" {
+            &self.api_cn
+        } else {
+            &self.api_en
+        }
+    }
+    fn agent(&self, region: &str) -> &str {
+        if region == "cn" {
+            &self.agent_cn
+        } else {
+            &self.agent_en
+        }
+    }
+    fn platform(&self, region: &str) -> &str {
+        if region == "cn" {
+            &self.platform_cn
+        } else {
+            &self.platform_en
+        }
+    }
+}
+
+#[derive(Default)]
+struct MinimaxRuntimeState {
+    region_memory: HashMap<String, String>,
+    plan_name: Option<MinimaxPlanNameCache>,
+    groups: HashMap<String, MinimaxGroupIdentity>,
+}
+
+struct MinimaxPlanNameCache {
+    key: String,
+    name: String,
+    at: f64,
+}
+
+struct MinimaxGroupIdentity {
+    account_key: String,
+}
+
+type MinimaxSharedState = Arc<std::sync::Mutex<MinimaxRuntimeState>>;
+
+/// Endpoint-injectable construction used by the local HTTP fixture tests.
+/// Production uses the constants above; this is not a user-facing override.
+pub fn minimax_registry(
+    env: HashMap<String, String>,
+    endpoints: MinimaxEndpoints,
+) -> LimitsFetcherRegistry {
+    minimax_registry_with_timeout(env, endpoints, MINIMAX_FETCH_TIMEOUT_MS)
+}
+
+pub fn minimax_registry_with_timeout(
+    env: HashMap<String, String>,
+    endpoints: MinimaxEndpoints,
+    fetch_timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    // minimax has no fetchDep/resolveFetch override: probeLimitProvider wraps
+    // the headless global fetch contract. That lane does not read proxy env
+    // and follows redirects; createProbeFetch still observes Retry-After.
+    let http = ProbeHttp::direct_follow_redirect();
+    let state: MinimaxSharedState = Arc::new(std::sync::Mutex::new(MinimaxRuntimeState::default()));
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let endpoints = endpoints.clone();
+        let state = state.clone();
+        Box::pin(async move {
+            fetch_minimax(
+                request,
+                context,
+                env,
+                http,
+                endpoints,
+                state,
+                fetch_timeout_ms,
+            )
+            .await
+        })
+    });
+    registry_from_fetchers(vec![("minimax", fetcher)])
+}
+
+#[derive(Clone, Debug)]
+struct MinimaxFailure {
+    status: String,
+    status_code: Option<u16>,
+    transport: bool,
+    syntax: bool,
+}
+
+impl MinimaxFailure {
+    fn new(status: &str) -> Self {
+        Self {
+            status: String::from(status),
+            status_code: None,
+            transport: false,
+            syntax: false,
+        }
+    }
+    fn transport() -> Self {
+        Self {
+            status: String::from("unavailable"),
+            status_code: None,
+            transport: true,
+            syntax: false,
+        }
+    }
+    fn syntax() -> Self {
+        Self {
+            status: String::from("unavailable"),
+            status_code: None,
+            transport: false,
+            syntax: true,
+        }
+    }
+    fn http(status_code: u16, business_auth: bool) -> Self {
+        let status = if status_code == 401 || status_code == 403 || business_auth {
+            "unauthorized"
+        } else if status_code == 429 {
+            "sourceRateLimited"
+        } else {
+            "unavailable"
+        };
+        Self {
+            status: String::from(status),
+            status_code: Some(status_code),
+            transport: false,
+            syntax: false,
+        }
+    }
+    fn auth() -> Self {
+        Self {
+            status: String::from("unauthorized"),
+            status_code: Some(401),
+            transport: false,
+            syntax: false,
+        }
+    }
+    fn is_auth(&self) -> bool {
+        self.status == "unauthorized" || matches!(self.status_code, Some(401 | 403))
+    }
+    fn is_transport(&self) -> bool {
+        self.transport && !self.syntax
+    }
+}
+
+fn minimax_number(value: Option<&Value>) -> Option<f64> {
+    zai_number_or_null(value)
+}
+
+fn minimax_safe_integer(value: Option<&Value>) -> Option<i64> {
+    let number = value.and_then(Value::as_f64)?;
+    (number.is_finite() && number.fract() == 0.0 && number.abs() <= 9_007_199_254_740_991.0)
+        .then_some(number as i64)
+}
+
+fn minimax_numeric_field(value: Option<&Value>) -> Option<f64> {
+    value
+        .and_then(Value::as_f64)
+        .filter(|number| number.is_finite())
+}
+
+fn minimax_millis_iso(value: Option<&Value>) -> Option<String> {
+    let ms = minimax_number(value)?;
+    let normalized = if ms < 1_000_000_000_000.0 {
+        ms * 1000.0
+    } else {
+        ms
+    };
+    normalized
+        .is_finite()
+        .then(|| crate::runtime::iso_from_ms(normalized as i64))
+}
+
+fn minimax_word_byte(byte: Option<u8>) -> bool {
+    byte.is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn minimax_contains_word(text: &str, word: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = word.as_bytes();
+    bytes
+        .windows(needle.len())
+        .enumerate()
+        .any(|(index, window)| {
+            window == needle
+                && !minimax_word_byte(index.checked_sub(1).map(|i| bytes[i]))
+                && !minimax_word_byte(bytes.get(index + needle.len()).copied())
+        })
+}
+
+fn minimax_auth_message(text: &str) -> bool {
+    if ["cookie", "token", "auth", "key", "expired", "invalid"]
+        .iter()
+        .any(|word| minimax_contains_word(text, word))
+    {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    for index in 0..bytes.len().saturating_sub(2) {
+        if &bytes[index..index + 3] != b"log"
+            || minimax_word_byte(index.checked_sub(1).map(|i| bytes[i]))
+        {
+            continue;
+        }
+        let mut end = index + 3;
+        while bytes
+            .get(end)
+            .is_some_and(|byte| byte.is_ascii_whitespace())
+        {
+            end += 1;
+        }
+        if bytes.get(end..end + 2) == Some(b"in") && !minimax_word_byte(bytes.get(end + 2).copied())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn minimax_status_from_error(error: &MinimaxFailure) -> String {
+    if [
+        "disabled",
+        "notConfigured",
+        "unauthorized",
+        "rateLimited",
+        "sourceRateLimited",
+        "unavailable",
+        "error",
+    ]
+    .contains(&error.status.as_str())
+    {
+        error.status.clone()
+    } else {
+        String::from("unavailable")
+    }
+}
+
+async fn minimax_json_fetch(
+    http: &ProbeHttp,
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Option<String>,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<Value, MinimaxFailure> {
+    if context.cancel.is_cancelled() {
+        return Err(MinimaxFailure::transport());
+    }
+    let operation = async {
+        let response = if method == "POST" {
+            http.send_post_json(url, headers, body.unwrap_or_default(), context)
+                .await
+                .map_err(|_| MinimaxFailure::transport())?
+        } else {
+            http.send_get(url, headers, context)
+                .await
+                .map_err(|_| MinimaxFailure::transport())?
+        };
+        let status = response.status().as_u16();
+        let text = ProbeHttp::read_text(response, context)
+            .await
+            .map_err(|_| MinimaxFailure::transport())?;
+        let parsed = serde_json::from_str::<Value>(&text);
+        if !(200..300).contains(&status) {
+            let business_auth = status == 400
+                && parsed
+                    .as_ref()
+                    .ok()
+                    .and_then(|body| minimax_number(body.pointer("/base_resp/status_code")))
+                    == Some(1004.0);
+            return Err(MinimaxFailure::http(status, business_auth));
+        }
+        parsed.map_err(|_| MinimaxFailure::syntax())
+    };
+    match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), operation).await {
+        Ok(result) => result,
+        Err(_) => Err(MinimaxFailure::transport()),
+    }
+}
+
+fn minimax_token(env: &HashMap<String, String>, explicit: Option<&str>) -> Option<String> {
+    clean_secret(explicit)
+        .or_else(|| clean_secret(env.get("MINIMAX_CODING_API_KEY").map(String::as_str)))
+}
+
+fn minimax_region(config: &Value, env: &HashMap<String, String>) -> &'static str {
+    let raw = config
+        .get("minimaxApiRegion")
+        .filter(|value| jssemantics::truthy(value))
+        .map(jssemantics::string_convert)
+        .or_else(|| {
+            config
+                .get("minimaxApiHost")
+                .filter(|value| jssemantics::truthy(value))
+                .map(jssemantics::string_convert)
+        })
+        .or_else(|| {
+            env.get("TOKEN_MONITOR_MINIMAX_API_REGION")
+                .filter(|value| !value.is_empty())
+                .cloned()
+        })
+        .or_else(|| {
+            env.get("MINIMAX_API_REGION")
+                .filter(|value| !value.is_empty())
+                .cloned()
+        })
+        .or_else(|| {
+            env.get("MINIMAX_API_HOST")
+                .filter(|value| !value.is_empty())
+                .cloned()
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    if ["cn", "minimaxi.com", "api.minimaxi.com"].contains(&raw.as_str()) {
+        "cn"
+    } else if [
+        "intl",
+        "en",
+        "global",
+        "international",
+        "minimax.io",
+        "api.minimax.io",
+    ]
+    .contains(&raw.as_str())
+    {
+        "intl"
+    } else {
+        "auto"
+    }
+}
+
+fn minimax_billing_mode(config: &Value) -> &'static str {
+    if config
+        .get("minimaxBillingMode")
+        .map(jssemantics::string_convert)
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case("api")
+    {
+        "api"
+    } else {
+        "token-plan"
+    }
+}
+
+fn minimax_rows_body(body: &Value) -> Option<&Vec<Value>> {
+    body.pointer("/data/model_remains")
+        .and_then(Value::as_array)
+        .or_else(|| body.get("model_remains").and_then(Value::as_array))
+}
+
+fn minimax_parse_tiers(body: &Value) -> Vec<Value> {
+    let Some(rows) = minimax_rows_body(body) else {
+        return Vec::new();
+    };
+    let Some(item) = rows
+        .iter()
+        .find(|row| row.get("model_name").and_then(Value::as_str) == Some("general"))
+    else {
+        return Vec::new();
+    };
+    let mut windows = Vec::new();
+    for (prefix, kind, label, reset_field, minutes) in [
+        ("current_interval", "session", "5h", "end_time", 300.0),
+        (
+            "current_weekly",
+            "weekly",
+            "Weekly",
+            "weekly_end_time",
+            10_080.0,
+        ),
+    ] {
+        let remaining = minimax_number(item.get(format!("{prefix}_remaining_percent").as_str()));
+        let Some(remaining) = remaining else { continue };
+        if minimax_number(item.get(format!("{prefix}_status").as_str())) == Some(3.0)
+            && remaining >= 100.0
+        {
+            continue;
+        }
+        let remaining = remaining.clamp(0.0, 100.0);
+        let mut window = Map::new();
+        window.insert("kind".into(), json!(kind));
+        window.insert("label".into(), json!(label));
+        window.insert("usedPercent".into(), number_json(100.0 - remaining));
+        window.insert("remainingPercent".into(), number_json(remaining));
+        if let Some(reset) = minimax_millis_iso(item.get(reset_field)) {
+            window.insert("resetsAt".into(), json!(reset));
+        } else {
+            window.insert("resetsAt".into(), Value::Null);
+        }
+        window.insert("windowMinutes".into(), number_json(minutes));
+        window.insert("showMeter".into(), json!(true));
+        windows.push(Value::Object(window));
+    }
+    windows
+}
+
+fn minimax_code_credits(value: Option<&Value>) -> Option<f64> {
+    let raw = match value? {
+        Value::Number(_) => return minimax_number(value),
+        Value::String(text) => text.replace(',', "").trim().to_string(),
+        _ => return None,
+    };
+    if raw.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+        && raw.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+        && raw.matches('.').count() <= 1
+    {
+        raw.parse::<f64>().ok()
+    } else {
+        None
+    }
+}
+
+fn minimax_parse_code_plan(body: &Value) -> Vec<Value> {
+    let Some(rows) = minimax_rows_body(body) else {
+        return Vec::new();
+    };
+    let is_video = |row: &Value| {
+        row.get("model_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("video")
+    };
+    let general = rows
+        .iter()
+        .find(|row| row.get("model_name").and_then(Value::as_str) == Some("general"))
+        .or_else(|| rows.iter().find(|row| !is_video(row)))
+        .or_else(|| rows.first());
+    let percent = |value: Option<&Value>| -> Option<f64> {
+        match value? {
+            Value::String(text) => minimax_number(Some(&Value::String(
+                text.trim()
+                    .strip_suffix('%')
+                    .unwrap_or(text.trim())
+                    .to_string(),
+            ))),
+            other => minimax_number(Some(other)),
+        }
+    };
+    let mut windows = Vec::new();
+    if let Some(general) = general {
+        for (prefix, kind, label, reset_field, minutes) in [
+            ("current_interval", "session", "5h", "end_time", 300.0),
+            (
+                "current_weekly",
+                "weekly",
+                "Weekly",
+                "weekly_end_time",
+                10_080.0,
+            ),
+        ] {
+            let unlimited =
+                minimax_number(general.get(format!("{prefix}_status").as_str())) == Some(3.0);
+            let used = percent(general.get(format!("{prefix}_used_percent").as_str()));
+            let total = percent(general.get(format!("{prefix}_total_percent").as_str()))
+                .filter(|n| *n > 0.0)
+                .unwrap_or(100.0);
+            if !unlimited && used.is_none() {
+                continue;
+            }
+            let mut window = Map::new();
+            window.insert("kind".into(), json!(kind));
+            window.insert("label".into(), json!(label));
+            if let Some(reset) = minimax_millis_iso(general.get(reset_field)) {
+                window.insert("resetsAt".into(), json!(reset));
+            } else {
+                window.insert("resetsAt".into(), Value::Null);
+            }
+            window.insert("windowMinutes".into(), number_json(minutes));
+            if unlimited {
+                window.insert("detail".into(), json!("unlimited"));
+                window.insert("showMeter".into(), json!(false));
+            } else {
+                window.insert(
+                    "usedPercent".into(),
+                    number_json(used.unwrap_or(0.0) / total * 100.0),
+                );
+                window.insert("showMeter".into(), json!(true));
+            }
+            windows.push(Value::Object(window));
+        }
+    }
+    if let Some(video) = rows.iter().find(|row| {
+        is_video(row)
+            && minimax_number(row.get("current_interval_total_count")).is_some_and(|n| n > 0.0)
+    }) {
+        let unlimited = minimax_number(video.get("current_interval_status")) == Some(3.0);
+        let used = minimax_number(video.get("current_interval_used_count"));
+        let limit = minimax_number(video.get("current_interval_total_count"));
+        if unlimited || used.is_some() {
+            let mut window = Map::new();
+            window.insert("kind".into(), json!("weekly"));
+            window.insert("label".into(), json!("Video"));
+            if let Some(reset) = minimax_millis_iso(video.get("end_time")) {
+                window.insert("resetsAt".into(), json!(reset));
+            } else {
+                window.insert("resetsAt".into(), Value::Null);
+            }
+            if unlimited {
+                window.insert("detail".into(), json!("unlimited"));
+                window.insert("showMeter".into(), json!(false));
+            } else if let (Some(used), Some(limit)) = (used, limit) {
+                window.insert("used".into(), number_json(used));
+                window.insert("limit".into(), number_json(limit));
+                window.insert("remaining".into(), number_json((limit - used).max(0.0)));
+                window.insert("showMeter".into(), json!(true));
+            }
+            windows.push(Value::Object(window));
+        }
+    }
+    windows
+}
+
+fn minimax_parse_balance(body: &Value, region: &str) -> Vec<Value> {
+    let Some(amount) = minimax_number(body.get("available_amount")) else {
+        return Vec::new();
+    };
+    vec![json!({
+        "kind":"billing",
+        "metric":"credits",
+        "label":"Balance",
+        "remaining":number_json(amount),
+        "currency": if region == "cn" { "CNY" } else { "USD" }
+    })]
+}
+
+fn minimax_attempts(
+    region_setting: &str,
+    remembered: &str,
+    billing_mode: &str,
+) -> Vec<(String, String)> {
+    let regions: Vec<&str> = match region_setting {
+        "cn" => vec!["cn"],
+        "intl" => vec!["en"],
+        _ if remembered == "cn" || remembered == "en" => {
+            if remembered == "cn" {
+                vec!["cn", "en"]
+            } else {
+                vec!["en", "cn"]
+            }
+        }
+        _ => vec!["en", "cn"],
+    };
+    let mut out = Vec::new();
+    for region in regions {
+        if billing_mode == "api" {
+            out.push((String::from(region), String::from("balance")));
+        } else {
+            out.push((String::from(region), String::from("tokenPlan")));
+            out.push((String::from(region), String::from("legacy")));
+        }
+    }
+    out
+}
+
+fn minimax_api_url(endpoints: &MinimaxEndpoints, region: &str, kind: &str) -> String {
+    let base = endpoints.api(region);
+    match kind {
+        "balance" => format!("{base}/account/query_balance"),
+        "legacy" => format!("{base}/v1/api/openplatform/coding_plan/remains"),
+        _ => format!("{base}/v1/token_plan/remains"),
+    }
+}
+
+fn minimax_api_row(
+    status: &str,
+    key: &str,
+    billing_mode: &str,
+    region: &str,
+    updated_at: &str,
+    windows: Vec<Value>,
+) -> Value {
+    let key = if key.is_empty() { None } else { Some(key) };
+    let mut row = json!({
+        "provider":"minimax",
+        "source":"api",
+        "status":status,
+        "updatedAt":updated_at,
+        "accountLabel": if billing_mode == "api" { "Pay-as-you-go" } else { "Token Plan" },
+        "planLabel":"",
+        "region":region,
+        "windows":windows.into_iter().map(|mut window| {
+            if let Some(object) = window.as_object_mut() {
+                object.insert("productId".into(), json!("api"));
+            }
+            window
+        }).collect::<Vec<_>>()
+    });
+    if let Some(key) = key {
+        row["accountKey"] = json!(hash_key(&["minimax", key]));
+    }
+    if status == "ok"
+        && billing_mode == "api"
+        && let Some(amount) = row["windows"]
+            .get(0)
+            .and_then(|w| w.get("remaining"))
+            .cloned()
+    {
+        row["balance"] = json!({"amount":amount,"currency":row["windows"][0]["currency"].clone()});
+    }
+    row
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_minimax_api(
+    config: &Value,
+    env: &HashMap<String, String>,
+    http: &ProbeHttp,
+    endpoints: &MinimaxEndpoints,
+    state: &MinimaxSharedState,
+    context: &ProbeContext,
+    updated_at: &str,
+    timeout_ms: u64,
+) -> Value {
+    let explicit = config
+        .get("minimaxApiKey")
+        .filter(|v| jssemantics::truthy(v))
+        .map(jssemantics::string_convert);
+    let key = minimax_token(env, explicit.as_deref()).unwrap_or_default();
+    let billing_mode = minimax_billing_mode(config);
+    if key.is_empty() {
+        return minimax_api_row(
+            "notConfigured",
+            "",
+            billing_mode,
+            "",
+            updated_at,
+            Vec::new(),
+        );
+    }
+    let memory_key = String::from("minimax.last-good-region");
+    let remembered = state
+        .lock()
+        .ok()
+        .and_then(|state| state.region_memory.get(&memory_key).cloned())
+        .unwrap_or_default();
+    let region_setting = minimax_region(config, env);
+    let attempts = minimax_attempts(region_setting, &remembered, billing_mode);
+    let headers = [
+        ("Authorization", format!("Bearer {key}")),
+        ("Accept", String::from("application/json")),
+        ("Content-Type", String::from("application/json")),
+    ];
+    let mut last_error = MinimaxFailure::new("unavailable");
+    let mut saw_transport = false;
+    let mut index = 0usize;
+    while index < attempts.len() {
+        let (region, kind) = &attempts[index];
+        let url = minimax_api_url(endpoints, region, kind);
+        match minimax_json_fetch(http, "GET", &url, &headers, None, context, timeout_ms).await {
+            Ok(data) => {
+                if !data.is_object() {
+                    last_error = MinimaxFailure::new("unavailable");
+                    if kind == "tokenPlan"
+                        && attempts
+                            .get(index + 1)
+                            .is_some_and(|next| next.0 == *region)
+                    {
+                        index += 1;
+                        continue;
+                    }
+                    break;
+                } else if let Some(code) = minimax_number(data.pointer("/base_resp/status_code")) {
+                    if code != 0.0 {
+                        let msg = data
+                            .pointer("/base_resp/status_msg")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown error")
+                            .to_lowercase();
+                        let looks_auth = code == 1004.0 || minimax_auth_message(&msg);
+                        last_error = if looks_auth {
+                            MinimaxFailure::auth()
+                        } else {
+                            MinimaxFailure::new("unavailable")
+                        };
+                        let current_index = index;
+                        index += 1;
+                        if kind == "tokenPlan"
+                            && attempts
+                                .get(current_index + 1)
+                                .is_some_and(|next| next.0 == *region)
+                        {
+                            continue;
+                        }
+                        if attempts.get(index).is_some_and(|next| next.0 != *region)
+                            && last_error.is_auth()
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                    let windows = if kind == "balance" {
+                        minimax_parse_balance(&data, region)
+                    } else {
+                        minimax_parse_tiers(&data)
+                    };
+                    if windows.is_empty()
+                        && kind == "tokenPlan"
+                        && attempts
+                            .get(index + 1)
+                            .is_some_and(|next| next.0 == *region)
+                    {
+                        last_error = MinimaxFailure::new("unavailable");
+                        index += 1;
+                        continue;
+                    }
+                    if !windows.is_empty()
+                        && let Ok(mut state) = state.lock()
+                    {
+                        state
+                            .region_memory
+                            .insert(memory_key.clone(), region.clone());
+                    }
+                    return minimax_api_row(
+                        if windows.is_empty() {
+                            "unavailable"
+                        } else {
+                            "ok"
+                        },
+                        &key,
+                        billing_mode,
+                        region,
+                        updated_at,
+                        windows,
+                    );
+                } else {
+                    let windows = if kind == "balance" {
+                        minimax_parse_balance(&data, region)
+                    } else {
+                        minimax_parse_tiers(&data)
+                    };
+                    if windows.is_empty()
+                        && kind == "tokenPlan"
+                        && attempts
+                            .get(index + 1)
+                            .is_some_and(|next| next.0 == *region)
+                    {
+                        last_error = MinimaxFailure::new("unavailable");
+                        index += 1;
+                        continue;
+                    }
+                    if !windows.is_empty()
+                        && let Ok(mut state) = state.lock()
+                    {
+                        state
+                            .region_memory
+                            .insert(memory_key.clone(), region.clone());
+                    }
+                    return minimax_api_row(
+                        if windows.is_empty() {
+                            "unavailable"
+                        } else {
+                            "ok"
+                        },
+                        &key,
+                        billing_mode,
+                        region,
+                        updated_at,
+                        windows,
+                    );
+                }
+            }
+            Err(error) => {
+                let transport = error.is_transport();
+                last_error = error;
+                if transport {
+                    if context.cancel.is_cancelled() {
+                        break;
+                    }
+                    saw_transport = true;
+                    if let Some(next_region) = attempts
+                        .iter()
+                        .enumerate()
+                        .find(|(candidate_index, candidate)| {
+                            *candidate_index > index && candidate.0 != *region
+                        })
+                        .map(|(candidate_index, _)| candidate_index)
+                    {
+                        index = next_region;
+                        continue;
+                    }
+                    break;
+                }
+                if kind == "tokenPlan"
+                    && attempts
+                        .get(index + 1)
+                        .is_some_and(|next| next.0 == *region)
+                    && (last_error.is_auth()
+                        || matches!(last_error.status_code, Some(404 | 405))
+                        || (last_error.status_code.is_none()
+                            && !last_error.syntax
+                            && last_error.status != "sourceRateLimited"
+                            && last_error.status == "unavailable"))
+                {
+                    index += 1;
+                    continue;
+                }
+                if attempts
+                    .get(index + 1)
+                    .is_some_and(|next| next.0 != *region)
+                    && last_error.is_auth()
+                {
+                    index += 1;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    let status = if saw_transport && last_error.is_auth() {
+        String::from("unavailable")
+    } else {
+        minimax_status_from_error(&last_error)
+    };
+    minimax_api_row(&status, &key, billing_mode, "", updated_at, Vec::new())
+}
+
+#[derive(Clone)]
+struct MinimaxCodeSession {
+    data_dir: std::path::PathBuf,
+    auth_path: std::path::PathBuf,
+    state_path: std::path::PathBuf,
+    region: String,
+    record_key: String,
+    record: Value,
+}
+
+fn minimax_env_value<'a>(env: &'a HashMap<String, String>, name: &str) -> Option<&'a String> {
+    env.get(name).or_else(|| {
+        env.iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+    })
+}
+
+fn minimax_base64url_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0] as u32;
+        let b = *chunk.get(1).unwrap_or(&0) as u32;
+        let c = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (a << 16) | (b << 8) | c;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(n >> 6) as usize & 63] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[n as usize & 63] as char);
+        }
+    }
+    out
+}
+
+fn minimax_resolve_path(path: &std::path::Path) -> std::path::PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("/"))
+            .join(path)
+    };
+    let mut resolved = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            other => resolved.push(other.as_os_str()),
+        }
+    }
+    resolved
+}
+
+fn minimax_record_key(data_dir: &std::path::Path, region: &str) -> String {
+    let resolved = minimax_resolve_path(data_dir);
+    let auth = resolved.join("auth").to_string_lossy().into_owned();
+    let digest = Sha256::digest(format!("{auth}\0mcode-public").as_bytes());
+    format!(
+        "com.minimax.mcode.oauth.prod.{region}\0{}",
+        minimax_base64url_encode(&digest)
+    )
+}
+
+fn minimax_is_record(record: &Value) -> bool {
+    record.get("schemaVersion").and_then(Value::as_f64) == Some(1.0)
+        && record.get("clientId").and_then(Value::as_str) == Some("mcode-public")
+        && record.get("audience").and_then(Value::as_str) == Some("agent-backend")
+        && record.get("tokenType").and_then(Value::as_str) == Some("Bearer")
+        && record
+            .get("accessToken")
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.is_empty())
+        && record
+            .get("refreshToken")
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.is_empty())
+        && record
+            .get("scopes")
+            .and_then(Value::as_array)
+            .is_some_and(|scopes| scopes.iter().all(|scope| scope.is_string()))
+        && minimax_numeric_field(record.get("expiresAtMs")).is_some()
+        && minimax_safe_integer(record.get("generation")).is_some_and(|n| n >= 0)
+        && ["subject", "accountId", "loginEpoch"]
+            .iter()
+            .all(|key| !record.get(*key).is_some_and(|v| !v.is_string()))
+}
+
+fn minimax_read_auth(
+    session_auth_path: &std::path::Path,
+    record_key: &str,
+) -> Result<Value, MinimaxFailure> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = std::fs::metadata(session_auth_path).map_err(|_| MinimaxFailure::transport())?;
+        let dir = std::fs::metadata(
+            session_auth_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("/")),
+        )
+        .map_err(|_| MinimaxFailure::transport())?;
+        if (file.permissions().mode() & 0o077) != 0 || (dir.permissions().mode() & 0o077) != 0 {
+            return Err(MinimaxFailure::new("unavailable"));
+        }
+    }
+    let text =
+        std::fs::read_to_string(session_auth_path).map_err(|_| MinimaxFailure::transport())?;
+    let auth: Value =
+        serde_json::from_str(&text).map_err(|_| MinimaxFailure::new("unavailable"))?;
+    if auth.get("schemaVersion").and_then(Value::as_f64) != Some(1.0)
+        || !auth.get("records").is_some_and(Value::is_object)
+        || auth
+            .pointer(&format!("/records/{record_key}"))
+            .is_some_and(|record| !minimax_is_record(record))
+    {
+        return Err(MinimaxFailure::new("unavailable"));
+    }
+    Ok(auth)
+}
+
+fn minimax_auth_state(session: &MinimaxCodeSession) -> Result<Value, MinimaxFailure> {
+    let text = std::fs::read_to_string(&session.state_path)
+        .map_err(|_| MinimaxFailure::new("unavailable"))?;
+    let state: Value =
+        serde_json::from_str(&text).map_err(|_| MinimaxFailure::new("unavailable"))?;
+    let version = state.get("schemaVersion").and_then(Value::as_f64);
+    if ![Some(1.0), Some(2.0)].contains(&version)
+        || state.get("storeKind").and_then(Value::as_str) != Some("file")
+        || state.get("clientId").and_then(Value::as_str) != Some("mcode-public")
+        || state.get("audience").and_then(Value::as_str) != Some("agent-backend")
+        || !state
+            .get("scopes")
+            .and_then(Value::as_array)
+            .is_some_and(|scopes| scopes.iter().any(|s| s.as_str() == Some("agent.default")))
+        || !(state.get("buildEnv").is_none() && state.get("region").is_none()
+            || (state.get("buildEnv").and_then(Value::as_str) == Some("prod")
+                && state.get("region").and_then(Value::as_str) == Some(session.region.as_str())))
+        || !minimax_safe_integer(state.get("generation")).is_some_and(|n| n >= 0)
+    {
+        return Err(MinimaxFailure::new("unavailable"));
+    }
+    let status = state.get("status").and_then(Value::as_str).unwrap_or("");
+    if [
+        "anonymous",
+        "logging_out",
+        "logout_pending",
+        "scope_upgrade_required",
+    ]
+    .contains(&status)
+    {
+        return Err(MinimaxFailure::new("unauthorized"));
+    }
+    let generation = minimax_safe_integer(state.get("generation"));
+    if !session
+        .record
+        .get("scopes")
+        .and_then(Value::as_array)
+        .is_some_and(|scopes| scopes.iter().any(|s| s.as_str() == Some("agent.default")))
+        || !["authenticated", "expired"].contains(&status)
+        || generation != minimax_safe_integer(session.record.get("generation"))
+    {
+        return Err(MinimaxFailure::new("unavailable"));
+    }
+    Ok(state)
+}
+
+fn minimax_read_session(
+    session: &MinimaxCodeSession,
+) -> Result<(MinimaxCodeSession, Value), MinimaxFailure> {
+    let auth = minimax_read_auth(&session.auth_path, &session.record_key)?;
+    let Some(record) = auth
+        .pointer(&format!(
+            "/records/{}",
+            session.record_key.replace('/', "~1")
+        ))
+        .cloned()
+    else {
+        return Err(MinimaxFailure::new("notConfigured"));
+    };
+    let current = MinimaxCodeSession {
+        record,
+        ..session.clone()
+    };
+    let state = minimax_auth_state(&current)?;
+    if current.record.get("loginEpoch") != session.record.get("loginEpoch") {
+        return Err(MinimaxFailure::new("unavailable"));
+    }
+    Ok((current, state))
+}
+
+fn minimax_data_dirs(env: &HashMap<String, String>) -> Vec<std::path::PathBuf> {
+    for name in ["MINIMAX_DATA_DIR", "MAVIS_DATA_DIR"] {
+        if let Some(value) = env.get(name).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+            return vec![std::path::PathBuf::from(value)];
+        }
+    }
+    let home = env
+        .get("HOME")
+        .or_else(|| env.get("USERPROFILE"))
+        .cloned()
+        .unwrap_or_default();
+    if home.is_empty() {
+        return Vec::new();
+    }
+    let home = std::path::PathBuf::from(home);
+    let mut profiles = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&home) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_profile = [".minimax", ".mavis"]
+                .iter()
+                .any(|base| name.starts_with(&format!("{base}-")) && name.len() > base.len() + 1);
+            if !is_profile {
+                continue;
+            }
+            let file_type = entry.file_type().ok();
+            if file_type.is_some_and(|kind| kind.is_dir() || kind.is_symlink()) {
+                profiles.push(name);
+            }
+        }
+    }
+    profiles.sort();
+    let mut seen = HashSet::new();
+    [String::from(".minimax"), String::from(".mavis")]
+        .into_iter()
+        .chain(profiles)
+        .map(|name| home.join(name))
+        .filter(|dir| {
+            let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+            seen.insert(key)
+        })
+        .collect()
+}
+
+fn minimax_code_auth_files(
+    env: &HashMap<String, String>,
+    now_ms: f64,
+) -> Result<Vec<MinimaxCodeSession>, MinimaxFailure> {
+    let mut unreadable = false;
+    let mut sessions = Vec::new();
+    for base in minimax_data_dirs(env) {
+        match std::fs::metadata(base.join("auth")) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                unreadable = true;
+                continue;
+            }
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    unreadable = true;
+                }
+                continue;
+            }
+        }
+        for region in ["cn", "en"] {
+            let directory = base
+                .join("auth")
+                .join("prod")
+                .join(region)
+                .join("mcode-public");
+            let auth_path = directory.join("auth.json");
+            let record_key = minimax_record_key(&base, region);
+            match minimax_read_auth(&auth_path, &record_key) {
+                Ok(auth) => {
+                    if let Some(record) = auth
+                        .pointer(&format!("/records/{}", record_key.replace('/', "~1")))
+                        .cloned()
+                    {
+                        sessions.push(MinimaxCodeSession {
+                            data_dir: minimax_resolve_path(&base),
+                            auth_path,
+                            state_path: directory.join("auth-state.json"),
+                            region: String::from(region),
+                            record_key,
+                            record,
+                        });
+                    }
+                }
+                Err(_) => {
+                    if auth_path.exists() {
+                        unreadable = true;
+                    }
+                }
+            }
+        }
+    }
+    let usable: Vec<_> = sessions
+        .iter()
+        .filter(|session| {
+            minimax_numeric_field(session.record.get("expiresAtMs"))
+                .is_some_and(|expires| expires > now_ms)
+                && minimax_auth_state(session).is_ok_and(|state| {
+                    state.get("status").and_then(Value::as_str) == Some("authenticated")
+                })
+        })
+        .cloned()
+        .collect();
+    if !usable.is_empty() {
+        return Ok(usable);
+    }
+    if !sessions.is_empty() {
+        return Ok(vec![sessions.remove(0)]);
+    }
+    if unreadable {
+        return Err(MinimaxFailure::new("unavailable"));
+    }
+    Ok(Vec::new())
+}
+
+fn minimax_code_command(env: &HashMap<String, String>) -> Option<std::path::PathBuf> {
+    let home = env
+        .get("HOME")
+        .or_else(|| env.get("USERPROFILE"))
+        .cloned()
+        .unwrap_or_default();
+    let install = minimax_env_value(env, "MCODE_INSTALL_DIR")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            std::path::Path::new(&home)
+                .join(".minimax-code")
+                .to_string_lossy()
+                .into_owned()
+        });
+    let delimiter = if cfg!(windows) { ';' } else { ':' };
+    let mut dirs = Vec::new();
+    if let Some(path) = minimax_env_value(env, "PATH") {
+        dirs.extend(
+            path.split(delimiter)
+                .filter(|part| !part.is_empty())
+                .map(String::from),
+        );
+    }
+    if cfg!(windows) {
+        dirs.push(install.clone());
+        if let Some(appdata) = env.get("APPDATA") {
+            dirs.push(
+                std::path::Path::new(appdata)
+                    .join("npm")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        dirs.push(
+            std::path::Path::new(&home)
+                .join(".npm-global")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    } else {
+        dirs.push(
+            std::path::Path::new(&install)
+                .join("bin")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        dirs.extend(
+            ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+                .iter()
+                .map(|s| String::from(*s)),
+        );
+        dirs.push(
+            std::path::Path::new(&home)
+                .join(".npm-global/bin")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        dirs.push(
+            std::path::Path::new(&home)
+                .join(".local/bin")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    let names: &[&str] = if cfg!(windows) {
+        &["mcode.exe", "mcode.cmd"]
+    } else {
+        &["mcode"]
+    };
+    let mut seen = HashSet::new();
+    for dir in dirs {
+        if !seen.insert(dir.clone()) || !std::path::Path::new(&dir).is_absolute() {
+            continue;
+        }
+        for name in names {
+            let candidate = std::path::Path::new(&dir).join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+async fn minimax_read_pipe_limited(
+    mut pipe: impl tokio::io::AsyncRead + Unpin,
+) -> Result<Vec<u8>, std::io::Error> {
+    use tokio::io::AsyncReadExt;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match pipe.read(&mut buf).await {
+            Ok(0) => return Ok(out),
+            Ok(n) => {
+                if out.len() + n > MINIMAX_MCODE_MAX_OUTPUT {
+                    return Err(std::io::Error::other("maxBuffer"));
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn run_minimax_mcode_cli(
+    command: &std::path::Path,
+    session: &MinimaxCodeSession,
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+) -> Result<(), MinimaxFailure> {
+    if context.cancel.is_cancelled() {
+        return Err(MinimaxFailure::transport());
+    }
+    static CWD_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let cwd = std::env::temp_dir().join(format!(
+        "token-monitor-mcode-{}-{}-{}",
+        std::process::id(),
+        unique,
+        CWD_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&cwd).map_err(|_| MinimaxFailure::new("unavailable"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&cwd, std::fs::Permissions::from_mode(0o700));
+    }
+    let mut child_env = env.clone();
+    let data_dir = session.data_dir.to_string_lossy().into_owned();
+    child_env.insert(String::from("MINIMAX_DATA_DIR"), data_dir.clone());
+    child_env.insert(String::from("MAVIS_DATA_DIR"), data_dir);
+    child_env.insert(String::from("MAVIS_REGION"), session.region.clone());
+    child_env.insert(String::from("MAVIS_BUILD_ENV"), String::from("prod"));
+    #[cfg(windows)]
+    let windows_shim = command
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("cmd"));
+    #[cfg(windows)]
+    if windows_shim {
+        child_env.insert(
+            String::from("TOKEN_MONITOR_MCODE_COMMAND_PATH"),
+            command.to_string_lossy().into_owned(),
+        );
+    }
+    #[cfg(windows)]
+    let executable = if windows_shim {
+        std::path::PathBuf::from(
+            minimax_env_value(env, "ComSpec")
+                .cloned()
+                .unwrap_or_else(|| String::from("cmd.exe")),
+        )
+    } else {
+        command.to_path_buf()
+    };
+    #[cfg(not(windows))]
+    let executable = command.to_path_buf();
+    let mut builder = tokio::process::Command::new(executable);
+    #[cfg(windows)]
+    if windows_shim {
+        use std::os::windows::process::CommandExt;
+        builder.raw_arg(
+            "/d /s /v:off /c \"\"%TOKEN_MONITOR_MCODE_COMMAND_PATH%\" provider list --json\"",
+        );
+    } else {
+        builder.args(["provider", "list", "--json"]);
+    }
+    #[cfg(not(windows))]
+    builder.args(["provider", "list", "--json"]);
+    builder
+        .env_clear()
+        .envs(child_env.iter())
+        .current_dir(&cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    unsafe {
+        builder.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    let spawn = builder.spawn();
+    let mut child = match spawn {
+        Ok(child) => child,
+        Err(_) => {
+            let _ = std::fs::remove_dir_all(&cwd);
+            return Err(MinimaxFailure::new("unavailable"));
+        }
+    };
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stdout_task = tokio::spawn(minimax_read_pipe_limited(stdout));
+    let stderr_task = tokio::spawn(minimax_read_pipe_limited(stderr));
+    enum Exit {
+        Finished(std::io::Result<std::process::ExitStatus>),
+        Timeout,
+    }
+    let timeout = tokio::time::sleep(std::time::Duration::from_millis(
+        MINIMAX_MCODE_CLI_TIMEOUT_MS,
+    ));
+    tokio::pin!(timeout);
+    // Once the official rotation starts it is deliberately not tied to quota
+    // cancellation; killing it can strand the local lease half-rotated.
+    let exit = tokio::select! {
+        result = child.wait() => Exit::Finished(result),
+        _ = &mut timeout => Exit::Timeout,
+    };
+    if !matches!(exit, Exit::Finished(_)) {
+        #[cfg(windows)]
+        if windows_shim && let Some(pid) = child.id() {
+            let root = minimax_env_value(env, "SystemRoot")
+                .cloned()
+                .unwrap_or_else(|| String::from("C:\\Windows"));
+            let taskkill = std::path::Path::new(&root)
+                .join("System32")
+                .join("taskkill.exe");
+            let pid_text = pid.to_string();
+            if let Ok(mut task) = tokio::process::Command::new(taskkill)
+                .args(["/pid", pid_text.as_str(), "/t", "/f"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task.wait()).await;
+            }
+        }
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+    let stdout_ok = stdout_task
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("join")))
+        .is_ok();
+    let stderr_ok = stderr_task
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("join")))
+        .is_ok();
+    let _ = std::fs::remove_dir_all(&cwd);
+    if matches!(exit, Exit::Timeout) || !stdout_ok || !stderr_ok {
+        return Err(MinimaxFailure::new("unavailable"));
+    }
+    match exit {
+        Exit::Finished(Ok(status)) if status.success() => Ok(()),
+        _ => Err(MinimaxFailure::new("unavailable")),
+    }
+}
+
+async fn refresh_minimax_code_session(
+    session: &MinimaxCodeSession,
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+    now_ms: f64,
+) -> Result<MinimaxCodeSession, MinimaxFailure> {
+    if context.cancel.is_cancelled()
+        || session
+            .record
+            .get("loginEpoch")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty()
+    {
+        return Err(MinimaxFailure::new("unavailable"));
+    }
+    let (current, state) = minimax_read_session(session)?;
+    if current.record.get("accessToken") != session.record.get("accessToken")
+        && state.get("status").and_then(Value::as_str) == Some("authenticated")
+        && minimax_numeric_field(current.record.get("expiresAtMs"))
+            .is_some_and(|expires| expires > now_ms)
+    {
+        return Ok(current);
+    }
+    let Some(command) = minimax_code_command(env) else {
+        return Err(MinimaxFailure::new("unavailable"));
+    };
+    if context.cancel.is_cancelled() {
+        return Err(MinimaxFailure::transport());
+    }
+    run_minimax_mcode_cli(&command, &current, env, context).await?;
+    let (reread, state) = minimax_read_session(session)?;
+    let unchanged = reread.record.get("accessToken") == session.record.get("accessToken");
+    let expired = minimax_numeric_field(reread.record.get("expiresAtMs"))
+        .is_none_or(|expires| expires <= now_ms);
+    if state.get("status").and_then(Value::as_str) != Some("authenticated") || unchanged || expired
+    {
+        return Err(MinimaxFailure::new(if unchanged && expired {
+            "unauthorized"
+        } else {
+            "unavailable"
+        }));
+    }
+    Ok(reread)
+}
+
+fn minimax_code_row(
+    status: &str,
+    updated_at: &str,
+    region: &str,
+    account_key: &str,
+    plan_label: &str,
+    windows: Vec<Value>,
+    extra: Option<(&str, Value)>,
+) -> Value {
+    let mut row = json!({
+        "provider":"minimax",
+        "source":"oauth",
+        "status":status,
+        "updatedAt":updated_at,
+        "accountLabel":"MiniMax Code",
+        "planLabel":plan_label,
+        "region":region,
+        "windows":windows.into_iter().map(|mut window| {
+            if let Some(object) = window.as_object_mut() {
+                object.insert("productId".into(), json!("mcode"));
+            }
+            window
+        }).collect::<Vec<_>>()
+    });
+    if !account_key.is_empty() {
+        row["accountKey"] = json!(account_key);
+    }
+    if let Some((key, value)) = extra {
+        row[key] = value;
+    }
+    row
+}
+
+async fn minimax_code_request(
+    http: &ProbeHttp,
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Option<String>,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<Value, MinimaxFailure> {
+    let mut merged_headers = vec![("accept", String::from("application/json"))];
+    merged_headers.extend(headers.iter().map(|(name, value)| (*name, value.clone())));
+    let body_value = minimax_json_fetch(
+        http,
+        method,
+        url,
+        &merged_headers,
+        body,
+        context,
+        timeout_ms,
+    )
+    .await?;
+    let code = minimax_number(body_value.pointer("/base_resp/status_code"));
+    if code == Some(1004.0) {
+        return Err(MinimaxFailure::auth());
+    }
+    if code.is_some_and(|code| code != 0.0 && code != 2062.0) {
+        return Err(MinimaxFailure::new("unavailable"));
+    }
+    Ok(body_value)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_minimax_code_one(
+    discovered: Result<MinimaxCodeSession, MinimaxFailure>,
+    config: &Value,
+    env: &HashMap<String, String>,
+    http: &ProbeHttp,
+    endpoints: &MinimaxEndpoints,
+    state: &MinimaxSharedState,
+    context: &ProbeContext,
+    now_ms: f64,
+    updated_at: &str,
+    timeout_ms: u64,
+) -> Value {
+    let _ = config;
+    if [
+        "MCODE_OAUTH_DEVICE_AUTHORIZATION_ENDPOINT",
+        "MCODE_OAUTH_TOKEN_ENDPOINT",
+        "MCODE_OAUTH_REVOCATION_ENDPOINT",
+    ]
+    .iter()
+    .any(|key| clean_secret(env.get(*key).map(String::as_str)).is_some())
+    {
+        return minimax_code_row("unavailable", updated_at, "", "", "", Vec::new(), None);
+    }
+    let mut session = match discovered {
+        Ok(session) => session,
+        Err(error) => {
+            return minimax_code_row(
+                &minimax_status_from_error(&error),
+                updated_at,
+                "",
+                "",
+                "",
+                Vec::new(),
+                None,
+            );
+        }
+    };
+    let region = session.region.clone();
+    let mut account_key = String::new();
+    let mut plan_label = String::new();
+    let row = |status: &str,
+               windows: Vec<Value>,
+               account_key: &str,
+               plan_label: &str,
+               extra: Option<(&str, Value)>| {
+        minimax_code_row(
+            status,
+            updated_at,
+            &region,
+            account_key,
+            plan_label,
+            windows,
+            extra,
+        )
+    };
+    let mut auth_state = match minimax_auth_state(&session) {
+        Ok(state) => state,
+        Err(error) => return row(&minimax_status_from_error(&error), Vec::new(), "", "", None),
+    };
+    let mut refreshed = false;
+    if auth_state.get("status").and_then(Value::as_str) == Some("expired")
+        || minimax_numeric_field(session.record.get("expiresAtMs"))
+            .is_none_or(|expires| expires <= now_ms)
+    {
+        refreshed = true;
+        match refresh_minimax_code_session(&session, env, context, now_ms).await {
+            Ok(next) => {
+                session = next;
+                auth_state = match minimax_auth_state(&session) {
+                    Ok(state) => state,
+                    Err(error) => {
+                        return row(&minimax_status_from_error(&error), Vec::new(), "", "", None);
+                    }
+                };
+                let _ = auth_state;
+            }
+            Err(error) => return row(&minimax_status_from_error(&error), Vec::new(), "", "", None),
+        }
+    }
+    for _attempt in 0..2 {
+        let access = session
+            .record
+            .get("accessToken")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let headers = [
+            ("authorization", format!("Bearer {access}")),
+            ("content-type", String::from("application/json")),
+        ];
+        let membership_url = format!(
+            "{}/matrix/api/v1/commerce/get_membership_info",
+            endpoints.agent(&region)
+        );
+        let extra_url = format!(
+            "{}/matrix/api/v1/user/get_user_extra_info",
+            endpoints.agent(&region)
+        );
+        let result = async {
+            let extra = minimax_code_request(
+                http,
+                "POST",
+                &extra_url,
+                &headers,
+                Some(String::from("{}")),
+                context,
+                timeout_ms,
+            )
+            .await?;
+            let personal: Vec<&Value> = extra
+                .get("workspaces")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter(|workspace| {
+                            workspace.get("workspace_type").and_then(Value::as_f64) == Some(0.0)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if personal.len() != 1 {
+                return Err(MinimaxFailure::new("unavailable"));
+            }
+            let workspace = personal[0];
+            let workspace_id_value = workspace
+                .get("workspace_id")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let valid_id = workspace_id_value
+                .as_str()
+                .is_some_and(|v| !v.trim().is_empty())
+                || minimax_safe_integer(Some(&workspace_id_value)).is_some_and(|n| n >= 0);
+            if !valid_id {
+                return Err(MinimaxFailure::new("unavailable"));
+            }
+            let membership_body =
+                serde_json::to_string(&json!({"workspace_id":workspace_id_value}))
+                    .unwrap_or_else(|_| String::from("{}"));
+            let membership = minimax_code_request(
+                http,
+                "POST",
+                &membership_url,
+                &headers,
+                Some(membership_body),
+                context,
+                timeout_ms,
+            )
+            .await?;
+            Ok::<(Value, Value), MinimaxFailure>((workspace.clone(), membership))
+        }
+        .await;
+        match result {
+            Ok((workspace, membership)) => {
+                let workspace_tier = workspace
+                    .get("token_plan_tier")
+                    .filter(|value| jssemantics::truthy(value));
+                let membership_tier = membership
+                    .get("token_plan_tier")
+                    .filter(|value| jssemantics::truthy(value));
+                let tier = workspace_tier.or(membership_tier);
+                let has_plan =
+                    jssemantics::truthy(workspace.get("has_token_plan").unwrap_or(&Value::Null))
+                        || jssemantics::truthy(
+                            membership.get("has_token_plan").unwrap_or(&Value::Null),
+                        )
+                        || tier.is_some();
+                let tier_name = clean_secret(tier.and_then(Value::as_str)).unwrap_or_default();
+                plan_label = if has_plan {
+                    if !tier_name.is_empty() && !tier_name.chars().all(|ch| ch.is_ascii_digit()) {
+                        tier_name.clone()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    clean_secret(membership.get("plan_name").and_then(Value::as_str))
+                        .unwrap_or_else(|| String::from("Free"))
+                };
+                let group_id = clean_secret(workspace.get("op_group_id").and_then(Value::as_str))
+                    .or_else(|| clean_secret(membership.get("op_group_id").and_then(Value::as_str)))
+                    .unwrap_or_default();
+                account_key = if group_id.is_empty() {
+                    String::new()
+                } else {
+                    hash_key(&["minimax", &format!("code:{region}:{group_id}")])
+                };
+                let credit_candidate = workspace
+                    .get("opcredit_balance")
+                    .filter(|value| !value.is_null())
+                    .or_else(|| membership.get("opcredit_balance"));
+                let credits = minimax_code_credits(
+                    membership.pointer("/op_credit_summary/total_remaining_amount"),
+                )
+                .or_else(|| minimax_code_credits(credit_candidate));
+                let Some(credits) = credits else {
+                    return row("unavailable", Vec::new(), &account_key, &plan_label, None);
+                };
+                if !group_id.is_empty()
+                    && let Ok(mut shared) = state.lock()
+                {
+                    let entry = shared
+                        .groups
+                        .entry(format!("minimax.code.group:{region}"))
+                        .or_insert_with(|| MinimaxGroupIdentity {
+                            account_key: account_key.clone(),
+                        });
+                    if entry.account_key != account_key {
+                        *entry = MinimaxGroupIdentity {
+                            account_key: account_key.clone(),
+                        };
+                    }
+                }
+                let mut windows = vec![json!({
+                    "kind":"billing","metric":"credits","label":"Credits","remaining":number_json(credits),"currency":"CREDITS"
+                })];
+                if !group_id.is_empty() && has_plan {
+                    let platform_url = format!(
+                        "{}/backend/account/token_plan/remains_percent",
+                        endpoints.platform(&region)
+                    );
+                    let mut platform_headers = headers.to_vec();
+                    platform_headers.push(("X-Group-Id", group_id.clone()));
+                    let mut plan_name_task = None;
+                    if tier_name.chars().all(|ch| ch.is_ascii_digit()) && !tier_name.is_empty() {
+                        let login_epoch = session
+                            .record
+                            .get("loginEpoch")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let name_key = if login_epoch.is_empty() {
+                            String::new()
+                        } else {
+                            hash_key(&[
+                                &session.auth_path.to_string_lossy(),
+                                login_epoch,
+                                &account_key,
+                                &tier_name,
+                            ])
+                        };
+                        let cached = state.lock().ok().and_then(|shared| {
+                            shared.plan_name.as_ref().and_then(|cache| {
+                                let ttl = if cache.name.is_empty() {
+                                    MINIMAX_OPTIONAL_CACHE_TTL_MS
+                                } else {
+                                    MINIMAX_PLAN_NAME_TTL_MS
+                                };
+                                (cache.key == name_key && now_ms - cache.at < ttl)
+                                    .then(|| cache.name.clone())
+                            })
+                        });
+                        if let Some(name) = cached {
+                            if !name.is_empty() {
+                                plan_label = name;
+                            }
+                        } else {
+                            plan_name_task = Some((
+                                name_key,
+                                format!(
+                                    "{}/v1/api/openplatform/charge/combo/cycle_audio_resource_package?biz_line=2&cycle_type=3&resource_package_type=7&business=Agent&device_platform=desktop",
+                                    endpoints.platform(&region)
+                                ),
+                            ));
+                        }
+                    }
+                    let metadata_future = async {
+                        if let Some((name_key, metadata_url)) = plan_name_task {
+                            Some((
+                                name_key,
+                                minimax_code_request(
+                                    http,
+                                    "GET",
+                                    &metadata_url,
+                                    &platform_headers,
+                                    None,
+                                    context,
+                                    MINIMAX_OPTIONAL_TIMEOUT_MS,
+                                )
+                                .await,
+                            ))
+                        } else {
+                            None
+                        }
+                    };
+                    let plan_future = minimax_code_request(
+                        http,
+                        "GET",
+                        &platform_url,
+                        &platform_headers,
+                        None,
+                        context,
+                        timeout_ms,
+                    );
+                    let (metadata_result, plan_result) = tokio::join!(metadata_future, plan_future);
+                    if let Some((name_key, metadata_result)) = metadata_result {
+                        if let Ok(metadata) = metadata_result {
+                            let current = metadata.get("current_subscribe");
+                            if current
+                                .and_then(|value| value.get("curr_subscribe_combo_id"))
+                                .map(jssemantics::string_convert)
+                                .unwrap_or_default()
+                                .trim()
+                                == tier_name
+                            {
+                                let card = metadata.get("current_combo_card");
+                                let card_name = if card
+                                    .and_then(|value| value.get("combo_id"))
+                                    .map(jssemantics::string_convert)
+                                    .unwrap_or_default()
+                                    .trim()
+                                    == tier_name
+                                {
+                                    clean_secret(
+                                        card.and_then(|value| value.get("title"))
+                                            .and_then(Value::as_str),
+                                    )
+                                    .unwrap_or_default()
+                                } else {
+                                    String::new()
+                                };
+                                let current_name = clean_secret(
+                                    current
+                                        .and_then(|value| value.get("current_subscribe_title"))
+                                        .and_then(Value::as_str),
+                                )
+                                .unwrap_or_default();
+                                let name = [card_name, current_name]
+                                    .into_iter()
+                                    .find(|name| {
+                                        !name.is_empty()
+                                            && !name.chars().all(|ch| ch.is_ascii_digit())
+                                    })
+                                    .unwrap_or_default();
+                                if !name.is_empty() {
+                                    plan_label = name.clone();
+                                    if !name_key.is_empty()
+                                        && let Ok(mut shared) = state.lock()
+                                    {
+                                        shared.plan_name = Some(MinimaxPlanNameCache {
+                                            key: name_key,
+                                            name,
+                                            at: now_ms,
+                                        });
+                                    }
+                                }
+                            }
+                        } else if !name_key.is_empty()
+                            && !context.cancel.is_cancelled()
+                            && let Ok(mut shared) = state.lock()
+                        {
+                            shared.plan_name = Some(MinimaxPlanNameCache {
+                                key: name_key,
+                                name: String::new(),
+                                at: now_ms,
+                            });
+                        }
+                    }
+                    match plan_result {
+                        Ok(plan) => {
+                            if minimax_number(plan.pointer("/base_resp/status_code"))
+                                != Some(2062.0)
+                            {
+                                let plan_windows = minimax_parse_code_plan(&plan);
+                                if plan_windows.is_empty() {
+                                    return row(
+                                        "unavailable",
+                                        Vec::new(),
+                                        &account_key,
+                                        &plan_label,
+                                        None,
+                                    );
+                                }
+                                windows.extend(plan_windows);
+                            }
+                        }
+                        Err(error) => {
+                            if context.cancel.is_cancelled() {
+                                return row(
+                                    "unavailable",
+                                    Vec::new(),
+                                    &account_key,
+                                    &plan_label,
+                                    None,
+                                );
+                            }
+                            if error.is_auth() {
+                                if refreshed {
+                                    return row(
+                                        "unauthorized",
+                                        Vec::new(),
+                                        &account_key,
+                                        &plan_label,
+                                        None,
+                                    );
+                                }
+                                refreshed = true;
+                                match refresh_minimax_code_session(&session, env, context, now_ms)
+                                    .await
+                                {
+                                    Ok(next) => {
+                                        session = next;
+                                        continue;
+                                    }
+                                    Err(refresh_error) => {
+                                        return row(
+                                            &minimax_status_from_error(&refresh_error),
+                                            Vec::new(),
+                                            &account_key,
+                                            &plan_label,
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                            let labels: Vec<Value> = windows
+                                .iter()
+                                .filter_map(|window| window.get("label").cloned())
+                                .collect();
+                            let mut ok = row("ok", windows, &account_key, &plan_label, None);
+                            ok["invalidateCachedWindowLabels"] = Value::Array(labels);
+                            return ok;
+                        }
+                    }
+                }
+                return row("ok", windows, &account_key, &plan_label, None);
+            }
+            Err(error) => {
+                if !error.is_auth() {
+                    return row(
+                        &minimax_status_from_error(&error),
+                        Vec::new(),
+                        &account_key,
+                        &plan_label,
+                        None,
+                    );
+                }
+                if refreshed {
+                    return row("unauthorized", Vec::new(), &account_key, &plan_label, None);
+                }
+                refreshed = true;
+                match refresh_minimax_code_session(&session, env, context, now_ms).await {
+                    Ok(next) => session = next,
+                    Err(refresh_error) => {
+                        return row(
+                            &minimax_status_from_error(&refresh_error),
+                            Vec::new(),
+                            &account_key,
+                            &plan_label,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    row("unauthorized", Vec::new(), &account_key, &plan_label, None)
+}
+
+fn minimax_previous_rows(config: &Value, source: &str) -> Vec<Value> {
+    config
+        .pointer("/previousLimits/providers")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| {
+            row.get("provider").and_then(Value::as_str) == Some("minimax")
+                && row.get("source").and_then(Value::as_str) == Some(source)
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_minimax_code_rows(
+    config: &Value,
+    env: &HashMap<String, String>,
+    http: &ProbeHttp,
+    endpoints: &MinimaxEndpoints,
+    state: &MinimaxSharedState,
+    context: &ProbeContext,
+    now_ms: f64,
+    updated_at: &str,
+    timeout_ms: u64,
+) -> Vec<Value> {
+    let discovered = match minimax_code_auth_files(env, now_ms) {
+        Ok(sessions) if sessions.is_empty() => vec![Err(MinimaxFailure::new("notConfigured"))],
+        Ok(sessions) => sessions.into_iter().map(Ok).collect(),
+        Err(error) => vec![Err(error)],
+    };
+    let mut set = tokio::task::JoinSet::new();
+    for (index, item) in discovered.into_iter().enumerate() {
+        let config = config.clone();
+        let env = env.clone();
+        let http = http.clone();
+        let endpoints = endpoints.clone();
+        let state = state.clone();
+        let updated_at = updated_at.to_string();
+        let probe_context = ProbeContext {
+            report_retry_after: context.report_retry_after.clone(),
+            cancel: context.cancel.clone(),
+        };
+        set.spawn(async move {
+            (
+                index,
+                fetch_minimax_code_one(
+                    item,
+                    &config,
+                    &env,
+                    &http,
+                    &endpoints,
+                    &state,
+                    &probe_context,
+                    now_ms,
+                    &updated_at,
+                    timeout_ms,
+                )
+                .await,
+            )
+        });
+    }
+    let mut currents = Vec::new();
+    while let Some(result) = set.join_next().await {
+        if let Ok(pair) = result {
+            currents.push(pair);
+        }
+    }
+    currents.sort_by_key(|(index, _)| *index);
+    let mut currents: Vec<Value> = currents.into_iter().map(|(_, row)| row).collect();
+    let scope = config
+        .get("limitRefreshScope")
+        .filter(|scope| scope.get("provider").and_then(Value::as_str) == Some("minimax"));
+    let scope_key = scope.and_then(|scope| {
+        scope
+            .get("accountKey")
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty())
+    });
+    if let Some(scope_key) = scope_key {
+        if let Some(target) = currents.iter().find(|row| {
+            row.get("status").and_then(Value::as_str) == Some("ok")
+                && row.get("accountKey").and_then(Value::as_str) == Some(scope_key)
+        }) {
+            return vec![target.clone()];
+        }
+        let previous = minimax_previous_rows(config, "oauth")
+            .into_iter()
+            .find(|row| row.get("accountKey").and_then(Value::as_str) == Some(scope_key));
+        let current = currents
+            .iter()
+            .find(|row| row.get("accountKey").and_then(Value::as_str) == Some(scope_key))
+            .or_else(|| {
+                previous.as_ref().and_then(|previous| {
+                    let region = previous.get("region").and_then(Value::as_str).unwrap_or("");
+                    if region.is_empty() {
+                        None
+                    } else {
+                        currents
+                            .iter()
+                            .find(|row| row.get("region").and_then(Value::as_str) == Some(region))
+                    }
+                })
+            })
+            .or_else(|| {
+                currents.iter().find(|row| {
+                    row.get("region")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .is_empty()
+                        && row.get("status").and_then(Value::as_str) != Some("ok")
+                })
+            });
+        let Some(current) = current else {
+            return vec![
+                json!({"provider":"minimax","source":"oauth","accountKey":scope_key,"status":"unavailable","updatedAt":updated_at,"region":previous.as_ref().and_then(|row| row.get("region").cloned()).unwrap_or_else(|| json!("")),"windows":[]}),
+            ];
+        };
+        if current.get("status").and_then(Value::as_str) != Some("ok")
+            || current
+                .get("accountKey")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+        {
+            let mut row = current.clone();
+            row["accountKey"] = json!(scope_key);
+            row["status"] = json!(if row.get("status").and_then(Value::as_str) == Some("ok") {
+                "unavailable"
+            } else {
+                row.get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unavailable")
+            });
+            row["windows"] = json!([]);
+            return vec![row];
+        }
+        return vec![json!({"provider":"minimax","accountKey":scope_key,"removed":true})];
+    }
+    let previous = minimax_previous_rows(config, "oauth");
+    let identified: Vec<Value> = previous
+        .iter()
+        .filter(|row| row.get("accountKey").and_then(Value::as_str).is_some())
+        .cloned()
+        .collect();
+    let mut rows = Vec::new();
+    for current in currents.drain(..) {
+        let region = current.get("region").and_then(Value::as_str).unwrap_or("");
+        let unidentified = current.get("status").and_then(Value::as_str) != Some("ok")
+            || current
+                .get("accountKey")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty();
+        let mine: Vec<Value> = identified
+            .iter()
+            .filter(|row| {
+                region.is_empty()
+                    || row.get("region").and_then(Value::as_str).unwrap_or("") == region
+            })
+            .cloned()
+            .collect();
+        if unidentified && !mine.is_empty() {
+            for prior in mine {
+                let mut row = current.clone();
+                row["accountKey"] = prior.get("accountKey").cloned().unwrap_or(Value::Null);
+                row["status"] = json!(
+                    if current.get("status").and_then(Value::as_str) == Some("ok") {
+                        "unavailable"
+                    } else {
+                        current
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unavailable")
+                    }
+                );
+                row["windows"] = json!([]);
+                rows.push(row);
+            }
+        } else {
+            rows.push(current);
+        }
+    }
+    if rows.len() == 1
+        && (rows[0].get("status").and_then(Value::as_str) != Some("ok")
+            || rows[0]
+                .get("accountKey")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty())
+    {
+        return rows;
+    }
+    let kept: HashSet<String> = rows
+        .iter()
+        .filter_map(|row| {
+            row.get("accountKey")
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
+        .collect();
+    for prior in previous {
+        let key = prior
+            .get("accountKey")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !key.is_empty() && !kept.contains(key) {
+            let mut removal = json!({"provider":"minimax","accountKey":key,"removed":true});
+            if let Some(label) = prior.get("accountLabel") {
+                removal["accountLabel"] = label.clone();
+            }
+            rows.push(removal);
+        }
+    }
+    rows
+}
+
+async fn fetch_minimax(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    endpoints: MinimaxEndpoints,
+    state: MinimaxSharedState,
+    timeout_ms: u64,
+) -> ProbeOutcome {
+    let now_ms = wall_now_ms();
+    let updated_at = crate::runtime::iso_from_ms(now_ms as i64);
+    let config = request.config;
+    let scope = config
+        .get("limitRefreshScope")
+        .filter(|scope| scope.get("provider").and_then(Value::as_str) == Some("minimax"))
+        .cloned();
+    let scoped = scope.as_ref().is_some_and(|scope| {
+        scope
+            .get("accountKey")
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.is_empty())
+            || scope
+                .get("accountLabel")
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.is_empty())
+    });
+    let explicit = config
+        .get("minimaxApiKey")
+        .filter(|v| jssemantics::truthy(v))
+        .map(jssemantics::string_convert);
+    let api_key = minimax_token(&env, explicit.as_deref()).unwrap_or_default();
+    let api_key_hash = if api_key.is_empty() {
+        String::new()
+    } else {
+        hash_key(&["minimax", &api_key])
+    };
+    let previous_api = minimax_previous_rows(&config, "api");
+    let api_scope = scope.as_ref().is_some_and(|scope| {
+        scope.get("source").and_then(Value::as_str) == Some("api")
+            || scope
+                .get("accountKey")
+                .and_then(Value::as_str)
+                .is_some_and(|key| {
+                    key == api_key_hash
+                        || previous_api
+                            .iter()
+                            .any(|row| row.get("accountKey").and_then(Value::as_str) == Some(key))
+                })
+    });
+    if api_scope && scoped && api_key.is_empty() {
+        let removals: Vec<Value> = previous_api
+            .iter()
+            .filter(|row| {
+                scope
+                    .as_ref()
+                    .and_then(|s| s.get("accountKey"))
+                    .and_then(Value::as_str)
+                    .is_none_or(|key| row.get("accountKey").and_then(Value::as_str) == Some(key))
+            })
+            .filter_map(|row| {
+                row.get("accountKey")
+                    .and_then(Value::as_str)
+                    .map(|key| json!({"provider":"minimax","accountKey":key,"removed":true}))
+            })
+            .collect();
+        return ProbeOutcome::Rows(removals);
+    }
+    let api_future = async {
+        if (scoped && !api_scope) || api_key.is_empty() {
+            Vec::new()
+        } else {
+            vec![
+                fetch_minimax_api(
+                    &config,
+                    &env,
+                    &http,
+                    &endpoints,
+                    &state,
+                    &context,
+                    &updated_at,
+                    timeout_ms,
+                )
+                .await,
+            ]
+        }
+    };
+    let code_future = async {
+        if api_scope {
+            Vec::new()
+        } else {
+            fetch_minimax_code_rows(
+                &config,
+                &env,
+                &http,
+                &endpoints,
+                &state,
+                &context,
+                now_ms,
+                &updated_at,
+                timeout_ms,
+            )
+            .await
+        }
+    };
+    let (api, code) = tokio::join!(api_future, code_future);
+    let mut rows: Vec<Value> = api.into_iter().chain(code).collect();
+    if rows.is_empty() && !scoped {
+        rows.push(minimax_api_row(
+            "notConfigured",
+            "",
+            minimax_billing_mode(&config),
+            "",
+            &updated_at,
+            Vec::new(),
+        ));
+    } else if !scoped
+        && !rows
+            .iter()
+            .any(|row| row.get("source").and_then(Value::as_str) == Some("api"))
+        && api_key.is_empty()
+    {
+        rows.insert(
+            0,
+            minimax_api_row(
+                "notConfigured",
+                "",
+                minimax_billing_mode(&config),
+                "",
+                &updated_at,
+                Vec::new(),
+            ),
+        );
+    }
+    if !scoped {
+        let configured: HashSet<String> = if api_key.is_empty() {
+            HashSet::new()
+        } else {
+            HashSet::from([api_key_hash.clone()])
+        };
+        for row in previous_api {
+            let Some(key) = row.get("accountKey").and_then(Value::as_str) else {
+                continue;
+            };
+            if !key.is_empty() && !configured.contains(key) {
+                rows.push(json!({"provider":"minimax","accountKey":key,"removed":true}));
+            }
+        }
+    }
+    let present: Vec<Value> = rows
+        .iter()
+        .filter(|row| {
+            row.get("status").and_then(Value::as_str) != Some("notConfigured")
+                || row.get("accountKey").and_then(Value::as_str).is_some()
+        })
+        .cloned()
+        .collect();
+    let result = if !present.is_empty() {
+        present
+    } else {
+        rows.into_iter().take(1).collect()
+    };
+    ProbeOutcome::Rows(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -33825,6 +36195,7 @@ mod tests {
         assert!(registry("zai").is_some());
         assert!(registry("alibaba").is_some());
         assert!(registry("mimo").is_some());
+        assert!(registry("minimax").is_some());
         assert!(registry("claude").is_none());
     }
 }

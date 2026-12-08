@@ -672,7 +672,6 @@ async fn production_registry_dispatches_opencode_and_keeps_unported_negative() {
     let registry = registry_from_env(HashMap::new());
     assert!(registry("opencode").is_some());
     assert!(registry("typesafe").is_none());
-    assert!(registry("minimax").is_none());
     assert!(registry("claude").is_none());
     assert!(registry("codex").is_none());
     assert!(registry("antigravity").is_none());
