@@ -177,6 +177,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
     let grok = grok_registry(env.clone(), String::from(GROK_WEB_BILLING_GRPC_URL));
     let zai = zai_registry(env.clone(), ZaiEndpoints::production());
     let alibaba = alibaba_registry(env.clone(), AlibabaEndpoints::production());
+    let mimo = mimo_registry(env.clone(), MimoEndpoints::production());
     let cline = cline_registry(env, String::from(CLINE_API_BASE));
     Arc::new(move |provider| {
         openrouter(provider)
@@ -208,6 +209,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| grok(provider))
             .or_else(|| zai(provider))
             .or_else(|| alibaba(provider))
+            .or_else(|| mimo(provider))
     })
 }
 
@@ -31466,6 +31468,1790 @@ pub fn alibaba_registry(
     registry_from_fetchers(vec![("alibaba", fetcher)])
 }
 
+// === Xiaomi MiMo headless provider (vertical slice 30) ===
+
+const MIMO_CONSOLE_BASE_URL: &str = "https://platform.xiaomimimo.com/api/v1";
+const MIMO_MEMBERSHIP_BASE_URL: &str = "https://mimo-server-cn.xiaomimimo.com/api";
+const MIMO_ACCOUNT_ORIGIN: &str = "https://account.xiaomi.com/";
+const MIMO_CONSOLE_PAGE_URL: &str = "https://platform.xiaomimimo.com/#/console/balance";
+const MIMO_CONSOLE_HOST: &str = "platform.xiaomimimo.com";
+const MIMO_ACCOUNT_TIMEOUT_MS: u64 = 15_000;
+const MIMO_EXCHANGE_MAX_HOPS: usize = 8;
+const MIMO_SPEND_RETENTION_MS: f64 = 40.0 * 24.0 * 60.0 * 60.0 * 1000.0;
+
+#[derive(Clone)]
+pub struct MimoEndpoints {
+    pub console_base: String,
+    pub membership_base: String,
+    pub account_origin: String,
+    /// Production accepts only HTTPS exchange hops. Local fixture constructors
+    /// turn this off; it is not an environment or user-facing override.
+    pub secure_transport: bool,
+}
+
+impl MimoEndpoints {
+    pub fn production() -> Self {
+        Self {
+            console_base: String::from(MIMO_CONSOLE_BASE_URL),
+            membership_base: String::from(MIMO_MEMBERSHIP_BASE_URL),
+            account_origin: String::from(MIMO_ACCOUNT_ORIGIN),
+            secure_transport: true,
+        }
+    }
+}
+
+pub fn mimo_registry(
+    env: HashMap<String, String>,
+    endpoints: MimoEndpoints,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_no_redirect();
+    let metadata = Arc::new(std::sync::Mutex::new(
+        HashMap::<String, (String, String)>::new(),
+    ));
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let endpoints = endpoints.clone();
+        let metadata = metadata.clone();
+        Box::pin(async move { fetch_mimo(request, context, env, http, endpoints, metadata).await })
+    });
+    registry_from_fetchers(vec![("mimo", fetcher)])
+}
+
+#[derive(Clone)]
+struct MimoDesktopRead {
+    ok: bool,
+    status: &'static str,
+    user_id: String,
+    cookie_header: String,
+}
+
+fn mimo_platform() -> &'static str {
+    if std::env::consts::OS == "macos" {
+        "darwin"
+    } else if std::env::consts::OS == "windows" {
+        "win32"
+    } else {
+        std::env::consts::OS
+    }
+}
+
+fn mimo_home(env: &HashMap<String, String>) -> String {
+    env.get("HOME")
+        .filter(|value| !value.is_empty())
+        .cloned()
+        .unwrap_or_else(|| std::env::var("HOME").unwrap_or_default())
+}
+
+fn read_mimo_desktop_account(env: &HashMap<String, String>) -> MimoDesktopRead {
+    let platform = mimo_platform();
+    let home = mimo_home(env);
+    let candidates = if platform == "darwin" {
+        vec![
+            std::path::PathBuf::from(&home)
+                .join("Library")
+                .join("Application Support")
+                .join("Xiaomi MiMo")
+                .join("Partitions")
+                .join("xiaomi-account")
+                .join("Cookies"),
+        ]
+    } else if platform == "win32" {
+        let roaming = env
+            .get("APPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(&home)
+                    .join("AppData")
+                    .join("Roaming")
+            });
+        vec![
+            roaming
+                .join("Xiaomi MiMo")
+                .join("Partitions")
+                .join("xiaomi-account")
+                .join("Network")
+                .join("Cookies"),
+            std::path::PathBuf::from(&home)
+                .join("AppData")
+                .join("Roaming")
+                .join("Xiaomi MiMo")
+                .join("Partitions")
+                .join("xiaomi-account")
+                .join("Network")
+                .join("Cookies"),
+        ]
+    } else {
+        Vec::new()
+    };
+    if candidates.is_empty() {
+        return MimoDesktopRead {
+            ok: false,
+            status: "notConfigured",
+            user_id: String::new(),
+            cookie_header: String::new(),
+        };
+    }
+    let mut stat_failure = false;
+    let mut db_path = None;
+    for candidate in candidates {
+        match std::fs::metadata(&candidate) {
+            Ok(metadata) if metadata.is_file() => {
+                db_path = Some(candidate);
+                break;
+            }
+            Ok(_) => stat_failure = true,
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => stat_failure = true,
+            Err(_) => {}
+        }
+    }
+    let Some(db_path) = db_path else {
+        return MimoDesktopRead {
+            ok: false,
+            status: if stat_failure {
+                "unavailable"
+            } else {
+                "notConfigured"
+            },
+            user_id: String::new(),
+            cookie_header: String::new(),
+        };
+    };
+    let read = (|| -> Result<Vec<(String, String, Vec<u8>)>, rusqlite::Error> {
+        let database = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let mut statement = database.prepare(
+            "SELECT name, value, encrypted_value FROM cookies WHERE host_key = ? AND name IN (?, ?)",
+        )?;
+        let rows = statement.query_map(
+            rusqlite::params![".account.xiaomi.com", "passToken", "userId"],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            },
+        )?;
+        rows.collect()
+    })();
+    let Ok(rows) = read else {
+        return MimoDesktopRead {
+            ok: false,
+            status: "unavailable",
+            user_id: String::new(),
+            cookie_header: String::new(),
+        };
+    };
+    let mut values = HashMap::<String, String>::new();
+    let mut sealed = HashSet::<String>::new();
+    for (name, value, encrypted) in rows {
+        let value = value.trim().to_string();
+        if !value.is_empty() {
+            values.insert(name, value);
+        } else if !encrypted.is_empty() {
+            sealed.insert(name);
+        }
+    }
+    let missing: Vec<&str> = ["passToken", "userId"]
+        .into_iter()
+        .filter(|name| !values.contains_key(*name))
+        .collect();
+    if missing.iter().any(|name| sealed.contains(*name)) {
+        return MimoDesktopRead {
+            ok: false,
+            status: "unavailable",
+            user_id: String::new(),
+            cookie_header: String::new(),
+        };
+    }
+    if values.is_empty() {
+        return MimoDesktopRead {
+            ok: false,
+            status: "notConfigured",
+            user_id: String::new(),
+            cookie_header: String::new(),
+        };
+    }
+    let user_id = values.get("userId").cloned().unwrap_or_default();
+    if !missing.is_empty() {
+        return MimoDesktopRead {
+            ok: false,
+            status: "unauthorized",
+            user_id,
+            cookie_header: String::new(),
+        };
+    }
+    let cookie_header = format!(
+        "passToken={}; userId={}",
+        values["passToken"], values["userId"]
+    );
+    MimoDesktopRead {
+        ok: true,
+        status: "unavailable",
+        user_id,
+        cookie_header,
+    }
+}
+
+#[derive(Clone)]
+struct MimoCookie {
+    name: String,
+    value: String,
+    domain: String,
+    path: String,
+    host_only: bool,
+    secure: bool,
+    expires_at: f64,
+}
+
+struct MimoCookieJar {
+    cookies: Vec<MimoCookie>,
+    secure_transport: bool,
+}
+
+fn mimo_host_matches(host: &str, domain: &str) -> bool {
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
+
+fn mimo_cookie_root_allowed(domain: &str, secure_transport: bool) -> bool {
+    if !secure_transport {
+        return true;
+    }
+    ["xiaomimimo.com", "xiaomi.com", "mi.com", "miui.com"]
+        .iter()
+        .any(|root| mimo_host_matches(domain, root))
+}
+
+fn mimo_url_host(url: &reqwest::Url) -> String {
+    url.host_str().unwrap_or_default().to_ascii_lowercase()
+}
+
+fn mimo_cookie_default_path(url: &reqwest::Url) -> String {
+    let path = url.path();
+    match path.rfind('/') {
+        Some(0) | None => String::from("/"),
+        Some(index) => String::from(&path[..index]),
+    }
+}
+
+impl MimoCookieJar {
+    fn new(secure_transport: bool) -> Self {
+        Self {
+            cookies: Vec::new(),
+            secure_transport,
+        }
+    }
+
+    fn seed(&mut self, cookie_header: &str, url: &reqwest::Url) {
+        for pair in cookie_header.split(';') {
+            let Some((name, value)) = pair.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            self.store(
+                MimoCookie {
+                    name: String::from(name),
+                    value: value.trim().to_string(),
+                    domain: mimo_url_host(url),
+                    path: String::from("/"),
+                    host_only: true,
+                    secure: true,
+                    expires_at: f64::INFINITY,
+                },
+                url,
+            );
+        }
+    }
+
+    fn store(&mut self, mut cookie: MimoCookie, url: &reqwest::Url) {
+        let host = mimo_url_host(url);
+        if cookie.domain.is_empty() {
+            cookie.domain = host.clone();
+        }
+        cookie.domain = cookie.domain.trim_start_matches('.').to_ascii_lowercase();
+        if !mimo_host_matches(&host, &cookie.domain)
+            || !mimo_cookie_root_allowed(&cookie.domain, self.secure_transport)
+        {
+            return;
+        }
+        if !cookie.path.starts_with('/') {
+            cookie.path = mimo_cookie_default_path(url);
+        }
+        if cookie.expires_at.is_nan() {
+            cookie.expires_at = f64::INFINITY;
+        }
+        let position = self.cookies.iter().position(|existing| {
+            existing.name == cookie.name
+                && existing.domain == cookie.domain
+                && existing.path == cookie.path
+        });
+        if cookie.expires_at <= wall_now_ms() {
+            if let Some(index) = position {
+                self.cookies.remove(index);
+            }
+            return;
+        }
+        if let Some(index) = position {
+            self.cookies[index] = cookie;
+        } else {
+            self.cookies.push(cookie);
+        }
+    }
+
+    fn absorb(&mut self, lines: Vec<String>, url: &reqwest::Url) {
+        for line in lines {
+            let mut parts = line.split(';');
+            let Some(first) = parts.next() else { continue };
+            let Some((name, value)) = first.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let mut cookie = MimoCookie {
+                name: String::from(name),
+                value: value.trim().to_string(),
+                domain: String::new(),
+                path: mimo_cookie_default_path(url),
+                host_only: true,
+                secure: false,
+                expires_at: f64::INFINITY,
+            };
+            for attribute in parts {
+                let (key, val) = attribute.split_once('=').unwrap_or((attribute.trim(), ""));
+                let key = key.trim().to_ascii_lowercase();
+                let val = val.trim();
+                match key.as_str() {
+                    "domain" => {
+                        cookie.domain = val.trim_start_matches('.').to_ascii_lowercase();
+                        cookie.host_only = false;
+                    }
+                    "path" => cookie.path = String::from(val),
+                    "secure" => cookie.secure = true,
+                    "max-age" => {
+                        if let Ok(seconds) = val.parse::<f64>() {
+                            cookie.expires_at = if seconds <= 0.0 {
+                                0.0
+                            } else {
+                                wall_now_ms() + seconds * 1000.0
+                            };
+                        }
+                    }
+                    "expires" => {
+                        if !val.is_empty()
+                            && let Some(ms) = jssemantics::parse_lenient_date_ms(val)
+                        {
+                            cookie.expires_at = ms as f64;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.store(cookie, url);
+        }
+    }
+
+    fn header_for(&self, url: &reqwest::Url) -> String {
+        let host = mimo_url_host(url);
+        let now = wall_now_ms();
+        let mut cookies: Vec<&MimoCookie> = self.cookies.iter().collect();
+        cookies.sort_by_key(|cookie| std::cmp::Reverse(cookie.path.len()));
+        cookies
+            .into_iter()
+            .filter(|cookie| {
+                if cookie.expires_at <= now {
+                    return false;
+                }
+                if cookie.host_only {
+                    if cookie.domain != host {
+                        return false;
+                    }
+                } else if !mimo_host_matches(&host, &cookie.domain) {
+                    return false;
+                }
+                if cookie.secure && self.secure_transport && url.scheme() != "https" {
+                    return false;
+                }
+                url.path() == cookie.path
+                    || (url.path().starts_with(&cookie.path)
+                        && (cookie.path.ends_with('/')
+                            || url.path().as_bytes().get(cookie.path.len()) == Some(&b'/')))
+            })
+            .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+fn mimo_allowed_login_host(host: &str, secure_transport: bool) -> bool {
+    if !secure_transport {
+        return true;
+    }
+    ["xiaomi.com", "mi.com", "miui.com"]
+        .iter()
+        .any(|domain| mimo_host_matches(host, domain))
+}
+
+fn mimo_allowed_exchange_url(
+    location: &str,
+    base: &reqwest::Url,
+    service: &reqwest::Url,
+    secure_transport: bool,
+) -> Option<reqwest::Url> {
+    let mut url = base.join(location).ok()?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || (secure_transport && url.port().is_some())
+    {
+        return None;
+    }
+    let host = mimo_url_host(&url);
+    let service_host = mimo_url_host(service);
+    if host == service_host {
+        if secure_transport && url.scheme() == "http" {
+            let _ = url.set_scheme("https");
+        }
+        return (url.scheme() == "https" || !secure_transport).then_some(url);
+    }
+    (url.scheme() == "https" || !secure_transport)
+        .then_some(())
+        .and_then(|_| mimo_allowed_login_host(&host, secure_transport).then_some(url))
+}
+
+fn mimo_exchange_headers(cookie_header: &str, url: &reqwest::Url) -> Vec<(&'static str, String)> {
+    let mut headers = vec![
+        ("accept", String::from("application/json, text/plain, */*")),
+        ("accept-language", String::from("en-US,en;q=0.9")),
+        ("cookie", String::from(cookie_header)),
+        ("user-agent", String::from(BROWSER_USER_AGENT)),
+    ];
+    if mimo_url_host(url) == MIMO_CONSOLE_HOST {
+        headers.push(("origin", String::from("https://platform.xiaomimimo.com")));
+        headers.push(("referer", String::from(MIMO_CONSOLE_PAGE_URL)));
+    }
+    headers
+}
+
+struct MimoWalked {
+    status: u16,
+    text: String,
+    url: reqwest::Url,
+    jar: MimoCookieJar,
+}
+
+async fn mimo_exchange_request(
+    http: &ProbeHttp,
+    start: reqwest::Url,
+    service: reqwest::Url,
+    account_cookie: &str,
+    account_origin: &reqwest::Url,
+    secure_transport: bool,
+    context: &ProbeContext,
+) -> Result<MimoWalked, &'static str> {
+    let mut jar = MimoCookieJar::new(secure_transport);
+    jar.seed(account_cookie, account_origin);
+    let mut current = start;
+    for _ in 0..MIMO_EXCHANGE_MAX_HOPS {
+        let cookie_header = jar.header_for(&current);
+        let headers = mimo_exchange_headers(&cookie_header, &current);
+        let response = http
+            .send_get(current.as_str(), &headers, context)
+            .await
+            .map_err(|_| "unavailable")?;
+        let status = response.status().as_u16();
+        let set_cookie = response
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok().map(String::from))
+            .collect::<Vec<_>>();
+        jar.absorb(set_cookie, &current);
+        if (300..400).contains(&status) {
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            if location.is_empty() {
+                return Err("unavailable");
+            }
+            let Some(next) =
+                mimo_allowed_exchange_url(location, &current, &service, secure_transport)
+            else {
+                return Err("unavailable");
+            };
+            current = next;
+            continue;
+        }
+        let text = ProbeHttp::read_text(response, context)
+            .await
+            .map_err(|_| "unavailable")?;
+        return Ok(MimoWalked {
+            status,
+            text,
+            url: current,
+            jar,
+        });
+    }
+    Err("unavailable")
+}
+
+#[derive(Clone)]
+struct MimoMintedSession {
+    cookie_header: String,
+    user_id: String,
+    region: String,
+}
+
+fn mimo_json_body(text: &str) -> Option<Value> {
+    serde_json::from_str(text).ok()
+}
+
+fn mimo_read_login_url(
+    status: u16,
+    text: &str,
+    base: &reqwest::Url,
+    secure_transport: bool,
+) -> Option<reqwest::Url> {
+    if status != 401 {
+        return None;
+    }
+    let body = mimo_json_body(text)?;
+    let login = body.get("loginUrl")?.as_str()?.to_string();
+    let url = base.join(&login).ok()?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || (secure_transport && url.port().is_some())
+    {
+        return None;
+    }
+    if secure_transport && url.scheme() != "https" {
+        return None;
+    }
+    mimo_allowed_login_host(&mimo_url_host(&url), secure_transport).then_some(url)
+}
+
+fn mimo_exchange_status_for_walk(
+    walked: &MimoWalked,
+    service_host: &str,
+    membership: bool,
+) -> Result<MimoMintedSession, &'static str> {
+    if walked.status == 429 {
+        return Err("sourceRateLimited");
+    }
+    let body = mimo_json_body(&walked.text);
+    let body_code = body
+        .as_ref()
+        .and_then(|body| body.get("code"))
+        .and_then(Value::as_i64);
+    if walked.status == 401
+        || walked.status == 403
+        || body_code == Some(403)
+        || body_code == Some(46109)
+    {
+        return Err("unauthorized");
+    }
+    if mimo_url_host(&walked.url) != service_host {
+        return Err("unauthorized");
+    }
+    if walked.status != 200 || body_code != Some(0) {
+        return Err("unavailable");
+    }
+    if membership {
+        let user_id = body
+            .as_ref()
+            .and_then(|body| body.get("data"))
+            .and_then(|data| data.get("userId"))
+            .map(jssemantics::string_convert)
+            .unwrap_or_default();
+        if user_id.is_empty() {
+            return Err("unavailable");
+        }
+        let region = body
+            .as_ref()
+            .and_then(|body| body.get("data"))
+            .and_then(|data| data.get("region"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        return Ok(MimoMintedSession {
+            cookie_header: String::new(),
+            user_id,
+            region,
+        });
+    }
+    Ok(MimoMintedSession {
+        cookie_header: String::new(),
+        user_id: String::new(),
+        region: String::new(),
+    })
+}
+
+async fn mint_mimo_service_session(
+    http: &ProbeHttp,
+    base: &reqwest::Url,
+    entry: &str,
+    account_cookie: &str,
+    endpoints: &MimoEndpoints,
+    membership: bool,
+    context: &ProbeContext,
+) -> Result<MimoMintedSession, &'static str> {
+    let service = base.join(entry).map_err(|_| "unavailable")?;
+    let account_origin =
+        reqwest::Url::parse(&endpoints.account_origin).map_err(|_| "unavailable")?;
+    let mut walked = mimo_exchange_request(
+        http,
+        service.clone(),
+        service.clone(),
+        account_cookie,
+        &account_origin,
+        endpoints.secure_transport,
+        context,
+    )
+    .await?;
+    if !membership && walked.status == 401 {
+        let Some(login) = mimo_read_login_url(
+            walked.status,
+            &walked.text,
+            &service,
+            endpoints.secure_transport,
+        ) else {
+            return Err("unauthorized");
+        };
+        walked = mimo_exchange_request_with_jar(
+            http,
+            walked.jar,
+            login,
+            service.clone(),
+            endpoints.secure_transport,
+            context,
+        )
+        .await?;
+        if mimo_exchange_status_for_walk(&walked, &mimo_url_host(&service), membership).is_err() {
+            walked = mimo_exchange_request_with_jar(
+                http,
+                walked.jar,
+                service.clone(),
+                service.clone(),
+                endpoints.secure_transport,
+                context,
+            )
+            .await?;
+        }
+    }
+    let mut answer = mimo_exchange_status_for_walk(&walked, &mimo_url_host(&service), membership)?;
+    answer.cookie_header = walked.jar.header_for(&service);
+    Ok(answer)
+}
+
+async fn mimo_exchange_request_with_jar(
+    http: &ProbeHttp,
+    mut jar: MimoCookieJar,
+    start: reqwest::Url,
+    service: reqwest::Url,
+    secure_transport: bool,
+    context: &ProbeContext,
+) -> Result<MimoWalked, &'static str> {
+    let mut current = start;
+    for _ in 0..MIMO_EXCHANGE_MAX_HOPS {
+        let cookie_header = jar.header_for(&current);
+        let headers = mimo_exchange_headers(&cookie_header, &current);
+        let response = http
+            .send_get(current.as_str(), &headers, context)
+            .await
+            .map_err(|_| "unavailable")?;
+        let status = response.status().as_u16();
+        let set_cookie = response
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok().map(String::from))
+            .collect::<Vec<_>>();
+        jar.absorb(set_cookie, &current);
+        if (300..400).contains(&status) {
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            if location.is_empty() {
+                return Err("unavailable");
+            }
+            let Some(next) =
+                mimo_allowed_exchange_url(location, &current, &service, secure_transport)
+            else {
+                return Err("unavailable");
+            };
+            current = next;
+            continue;
+        }
+        let text = ProbeHttp::read_text(response, context)
+            .await
+            .map_err(|_| "unavailable")?;
+        return Ok(MimoWalked {
+            status,
+            text,
+            url: current,
+            jar,
+        });
+    }
+    Err("unavailable")
+}
+
+fn mimo_number_from(value: Option<&Value>) -> Option<f64> {
+    match value? {
+        Value::Number(number) => number.as_f64().filter(|number| number.is_finite()),
+        Value::String(text) => {
+            let cleaned = text.replace([',', '%', '$'], "").trim().to_string();
+            (!cleaned.is_empty())
+                .then(|| cleaned.parse::<f64>().ok())
+                .flatten()
+                .filter(|number| number.is_finite())
+        }
+        _ => None,
+    }
+}
+
+fn mimo_unwrapped(body: Option<&Value>) -> Option<&Map<String, Value>> {
+    let object = body?.as_object()?;
+    if let Some(data) = object.get("data").and_then(Value::as_object) {
+        Some(data)
+    } else {
+        Some(object)
+    }
+}
+
+fn mimo_clean_text(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn mimo_parse_balance(body: Option<&Value>) -> (Option<f64>, String, Option<f64>, Option<f64>) {
+    let data = mimo_unwrapped(body);
+    let get = |key: &str| data.and_then(|data| data.get(key));
+    (
+        mimo_number_from(get("balance")),
+        mimo_clean_text(get("currency")).to_uppercase(),
+        mimo_number_from(get("cashBalance").or_else(|| get("cash_balance"))),
+        mimo_number_from(get("giftBalance").or_else(|| get("gift_balance"))),
+    )
+}
+
+fn mimo_parse_profile(body: Option<&Value>) -> (String, String) {
+    let data = mimo_unwrapped(body);
+    let get = |key: &str| data.and_then(|data| data.get(key));
+    (
+        mimo_clean_text(get("email").or_else(|| get("platformEmail")))
+            .chars()
+            .take(254)
+            .collect(),
+        mimo_clean_text(get("nickName").or_else(|| get("userName")))
+            .chars()
+            .take(128)
+            .collect(),
+    )
+}
+
+fn mimo_endpoint_time(value: &str) -> Option<f64> {
+    let raw = value.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let normalized = if raw.contains(' ') {
+        raw.replacen(' ', "T", 1)
+    } else {
+        raw.to_string()
+    };
+    let has_zone = normalized.ends_with('Z')
+        || normalized.len() >= 5 && {
+            let sign = normalized.as_bytes()[normalized.len() - 5];
+            (sign == b'+' || sign == b'-') && normalized.as_bytes()[normalized.len() - 2] == b':'
+        };
+    jssemantics::parse_lenient_date_ms(&if has_zone {
+        normalized
+    } else {
+        format!("{normalized}Z")
+    })
+    .map(|ms| ms as f64)
+}
+
+fn mimo_plan_detail(body: Option<&Value>, now: f64) -> (String, Option<String>, bool, bool) {
+    let data = mimo_unwrapped(body);
+    let get = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| data.and_then(|data| data.get(*key)))
+    };
+    let label = mimo_clean_text(get(&["planCode", "plan_code", "planName", "plan_name"]));
+    let normalized_label = label.to_ascii_lowercase().replace([' ', '-'], "_");
+    let status = mimo_clean_text(get(&[
+        "planStatus",
+        "plan_status",
+        "subscriptionStatus",
+        "subscription_status",
+        "status",
+        "state",
+    ]))
+    .to_ascii_lowercase()
+    .replace([' ', '-'], "_");
+    let end = get(&["currentPeriodEnd", "current_period_end"])
+        .and_then(Value::as_str)
+        .and_then(mimo_endpoint_time);
+    let no_plan = [
+        "default",
+        "none",
+        "no_plan",
+        "not_subscribed",
+        "unsubscribed",
+    ]
+    .contains(&normalized_label.as_str())
+        || [
+            "default",
+            "none",
+            "no_plan",
+            "not_subscribed",
+            "unsubscribed",
+        ]
+        .contains(&status.as_str());
+    let real_plan = !normalized_label.is_empty()
+        && ![
+            "default",
+            "none",
+            "no_plan",
+            "not_subscribed",
+            "unsubscribed",
+        ]
+        .contains(&normalized_label.as_str());
+    let explicit_active = ["active", "subscribed"].contains(&status.as_str())
+        || get(&["active"]) == Some(&Value::Bool(true))
+        || get(&["isActive"]) == Some(&Value::Bool(true));
+    let explicit_expired = ["expired", "ended"].contains(&status.as_str())
+        || get(&["expired"]) == Some(&Value::Bool(true))
+        || get(&["expired"])
+            .and_then(Value::as_str)
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    let explicit_status = !status.is_empty()
+        || get(&["active"]).is_some_and(Value::is_boolean)
+        || get(&["isActive"]).is_some_and(Value::is_boolean);
+    let expired =
+        !no_plan && (explicit_expired || (real_plan && end.is_some_and(|end| end <= now)));
+    let active = !no_plan
+        && !expired
+        && (explicit_active || (!explicit_status && real_plan && end.is_some_and(|end| end > now)));
+    (
+        label,
+        end.map(|ms| crate::runtime::iso_from_ms(ms as i64)),
+        active,
+        expired,
+    )
+}
+
+fn mimo_parse_plan_usage(body: Option<&Value>) -> (Option<f64>, Option<f64>, Option<f64>) {
+    let data = mimo_unwrapped(body);
+    let month = data
+        .and_then(|data| data.get("monthUsage").or_else(|| data.get("month_usage")))
+        .unwrap_or(&Value::Null);
+    let items = month
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let total = items
+        .iter()
+        .find(|entry| mimo_clean_text(entry.get("name")).eq_ignore_ascii_case("month_total_token"));
+    if !items.is_empty() && total.is_none() {
+        return (None, None, None);
+    }
+    let item = total.map_or(month, |item| item);
+    let used = mimo_number_from(item.get("used"));
+    let limit = mimo_number_from(item.get("limit"));
+    let percent = if let (Some(used), Some(limit)) = (used, limit) {
+        if limit > 0.0 {
+            Some((used / limit * 100.0).clamp(0.0, 100.0))
+        } else {
+            mimo_number_from(item.get("percent")).map(|value| (value * 100.0).clamp(0.0, 100.0))
+        }
+    } else {
+        mimo_number_from(item.get("percent")).map(|value| (value * 100.0).clamp(0.0, 100.0))
+    };
+    (used, limit, percent)
+}
+
+fn mimo_parse_spend(body: Option<&Value>) -> Map<String, Value> {
+    let data = mimo_unwrapped(body);
+    let cost = data
+        .and_then(|data| data.get("costUsage").or_else(|| data.get("cost_usage")))
+        .unwrap_or(&Value::Null);
+    let mut out = Map::new();
+    if let Some(value) = mimo_number_from(cost.get("totalCost").or_else(|| cost.get("total_cost")))
+    {
+        out.insert(String::from("allTimeSpend"), number_json(value));
+    }
+    if let Some(value) = mimo_number_from(
+        cost.get("currentMonthCost")
+            .or_else(|| cost.get("current_month_cost")),
+    ) {
+        out.insert(String::from("monthSpend"), number_json(value));
+    }
+    out
+}
+
+async fn mimo_console_request(
+    http: &ProbeHttp,
+    base: &str,
+    pathname: &str,
+    cookie: &str,
+    context: &ProbeContext,
+) -> Result<Value, &'static str> {
+    let url = format!("{}{}", base.trim_end_matches('/'), pathname);
+    let headers = vec![
+        ("accept", String::from("application/json, text/plain, */*")),
+        ("accept-language", String::from("en-US,en;q=0.9")),
+        ("cookie", String::from(cookie)),
+        ("origin", String::from("https://platform.xiaomimimo.com")),
+        ("referer", String::from(MIMO_CONSOLE_PAGE_URL)),
+        ("user-agent", String::from(BROWSER_USER_AGENT)),
+    ];
+    let response = http
+        .send_get(&url, &headers, context)
+        .await
+        .map_err(|_| "unavailable")?;
+    let status = response.status().as_u16();
+    if status == 401 || status == 403 || (300..400).contains(&status) {
+        return Err("unauthorized");
+    }
+    if status == 429 {
+        return Err("sourceRateLimited");
+    }
+    if !(200..300).contains(&status) {
+        return Err("unavailable");
+    }
+    let body = ProbeHttp::read_json(response, context)
+        .await
+        .map_err(|_| "unavailable")?;
+    let code = body.get("code").and_then(Value::as_i64);
+    if code == Some(401) || code == Some(403) {
+        return Err("unauthorized");
+    }
+    if body.get("code").is_some_and(|code| !code.is_null()) && code != Some(0) {
+        return Err("unavailable");
+    }
+    Ok(body)
+}
+
+fn mimo_write_json_atomic(path: &std::path::Path, value: &Value) -> Result<(), ()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).map_err(|_| ())?;
+    }
+    let temp = path.with_file_name(format!(
+        "{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+    ));
+    let mut text = serde_json::to_string_pretty(value).map_err(|_| ())?;
+    text.push('\n');
+    std::fs::write(&temp, text).map_err(|_| ())?;
+    std::fs::rename(&temp, path).map_err(|_| ())
+}
+
+fn mimo_shared_store_path(env: &HashMap<String, String>) -> std::path::PathBuf {
+    crate::paths::shared_data_dir(env, mimo_platform(), &mimo_home(env)).join("mimo-spend.json")
+}
+
+fn mimo_local_day_key(ms: f64) -> String {
+    deepseek_local_day_key(ms, &jiff::tz::TimeZone::system())
+}
+
+fn mimo_round2(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+fn record_mimo_cumulative_spend(
+    account_key: &str,
+    currency: &str,
+    total_cost: Option<f64>,
+    now: f64,
+    env: &HashMap<String, String>,
+) -> Option<Map<String, Value>> {
+    let total = total_cost
+        .filter(|value| value.is_finite())
+        .map(|value| value.max(0.0))?;
+    if account_key.is_empty() || currency.trim().is_empty() {
+        return None;
+    }
+    let path = mimo_shared_store_path(env);
+    let mut store = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(|value| value.get("accounts").is_some_and(Value::is_object))
+        .unwrap_or_else(|| json!({"version":1,"accounts":{}}));
+    let accounts = store.get_mut("accounts")?.as_object_mut()?;
+    let mut entry = accounts.remove(account_key).unwrap_or_else(|| json!({"lastTotal":null,"currency":currency,"dailySpend":{},"trackingSince":number_json(now)}));
+    if entry.get("currency").and_then(Value::as_str) != Some(currency) {
+        entry = json!({"lastTotal":null,"currency":currency,"dailySpend":{},"trackingSince":number_json(now)});
+    }
+    if !entry.get("dailySpend").is_some_and(Value::is_object) {
+        entry["dailySpend"] = json!({});
+    }
+    let mut changed = false;
+    let last = finite_number(entry.get("lastTotal").filter(|value| !value.is_null()));
+    if last.is_none() {
+        entry["lastTotal"] = number_json(total);
+        changed = true;
+    } else if last != Some(total) {
+        let consumed = (total - last.unwrap_or(0.0)).max(0.0);
+        let day = mimo_local_day_key(now);
+        let old = finite_number(entry["dailySpend"].get(&day)).unwrap_or(0.0);
+        entry["dailySpend"][day] = number_json(mimo_round2(old + consumed));
+        entry["lastTotal"] = number_json(total);
+        changed = true;
+    }
+    let cutoff = mimo_local_day_key(now - MIMO_SPEND_RETENTION_MS);
+    if let Some(days) = entry.get_mut("dailySpend").and_then(Value::as_object_mut) {
+        let before = days.len();
+        days.retain(|key, _| key.as_str() >= cutoff.as_str());
+        changed |= days.len() != before;
+    }
+    accounts.insert(String::from(account_key), entry.clone());
+    if changed {
+        let _ = mimo_write_json_atomic(&path, &store);
+    }
+    let today = mimo_local_day_key(now);
+    let week_start = deepseek_zoned(now, &jiff::tz::TimeZone::system())
+        .and_then(|zoned| zoned.date().checked_sub(jiff::Span::new().days(6)).ok())
+        .map(|date| format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day()))
+        .unwrap_or_default();
+    let mut week_spend = 0.0;
+    if let Some(days) = entry.get("dailySpend").and_then(Value::as_object) {
+        for (key, amount) in days {
+            if key.as_str() >= week_start.as_str() {
+                week_spend += finite_number(Some(amount)).unwrap_or(0.0)
+            }
+        }
+    }
+    let mut out = Map::new();
+    out.insert(
+        String::from("todaySpend"),
+        finite_number(entry["dailySpend"].get(&today)).map_or(json!(0), number_json),
+    );
+    out.insert(
+        String::from("weekSpend"),
+        number_json(mimo_round2(week_spend)),
+    );
+    out.insert(
+        String::from("trackingSince"),
+        entry
+            .get("trackingSince")
+            .cloned()
+            .unwrap_or_else(|| number_json(now)),
+    );
+    Some(out)
+}
+
+struct MimoConsoleData {
+    row: Value,
+}
+
+fn normalized_mimo_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed mimo row must normalize")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mimo_status_row(
+    status: &str,
+    updated_at: &str,
+    account_key: &str,
+    name: &str,
+    email: &str,
+    label: &str,
+    source: &str,
+    source_detail: &str,
+) -> Value {
+    let mut row = json!({
+        "provider":"mimo","source":source,"sourceDetail":source_detail,"status":status,"updatedAt":updated_at,"windows":[]
+    });
+    let object = row.as_object_mut().expect("row object");
+    if !account_key.is_empty() {
+        object.insert("accountKey".into(), json!(account_key));
+    }
+    if !name.is_empty() {
+        object.insert("accountName".into(), json!(name));
+    }
+    if !email.is_empty() {
+        object.insert("accountEmail".into(), json!(email));
+    }
+    if !label.is_empty() {
+        object.insert("accountLabel".into(), json!(label));
+    }
+    normalized_mimo_row(row)
+}
+
+async fn fetch_mimo_console_account(
+    http: &ProbeHttp,
+    endpoints: &MimoEndpoints,
+    env: &HashMap<String, String>,
+    account_key: &str,
+    user_id: &str,
+    desktop_cookie: &str,
+    context: &ProbeContext,
+) -> Result<MimoConsoleData, &'static str> {
+    let base = reqwest::Url::parse(&format!(
+        "{}/",
+        endpoints.console_base.trim_end_matches('/')
+    ))
+    .map_err(|_| "unavailable")?;
+    let session = mint_mimo_service_session(
+        http,
+        &base,
+        "balance",
+        desktop_cookie,
+        endpoints,
+        false,
+        context,
+    )
+    .await?;
+    if session.cookie_header.is_empty() {
+        return Err("unavailable");
+    }
+    let now = wall_now_ms();
+    let cookie = session.cookie_header;
+    let balance_task =
+        mimo_console_request(http, &endpoints.console_base, "/balance", &cookie, context);
+    let profile_task = mimo_console_request(
+        http,
+        &endpoints.console_base,
+        "/userProfile",
+        &cookie,
+        context,
+    );
+    let detail_task = mimo_console_request(
+        http,
+        &endpoints.console_base,
+        "/tokenPlan/detail",
+        &cookie,
+        context,
+    );
+    let usage_task = mimo_console_request(
+        http,
+        &endpoints.console_base,
+        "/tokenPlan/usage",
+        &cookie,
+        context,
+    );
+    let spend_task =
+        mimo_console_request(http, &endpoints.console_base, "/usage", &cookie, context);
+    let (balance_body, profile_body, detail_body, usage_body, spend_body) = tokio::join!(
+        balance_task,
+        profile_task,
+        detail_task,
+        usage_task,
+        spend_task
+    );
+    if context.cancel.is_cancelled() {
+        return Err("unavailable");
+    }
+    let balance_body = balance_body?;
+    let (amount, currency, cash_balance, gift_balance) = mimo_parse_balance(Some(&balance_body));
+    let Some(amount) = amount else {
+        return Err("unavailable");
+    };
+    let (email, profile_name) = profile_body
+        .ok()
+        .as_ref()
+        .map(|body| mimo_parse_profile(Some(body)))
+        .unwrap_or_default();
+    let (plan_label, resets_at, active, expired) = detail_body
+        .ok()
+        .as_ref()
+        .map(|body| mimo_plan_detail(Some(body), now))
+        .unwrap_or((String::new(), None, false, false));
+    let (used, limit, percent) = usage_body
+        .ok()
+        .as_ref()
+        .map(|body| mimo_parse_plan_usage(Some(body)))
+        .unwrap_or((None, None, None));
+    let mut balance = Map::new();
+    balance.insert(String::from("amount"), number_json(amount));
+    balance.insert(String::from("currency"), json!(currency));
+    if let Some(value) = cash_balance {
+        balance.insert(String::from("cashBalance"), number_json(value));
+    }
+    if let Some(value) = gift_balance {
+        balance.insert(String::from("giftBalance"), number_json(value));
+    }
+    for (key, value) in spend_body
+        .ok()
+        .as_ref()
+        .map(|body| mimo_parse_spend(Some(body)))
+        .unwrap_or_default()
+    {
+        balance.insert(key, value);
+    }
+    if let Some(tracked) = record_mimo_cumulative_spend(
+        account_key,
+        &currency,
+        balance.get("allTimeSpend").and_then(Value::as_f64),
+        now,
+        env,
+    ) {
+        for (key, value) in tracked {
+            balance.insert(key, value);
+        }
+    }
+    let mut windows = Vec::new();
+    let has_quota = active && limit.is_some_and(|limit| limit > 0.0);
+    if has_quota {
+        let mut window = json!({"kind":"billing","label":"Token Plan","used":optional_number_json(used),"limit":optional_number_json(limit),"remaining":optional_number_json(used.zip(limit).map(|(used,limit)|(limit-used).max(0.0))),"usedPercent":optional_number_json(percent),"productId":"console"});
+        if let Some(reset) = resets_at.clone() {
+            window["resetsAt"] = json!(reset);
+        }
+        windows.push(window);
+    }
+    windows.push(json!({"kind":"billing","metric":"credits","label":"Balance","remaining":number_json(amount),"currency":currency,"productId":"console"}));
+    balance.insert(
+        String::from("planStatus"),
+        if expired {
+            json!("expired")
+        } else {
+            Value::Null
+        },
+    );
+    balance.insert(
+        String::from("planUsed"),
+        if has_quota {
+            optional_number_json(used)
+        } else {
+            Value::Null
+        },
+    );
+    balance.insert(
+        String::from("planLimit"),
+        if has_quota {
+            optional_number_json(limit)
+        } else {
+            Value::Null
+        },
+    );
+    balance.insert(
+        String::from("planPercent"),
+        if has_quota {
+            optional_number_json(percent)
+        } else {
+            Value::Null
+        },
+    );
+    let updated_at = crate::runtime::iso_from_ms(now as i64);
+    let mut row = json!({
+        "provider":"mimo","source":"local","sourceDetail":"app","status":"ok","updatedAt":updated_at,
+        "accountKey":account_key,"accountLabel":"Console","planLabel":if active || expired { if plan_label.is_empty(){"Token Plan"}else{&plan_label} } else { "Pay-as-you-go" },
+        "windows":windows,"balance":Value::Object(balance)
+    });
+    if !profile_name.is_empty() {
+        row["accountName"] = json!(profile_name);
+    }
+    if !email.is_empty() {
+        row["accountEmail"] = json!(email);
+    }
+    if !user_id.is_empty() && account_key.is_empty() {
+        row["accountKey"] = json!(mimo_account_key_for_user(user_id));
+    }
+    Ok(MimoConsoleData {
+        row: normalized_mimo_row(row),
+    })
+}
+
+fn mimo_account_key_for_user(user_id: &str) -> String {
+    hash_key(&[&format!("mimo:{user_id}")])
+}
+
+fn mimo_membership_key_for_user(user_id: &str) -> String {
+    hash_key(&[&format!("mimo:membership:{user_id}")])
+}
+
+fn mimo_plan_label(tier: i64, code: &str, source: &str) -> String {
+    if source == "INVITE" {
+        return String::new();
+    }
+    match tier {
+        1 => String::from("Starter"),
+        2 => String::from("Plus"),
+        3 => String::from("Pro"),
+        4 => String::from("Ultra"),
+        _ => {
+            let mut chars = code.trim().chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+async fn fetch_mimo_membership_account(
+    http: &ProbeHttp,
+    endpoints: &MimoEndpoints,
+    user_id: &str,
+    desktop_cookie: &str,
+    context: &ProbeContext,
+) -> Result<Option<Value>, (&'static str, String)> {
+    let base = reqwest::Url::parse(&format!(
+        "{}/",
+        endpoints.membership_base.trim_end_matches('/')
+    ))
+    .map_err(|_| ("unavailable", String::from(user_id)))?;
+    let session = mint_mimo_service_session(
+        http,
+        &base,
+        "user/xiaomi/me",
+        desktop_cookie,
+        endpoints,
+        true,
+        context,
+    )
+    .await
+    .map_err(|_| ("unavailable", String::from(user_id)))?;
+    let region = session.region.trim().to_uppercase();
+    if !region.is_empty() && region != "CN" {
+        return Ok(None);
+    }
+    let url = format!(
+        "{}/user/xiaomi/subscription/self",
+        endpoints.membership_base.trim_end_matches('/')
+    );
+    let headers = vec![
+        ("cookie", session.cookie_header.clone()),
+        ("accept", String::from("application/json")),
+        ("user-agent", String::from(BROWSER_USER_AGENT)),
+    ];
+    let response = http
+        .send_get(&url, &headers, context)
+        .await
+        .map_err(|_| ("unavailable", session.user_id.clone()))?;
+    let status = response.status().as_u16();
+    if status != 200 {
+        let status = if status == 401 {
+            "unauthorized"
+        } else if status == 429 {
+            "sourceRateLimited"
+        } else {
+            "unavailable"
+        };
+        return Err((status, session.user_id));
+    }
+    let body = ProbeHttp::read_json(response, context)
+        .await
+        .map_err(|_| ("unavailable", session.user_id.clone()))?;
+    if body.get("code") != Some(&json!(0)) {
+        return Err(("unavailable", session.user_id));
+    }
+    let data = body.get("data").unwrap_or(&Value::Null);
+    if data.get("current").is_none_or(Value::is_null) {
+        return Ok(None);
+    }
+    let Some(current) = data.get("current").and_then(Value::as_object) else {
+        return Err(("unavailable", session.user_id));
+    };
+    let code = current
+        .get("planCode")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let tier = current
+        .get("planTier")
+        .and_then(Value::as_i64)
+        .unwrap_or(-1);
+    let percent = current
+        .get("percent")
+        .and_then(Value::as_f64)
+        .unwrap_or(f64::NAN);
+    let reset = current
+        .get("nextResetTime")
+        .and_then(Value::as_str)
+        .and_then(mimo_endpoint_time);
+    if code.is_empty() || tier < 0 || !percent.is_finite() || percent < 0.0 || reset.is_none() {
+        return Err(("unavailable", session.user_id));
+    }
+    let source = current
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let label = mimo_plan_label(tier, code, source);
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    let windows = vec![
+        json!({"kind":"weekly","usedPercent":number_json((100.0-percent.min(100.0)).max(0.0)),"resetsAt":crate::runtime::iso_from_ms(reset.unwrap() as i64),"productId":"membership"}),
+    ];
+    let row = normalized_mimo_row(json!({
+        "provider":"mimo","source":"local","sourceDetail":"app","status":"ok","updatedAt":updated_at,
+        "accountKey":mimo_membership_key_for_user(&session.user_id),"accountLabel":"Desktop Membership","planLabel":label,"windows":windows
+    }));
+    Ok(Some(row))
+}
+
+fn mimo_suffix(account_key: &str) -> String {
+    let cleaned: String = account_key
+        .trim_start_matches("sha256:")
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    if cleaned.is_empty() {
+        String::new()
+    } else {
+        format!("MiMo {}", &cleaned[..cleaned.len().min(7)])
+    }
+}
+
+fn mimo_previous_app_keys(config: &Value) -> HashSet<String> {
+    config
+        .get("previousLimits")
+        .and_then(|previous| previous.get("providers"))
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    (row.get("provider").and_then(Value::as_str) == Some("mimo")
+                        && row.get("sourceDetail").and_then(Value::as_str) == Some("app"))
+                    .then(|| {
+                        row.get("accountKey")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string()
+                    })
+                    .filter(|key| !key.is_empty())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn append_mimo_removals(
+    rows: Vec<Value>,
+    config: &Value,
+    scoped: bool,
+    terminal: bool,
+) -> Vec<Value> {
+    if scoped || !terminal {
+        return rows;
+    }
+    let represented: HashSet<String> = rows
+        .iter()
+        .filter_map(|row| {
+            row.get("accountKey")
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
+        .collect();
+    let mut out = rows;
+    for key in mimo_previous_app_keys(config)
+        .into_iter()
+        .filter(|key| !represented.contains(key))
+    {
+        out.push(json!({"provider":"mimo","accountKey":key,"removed":true}));
+    }
+    out
+}
+
+async fn fetch_mimo(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    endpoints: MimoEndpoints,
+    metadata: Arc<std::sync::Mutex<HashMap<String, (String, String)>>>,
+) -> ProbeOutcome {
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    let scope = request
+        .config
+        .get("limitRefreshScope")
+        .filter(|scope| scope.get("provider") == Some(&json!("mimo")));
+    let scoped = scope.is_some();
+    let scope_key = scope
+        .and_then(|scope| scope.get("accountKey"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let desktop = read_mimo_desktop_account(&env);
+    if desktop.user_id.is_empty() {
+        let rows = if desktop.status == "unavailable" || desktop.status == "unauthorized" {
+            let key = if desktop.status == "unauthorized" {
+                hash_key(&["mimo:desktop-membership:unattributed"])
+            } else {
+                String::new()
+            };
+            vec![mimo_status_row(
+                desktop.status,
+                &updated_at,
+                &key,
+                "",
+                "",
+                if desktop.status == "unauthorized" {
+                    "Desktop Membership"
+                } else {
+                    ""
+                },
+                "local",
+                "app",
+            )]
+        } else if scoped {
+            Vec::new()
+        } else {
+            vec![mimo_status_row(
+                "notConfigured",
+                &updated_at,
+                "",
+                "",
+                "",
+                "",
+                "web",
+                "managed",
+            )]
+        };
+        return ProbeOutcome::Rows(append_mimo_removals(
+            rows,
+            &request.config,
+            scoped,
+            desktop.ok || desktop.status == "notConfigured" || desktop.status == "unauthorized",
+        ));
+    }
+    let account_key = mimo_account_key_for_user(&desktop.user_id);
+    let membership_key = mimo_membership_key_for_user(&desktop.user_id);
+    if scoped && !scope_key.is_empty() && scope_key != account_key && scope_key != membership_key {
+        return ProbeOutcome::Rows(Vec::new());
+    }
+    let lane_console = !scoped || scope_key.is_empty() || scope_key == account_key;
+    let lane_membership = !scoped || scope_key.is_empty() || scope_key == membership_key;
+    let console_enabled = lane_console && desktop.ok;
+    let desktop_console = desktop.clone();
+    let account_key_console = account_key.clone();
+    let context_console = ProbeContext {
+        report_retry_after: context.report_retry_after.clone(),
+        cancel: context.cancel.clone(),
+    };
+    let context_membership = ProbeContext {
+        report_retry_after: context.report_retry_after.clone(),
+        cancel: context.cancel.clone(),
+    };
+    let http_console = http.clone();
+    let http_membership = http.clone();
+    let endpoints_console = endpoints.clone();
+    let endpoints_membership = endpoints.clone();
+    let env_console = env.clone();
+    let cancel_console = context.cancel.clone();
+    let console_task = async move {
+        if !console_enabled {
+            return Err("not-present");
+        }
+        let inner = fetch_mimo_console_account(
+            &http_console,
+            &endpoints_console,
+            &env_console,
+            &account_key_console,
+            &desktop_console.user_id,
+            &desktop_console.cookie_header,
+            &context_console,
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_millis(MIMO_ACCOUNT_TIMEOUT_MS),
+            inner,
+        )
+        .await
+        .unwrap_or(Err("unavailable"))
+    };
+    let desktop_membership = desktop.clone();
+    let membership_task = async move {
+        if !lane_membership {
+            return Err(("not-present", String::new()));
+        }
+        let inner = fetch_mimo_membership_account(
+            &http_membership,
+            &endpoints_membership,
+            &desktop_membership.user_id,
+            &desktop_membership.cookie_header,
+            &context_membership,
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_millis(MIMO_ACCOUNT_TIMEOUT_MS),
+            inner,
+        )
+        .await
+        .unwrap_or(Err(("unavailable", desktop_membership.user_id.clone())))
+    };
+    let (console_result, membership_result) = tokio::join!(console_task, membership_task);
+    let _ = cancel_console;
+    let mut rows = Vec::new();
+    let mut console_row = None;
+    if lane_console {
+        if desktop.ok {
+            match console_result {
+                Ok(data) => console_row = Some(data.row),
+                Err(status) if status != "not-present" => {
+                    rows.push(mimo_status_row(
+                        status,
+                        &updated_at,
+                        &account_key,
+                        "",
+                        "",
+                        "Console",
+                        "local",
+                        "app",
+                    ));
+                }
+                _ => {}
+            }
+        } else {
+            rows.push(mimo_status_row(
+                desktop.status,
+                &updated_at,
+                &account_key,
+                "",
+                "",
+                "Console",
+                "local",
+                "app",
+            ));
+            if lane_membership {
+                rows.push(mimo_status_row(
+                    desktop.status,
+                    &updated_at,
+                    &membership_key,
+                    "",
+                    "",
+                    "Desktop Membership",
+                    "local",
+                    "app",
+                ));
+            }
+        }
+    }
+    let mut email = String::new();
+    let mut name = String::new();
+    if let Some(row) = &console_row {
+        email = row
+            .get("accountEmail")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        name = row
+            .get("accountName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+    }
+    if (name.is_empty() || email.is_empty())
+        && let Some((cached_name, cached_email)) = metadata
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&account_key).cloned())
+    {
+        if name.is_empty() {
+            name = cached_name;
+        }
+        if email.is_empty() {
+            email = cached_email;
+        }
+    }
+    let suffix = mimo_suffix(&account_key);
+    if !name.is_empty() && !suffix.is_empty() {
+        let budget = 64usize.saturating_sub(suffix.len() + 3);
+        name = format!(
+            "{} · {}",
+            name.chars().take(budget).collect::<String>(),
+            suffix
+        );
+    } else if name.is_empty() {
+        name = suffix;
+    }
+    if (!name.is_empty() || !email.is_empty())
+        && let Ok(mut cache) = metadata.lock()
+    {
+        cache.insert(account_key.clone(), (name.clone(), email.clone()));
+    }
+    if let Some(mut row) = console_row {
+        row["accountName"] = json!(name);
+        if !email.is_empty() {
+            row["accountEmail"] = json!(email);
+        }
+        rows.insert(0, normalized_mimo_row(row));
+    }
+    if lane_membership {
+        match membership_result {
+            Ok(Some(mut row)) => {
+                row["accountName"] = json!(name);
+                if !email.is_empty() {
+                    row["accountEmail"] = json!(email);
+                }
+                rows.push(normalized_mimo_row(row));
+            }
+            Ok(None) => {}
+            Err((status, _)) if status != "not-present" => {
+                rows.push(mimo_status_row(
+                    status,
+                    &updated_at,
+                    &membership_key,
+                    &name,
+                    &email,
+                    "Desktop Membership",
+                    "local",
+                    "app",
+                ));
+            }
+            _ => {}
+        }
+    } else if lane_console && !desktop.ok {
+        // The console failure above already represents the incomplete local session.
+    }
+    if rows.is_empty() && !scoped {
+        rows.push(mimo_status_row(
+            "notConfigured",
+            &updated_at,
+            "",
+            "",
+            "",
+            "",
+            "web",
+            "managed",
+        ));
+    }
+    for row in &mut rows {
+        if row
+            .get("accountKey")
+            .and_then(Value::as_str)
+            .is_some_and(|key| !key.is_empty())
+        {
+            if !name.is_empty() {
+                row["accountName"] = json!(name);
+            }
+            if !email.is_empty() {
+                row["accountEmail"] = json!(email);
+            }
+        }
+    }
+    if scoped && !scope_key.is_empty() {
+        rows.retain(|row| {
+            row.get("accountKey").and_then(Value::as_str) == Some(scope_key.as_str())
+        });
+    }
+    ProbeOutcome::Rows(append_mimo_removals(
+        rows,
+        &request.config,
+        scoped,
+        desktop.ok || desktop.status == "notConfigured" || desktop.status == "unauthorized",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -32038,6 +33824,7 @@ mod tests {
         assert!(registry("grok").is_some());
         assert!(registry("zai").is_some());
         assert!(registry("alibaba").is_some());
+        assert!(registry("mimo").is_some());
         assert!(registry("claude").is_none());
     }
 }

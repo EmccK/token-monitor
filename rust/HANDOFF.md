@@ -2,6 +2,12 @@
 
 
 
+## 第三十竖切：Xiaomi MiMo（当前 HEAD 目标）
+
+- 选择：接入 `mimo`。本次按当代 JS registry/account lane、headless `agent.js` 注入面与六个剩余候选源码重新审计。typesafe 的 Node/Rust TLS 与 Cloudflare 分歧复测仍存在，生产可达性不可信；minimax/claude/codex/antigravity 分别叠加 OAuth/CLI/credential-store/local RPC/managed-account 面。`mimo` 在 headless 无 settings/managed-account 输入，闭合为 Desktop SQLite 自动发现、SSO/cookie-jar exchange、Console/Membership 双 lane 与本地 spend ledger；无 CLI/PTY/OAuth renewal/app-server/local RPC。Node 与 Rust/reqwest 对 console/membership endpoints 的未认证响应一致，无 TLS 指纹分歧。
+- Rust 复刻点：macOS/Windows 明文 Desktop cookie discovery，缺失 store→`notConfigured`、I/O/ciphertext→`unavailable`、不完整 session→`unauthorized`。exchange 使用 direct/no env proxy/manual redirect transport，复刻 host allowlist、HTTP callback HTTPS upgrade（生产模式）、最多 8 hop、Cookie domain/host-only/path/secure/expiry 规则、Set-Cookie 吸收与不持久化 minted session；Console/Membership 并行、各 15 秒 deadline，Console 内部 balance 必需、profile/detail/usage/spend best-effort 并发。HTTP/401/403、429、body code、region、plan/detail/spend/window 方向、identity suffix/cache、scoped rows、terminal removal rows、atomic spend ledger 与 secret hygiene 按 headless 可达 JS 合约实现。
+- 验证：新增 `rust/agent/tests/limits_mimo.rs` 临时 HOME/SQLite + 本地 redirect/cookie fixture 7 个测试，覆盖无凭据不联网、成功双 lane normalize/identity/请求形状/manual redirect、401/429/500/body error、Retry-After、proxy env 不读、pre-cancel、scope、secret hygiene、production registry 正反分派；同步旧 provider negative-list 与 lib production-shape 断言。
+
 ## 第二十九竖切：Alibaba Cloud（当前 HEAD 目标）
 
 - 选择：接入 `alibaba`。本次按当代 `src/shared/limits/providers.js`、headless `agent.js` 注入面、`createAccountSlotFetcher`/`accountSlots` 与剩余候选源码重新审计，未沿用前二十八轮结论。typesafe 闭合面最小，但重新实测仍存在 Node/TLS 与 Rust/reqwest+rustls 分歧（console 307 对 Cloudflare 403 HTML，token endpoint TLS 断开对 handshake EOF），生产可达性不可信而排除。alibaba 虽有 `accountSlots:true`，但没有 `discoveredAccounts`，headless settings 也不提供 slots；wrapper 在当代 headless 证据下落到 direct auto lane。其固定生产 console endpoints 在 Node 与 Rust/reqwest 中均为 HTTP 200/`ConsoleNeedLogin`，可达性可信。minimax/mimo/claude/codex/antigravity 分别叠加 OAuth/runtime-state、desktop SQLite、OS credential store、本地 RPC/app-server 或 managed-account 编排，闭合面更大。
