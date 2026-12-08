@@ -579,7 +579,6 @@ fn production_registry_dispatches_grok_and_unported_stay_missing() {
         "claude",
         "codex",
         "typesafe",
-        "alibaba",
         "minimax",
         "mimo",
         "antigravity",

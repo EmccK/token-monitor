@@ -176,6 +176,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
     let opencode = opencode_registry(env.clone(), String::from(OPENCODE_ORIGIN));
     let grok = grok_registry(env.clone(), String::from(GROK_WEB_BILLING_GRPC_URL));
     let zai = zai_registry(env.clone(), ZaiEndpoints::production());
+    let alibaba = alibaba_registry(env.clone(), AlibabaEndpoints::production());
     let cline = cline_registry(env, String::from(CLINE_API_BASE));
     Arc::new(move |provider| {
         openrouter(provider)
@@ -206,6 +207,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| opencode(provider))
             .or_else(|| grok(provider))
             .or_else(|| zai(provider))
+            .or_else(|| alibaba(provider))
     })
 }
 
@@ -29391,6 +29393,2079 @@ async fn fetch_zai(
     ProbeOutcome::Rows(vec![discovered_future.await])
 }
 
+// Headless port of src/shared/providers/alibaba/{limits,cli}.js.
+const ALIBABA_FETCH_TIMEOUT_MS: u64 = 20_000;
+const ALIBABA_SEC_TOKEN_TIMEOUT_MS: u64 = 10_000;
+const ALIBABA_CLI_TIMEOUT_MS: u64 = 15_000;
+const ALIBABA_MAX_SEATS: i64 = 1000;
+const ALIBABA_PAGE_SIZE: i64 = 10;
+const ALIBABA_BSS_SERVICE_CODE: &str = "BssOpenAPI-V3";
+const ALIBABA_SUBSCRIPTION_SUMMARY_ACTION: &str = "GetSubscriptionSummary";
+const ALIBABA_PERSONAL_CONSOLE_PRODUCT: &str = "sfm_bailian";
+const ALIBABA_PERSONAL_USAGE_API: &str = "zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage";
+const ALIBABA_PERSONAL_SUBSCRIPTION_API: &str =
+    "zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/subscription";
+const ALIBABA_PERSONAL_QUOTA_CONFIG_API: &str =
+    "zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/quota-config";
+
+#[derive(Clone)]
+pub struct AlibabaVariantEndpoints {
+    pub gateway_origin: String,
+    pub quota_origin: String,
+}
+
+#[derive(Clone)]
+pub struct AlibabaEndpoints {
+    pub cn: AlibabaVariantEndpoints,
+    pub intl: AlibabaVariantEndpoints,
+    pub cn_personal: AlibabaVariantEndpoints,
+    pub intl_personal: AlibabaVariantEndpoints,
+}
+
+impl AlibabaEndpoints {
+    pub fn production() -> Self {
+        let pair = |gateway: &str, quota: &str| AlibabaVariantEndpoints {
+            gateway_origin: String::from(gateway),
+            quota_origin: String::from(quota),
+        };
+        Self {
+            cn: pair(
+                "https://bailian.console.aliyun.com",
+                "https://bailian.console.aliyun.com",
+            ),
+            intl: pair(
+                "https://modelstudio.console.alibabacloud.com",
+                "https://modelstudio.console.alibabacloud.com",
+            ),
+            cn_personal: pair(
+                "https://bailian.console.aliyun.com",
+                "https://bailian-cs.console.aliyun.com",
+            ),
+            intl_personal: pair(
+                "https://modelstudio.console.alibabacloud.com",
+                "https://bailian-singapore-cs.alibabacloud.com",
+            ),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AlibabaVariant {
+    id: &'static str,
+    personal: bool,
+    region_id: &'static str,
+    product_code: &'static str,
+    personal_api_action: &'static str,
+    personal_console_site: &'static str,
+    dashboard_path: &'static str,
+    endpoints: AlibabaVariantEndpoints,
+}
+
+fn alibaba_variants(endpoints: &AlibabaEndpoints) -> [AlibabaVariant; 4] {
+    [
+        AlibabaVariant {
+            id: "cn",
+            personal: false,
+            region_id: "cn-beijing",
+            product_code: "sfm_tokenplanteams_dp_cn",
+            personal_api_action: "BroadScopeAspnGateway",
+            personal_console_site: "BAILIAN_ALIYUN",
+            dashboard_path: "/cn-beijing?tab=plan#/efm/subscription/token-plan",
+            endpoints: endpoints.cn.clone(),
+        },
+        AlibabaVariant {
+            id: "intl",
+            personal: false,
+            region_id: "ap-southeast-1",
+            product_code: "sfm_tokenplanteams_dp_intl",
+            personal_api_action: "IntlBroadScopeAspnGateway",
+            personal_console_site: "MODELSTUDIO_ALBABACLOUD",
+            dashboard_path: "/ap-southeast-1/?tab=plan#/efm/subscription/token-plan",
+            endpoints: endpoints.intl.clone(),
+        },
+        AlibabaVariant {
+            id: "cn-personal",
+            personal: true,
+            region_id: "cn-beijing",
+            product_code: "sfm_tokenplansolo_public_cn",
+            personal_api_action: "BroadScopeAspnGateway",
+            personal_console_site: "BAILIAN_ALIYUN",
+            dashboard_path: "/cn-beijing?tab=plan#/efm/subscription/token-plan/personal",
+            endpoints: endpoints.cn_personal.clone(),
+        },
+        AlibabaVariant {
+            id: "intl-personal",
+            personal: true,
+            region_id: "ap-southeast-1",
+            product_code: "sfm_tokenplansolo_public_intl",
+            personal_api_action: "IntlBroadScopeAspnGateway",
+            personal_console_site: "MODELSTUDIO_ALBABACLOUD",
+            dashboard_path: "/ap-southeast-1/?tab=plan#/efm/subscription/token-plan/personal",
+            endpoints: endpoints.intl_personal.clone(),
+        },
+    ]
+}
+
+fn alibaba_variant(
+    config: &Value,
+    env: &HashMap<String, String>,
+    endpoints: &AlibabaEndpoints,
+) -> AlibabaVariant {
+    let configured = config
+        .get("alibabaVariant")
+        .filter(|value| jssemantics::truthy(value))
+        .map(jssemantics::string_convert)
+        .or_else(|| env.get("ALIBABA_TOKEN_PLAN_VARIANT").cloned())
+        .unwrap_or_default();
+    let raw = trim_js(&configured).to_ascii_lowercase();
+    let variants = alibaba_variants(endpoints);
+    variants
+        .into_iter()
+        .find(|variant| variant.id == raw)
+        .unwrap_or_else(|| {
+            alibaba_variants(endpoints)
+                .into_iter()
+                .next()
+                .expect("cn variant")
+        })
+}
+
+fn alibaba_cookie_name_char(char: char) -> bool {
+    char.is_ascii_alphanumeric()
+        || matches!(
+            char,
+            '!' | '#'
+                | '$'
+                | '%'
+                | '&'
+                | '\''
+                | '*'
+                | '+'
+                | '-'
+                | '.'
+                | '^'
+                | '_'
+                | '`'
+                | '|'
+                | '~'
+        )
+}
+
+fn normalize_alibaba_cookie_header(value: Option<&Value>) -> String {
+    let Some(text) = value.and_then(Value::as_str) else {
+        return String::new();
+    };
+    let mut raw = trim_js(text).to_string();
+    if raw.len() >= 2 {
+        let bytes = raw.as_bytes();
+        if (bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')
+        {
+            raw = trim_js(&raw[1..raw.len() - 1]).to_string();
+        }
+    }
+    if raw.len() >= 6 && raw[..6].eq_ignore_ascii_case("cookie") {
+        let rest = &raw[6..];
+        let rest = rest.trim_start_matches(js_whitespace);
+        if let Some(stripped) = rest.strip_prefix(':') {
+            raw = trim_js(stripped).to_string();
+        }
+    }
+    let has_pair = raw
+        .split(';')
+        .map(trim_js)
+        .filter(|part| !part.is_empty())
+        .any(|part| {
+            let Some(separator) = part.find('=') else {
+                return false;
+            };
+            separator > 0 && part[..separator].chars().all(alibaba_cookie_name_char)
+        });
+    if has_pair { raw } else { String::new() }
+}
+
+fn alibaba_cookie(config: &Value, env: &HashMap<String, String>) -> String {
+    let explicit = normalize_alibaba_cookie_header(config.get("alibabaCookie"));
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    normalize_alibaba_cookie_header(
+        env.get("ALIBABA_TOKEN_PLAN_COOKIE")
+            .map(|value| Value::String(value.clone()))
+            .as_ref(),
+    )
+}
+
+fn alibaba_is_plain_object(value: &Value) -> bool {
+    value.as_object().is_some()
+}
+
+fn expand_alibaba_embedded_json(value: &Value) -> Value {
+    match value {
+        Value::String(text) => {
+            let trimmed = trim_js(text);
+            if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+                return value.clone();
+            }
+            serde_json::from_str::<Value>(trimmed)
+                .map(|parsed| expand_alibaba_embedded_json(&parsed))
+                .unwrap_or_else(|_| value.clone())
+        }
+        Value::Array(items) => {
+            Value::Array(items.iter().map(expand_alibaba_embedded_json).collect())
+        }
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .map(|(key, nested)| (key.clone(), expand_alibaba_embedded_json(nested)))
+                .collect(),
+        ),
+        _ => value.clone(),
+    }
+}
+
+fn alibaba_to_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(_) => {
+            let number = jssemantics::to_number(value);
+            number.is_finite().then_some(number)
+        }
+        Value::String(text) if !trim_js(text).is_empty() => {
+            let number = jssemantics::to_number(value);
+            number.is_finite().then_some(number)
+        }
+        _ => None,
+    }
+}
+
+fn alibaba_to_text(value: &Value) -> String {
+    value
+        .as_str()
+        .map(|text| trim_js(text).to_string())
+        .unwrap_or_default()
+}
+
+fn alibaba_bare_console_date(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let valid = matches!(bytes.len(), 16 | 19)
+        && bytes.get(4) == Some(&b'-')
+        && bytes.get(7) == Some(&b'-')
+        && matches!(bytes.get(10), Some(b' ') | Some(b'T'))
+        && bytes.get(13) == Some(&b':')
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+        && bytes[11..13].iter().all(u8::is_ascii_digit)
+        && bytes[14..16].iter().all(u8::is_ascii_digit)
+        && (bytes.len() == 16
+            || (bytes[16] == b':' && bytes[17..19].iter().all(u8::is_ascii_digit)));
+    valid.then(|| format!("{}+08:00", text.replacen(' ', "T", 1)))
+}
+
+fn alibaba_to_iso_date(value: &Value) -> Option<String> {
+    if let Some(number) = alibaba_to_number(value).filter(|number| *number > 0.0) {
+        let ms = if number >= 1_000_000_000_000.0 {
+            number
+        } else {
+            number * 1000.0
+        };
+        if !ms.is_finite() || ms.abs() > 8_640_000_000_000_000.0 {
+            return None;
+        }
+        return Some(crate::runtime::iso_from_ms(ms.trunc() as i64));
+    }
+    let text = alibaba_to_text(value);
+    if text.is_empty() {
+        return None;
+    }
+    let normalized = alibaba_bare_console_date(&text).unwrap_or(text);
+    jssemantics::parse_lenient_date_ms(&normalized).map(crate::runtime::iso_from_ms)
+}
+
+fn alibaba_percentage_points(value: Option<f64>) -> Option<f64> {
+    value.map(|number| number.clamp(0.0, 1.0) * 100.0)
+}
+
+fn alibaba_find_object_with_any_key<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    if let Some(object) = value.as_object() {
+        if object
+            .keys()
+            .any(|key| keys.iter().any(|wanted| key.eq_ignore_ascii_case(wanted)))
+        {
+            return Some(value);
+        }
+        for nested in object.values() {
+            if let Some(found) = alibaba_find_object_with_any_key(nested, keys) {
+                return Some(found);
+            }
+        }
+        return None;
+    }
+    if let Some(items) = value.as_array() {
+        for item in items {
+            if let Some(found) = alibaba_find_object_with_any_key(item, keys) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn alibaba_pick_key<'a>(value: &'a Value, wanted: &str) -> Option<&'a Value> {
+    value
+        .as_object()?
+        .iter()
+        .find_map(|(key, value)| key.eq_ignore_ascii_case(wanted).then_some(value))
+}
+
+fn alibaba_find_number_by_key(value: &Value, wanted: &str) -> Option<f64> {
+    if let Some(object) = value.as_object() {
+        for (key, nested) in object {
+            if key.eq_ignore_ascii_case(wanted)
+                && let Some(number) = alibaba_to_number(nested)
+            {
+                return Some(number);
+            }
+        }
+        for nested in object.values() {
+            if let Some(found) = alibaba_find_number_by_key(nested, wanted) {
+                return Some(found);
+            }
+        }
+        return None;
+    }
+    if let Some(items) = value.as_array() {
+        for item in items {
+            if let Some(found) = alibaba_find_number_by_key(item, wanted) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn alibaba_find_string_by_key(value: &Value, wanted: &str) -> Option<String> {
+    if let Some(object) = value.as_object() {
+        for (key, nested) in object {
+            if key.eq_ignore_ascii_case(wanted) {
+                let text = alibaba_to_text(nested);
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+        for nested in object.values() {
+            if let Some(found) = alibaba_find_string_by_key(nested, wanted) {
+                return Some(found);
+            }
+        }
+        return None;
+    }
+    if let Some(items) = value.as_array() {
+        for item in items {
+            if let Some(found) = alibaba_find_string_by_key(item, wanted) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn alibaba_find_date_by_key(value: &Value, wanted: &str) -> Option<String> {
+    if let Some(object) = value.as_object() {
+        for (key, nested) in object {
+            if key.eq_ignore_ascii_case(wanted)
+                && let Some(date) = alibaba_to_iso_date(nested)
+            {
+                return Some(date);
+            }
+        }
+        for nested in object.values() {
+            if let Some(found) = alibaba_find_date_by_key(nested, wanted) {
+                return Some(found);
+            }
+        }
+        return None;
+    }
+    if let Some(items) = value.as_array() {
+        for item in items {
+            if let Some(found) = alibaba_find_date_by_key(item, wanted) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn alibaba_find_object_by_key<'a>(value: &'a Value, wanted: &str) -> Option<&'a Value> {
+    if let Some(object) = value.as_object() {
+        for (key, nested) in object {
+            if key.eq_ignore_ascii_case(wanted) && nested.is_object() {
+                return Some(nested);
+            }
+        }
+        for nested in object.values() {
+            if let Some(found) = alibaba_find_object_by_key(nested, wanted) {
+                return Some(found);
+            }
+        }
+        return None;
+    }
+    if let Some(items) = value.as_array() {
+        for item in items {
+            if let Some(found) = alibaba_find_object_by_key(item, wanted) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn alibaba_first_number(value: &Value, keys: &[&str]) -> Option<f64> {
+    keys.iter()
+        .find_map(|key| alibaba_find_number_by_key(value, key))
+}
+
+fn alibaba_first_string(value: &Value, keys: &[&str]) -> String {
+    keys.iter()
+        .find_map(|key| alibaba_find_string_by_key(value, key))
+        .unwrap_or_default()
+}
+
+fn alibaba_first_date(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| alibaba_find_date_by_key(value, key))
+}
+
+const ALIBABA_PLAN_NAME_KEYS: &[&str] = &[
+    "planName",
+    "packageName",
+    "commodityName",
+    "specType",
+    "instanceName",
+    "displayName",
+    "productName",
+    "name",
+    "title",
+    "planType",
+];
+const ALIBABA_USED_KEYS: &[&str] = &[
+    "usedQuota",
+    "usedCredits",
+    "usedCredit",
+    "consumedCredits",
+    "usedAmount",
+    "consumeAmount",
+    "usedValue",
+    "consumedValue",
+    "usage",
+    "used",
+];
+const ALIBABA_TOTAL_KEYS: &[&str] = &[
+    "totalQuota",
+    "totalCredits",
+    "totalCredit",
+    "creditLimit",
+    "creditsTotal",
+    "monthlyTotalQuota",
+    "totalValue",
+    "cycleTotalValue",
+    "quota",
+    "amount",
+];
+const ALIBABA_REMAINING_KEYS: &[&str] = &[
+    "remainingQuota",
+    "remainQuota",
+    "remainingCredits",
+    "remainingCredit",
+    "availableCredits",
+    "availableAmount",
+    "remainAmount",
+    "totalSurplusValue",
+    "surplusValue",
+    "cycleSurplusValue",
+    "balance",
+    "remaining",
+];
+const ALIBABA_COUNT_KEYS: &[&str] = &["totalCount", "subscriptionTotalNumber"];
+const ALIBABA_RESET_KEYS: &[&str] = &[
+    "nextRefreshTime",
+    "resetTime",
+    "periodEndTime",
+    "billingCycleEnd",
+    "billCycleEndTime",
+    "expireTime",
+    "expirationTime",
+    "validEndTime",
+    "instanceEndTime",
+    "cycleEndTime",
+    "nearestExpireDate",
+    "endTime",
+];
+const ALIBABA_UID_KEYS: &[&str] = &["uid", "userId", "aliyunId", "pk"];
+
+#[derive(Debug)]
+struct AlibabaFailure {
+    status: &'static str,
+}
+
+impl AlibabaFailure {
+    fn unauthorized() -> Self {
+        Self {
+            status: "unauthorized",
+        }
+    }
+    fn unavailable() -> Self {
+        Self {
+            status: "unavailable",
+        }
+    }
+    fn rate_limited() -> Self {
+        Self {
+            status: "sourceRateLimited",
+        }
+    }
+    fn windows_unavailable() -> Self {
+        Self {
+            status: "windowsUnavailable",
+        }
+    }
+}
+
+fn alibaba_bool(value: Option<&Value>) -> Option<bool> {
+    match value? {
+        Value::Bool(value) => Some(*value),
+        Value::String(text) => match trim_js(text).to_ascii_lowercase().as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn alibaba_looks_like_login(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("needlogin")
+        || lower.contains("notlogined")
+        || lower.contains("postonlyortokenerror")
+        || lower.contains("tokenerror")
+        || lower.contains("request has expired")
+        || lower.contains("refresh page")
+        || text.contains("请求已经过期")
+        || lower
+            .split(|char: char| !char.is_ascii_alphanumeric())
+            .any(|part| part == "login")
+}
+
+fn alibaba_looks_like_permission(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("workspace.notauthorised") || lower.contains("workspace.notauthorized") {
+        return false;
+    }
+    lower.contains("notauthorised")
+        || lower.contains("notauthorized")
+        || lower.contains("not authorised")
+        || lower.contains("not authorized")
+        || lower.contains("unauthorised")
+        || lower.contains("unauthorized")
+        || lower.contains("access denied")
+        || lower.contains("forbidden")
+}
+
+fn alibaba_failing_frame(value: &Value) -> Option<&Value> {
+    if let Some(object) = value.as_object() {
+        if alibaba_bool(object.get("success")) == Some(false)
+            || alibaba_bool(object.get("Success")) == Some(false)
+        {
+            return Some(value);
+        }
+        for nested in object.values() {
+            if let Some(found) = alibaba_failing_frame(nested) {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(items) = value.as_array() {
+        for item in items {
+            if let Some(found) = alibaba_failing_frame(item) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn alibaba_describe_failure(frame: &Value, payload: &Value) -> String {
+    let code = alibaba_first_string(frame, &["errorCode", "code"]);
+    let code = if code.is_empty() {
+        alibaba_first_string(payload, &["errorCode", "code"])
+    } else {
+        code
+    };
+    let message = alibaba_first_string(frame, &["errorMsg", "message", "msg", "statusMessage"]);
+    if !message.is_empty() {
+        return message;
+    }
+    let message = alibaba_first_string(payload, &["errorMsg", "message", "msg", "statusMessage"]);
+    if !message.is_empty() {
+        return message;
+    }
+    if !code.is_empty() {
+        return code;
+    }
+    String::from("request was not successful")
+}
+
+fn alibaba_classify_failure(frame: &Value, payload: &Value) -> AlibabaFailure {
+    let message = alibaba_describe_failure(frame, payload);
+    if alibaba_looks_like_login(&message) || alibaba_looks_like_permission(&message) {
+        AlibabaFailure::unauthorized()
+    } else {
+        AlibabaFailure::unavailable()
+    }
+}
+
+fn alibaba_throw_if_error_payload(payload: &Value) -> Result<(), AlibabaFailure> {
+    let Some(object) = payload.as_object() else {
+        return Ok(());
+    };
+    if alibaba_bool(object.get("successResponse")) == Some(false) {
+        let httpish = alibaba_first_number(payload, &["statusCode", "status_code", "code"]);
+        return Err(if matches!(httpish, Some(401.0) | Some(403.0)) {
+            AlibabaFailure::unauthorized()
+        } else {
+            alibaba_classify_failure(payload, payload)
+        });
+    }
+    if let Some(frame) = alibaba_failing_frame(payload) {
+        return Err(alibaba_classify_failure(frame, payload));
+    }
+    if let Some(status_code) = alibaba_first_number(payload, &["statusCode", "status_code", "code"])
+        .filter(|status| *status != 0.0 && *status != 200.0)
+    {
+        return Err(if status_code == 401.0 || status_code == 403.0 {
+            AlibabaFailure::unauthorized()
+        } else if status_code == 429.0 {
+            AlibabaFailure::rate_limited()
+        } else {
+            AlibabaFailure::unavailable()
+        });
+    }
+    let message = alibaba_describe_failure(payload, payload);
+    if alibaba_looks_like_login(&message) || alibaba_looks_like_permission(&message) {
+        return Err(AlibabaFailure::unauthorized());
+    }
+    Ok(())
+}
+
+fn parse_alibaba_console_body(text: &str) -> Result<Value, AlibabaFailure> {
+    if trim_js(text).is_empty() {
+        return Err(AlibabaFailure::unavailable());
+    }
+    let parsed: Value = match serde_json::from_str(text) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            let lower = text.to_ascii_lowercase();
+            if lower.contains("<html")
+                && (lower.contains("login")
+                    || lower.contains("signin")
+                    || lower.contains("sign in"))
+            {
+                return Err(AlibabaFailure::unauthorized());
+            }
+            return Err(AlibabaFailure::unavailable());
+        }
+    };
+    let expanded = expand_alibaba_embedded_json(&parsed);
+    if !alibaba_is_plain_object(&expanded) {
+        return Err(AlibabaFailure::unavailable());
+    }
+    alibaba_throw_if_error_payload(&expanded)?;
+    Ok(expanded)
+}
+
+struct AlibabaTeamSummary {
+    uid: String,
+    plan_name: String,
+    used: Option<f64>,
+    total: Option<f64>,
+    remaining: Option<f64>,
+    resets_at: Option<String>,
+}
+
+fn alibaba_subscription_summary_frame(payload: &Value) -> &Value {
+    let mut quota_keys = Vec::new();
+    quota_keys.extend_from_slice(ALIBABA_USED_KEYS);
+    quota_keys.extend_from_slice(ALIBABA_TOTAL_KEYS);
+    quota_keys.extend_from_slice(ALIBABA_REMAINING_KEYS);
+    let has_quota_key = |frame: &Value| {
+        frame.as_object().is_some_and(|object| {
+            object.keys().any(|key| {
+                quota_keys
+                    .iter()
+                    .any(|wanted| key.eq_ignore_ascii_case(wanted))
+            })
+        })
+    };
+    for key in ["data", "successResponse"] {
+        let Some(owner) = alibaba_find_object_with_any_key(payload, &[key]) else {
+            continue;
+        };
+        let Some(frame) = alibaba_pick_key(owner, key).filter(|value| value.is_object()) else {
+            continue;
+        };
+        if has_quota_key(frame) {
+            return frame;
+        }
+        if let Some(nested) = alibaba_find_object_with_any_key(frame, &quota_keys) {
+            return nested;
+        }
+        if alibaba_find_object_with_any_key(frame, ALIBABA_COUNT_KEYS).is_some() {
+            return frame;
+        }
+    }
+    let mut all_keys = quota_keys;
+    all_keys.extend_from_slice(ALIBABA_COUNT_KEYS);
+    alibaba_find_object_with_any_key(payload, &all_keys).unwrap_or(payload)
+}
+
+fn parse_alibaba_team_summary(payload: &Value) -> Result<AlibabaTeamSummary, AlibabaFailure> {
+    let frame = alibaba_subscription_summary_frame(payload);
+    let total = alibaba_first_number(frame, ALIBABA_TOTAL_KEYS);
+    let remaining = alibaba_first_number(frame, ALIBABA_REMAINING_KEYS);
+    let reported_used = alibaba_first_number(frame, ALIBABA_USED_KEYS);
+    let used = reported_used.or_else(|| match (total, remaining) {
+        (Some(total), Some(remaining)) => Some((total - remaining).max(0.0)),
+        _ => None,
+    });
+    let subscriptions = alibaba_first_number(frame, ALIBABA_COUNT_KEYS);
+    let resets_at = alibaba_first_date(frame, ALIBABA_RESET_KEYS)
+        .or_else(|| alibaba_first_date(payload, ALIBABA_RESET_KEYS));
+    let uid_number = alibaba_first_number(payload, ALIBABA_UID_KEYS);
+    let uid = uid_number
+        .map(jssemantics::number_to_string)
+        .filter(|text| !text.is_empty())
+        .or_else(|| {
+            let text = alibaba_first_string(payload, ALIBABA_UID_KEYS);
+            (!text.is_empty()).then_some(text)
+        })
+        .unwrap_or_default();
+    let plan_name = alibaba_first_string(frame, ALIBABA_PLAN_NAME_KEYS);
+    let plan_name = if !plan_name.is_empty() {
+        plan_name
+    } else {
+        let fallback = alibaba_first_string(payload, ALIBABA_PLAN_NAME_KEYS);
+        if !fallback.is_empty() {
+            fallback
+        } else if subscriptions.unwrap_or(0.0) > 0.0 || total.is_some() {
+            String::from("Token Plan")
+        } else {
+            String::new()
+        }
+    };
+    if total.is_none() && remaining.is_none() && used.is_none() && subscriptions.is_none() {
+        return Err(AlibabaFailure::unavailable());
+    }
+    Ok(AlibabaTeamSummary {
+        uid,
+        plan_name,
+        used,
+        total,
+        remaining,
+        resets_at,
+    })
+}
+
+struct AlibabaPersonalUsage {
+    uid: String,
+    plan_name: String,
+    five_hour_percent: Option<f64>,
+    five_hour_total: Option<f64>,
+    five_hour_resets_at: Option<String>,
+    weekly_percent: Option<f64>,
+    weekly_total: Option<f64>,
+    weekly_resets_at: Option<String>,
+    monthly_percent: Option<f64>,
+    monthly_total: Option<f64>,
+    monthly_resets_at: Option<String>,
+}
+
+fn alibaba_personal_plan_code(payload: Option<&Value>) -> String {
+    payload
+        .map(|payload| {
+            alibaba_first_string(payload, &["specCode", "spec_code", "planName", "plan_name"])
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default()
+}
+
+fn alibaba_personal_quota_totals(
+    payload: Option<&Value>,
+    plan_code: &str,
+) -> (Option<f64>, Option<f64>, Option<f64>) {
+    let Some(payload) = payload.filter(|value| value.is_object()) else {
+        return (None, None, None);
+    };
+    if plan_code.is_empty() {
+        return (None, None, None);
+    }
+    let Some(quota) = alibaba_find_object_by_key(payload, plan_code) else {
+        return (None, None, None);
+    };
+    (
+        alibaba_first_number(quota, &["five_hour", "fiveHour"]),
+        alibaba_first_number(quota, &["weekly"]),
+        alibaba_first_number(quota, &["monthly"]),
+    )
+}
+
+fn parse_alibaba_personal_usage(
+    usage_payload: &Value,
+    subscription_payload: Option<&Value>,
+    quota_config_payload: Option<&Value>,
+) -> Result<AlibabaPersonalUsage, AlibabaFailure> {
+    let five_hour_percent =
+        alibaba_percentage_points(alibaba_first_number(usage_payload, &["per5HourPercentage"]));
+    let weekly_percent =
+        alibaba_percentage_points(alibaba_first_number(usage_payload, &["per1WeekPercentage"]));
+    let monthly_percent = alibaba_percentage_points(alibaba_first_number(
+        usage_payload,
+        &["per1MonthPercentage"],
+    ));
+    if five_hour_percent.is_none() && weekly_percent.is_none() && monthly_percent.is_none() {
+        return Err(AlibabaFailure::windows_unavailable());
+    }
+    let plan_code = alibaba_personal_plan_code(subscription_payload);
+    let (five_hour_total, weekly_total, monthly_total) =
+        alibaba_personal_quota_totals(quota_config_payload, &plan_code);
+    let uid = alibaba_first_number(usage_payload, ALIBABA_UID_KEYS)
+        .map(jssemantics::number_to_string)
+        .filter(|text| !text.is_empty())
+        .or_else(|| {
+            let text = alibaba_first_string(usage_payload, ALIBABA_UID_KEYS);
+            (!text.is_empty()).then_some(text)
+        })
+        .or_else(|| {
+            subscription_payload
+                .and_then(|payload| {
+                    alibaba_first_number(payload, ALIBABA_UID_KEYS)
+                        .map(jssemantics::number_to_string)
+                })
+                .filter(|text| !text.is_empty())
+        })
+        .or_else(|| {
+            subscription_payload
+                .map(|payload| alibaba_first_string(payload, ALIBABA_UID_KEYS))
+                .filter(|text| !text.is_empty())
+        })
+        .unwrap_or_default();
+    let plan_name = match plan_code.as_str() {
+        "" => String::from("Personal"),
+        "lite" => String::from("Lite"),
+        "standard" => String::from("Standard"),
+        "pro" => String::from("Pro"),
+        "max" => String::from("Max"),
+        _ => plan_code.clone(),
+    };
+    Ok(AlibabaPersonalUsage {
+        uid,
+        plan_name,
+        five_hour_percent,
+        five_hour_total,
+        five_hour_resets_at: alibaba_first_date(usage_payload, &["per5HourResetTime"]),
+        weekly_percent,
+        weekly_total,
+        weekly_resets_at: alibaba_first_date(usage_payload, &["per1WeekResetTime"]),
+        monthly_percent,
+        monthly_total,
+        monthly_resets_at: alibaba_first_date(usage_payload, &["per1MonthResetTime"]),
+    })
+}
+
+fn alibaba_team_windows(summary: &AlibabaTeamSummary) -> Vec<Value> {
+    if summary.total.is_none() && summary.remaining.is_none() && summary.used.is_none() {
+        return Vec::new();
+    }
+    vec![json!({
+        "productId": "token-plan-team",
+        "kind": "billing",
+        "used": optional_number_json(summary.used),
+        "limit": optional_number_json(summary.total),
+        "remaining": optional_number_json(summary.remaining),
+        "resetsAt": summary.resets_at.as_deref().map_or(Value::Null, |text| Value::String(String::from(text))),
+        "showMeter": summary.total.is_some_and(|total| total > 0.0)
+    })]
+}
+
+fn alibaba_personal_windows(usage: &AlibabaPersonalUsage) -> Vec<Value> {
+    let mut windows = Vec::new();
+    if let Some(percent) = usage.five_hour_percent {
+        windows.push(json!({
+            "productId": "token-plan-personal", "kind": "session", "label": "5-hour",
+            "usedPercent": number_json(percent), "limit": optional_number_json(usage.five_hour_total),
+            "windowMinutes": 300, "resetsAt": usage.five_hour_resets_at.as_deref().map_or(Value::Null, |text| Value::String(String::from(text)))
+        }));
+    }
+    if let Some(percent) = usage.weekly_percent {
+        windows.push(json!({
+            "productId": "token-plan-personal", "kind": "weekly", "label": "Weekly",
+            "usedPercent": number_json(percent), "limit": optional_number_json(usage.weekly_total),
+            "windowMinutes": 10080, "resetsAt": usage.weekly_resets_at.as_deref().map_or(Value::Null, |text| Value::String(String::from(text)))
+        }));
+    }
+    if let Some(percent) = usage.monthly_percent {
+        windows.push(json!({
+            "productId": "token-plan-personal", "kind": "billing",
+            "usedPercent": number_json(percent), "limit": optional_number_json(usage.monthly_total),
+            "windowMinutes": 43200, "resetsAt": usage.monthly_resets_at.as_deref().map_or(Value::Null, |text| Value::String(String::from(text)))
+        }));
+    }
+    windows
+}
+
+fn normalized_alibaba_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed alibaba row must normalize")
+}
+
+fn alibaba_row(
+    status: &str,
+    updated_at: &str,
+    source: &str,
+    variant: &AlibabaVariant,
+    account_key: &str,
+    plan_name: &str,
+    windows: Vec<Value>,
+) -> Value {
+    let mut input = Map::new();
+    input.insert(String::from("provider"), json!("alibaba"));
+    if !account_key.is_empty() {
+        input.insert(String::from("accountKey"), json!(account_key));
+    } else {
+        input.insert(String::from("accountKey"), json!(""));
+    }
+    if !plan_name.is_empty() {
+        input.insert(String::from("accountLabel"), json!(plan_name));
+        input.insert(String::from("planLabel"), json!(plan_name));
+    }
+    input.insert(String::from("source"), json!(source));
+    input.insert(String::from("status"), json!(status));
+    input.insert(String::from("updatedAt"), json!(updated_at));
+    input.insert(String::from("windows"), Value::Array(windows));
+    input.insert(String::from("region"), json!(variant.id));
+    if variant.personal {
+        input.insert(String::from("workspaceKind"), json!("personal"));
+    }
+    normalized_alibaba_row(Value::Object(input))
+}
+
+fn alibaba_url_encode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'*' | b'-' | b'.' | b'_') {
+            out.push(byte as char);
+        } else if byte == b' ' {
+            out.push('+');
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn alibaba_form(pairs: &[(&str, String)]) -> String {
+    pairs
+        .iter()
+        .map(|(key, value)| format!("{}={}", alibaba_url_encode(key), alibaba_url_encode(value)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn alibaba_cookie_value(cookie: &str, name: &str) -> String {
+    for part in cookie.split(';') {
+        let part = trim_js(part);
+        if let Some(value) = part.strip_prefix(&format!("{name}=")) {
+            return trim_js(value).to_string();
+        }
+    }
+    String::new()
+}
+
+fn alibaba_console_headers(
+    cookie: &str,
+    variant: &AlibabaVariant,
+    accept: &str,
+) -> Vec<(&'static str, String)> {
+    let mut headers = vec![
+        ("Accept", String::from(accept)),
+        (
+            "Content-Type",
+            String::from("application/x-www-form-urlencoded"),
+        ),
+        ("Cookie", String::from(cookie)),
+        ("Origin", variant.endpoints.gateway_origin.clone()),
+        ("Referer", format!("{}/", variant.endpoints.gateway_origin)),
+        ("User-Agent", String::from(BROWSER_USER_AGENT)),
+        ("X-Requested-With", String::from("XMLHttpRequest")),
+    ];
+    let csrf = {
+        let login = alibaba_cookie_value(cookie, "login_aliyunid_csrf");
+        if login.is_empty() {
+            alibaba_cookie_value(cookie, "csrf")
+        } else {
+            login
+        }
+    };
+    if !csrf.is_empty() {
+        headers.push(("x-xsrf-token", csrf.clone()));
+        headers.push(("x-csrf-token", csrf));
+    }
+    headers
+}
+
+async fn alibaba_fetch_text(
+    http: &ProbeHttp,
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Option<String>,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<(u16, String), AlibabaFailure> {
+    if context.cancel.is_cancelled() {
+        return Err(AlibabaFailure::unavailable());
+    }
+    let future = async {
+        let response = if method == "POST" {
+            http.send_post_json(url, headers, body.unwrap_or_default(), context)
+                .await
+        } else {
+            http.send_get(url, headers, context).await
+        }
+        .map_err(|_| AlibabaFailure::unavailable())?;
+        let status = response.status().as_u16();
+        let text = ProbeHttp::read_text(response, context)
+            .await
+            .map_err(|_| AlibabaFailure::unavailable())?;
+        Ok((status, text))
+    };
+    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), future)
+        .await
+        .map_err(|_| AlibabaFailure::unavailable())?
+}
+
+fn alibaba_status_for_http(status: u16) -> Result<(), AlibabaFailure> {
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    Err(match status {
+        401 | 403 => AlibabaFailure::unauthorized(),
+        429 => AlibabaFailure::rate_limited(),
+        _ => AlibabaFailure::unavailable(),
+    })
+}
+
+fn alibaba_extract_quoted_after(html: &str, key: &str) -> Option<String> {
+    let start = html.find(key)? + key.len();
+    let rest = &html[start..];
+    let rest = rest.trim_start_matches(js_whitespace);
+    let rest = rest.strip_prefix(':').or_else(|| rest.strip_prefix('='))?;
+    let rest = rest.trim_start_matches(js_whitespace);
+    let rest = rest.strip_prefix('"').or_else(|| rest.strip_prefix('\''))?;
+    let quote = rest.as_bytes().first().copied().unwrap_or(b'"');
+    let _ = quote;
+    let end = rest.find(['"', '\''])?;
+    let value = trim_js(&rest[..end]);
+    (!value.is_empty()).then_some(value.to_string())
+}
+
+fn alibaba_sec_token_from_html(html: &str) -> String {
+    for key in [
+        "\"secToken\"",
+        "\"sec_token\"",
+        "SEC_TOKEN",
+        "sec_token",
+        "secToken",
+    ] {
+        if let Some(token) = alibaba_extract_quoted_after(html, key) {
+            return token;
+        }
+    }
+    String::new()
+}
+
+async fn alibaba_resolve_sec_token(
+    http: &ProbeHttp,
+    cookie: &str,
+    variant: &AlibabaVariant,
+    context: &ProbeContext,
+) -> Result<String, AlibabaFailure> {
+    if context.cancel.is_cancelled() {
+        return Err(AlibabaFailure::unavailable());
+    }
+    let dashboard = format!(
+        "{}{}",
+        variant.endpoints.gateway_origin, variant.dashboard_path
+    );
+    let dashboard_headers = vec![
+        (
+            "Accept",
+            String::from("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+        ),
+        ("Accept-Language", String::from("zh-CN,zh;q=0.9,en;q=0.8")),
+        ("Cookie", String::from(cookie)),
+        ("Referer", format!("{}/", variant.endpoints.gateway_origin)),
+        ("User-Agent", String::from(BROWSER_USER_AGENT)),
+        ("Sec-Fetch-Site", String::from("same-origin")),
+        ("Sec-Fetch-Mode", String::from("navigate")),
+        ("Sec-Fetch-Dest", String::from("document")),
+    ];
+    if let Ok((status, text)) = alibaba_fetch_text(
+        http,
+        "GET",
+        &dashboard,
+        &dashboard_headers,
+        None,
+        context,
+        ALIBABA_SEC_TOKEN_TIMEOUT_MS,
+    )
+    .await
+        && (200..300).contains(&status)
+    {
+        let token = alibaba_sec_token_from_html(&text);
+        if !token.is_empty() {
+            return Ok(token);
+        }
+    }
+    if context.cancel.is_cancelled() {
+        return Err(AlibabaFailure::unavailable());
+    }
+    let info_url = format!("{}/tool/user/info.json", variant.endpoints.gateway_origin);
+    let info_headers = vec![
+        ("Accept", String::from("application/json, text/plain, */*")),
+        ("Cookie", String::from(cookie)),
+        ("Referer", format!("{}/", variant.endpoints.gateway_origin)),
+        ("User-Agent", String::from(BROWSER_USER_AGENT)),
+    ];
+    if let Ok((status, text)) = alibaba_fetch_text(
+        http,
+        "GET",
+        &info_url,
+        &info_headers,
+        None,
+        context,
+        ALIBABA_SEC_TOKEN_TIMEOUT_MS,
+    )
+    .await
+        && (200..300).contains(&status)
+        && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+    {
+        let expanded = expand_alibaba_embedded_json(&parsed);
+        let token = alibaba_first_string(&expanded, &["secToken", "sec_token"]);
+        if !token.is_empty() {
+            return Ok(token);
+        }
+    }
+    Ok(alibaba_cookie_value(cookie, "sec_token"))
+}
+
+fn alibaba_team_summary_url(variant: &AlibabaVariant) -> String {
+    format!(
+        "{}/data/api.json?action={}&product={}&_tag=",
+        variant.endpoints.quota_origin,
+        ALIBABA_SUBSCRIPTION_SUMMARY_ACTION,
+        ALIBABA_BSS_SERVICE_CODE
+    )
+}
+
+fn alibaba_personal_api_url(variant: &AlibabaVariant, api: &str) -> String {
+    let query = alibaba_form(&[
+        ("action", String::from(variant.personal_api_action)),
+        ("product", String::from(ALIBABA_PERSONAL_CONSOLE_PRODUCT)),
+        ("api", String::from(api)),
+        ("_v", String::from("undefined")),
+    ]);
+    format!("{}/data/api.json?{query}", variant.endpoints.quota_origin)
+}
+
+async fn alibaba_fetch_team_summary(
+    http: &ProbeHttp,
+    cookie: &str,
+    variant: &AlibabaVariant,
+    sec_token: &str,
+    context: &ProbeContext,
+) -> Result<Value, AlibabaFailure> {
+    let params =
+        serde_json::to_string(&json!({"ProductCode": variant.product_code})).unwrap_or_default();
+    let mut pairs = vec![
+        ("product", String::from(ALIBABA_BSS_SERVICE_CODE)),
+        ("action", String::from(ALIBABA_SUBSCRIPTION_SUMMARY_ACTION)),
+        ("params", params),
+        ("region", String::from(variant.region_id)),
+    ];
+    if !sec_token.is_empty() {
+        pairs.push(("sec_token", String::from(sec_token)));
+    }
+    let headers = alibaba_console_headers(cookie, variant, "*/*");
+    let (status, text) = alibaba_fetch_text(
+        http,
+        "POST",
+        &alibaba_team_summary_url(variant),
+        &headers,
+        Some(alibaba_form(&pairs)),
+        context,
+        ALIBABA_FETCH_TIMEOUT_MS,
+    )
+    .await?;
+    alibaba_status_for_http(status)?;
+    parse_alibaba_console_body(&text)
+}
+
+fn alibaba_personal_request_body(
+    variant: &AlibabaVariant,
+    cookie: &str,
+    api: &str,
+    sec_token: &str,
+    data_params: Value,
+) -> String {
+    let mut cornerstone = Map::new();
+    cornerstone.insert(String::from("feTraceId"), json!(crate::random::uuid_v4()));
+    cornerstone.insert(
+        String::from("feURL"),
+        json!(format!(
+            "{}{}",
+            variant.endpoints.gateway_origin, variant.dashboard_path
+        )),
+    );
+    cornerstone.insert(String::from("protocol"), json!("V2"));
+    cornerstone.insert(String::from("console"), json!("ONE_CONSOLE"));
+    cornerstone.insert(String::from("productCode"), json!("p_efm"));
+    cornerstone.insert(String::from("switchUserType"), json!(3));
+    cornerstone.insert(
+        String::from("domain"),
+        json!(
+            variant
+                .endpoints
+                .gateway_origin
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .split('/')
+                .next()
+                .unwrap_or_default()
+        ),
+    );
+    cornerstone.insert(
+        String::from("consoleSite"),
+        json!(variant.personal_console_site),
+    );
+    cornerstone.insert(String::from("userNickName"), json!(""));
+    cornerstone.insert(String::from("userPrincipalName"), json!(""));
+    cornerstone.insert(String::from("xsp_lang"), json!("en-US"));
+    let anonymous = alibaba_cookie_value(cookie, "cna");
+    if !anonymous.is_empty() {
+        cornerstone.insert(String::from("X-Anonymous-Id"), json!(anonymous));
+    }
+    let mut data = data_params.as_object().cloned().unwrap_or_default();
+    data.insert(String::from("cornerstoneParam"), Value::Object(cornerstone));
+    let params = serde_json::to_string(&json!({
+        "Api": api,
+        "V": "1.0",
+        "Data": Value::Object(data)
+    }))
+    .unwrap_or_default();
+    let mut pairs = vec![
+        ("product", String::from(ALIBABA_PERSONAL_CONSOLE_PRODUCT)),
+        ("action", String::from(variant.personal_api_action)),
+        ("region", String::from(variant.region_id)),
+        ("language", String::from("en-US")),
+        ("params", params),
+    ];
+    if !sec_token.is_empty() {
+        pairs.push(("sec_token", String::from(sec_token)));
+    }
+    alibaba_form(&pairs)
+}
+
+async fn alibaba_fetch_personal_api(
+    http: &ProbeHttp,
+    cookie: &str,
+    variant: &AlibabaVariant,
+    api: &str,
+    sec_token: &str,
+    data_params: Value,
+    context: &ProbeContext,
+) -> Result<Value, AlibabaFailure> {
+    let headers = alibaba_console_headers(cookie, variant, "application/json, text/plain, */*");
+    let body = alibaba_personal_request_body(variant, cookie, api, sec_token, data_params);
+    let (status, text) = alibaba_fetch_text(
+        http,
+        "POST",
+        &alibaba_personal_api_url(variant, api),
+        &headers,
+        Some(body),
+        context,
+        ALIBABA_FETCH_TIMEOUT_MS,
+    )
+    .await?;
+    alibaba_status_for_http(status)?;
+    parse_alibaba_console_body(&text)
+}
+
+async fn alibaba_fetch_optional_personal_api(
+    http: &ProbeHttp,
+    cookie: &str,
+    variant: &AlibabaVariant,
+    api: &str,
+    sec_token: &str,
+    data_params: Value,
+    context: &ProbeContext,
+) -> Option<Value> {
+    if context.cancel.is_cancelled() {
+        return None;
+    }
+    alibaba_fetch_personal_api(http, cookie, variant, api, sec_token, data_params, context)
+        .await
+        .ok()
+}
+
+async fn alibaba_fetch_personal_usage(
+    http: &ProbeHttp,
+    cookie: &str,
+    variant: &AlibabaVariant,
+    sec_token: &str,
+    context: &ProbeContext,
+) -> Result<AlibabaPersonalUsage, AlibabaFailure> {
+    let subscription = alibaba_fetch_optional_personal_api(
+        http,
+        cookie,
+        variant,
+        ALIBABA_PERSONAL_SUBSCRIPTION_API,
+        sec_token,
+        json!({"commodityCode": variant.product_code}),
+        context,
+    )
+    .await;
+    let quota_config = alibaba_fetch_optional_personal_api(
+        http,
+        cookie,
+        variant,
+        ALIBABA_PERSONAL_QUOTA_CONFIG_API,
+        sec_token,
+        json!({}),
+        context,
+    )
+    .await;
+    let mut last_windows_failure = false;
+    for attempt in 0..3 {
+        if context.cancel.is_cancelled() {
+            return Err(AlibabaFailure::unavailable());
+        }
+        if attempt > 0 {
+            tokio::select! {
+                () = context.cancel.cancelled() => return Err(AlibabaFailure::unavailable()),
+                () = tokio::time::sleep(std::time::Duration::from_millis(400)) => {}
+            }
+        }
+        match alibaba_fetch_personal_api(
+            http,
+            cookie,
+            variant,
+            ALIBABA_PERSONAL_USAGE_API,
+            sec_token,
+            json!({}),
+            context,
+        )
+        .await
+        {
+            Ok(usage) => {
+                return parse_alibaba_personal_usage(
+                    &usage,
+                    subscription.as_ref(),
+                    quota_config.as_ref(),
+                );
+            }
+            Err(error) if error.status == "windowsUnavailable" => last_windows_failure = true,
+            Err(error) => return Err(error),
+        }
+    }
+    let _ = last_windows_failure;
+    Err(AlibabaFailure::unavailable())
+}
+
+fn validate_alibaba_personal_cli_usage(value: &Value) -> Result<(), AlibabaFailure> {
+    match value {
+        Value::Object(object) => {
+            for (key, nested) in object {
+                let lower = key.to_ascii_lowercase();
+                let percentage_key = [
+                    "per5hourpercentage",
+                    "per1weekpercentage",
+                    "per1monthpercentage",
+                ]
+                .contains(&lower.as_str());
+                let reset_key = [
+                    "per5hourresettime",
+                    "per1weekresettime",
+                    "per1monthresettime",
+                ]
+                .contains(&lower.as_str());
+                if percentage_key
+                    && !nested.is_null()
+                    && nested
+                        .as_f64()
+                        .is_none_or(|number| !number.is_finite() || !(0.0..=1.0).contains(&number))
+                {
+                    return Err(AlibabaFailure::unavailable());
+                }
+                if reset_key
+                    && !nested.is_null()
+                    && nested
+                        .as_f64()
+                        .is_none_or(|number| !number.is_finite() || number < 0.0)
+                {
+                    return Err(AlibabaFailure::unavailable());
+                }
+                validate_alibaba_personal_cli_usage(nested)?;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                validate_alibaba_personal_cli_usage(item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn alibaba_cli_environment(
+    env: &HashMap<String, String>,
+    variant: &AlibabaVariant,
+) -> HashMap<String, String> {
+    const ALLOWED: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "SystemRoot",
+        "XDG_CONFIG_HOME",
+        "BAILIAN_CONFIG_DIR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ];
+    let mut out = HashMap::new();
+    for key in ALLOWED {
+        if let Some(value) = env.get(*key) {
+            out.insert(String::from(*key), value.clone());
+        }
+    }
+    out.insert(String::from("NO_UPDATE_NOTIFIER"), String::from("1"));
+    out.insert(String::from("DO_NOT_TRACK"), String::from("1"));
+    if let Some(path) = env.get("Path") {
+        out.entry(String::from("PATH"))
+            .or_insert_with(|| path.clone());
+    }
+    if !variant.personal {
+        let base = if variant.id == "intl" {
+            "https://dashscope-intl.aliyuncs.com"
+        } else {
+            "https://dashscope.aliyuncs.com"
+        };
+        out.insert(String::from("BAILIAN_BASE_URL"), String::from(base));
+        out.insert(String::from("DASHSCOPE_BASE_URL"), String::from(base));
+    }
+    out
+}
+
+#[cfg(unix)]
+fn alibaba_executable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.is_file()
+        && std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn alibaba_executable(path: &std::path::Path) -> bool {
+    path.is_file()
+}
+
+fn existing_bailian_cli(env: &HashMap<String, String>) -> Option<std::path::PathBuf> {
+    let windows = cfg!(windows);
+    let path_text = env
+        .get("PATH")
+        .or_else(|| env.get("Path"))
+        .cloned()
+        .unwrap_or_default();
+    let mut dirs: Vec<std::path::PathBuf> = path_text
+        .split(if windows { ';' } else { ':' })
+        .filter(|part| !part.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .collect();
+    if let Some(home) = env.get("HOME").or_else(|| env.get("USERPROFILE")) {
+        dirs.push(std::path::Path::new(home).join(".local").join("bin"));
+    }
+    if !windows {
+        dirs.push(std::path::PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(std::path::PathBuf::from("/usr/local/bin"));
+        dirs.push(std::path::PathBuf::from("/usr/bin"));
+    }
+    let name = if windows { "bl.exe" } else { "bl" };
+    for dir in dirs.into_iter().filter(|dir| dir.is_absolute()) {
+        let binary = dir.join(name);
+        if alibaba_executable(&binary) {
+            return Some(binary);
+        }
+        if windows {
+            let entry = dir
+                .join("node_modules")
+                .join("bailian-cli")
+                .join("dist")
+                .join("bailian.mjs");
+            if dir.join("bl.cmd").is_file() && entry.is_file() {
+                return Some(entry);
+            }
+        }
+    }
+    None
+}
+
+async fn run_bailian_cli(
+    command: &std::path::Path,
+    args: &[String],
+    child_env: &HashMap<String, String>,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<String, AlibabaFailure> {
+    use tokio::io::AsyncReadExt;
+    if context.cancel.is_cancelled() {
+        return Err(AlibabaFailure::unavailable());
+    }
+    let mut builder = tokio::process::Command::new(command);
+    builder
+        .args(args)
+        .env_clear()
+        .envs(child_env.iter())
+        .current_dir(std::env::temp_dir())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let mut child = builder.spawn().map_err(|_| AlibabaFailure::unavailable())?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let read_stdout = tokio::spawn(async move {
+        let mut output = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match stdout.read(&mut buf).await {
+                Ok(0) => return Ok::<Vec<u8>, std::io::Error>(output),
+                Ok(n) => {
+                    if output.len() + n > 64 * 1024 {
+                        return Err(std::io::Error::other("maxBuffer"));
+                    }
+                    output.extend_from_slice(&buf[..n]);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    });
+    enum Exit {
+        Finished(std::io::Result<std::process::ExitStatus>),
+        Timeout,
+        Cancelled,
+    }
+    let timeout = tokio::time::sleep(std::time::Duration::from_millis(timeout_ms));
+    tokio::pin!(timeout);
+    let exit = tokio::select! {
+        result = child.wait() => Exit::Finished(result),
+        _ = &mut timeout => Exit::Timeout,
+        () = context.cancel.cancelled() => Exit::Cancelled,
+    };
+    if !matches!(exit, Exit::Finished(_)) {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    let stdout = read_stdout
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("join")));
+    if matches!(exit, Exit::Cancelled | Exit::Timeout) {
+        return Err(AlibabaFailure::unavailable());
+    }
+    let stdout = stdout.map_err(|_| AlibabaFailure::unavailable())?;
+    match exit {
+        Exit::Finished(Ok(status)) if status.success() => {
+            String::from_utf8(stdout).map_err(|_| AlibabaFailure::unavailable())
+        }
+        Exit::Finished(Ok(status)) if status.code() == Some(3) => Err(AlibabaFailure {
+            status: "notConfigured",
+        }),
+        _ => Err(AlibabaFailure::unavailable()),
+    }
+}
+
+struct AlibabaCliResult {
+    usage_text: Option<String>,
+    team: Option<AlibabaTeamSummary>,
+}
+
+async fn fetch_bailian_cli(
+    variant: &AlibabaVariant,
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+) -> Result<Option<AlibabaCliResult>, AlibabaFailure> {
+    let Some(command) = existing_bailian_cli(env) else {
+        return Ok(None);
+    };
+    let child_env = alibaba_cli_environment(env, variant);
+    let delimiter = if cfg!(windows) { ';' } else { ':' };
+    let mut absolute: Vec<String> = child_env
+        .get("PATH")
+        .cloned()
+        .unwrap_or_default()
+        .split(delimiter)
+        .filter(|part| std::path::Path::new(part).is_absolute())
+        .map(String::from)
+        .collect();
+    if absolute.is_empty() {
+        absolute.push(
+            command
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("/"))
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    let mut child_env = child_env;
+    child_env.insert(String::from("PATH"), absolute.join(&delimiter.to_string()));
+    if let Some(config_dir) = child_env.get("BAILIAN_CONFIG_DIR").cloned()
+        && !std::path::Path::new(&config_dir).is_absolute()
+    {
+        child_env.insert(
+            String::from("BAILIAN_CONFIG_DIR"),
+            std::env::current_dir()
+                .unwrap_or_else(|_| std::env::temp_dir())
+                .join(config_dir)
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    let command_dir = command
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("/"));
+    if !cfg!(windows)
+        && !child_env.get("PATH").is_some_and(|path| {
+            path.split(delimiter)
+                .any(|dir| dir == command_dir.to_string_lossy())
+        })
+        && alibaba_executable(&command_dir.join("node"))
+    {
+        let path = child_env.get("PATH").cloned().unwrap_or_default();
+        child_env.insert(
+            String::from("PATH"),
+            if path.is_empty() {
+                command_dir.to_string_lossy().into_owned()
+            } else {
+                format!("{path}{delimiter}{}", command_dir.to_string_lossy())
+            },
+        );
+    }
+    let started = tokio::time::Instant::now();
+    if variant.personal {
+        let args = vec![
+            "console".into(),
+            "call".into(),
+            "--api".into(),
+            String::from(ALIBABA_PERSONAL_USAGE_API),
+            "--data".into(),
+            "{}".into(),
+            "--console-region".into(),
+            String::from(variant.region_id),
+            "--console-site".into(),
+            if variant.id == "cn-personal" {
+                "domestic".into()
+            } else {
+                "international".into()
+            },
+            "--output".into(),
+            "json".into(),
+        ];
+        let elapsed = started.elapsed().as_millis() as u64;
+        let cli_remaining = ALIBABA_CLI_TIMEOUT_MS.saturating_sub(elapsed).max(1);
+        let usage_text =
+            run_bailian_cli(&command, &args, &child_env, context, cli_remaining).await?;
+        return Ok(Some(AlibabaCliResult {
+            usage_text: Some(usage_text),
+            team: None,
+        }));
+    }
+    let now_ms = wall_now_ms();
+    let mut seats = HashSet::new();
+    let mut ends = HashSet::new();
+    let mut expected_total: Option<i64> = None;
+    let mut active_seats = 0i64;
+    let mut total: f64 = 0.0;
+    let mut remaining: f64 = 0.0;
+    for page_no in 1..=(ALIBABA_MAX_SEATS / ALIBABA_PAGE_SIZE) {
+        let args = vec![
+            "token-plan".into(),
+            "list-seats".into(),
+            "--page-no".into(),
+            page_no.to_string(),
+            "--page-size".into(),
+            ALIBABA_PAGE_SIZE.to_string(),
+            "--output".into(),
+            "json".into(),
+        ];
+        let elapsed = started.elapsed().as_millis() as u64;
+        let cli_remaining = ALIBABA_CLI_TIMEOUT_MS.saturating_sub(elapsed).max(1);
+        let text = run_bailian_cli(&command, &args, &child_env, context, cli_remaining).await?;
+        let page: Value = serde_json::from_str(&text).map_err(|_| AlibabaFailure::unavailable())?;
+        let data = page
+            .get("Data")
+            .filter(|_| page.get("Success") == Some(&Value::Bool(true)))
+            .and_then(Value::as_object)
+            .ok_or_else(AlibabaFailure::unavailable)?;
+        let items = data
+            .get("Items")
+            .and_then(Value::as_array)
+            .ok_or_else(AlibabaFailure::unavailable)?;
+        let total_count = data
+            .get("Total")
+            .and_then(Value::as_i64)
+            .filter(|n| *n >= 0 && *n <= ALIBABA_MAX_SEATS)
+            .ok_or_else(AlibabaFailure::unavailable)?;
+        if data.get("PageNo").and_then(Value::as_i64) != Some(page_no)
+            || data.get("PageSize").and_then(Value::as_i64) != Some(ALIBABA_PAGE_SIZE)
+            || items.len() as i64 > ALIBABA_PAGE_SIZE
+            || expected_total.is_some_and(|previous| previous != total_count)
+        {
+            return Err(AlibabaFailure::unavailable());
+        }
+        expected_total = Some(total_count);
+        for seat in items {
+            let seat_id = seat
+                .get("SeatId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(AlibabaFailure::unavailable)?;
+            if !seats.insert(String::from(seat_id)) {
+                return Err(AlibabaFailure::unavailable());
+            }
+            let Some(status) = seat.get("Status").and_then(Value::as_str) else {
+                return Err(AlibabaFailure::unavailable());
+            };
+            if status != "NORMAL" {
+                continue;
+            }
+            let start = seat.get("StartTime").and_then(Value::as_f64).unwrap_or(0.0);
+            let end = seat.get("EndTime").and_then(Value::as_f64).unwrap_or(0.0);
+            if start <= 0.0 || end <= start {
+                return Err(AlibabaFailure::unavailable());
+            }
+            if now_ms < start || now_ms >= end {
+                continue;
+            }
+            active_seats += 1;
+            let equities = seat
+                .get("EquityList")
+                .and_then(Value::as_array)
+                .ok_or_else(AlibabaFailure::unavailable)?;
+            let credits: Vec<&Value> = equities
+                .iter()
+                .filter(|equity| {
+                    equity.get("EquityType").and_then(Value::as_str) == Some("CREDITS")
+                })
+                .collect();
+            if credits.len() != 1 {
+                return Err(AlibabaFailure::unavailable());
+            }
+            let equity = credits[0];
+            let cycle_start = equity
+                .get("CycleStartTime")
+                .and_then(Value::as_f64)
+                .unwrap_or(-1.0);
+            let cycle_end = equity
+                .get("CycleEndTime")
+                .and_then(Value::as_f64)
+                .unwrap_or(-1.0);
+            let limit = equity
+                .get("CycleTotalValue")
+                .and_then(Value::as_f64)
+                .unwrap_or(-1.0);
+            let left = equity
+                .get("CycleSurplusValue")
+                .and_then(Value::as_f64)
+                .unwrap_or(-1.0);
+            if cycle_start <= 0.0
+                || cycle_start > now_ms
+                || cycle_end <= now_ms
+                || limit < 0.0
+                || left < 0.0
+                || left > limit
+            {
+                return Err(AlibabaFailure::unavailable());
+            }
+            total += limit;
+            remaining += left;
+            ends.insert(cycle_end.trunc() as i64);
+        }
+        if seats.len() as i64 > total_count {
+            return Err(AlibabaFailure::unavailable());
+        }
+        if seats.len() as i64 == total_count {
+            if active_seats == 0 {
+                return Ok(Some(AlibabaCliResult {
+                    usage_text: None,
+                    team: Some(AlibabaTeamSummary {
+                        uid: String::new(),
+                        plan_name: String::from("Token Plan"),
+                        used: None,
+                        total: None,
+                        remaining: None,
+                        resets_at: None,
+                    }),
+                }));
+            }
+            if total <= 0.0 || !total.is_finite() || !remaining.is_finite() {
+                return Err(AlibabaFailure::unavailable());
+            }
+            return Ok(Some(AlibabaCliResult {
+                usage_text: None,
+                team: Some(AlibabaTeamSummary {
+                    uid: String::new(),
+                    plan_name: String::from("Token Plan"),
+                    used: Some(total - remaining),
+                    total: Some(total),
+                    remaining: Some(remaining),
+                    resets_at: if ends.len() == 1 {
+                        ends.iter()
+                            .next()
+                            .map(|end| crate::runtime::iso_from_ms(*end))
+                    } else {
+                        None
+                    },
+                }),
+            }));
+        }
+        if items.len() as i64 != ALIBABA_PAGE_SIZE {
+            return Err(AlibabaFailure::unavailable());
+        }
+    }
+    Err(AlibabaFailure::unavailable())
+}
+
+async fn fetch_alibaba(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    endpoints: AlibabaEndpoints,
+) -> ProbeOutcome {
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
+    let variant = alibaba_variant(&request.config, &env, &endpoints);
+    let cookie = alibaba_cookie(&request.config, &env);
+    if context.cancel.is_cancelled() {
+        return ProbeOutcome::Rows(vec![alibaba_row(
+            "unavailable",
+            &updated_at,
+            "web",
+            &variant,
+            "",
+            "",
+            Vec::new(),
+        )]);
+    }
+    let cli_result = fetch_bailian_cli(&variant, &env, &context).await;
+    match cli_result {
+        Ok(Some(result)) => {
+            if variant.personal {
+                let text = result.usage_text.unwrap_or_default();
+                let outcome = parse_alibaba_console_body(&text).and_then(|payload| {
+                    validate_alibaba_personal_cli_usage(&payload)?;
+                    parse_alibaba_personal_usage(&payload, None, None)
+                });
+                return match outcome {
+                    Ok(usage) => {
+                        let key = if usage.uid.is_empty() {
+                            String::new()
+                        } else {
+                            hash_key(&["alibaba", &usage.uid])
+                        };
+                        ProbeOutcome::Rows(vec![alibaba_row(
+                            "ok",
+                            &updated_at,
+                            "cli",
+                            &variant,
+                            &key,
+                            &usage.plan_name,
+                            alibaba_personal_windows(&usage),
+                        )])
+                    }
+                    Err(error) => ProbeOutcome::Rows(vec![alibaba_row(
+                        if error.status == "windowsUnavailable" {
+                            "unavailable"
+                        } else {
+                            error.status
+                        },
+                        &updated_at,
+                        "cli",
+                        &variant,
+                        "",
+                        "",
+                        Vec::new(),
+                    )]),
+                };
+            }
+            let summary = result.team.expect("team cli result");
+            let key = if summary.uid.is_empty() {
+                String::new()
+            } else {
+                hash_key(&["alibaba", &summary.uid])
+            };
+            return ProbeOutcome::Rows(vec![alibaba_row(
+                "ok",
+                &updated_at,
+                "cli",
+                &variant,
+                &key,
+                &summary.plan_name,
+                alibaba_team_windows(&summary),
+            )]);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            if cookie.is_empty() {
+                return ProbeOutcome::Rows(vec![alibaba_row(
+                    error.status,
+                    &updated_at,
+                    "cli",
+                    &variant,
+                    "",
+                    "",
+                    Vec::new(),
+                )]);
+            }
+        }
+    }
+    if cookie.is_empty() {
+        return ProbeOutcome::Rows(vec![alibaba_row(
+            "notConfigured",
+            &updated_at,
+            "web",
+            &variant,
+            "",
+            "",
+            Vec::new(),
+        )]);
+    }
+    let outcome = async {
+        let sec_token = alibaba_resolve_sec_token(&http, &cookie, &variant, &context).await?;
+        if variant.personal {
+            let usage =
+                alibaba_fetch_personal_usage(&http, &cookie, &variant, &sec_token, &context)
+                    .await?;
+            Ok::<_, AlibabaFailure>((None, usage))
+        } else {
+            let payload =
+                alibaba_fetch_team_summary(&http, &cookie, &variant, &sec_token, &context).await?;
+            let summary = parse_alibaba_team_summary(&payload)?;
+            Ok((
+                Some(summary),
+                AlibabaPersonalUsage {
+                    uid: String::new(),
+                    plan_name: String::new(),
+                    five_hour_percent: None,
+                    five_hour_total: None,
+                    five_hour_resets_at: None,
+                    weekly_percent: None,
+                    weekly_total: None,
+                    weekly_resets_at: None,
+                    monthly_percent: None,
+                    monthly_total: None,
+                    monthly_resets_at: None,
+                },
+            ))
+        }
+    }
+    .await;
+    match outcome {
+        Ok((Some(summary), _)) => {
+            let key = if summary.uid.is_empty() {
+                String::new()
+            } else {
+                hash_key(&["alibaba", &summary.uid])
+            };
+            ProbeOutcome::Rows(vec![alibaba_row(
+                "ok",
+                &updated_at,
+                "web",
+                &variant,
+                &key,
+                &summary.plan_name,
+                alibaba_team_windows(&summary),
+            )])
+        }
+        Ok((None, usage)) => {
+            let key = if usage.uid.is_empty() {
+                String::new()
+            } else {
+                hash_key(&["alibaba", &usage.uid])
+            };
+            ProbeOutcome::Rows(vec![alibaba_row(
+                "ok",
+                &updated_at,
+                "web",
+                &variant,
+                &key,
+                &usage.plan_name,
+                alibaba_personal_windows(&usage),
+            )])
+        }
+        Err(error) => ProbeOutcome::Rows(vec![alibaba_row(
+            if error.status == "windowsUnavailable" {
+                "unavailable"
+            } else {
+                error.status
+            },
+            &updated_at,
+            "web",
+            &variant,
+            "",
+            "",
+            Vec::new(),
+        )]),
+    }
+}
+
+/// Endpoint-injectable construction used by the local HTTP fixture tests.
+/// Production uses the constants above; this is not a user-facing override.
+pub fn alibaba_registry(
+    env: HashMap<String, String>,
+    endpoints: AlibabaEndpoints,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_follow_redirect();
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let endpoints = endpoints.clone();
+        Box::pin(async move { fetch_alibaba(request, context, env, http, endpoints).await })
+    });
+    registry_from_fetchers(vec![("alibaba", fetcher)])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -29962,6 +32037,7 @@ mod tests {
         assert!(registry("opencode").is_some());
         assert!(registry("grok").is_some());
         assert!(registry("zai").is_some());
+        assert!(registry("alibaba").is_some());
         assert!(registry("claude").is_none());
     }
 }

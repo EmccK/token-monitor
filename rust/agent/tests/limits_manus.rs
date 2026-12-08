@@ -613,7 +613,6 @@ fn production_registry_dispatches_manus_and_unported_stay_missing() {
     let registry = production_registry();
     assert!(registry("manus").is_some(), "manus must be registered");
     for provider in [
-        "alibaba",
         "antigravity",
         "claude",
         "codex",
