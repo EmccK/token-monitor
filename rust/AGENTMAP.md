@@ -2,75 +2,344 @@
 
 **目标**: 最终产出纯 Rust headless agent,替代 `node src/agent/agent.js`;CLI flags、env vars、wire payload、持久化文件与外部副作用在受控夹具环境下字节级一致。本地图是 agent 专用;hub 移植的已完成状态仍以 [MAP.md](MAP.md) 为准。
 
-## 范围事实(2026-11-27 静态闭包)
+## 范围事实(2026-12-09 全量审计)
 
-- `src/agent/agent.js` 本地 require 闭包:**266 文件 / 64782 行**。
-- 其中 `src/shared/providers/` 171 文件,是最大面积;`src/shared/collector.js` 单文件 3928 行,`src/shared/usage.js` 2479 行,limits/provider 网络层数千行。
-- hub 阶段已有可复用 crate:`usage`、`history`、`client-health`、`hub-protocol`、`fixed-range-sync`、`fixed-range-uploads`、`sync-content`、`session-live`、`limits-core` 等。它们是同一批 shared JS 模块的 byte 级移植,不代表 collector/runtime 已完成。
+- `src/agent/agent.js` 本地 require 闭包:**267 文件 / 65245 行**（含 `package.json` 元数据）。下表逐个模块列出 Rust 对应位置与状态。
+- 状态含义：`done` 表示该文件的 headless 可达合约已按现有证据移植；`partial` 表示仍有明确缺口；`missing` 表示尚无对应实现；`非 headless 可达` 只对能由 JS 入口证明 headless agent 不会执行的面使用。
+- 最大剩余面积不再是 collector 主体或上传 wire：它们已经成体系；剩余集中在四个 limits provider（Claude、Codex、Antigravity、Typesafe）、account-slot 通用边界、Claude session activity、Codex local usage、WSL/Windows 进程面与端到端对照 harness。
 - `tokscale` 扫描器本身已是 Rust 二进制;agent 移植的边界是编排、归一化、状态、持久化、上传与 OS 集成,不重写 tokscale 扫描器。
 
-## 阶段路线
+## 非 headless 可达证据
+
+- **E1 控制面**:`src/agent/agent.js` 只调用 `runAgent`/`runAgentOnce`；`src/shared/usage/deviceRuntime.js` 的 `reconfigureUsage`、`reconfigureLimits`、`clearLimits`、`refreshClient`、`setCodexDotsVisible`、`getDiagnostics` 没有 headless CLI/IPC caller。因此这些导出及 manual force 不属于 headless 合约。
+- **E2 session activity polling**:`src/agent/runtime.js` 构造 runtime 时显式 `sessionActivityPolling:false`。scheduler、activity watch source、long-polling patch lane 不运行；但 `collectUsageOnce` 每次扫描末尾仍同步执行 `refreshSessionActivity`，所以 Claude/Codex adapter 与 pre-token T3 enrichment 是 headless 可达。
+- **E3 custom scan paths**:`src/agent/agent.js` 的 `usageOptions` 不读 settings，也不传 `customScanPaths`；normalize/fingerprint helper 可在 Rust 复用，用户自定义 scan root 配置面不是 headless 合约。
+- **E4 visible diagnostics**:`visibleDiagnosticRoots` 只在 `collector.js` re-export，headless agent 无调用者；diagnostics/status/health 的 stat-only probe 本身是可达的并已移植。
+- **E5 settings/account slots**:`src/agent/agent.js` 的 `limitsOptions` 只传布尔/字符串 env 派生值，不读 Electron settings store；settings migration、credential storePath 编辑面不是 headless 合约，但 credential 文件低级原子读写和 provider 自己声明的文件/Keychain/WinCred 合约是可达的。
+- **E6 Reasonix native/sessionDetail**:`collectUsageOnce` 只有 `options.reasonixNativeSessionsEnabled === true` 才扫描 Reasonix native sessions，`src/agent/agent.js` 从不设置该选项；`sessionDetailResolver`/worker 也不在 agent require 闭包内。因此 Reasonix native row 生成与 sessionDetail 全量 replay 不是 headless 可达；watch policy 中 Reasonix source root 的静态路径仍可达并已覆盖。
+
+## 阶段路线（按当前事实重写）
 
 | 阶段 | 内容 | 出口标准 | 状态 |
 | --- | --- | --- | --- |
 | A0 | 移植决策、依赖闭包、单元波次 | ADR-013 + 本地图 | done |
-| A1 | 配置与客户端身份叶子单元 | clientCatalog/clientTracking/clientIdentitySplits/tokscaleClientMapping 过 gate | done (2026-11-27) |
-| A2 | collector 纯函数切片 | tokscale capabilities/config、watch policy、client sources、period/window/calendar helper 过 gate | open |
-| A3 | usage-only `--once` 骨架 | Rust shell 能调用 tokscale、组 wire summary、dry-run/POST;受控夹具对照 | open |
-| A4 | runtime 状态编排 | orderedSink/deviceState/deviceRuntime、错误路径、flush/stop 语义 | in-progress（headless 发布编排第一切片已落地） |
-| A5 | 持久化与归档 | session/daily archive、anchor、cold start、strict failure 语义 | open |
-| A6 | watch 与常驻进程 | watcherHost/fileWatcher/watchPolicy、3-5s 更新契约、interval fallback | open |
-| A7 | syncPayload 与 titleSync | 上传分页/delta/content、title 协商/撤销/清理 journal | done (2026-11-29) |
-| A8 | limits runtime 与 providers | 调度/并发/退避/凭据;37+ provider 按目录分批 | in-progress(runtime 核心与异步可取消 probe seam 已移植,provider registry 已按 id 分派,OpenRouter、OpenDesign、ZaiTeam、Zed、Notion、Trae、Command Code、StepFun、Mistral、Qoder、WorkBuddy、Kimi、Muse、Copilot、Devin、DeepSeek、Ollama、Kiro、Factory、Hark、Manus、Cline、Third-party APIs、Cursor、Volcengine、OpenCode、Grok、Z.ai、Alibaba Cloud、Xiaomi MiMo 与 MiniMax 三十一个 headless lane 已接,未移植 provider 仍 missing-fetcher notConfigured) |
-| A9 | OS/WSL/跨平台 | macOS/Linux/Windows、WSL、进程优先级、SQLite/文件系统边缘 | open |
+| A1 | 配置与客户端身份叶子单元 | clientCatalog/clientTracking/clientIdentitySplits/tokscaleClientMapping 过 gate | done |
+| A2 | collector 纯函数切片与 collector 主体 | scan/capability/history/native range/anchor/health/watch 组合接入 | partial（WSL、Windows process/priority、custom scan input、未知 client `--help` probe 未关闭） |
+| A3 | usage-only `--once` 骨架 | Rust shell 调 tokscale、组 wire summary、dry-run/POST | done（既有 smoke/集成测试；最终仍需 Node-vs-Rust harness 复核） |
+| A4 | runtime 状态编排 | orderedSink/deviceState/deviceRuntime、错误路径、flush/stop | done（headless 可达面） |
+| A5 | 持久化与归档 | session/daily archive、anchor、cold start、strict failure | done（headless 可达面） |
+| A6 | watch 与常驻进程 | watcherHost/fileWatcher/watchPolicy、3-5s 更新契约、interval fallback | done（headless 可达面；平台边缘并入 A9） |
+| A7 | syncPayload 与 titleSync | 上传分页/delta/content、title 协商/撤销/清理 journal | done |
+| A8 | limits runtime 与 providers | 调度/并发/退避/凭据；catalog 全 provider production fetcher | partial（31 个已接；claude/codex/antigravity/typesafe missing，account-slot 边界 partial） |
+| A9 | OS/WSL/跨平台 | macOS/Linux/Windows、WSL、进程优先级、路径、SQLite/文件系统边缘 | partial（Unix 主体可用；WSL usage/status、Windows registry/process/start/priority/path 未闭环） |
 
-## 单元波次(初版,随实现修正)
+## 逐模块差距清单
 
-### wave 0 — 配置与身份叶子
+该表是本轮全量迁移的执行清单。`done` 不等于免除最终对照：所有 done 仍需通过统一 Node-vs-Rust harness 与三平台构建验证；`partial/missing` 是仍需写代码的项。
 
-| 单元 | JS 文件 | 行数 | 状态 |
-| --- | --- | ---: | --- |
-| client-catalog | src/shared/clientCatalog.js | 142 | done (gate✓ 7/7, cov 100%) |
-| client-tracking | src/shared/clientTracking.js | 57 | done (gate✓ 135/135, cov 100%) |
-| client-identity-splits | src/shared/clientIdentitySplits.js | 119 | done (gate✓ 153/153, cov 100%) |
-| tokscale-client-mapping | src/shared/tokscaleClientMapping.js | 73 | done (gate✓ 41/41, cov 100%) |
+### agent shell
 
-### wave 1 — collector 边界纯函数
+| JS 模块 | 行数 | Rust 对应位置 | 状态 | 证据/缺口 |
+| --- | ---: | --- | --- | --- |
+| `package.json` | 196 | `rust/agent build script/hostmeta.rs` | done | 版本元数据在构建期嵌入；npm/Electron 字段不是运行时合约。 |
+| `src/agent/agent.js` | 241 | `main.rs/runtime.rs/config.rs` | partial | headless shell 已存在；最终 parity 仍依赖下列 collector/limits/A9 缺口关闭。 |
+| `src/agent/runtime.js` | 88 | `runtime.rs/deviceruntime.rs/continuous.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/agent/seedClients.js` | 54 | `seed.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/agent/titleSync.js` | 208 | `titlesync.rs/titlenegotiator.rs/credentialstore.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 
-| 单元 | JS 文件 | 行数 | 状态 |
-| --- | --- | ---: | --- |
-| tokscale-capabilities | src/shared/tokscaleCapabilities.js | 99 | done (gate✓ 117/117；resolver 属 shell，cov 59% 为有意切片) |
-| tokscale-config | src/shared/tokscaleConfig.js | 60 | done (gate✓ 57/57；Windows 原生目录枚举属 shell/FFI，cov 66% 为有意切片) |
-| custom-scan-paths | src/shared/customScanPaths.js 纯函数切片 | 232 | done (gate✓ 388/388；tokscaleExtraDirsEnv/canonicalDir 属 shell，cov 83% 为有意切片) |
-| client-source-registration | src/shared/clientSourceRegistration.js | 112 | done (gate✓ 102/102, cov 100%) |
-| claude-paths | src/shared/providers/claude/paths.js | 27 | done (gate✓ 30/30, cov 100%) |
-| devin-paths | src/shared/providers/devin/paths.js | 109 | done (gate✓ 74/74, cov 100%) |
-| dsh-paths | src/shared/providers/dsh/paths.js | 59 | done (gate✓ 52/52, cov 100%) |
-| reasonix-paths | src/shared/providers/reasonix/paths.js | 186 | done (gate✓ 53/53, cov 98%；process.cwd fallback 属 shell 边界) |
-| client-source-paths | src/shared/clientSources.js（仅 cherry/antigravity 路径叶子） | 614 | done (gate✓ 24/24；低 cov 是整依赖闭包稀释，非切片遗漏) |
-| watch-policy-core | src/shared/watchPolicy.js（polling 决策 + sqlite sidecar 归因） | 1068 | done (gate✓ 67/67；watch entries/openWatch/FS ignore 规则属 shell) |
-| limits-reset-boundary | src/shared/limits/resetBoundary.js | 88 | done (gate✓ 37/37, cov 100%, fuzz 189/189；Set 经数组观测适配) |
-| self-sync-core | src/shared/selfSyncThrottle.js（纯选择/计时切片） | 393 | partial (gate✓ 311/311；agent shell 已接 Antigravity 普通 tick 同步、source roots 派生、source-event queue/10 秒 floor 与失败恢复；manual force 属 Electron 控制面而非 headless agent 入口；Cursor lane/cancellation 已接) |
-| collector-core | src/shared/collector.js（env/client filter/history 决策） | 3928 | done (gate✓ 371/371；低 cov 是整依赖闭包稀释，非切片遗漏) |
-| collector-clock | src/shared/collector.js（本地日期键/calendar key/period windows） | 3928 | done (gate✓ 42/42；Date 经 epoch-ms 观测适配，极端年份受 jiff 范围约束) |
-| collector-status | src/shared/collector.js（注入式 source presence/status/wsl preview） | 3928 | done (gate✓ 19/19；sourceChecks 缺失时的 FS 探测属 shell) |
-| collector-activity | src/shared/collector.js（history/today 的 client activity day 合并） | 3928 | done (gate✓ 7/7；复用 history alias + usage canonical 规则) |
-| tokscale-client-mapping | src/shared/tokscaleClientMapping.js | 73 | wave 0 |
-| client-sources | src/shared/clientSources.js | 614 | partial(agent shell 已接 root 表、watch roots 与 attribution roots 派生；event predicates/openWatch 未接) |
-| client-source-observations | src/shared/clientSourceObservations.js | 101 | partial(stat-only probing/clientStatus/clientHealth 已接；visible diagnostics/WSL 未接) |
-| watch-policy | src/shared/watchPolicy.js | 1068 | partial(watch-policy-core 已过 gate；agent shell 已接 roots/attribution、ignore lanes、recursive fallback、exporter、notify primitive、openWatch 启动边界、write stability、debounce/maxWait scheduler、targeted exact-delta runtime、Antigravity source-sync catch-up 与 full-tick root rebuild 与 descriptor-exhaustion sticky polling fallback；watcher host 进程隔离已接；Cursor snapshot lane、warm-anchor startup trust、restart adoption 与 tick publication fence 已接；refreshClient/manual force、真实 auth/account lifecycle 仍未接；Cursor usageEvents legacy session index 与 Proma/OMP archive helper 已移植但尚未接 archive/post 管线，account identity/desktop discovery 属 Electron 控制面) |
-| collector-pure | src/shared/collector.js 导出纯函数切片 | 3928 | partial(core/clock/status/activity 已过 gate；native-range/anchor/health 组合切片待拆) |
+### shared core
 
-### wave 2+ — 状态机/IO/网络(暂不进 napi 单元循环)
+| JS 模块 | 行数 | Rust 对应位置 | 状态 | 证据/缺口 |
+| --- | ---: | --- | --- | --- |
+| `src/shared/abortSignal.js` | 17 | `cancellation.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/appVersion.js` | 11 | `hostmeta.rs/build.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/archiveHelpers.js` | 119 | `archivehelpers.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/browserUserAgent.js` | 25 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/clientCatalog.js` | 142 | `clientcatalog-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/clientHealth.js` | 530 | `clienthealth.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/clientIdentitySplits.js` | 119 | `clientidentitysplits-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/clientSourceObservations.js` | 101 | `sources.rs/clienthealth.rs` | partial | stat probe/status/health 已接；visibleDiagnosticRoots 只被 collector re-export，无 headless runtime caller。 |
+| `src/shared/clientSourceRegistration.js` | 120 | `clientregistration-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/clientSources.js` | 614 | `sources.rs` | partial | watch roots/attribution 已接；event predicates/openWatch 的少量导出需逐项对照。 |
+| `src/shared/clientTracking.js` | 57 | `clienttracking-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/collector.js` | 3928 | `collect.rs + scan/watch/session 模块` | partial | 主体已移植；剩余 WSL usage/status、Windows 进程优先级、Windows process-start 批量语义、custom scan path 生产输入、未知 client --help 能力 probe。 |
+| `src/shared/config.js` | 157 | `config.rs/paths.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/credentialStore.js` | 457 | `credentialstore.rs/titlesync.rs` | partial | headless 所需的 title-sync credential 文件原子读写/权限/no-follow 已具备；Electron settings migration/storePath 控制面无 headless 入口。 |
+| `src/shared/customScanPaths.js` | 209 | `scan.rs/sources.rs` | partial | 纯函数与 fingerprint 已移植；agent.js 未把用户 customScanPaths 传入 usageOptions，生产配置面无 headless 入口。 |
+| `src/shared/dailyHistoryArchive.js` | 958 | `dailyhistoryarchive.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/deviceHardware.js` | 48 | `hostmeta.rs` | partial | macOS/Linux 分支已具备；Windows PowerShell/CIM 细节未跨平台验证。 |
+| `src/shared/deviceKind.js` | 13 | `hostmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/fileWatcher.js` | 8 | `watchruntime.rs/notify` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/fixedRangeClient.js` | 255 | `upload.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/fixedRangeSync.js` | 348 | `upload.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/hashKey.js` | 11 | `upload.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/history.js` | 674 | `history-rs crate/collect.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/http.js` | 98 | `upload.rs（仅 MAX_JSON_BODY_BYTES 合约）` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/hubDelta.js` | 119 | `upload.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/hubProtocol.js` | 277 | `hub-protocol-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/limits/accountScope.js` | 78 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | scope/previous/removal 已覆盖多数 provider；Alibaba 等边界和统一 negative assertion 未关闭。 |
+| `src/shared/limits/accountSlotFetcher.js` | 356 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | account-slot fetch seam 存在；runtime-state/alias retirement/onAccountSlotResolved 全量语义未完整。 |
+| `src/shared/limits/accountSlots.js` | 124 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | 声明解析已覆盖已接 provider；通用 slot runtime-state/alias retirement 未完整。 |
+| `src/shared/limits/accounts.js` | 302 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | credential 声明/优先级在已接 provider 中落地；统一 catalog 完成前仍 partial。 |
+| `src/shared/limits/ambientAccounts.js` | 53 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | ambient discovery 已覆盖已接 provider；通用 account discovery seam 未完全抽象。 |
+| `src/shared/limits/burnRate.js` | 253 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/limits/collector.js` | 382 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/limits/core.js` | 807 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/limits/failureDetail.js` | 117 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/limits/ownerAccountSlots.js` | 20 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | owner slot 辅助只在部分 provider 落地；通用语义未完整。 |
+| `src/shared/limits/products.js` | 13 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/limits/providerHelpers.js` | 268 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/limits/providerPolicies.js` | 28 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/limits/providers.js` | 151 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | catalog 内 claude/codex/antigravity/typesafe 仍缺 production fetcher。 |
+| `src/shared/limits/registry.js` | 143 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | registry/endpoint injection/分派已具备；四个 provider 未注册，不能标 done。 |
+| `src/shared/limits/resetBoundary.js` | 79 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/limits/retryPolicy.js` | 66 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/limits/runtime.js` | 1301 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/limits/windowLabels.js` | 126 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/namedProfile.js` | 31 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/orderedSink.js` | 99 | `ordered_sink.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/osVersion.js` | 163 | `hostmeta.rs` | partial | macOS/Linux 分支已具备；Windows registry DisplayVersion/build 分支未完整。 |
+| `src/shared/outboundFetch.js` | 125 | `limitsproviders.rs/syncprocess.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/pricingCatalog.js` | 105 | `pricing.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/probeDeadline.js` | 71 | `limitsruntime.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/processStarts.js` | 67 | `sessionactivity.rs（局部）` | partial | Unix ps 语义已在 Codex activity 内使用；跨 provider createProcessStartBatch 批量合流与 Windows lane 未完整。 |
+| `src/shared/projectKey.js` | 22 | `sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/projectRoot.js` | 82 | `sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 
-orderedSink、deviceState、usageRuntime、deviceRuntime、collector tick 状态机、watcherHost、selfSyncThrottle、sessionUsageArchiveStore、syncPayload、titleSync、limitsRuntime。这些按 rust-anything 既有纪律属于 shell/glue 或异步状态机:用 Rust shell 手写,单元 crate 只承接其中可抽出的纯函数,最终由 agent 行为对照证明。headless 发布编排第一切片已在 `rust/agent/src/devicestate.rs`/`ordered_sink.rs`/`deviceruntime.rs`/`delivery.rs` 落地：usage/limits 双通道合并、latest-wins 串行 lane、continuous limits 独立 post 与 once 单/双 post 语义均已接通；usageRuntime/collector tick 其余状态机仍按既有 shell 切片推进。Antigravity 普通 tick self-sync 已按该方式落成首个竖切；session usage archive 的 normalize/update/capture/apply 纯函数核心与 Cursor/Proma/OMP helper 接线已在 `rust/agent/src/sessionarchive.rs` 落地，`sessionarchivestore.rs` 已接 SQLite store/migration/revision，`sessionarchiveruntime.rs` 已接 agent post 路径与 dry-run read-only fallback，collector 已发射/剥离 `sessionUsageArchiveFullScan` 与 `nativeRangeDays`；daily history archive 核心与 collector 接线已在 `rust/agent/src/dailyhistoryarchive.rs`/`collect.rs` 落地（含 timezone calendar 模式、legacy 导入边界、live capture、write suppression/rebase、numeric deep equality 与 collector 级 fake-tokscale 接线测试）；`applySessionDayArchive` nativeRanges/dailySessionPeriods 投影、31 日 daily pages、fixed-range daily batch 上传、compact ingest 与 History acknowledgement 已接；provider/T3 标题最小闭环已接：`rust/agent/src/sessiontitles.rs` 覆盖 Claude transcript/Desktop、Codex catalog、Cursor desktop composer（modern composerHeaders + legacy ItemTable fallback 的 plain title evidence）、T3 v2/legacy 标题优先级与失效传播，collector/watch/anchor 已使用真实 propagation metadata。其余 collector/provider metadata parity 仍未完成；尤其是 JS `localSessionMetadataDeps` 背后的其他 provider transcript/IDE resolver、除 Antigravity native/T3 title evidence 外的 catalog project provenance 真实生产路径与 sessionDetail 全量移植尚未完成。`t3/sessionIdentity`、Codex verified `nativeSessionId`、T3 v2 parent-link propagation/revocation 与 `sessionIdentityVersion` anchor 生命周期以及 compressed `.jsonl.zst` transcript identity/metadata evidence 已接 headless 主路径，但 sessionActivity pre-token enrichment 与 ACP 全量 runtime 仍未闭环。catalogProjects anchor shape/round-trip、project identity propagation ownership 与 Pi `scanTitleClears` 生命周期已接，但 Antigravity 等 catalog resolver 尚不会生成 `catalogOnly`/`catalogProjectRows`/`catalogProjectResolved` provenance。
+### providers
+
+| JS 模块 | 行数 | Rust 对应位置 | 状态 | 证据/缺口 |
+| --- | ---: | --- | --- | --- |
+| `src/shared/providers/alibaba/account.js` | 118 | `limitsproviders.rs` | partial | 主 lane 已接；HANDOFF 记录 scope/removal previousLimits 补充行与 Windows npm .mjs node.exe 引导未关闭。 |
+| `src/shared/providers/alibaba/cli.js` | 195 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | partial | 主 lane 已接；HANDOFF 记录 scope/removal previousLimits 补充行与 Windows npm .mjs node.exe 引导未关闭。 |
+| `src/shared/providers/alibaba/corePolicy.js` | 6 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/alibaba/limits.js` | 1062 | `limitsproviders.rs` | partial | 主 lane 已接；HANDOFF 记录 scope/removal previousLimits 补充行与 Windows npm .mjs node.exe 引导未关闭。 |
+| `src/shared/providers/alibaba/runtimeIdentity.js` | 33 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/antigravity/account.js` | 28 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/antigravity/acpPaths.js` | 35 | `selfsync.rs/sources.rs/sessiontitles.rs；limits lane 缺失` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/antigravity/corePolicy.js` | 45 | `selfsync.rs/sources.rs/sessiontitles.rs；limits lane 缺失` | partial | 通用 policy 已复用；Antigravity probe/limits lane 的完整 policy 组合仍缺失。 |
+| `src/shared/providers/antigravity/limits.js` | 245 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/antigravity/oauth.js` | 579 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/antigravity/probe.js` | 1027 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/antigravity/selfSync.js` | 311 | `selfsync.rs/sources.rs/sessiontitles.rs；limits lane 缺失` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/antigravity/sessionMetadata.js` | 330 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/catpaw/paths.js` | 57 | `sources.rs/watchpolicy.rs/paths.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/catpaw/sessionContext.js` | 154 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/catpaw/sessionMetadata.js` | 26 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/claude/account.js` | 93 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/claude/desktopSessionTitles.js` | 118 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/claude/limits.js` | 2326 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/claude/linuxProcessIdentity.js` | 37 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | partial | Linux pid-domain/start 证据尚未随 Claude activity adapter 接入。 |
+| `src/shared/providers/claude/paths.js` | 27 | `sources.rs/watchpolicy.rs/paths.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/claude/probe.js` | 107 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/claude/sessionActivity.js` | 225 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | partial | Claude registry/T3/native pre-token activity adapter 未接；Codex adapter 已接。 |
+| `src/shared/providers/claude/sessionMetadata.js` | 805 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/claude/webAccounts.js` | 43 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/cline/account.js` | 57 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/cline/limits.js` | 602 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/codebuddy/extension.js` | 278 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/codebuddy/paths.js` | 62 | `sources.rs/watchpolicy.rs/paths.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/codebuddy/sessionMetadata.js` | 250 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/codebuddy/subagents.js` | 123 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/codebuddy/transcript.js` | 183 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/codex/account.js` | 26 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/codex/auth.js` | 264 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/codex/corePolicy.js` | 139 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | partial | 通用 policy 已复用；Codex local-usage/limits lane 的完整 policy 组合仍缺失。 |
+| `src/shared/providers/codex/limits.js` | 1464 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/codex/localExecutor.js` | 87 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/codex/localUsage.js` | 187 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/codex/localUsageSource.js` | 391 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/codex/localUsageStore.js` | 200 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/codex/sessionActivity.js` | 264 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/codex/sessionContext.js` | 203 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/codex/sessionIdentity.js` | 50 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/codex/sessionMetadata.js` | 327 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/codex/transcript.js` | 52 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/commandcode/account.js` | 50 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/commandcode/limits.js` | 499 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/copilot/account.js` | 56 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/copilot/corePolicy.js` | 5 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/copilot/limits.js` | 490 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/cursor/account.js` | 47 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/cursor/auth.js` | 439 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/cursor/corePolicy.js` | 12 | `cursor*.rs/sessiontitles.rs/limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/cursor/desktopState.js` | 36 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/cursor/lifecycle.js` | 74 | `cursor*.rs/sessiontitles.rs/limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/cursor/limits.js` | 313 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/cursor/probe.js` | 438 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/cursor/selfSync.js` | 58 | `cursor*.rs/sessiontitles.rs/limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/cursor/sessionGuard.js` | 59 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/cursor/sessionMetadata.js` | 269 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/cursor/usageEvents.js` | 126 | `cursor*.rs/sessiontitles.rs/limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/cursor/usageSource.js` | 233 | `cursor*.rs/sessiontitles.rs/limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/deepseek/account.js` | 54 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/deepseek/balanceHistory.js` | 226 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/deepseek/limits.js` | 177 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/devin/account.js` | 89 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/devin/limits.js` | 424 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/devin/paths.js` | 109 | `sources.rs/watchpolicy.rs/paths.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/devin/sessionMetadata.js` | 132 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/droid/sessionMetadata.js` | 83 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/dsh/paths.js` | 59 | `sources.rs/watchpolicy.rs/paths.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/dsh/sessionFiles.js` | 587 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/dsh/sessionMetadata.js` | 157 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/factory/account.js` | 58 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/factory/limits.js` | 323 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/grok/account.js` | 17 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/grok/limits.js` | 868 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/grok/sessionContext.js` | 125 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/grok/sessionMetadata.js` | 216 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/hark/account.js` | 61 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/hark/desktop.js` | 111 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/hark/limits.js` | 228 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/hermes/profiles.js` | 61 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/kimi/account.js` | 70 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/kimi/limits.js` | 647 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/kimi/sessionMetadata.js` | 217 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/kiro/account.js` | 14 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/kiro/limits.js` | 457 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/manus/account.js` | 54 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/manus/desktop.js` | 150 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/manus/limits.js` | 226 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/mcode/paths.js` | 60 | `sources.rs/watchpolicy.rs/paths.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/mimo/account.js` | 21 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/mimo/browserHeaders.js` | 37 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/mimo/desktop.js` | 133 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/mimo/endpointTime.js` | 22 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/mimo/limits.js` | 847 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/mimo/membership.js` | 159 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/mimo/session.js` | 303 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/mimo/spendHistory.js` | 115 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/minimax/account.js` | 75 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/minimax/cliProcess.js` | 93 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/minimax/corePolicy.js` | 19 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/minimax/limits.js` | 962 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/mistral/account.js` | 33 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/mistral/limits.js` | 170 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/muse/account.js` | 36 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/muse/corePolicy.js` | 12 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/muse/limits.js` | 200 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/muse/webLimits.js` | 145 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/notion/account.js` | 71 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/notion/limits.js` | 278 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/ollama/account.js` | 101 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/ollama/limits.js` | 649 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/omp/archiveReconciliation.js` | 49 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/omp/paths.js` | 15 | `sources.rs/watchpolicy.rs/paths.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/omp/subagents.js` | 74 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/opencode/account.js` | 35 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/opencode/console.js` | 123 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/opencode/corePolicy.js` | 229 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/opencode/goApi.js` | 278 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/opencode/goLimits.js` | 224 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/opencode/identity.js` | 15 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/opencode/limits.js` | 476 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/opencode/profiles.js` | 289 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/opencode/session.js` | 482 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/opencode/web.js` | 435 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/opendesign/account.js` | 52 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/opendesign/corePolicy.js` | 10 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/opendesign/limits.js` | 117 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/openrouter/account.js` | 41 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/openrouter/limits.js` | 258 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/pi/paths.js` | 17 | `sources.rs/watchpolicy.rs/paths.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/prime-agent/paths.js` | 26 | `sources.rs/watchpolicy.rs/paths.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/proma/sessionGuard.js` | 17 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/qoder/account.js` | 82 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/qoder/corePolicy.js` | 47 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/qoder/limits.js` | 358 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/reasonix/fileIo.js` | 130 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | 非 headless 可达 | E6 |
+| `src/shared/providers/reasonix/paths.js` | 186 | `sources.rs/watchpolicy.rs/paths.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/reasonix/sessionDetail.js` | 928 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | 非 headless 可达 | E6 |
+| `src/shared/providers/reasonix/sessionGuard.js` | 49 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | 非 headless 可达 | E6 |
+| `src/shared/providers/reasonix/sessions.js` | 648 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | 非 headless 可达 | E6 |
+| `src/shared/providers/reasonix/watchPaths.js` | 61 | `sources.rs/watchpolicy.rs/paths.rs` | 非 headless 可达 | E6 |
+| `src/shared/providers/senpi/paths.js` | 164 | `sources.rs/watchpolicy.rs/paths.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/stepfun/account.js` | 44 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/stepfun/limits.js` | 179 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/stepfun/refresh.js` | 80 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/thirdparty/account.js` | 26 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/thirdparty/limits.js` | 1113 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/trae/account.js` | 96 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/trae/limits.js` | 265 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/typesafe/account.js` | 49 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/typesafe/limits.js` | 306 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/volcengine/account.js` | 101 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/volcengine/arkcli.js` | 279 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/volcengine/limits.js` | 806 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/workbuddy/account.js` | 29 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/workbuddy/corePolicy.js` | 12 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/workbuddy/identity.js` | 24 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/workbuddy/limits.js` | 631 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/workbuddy/sessionContext.js` | 106 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/workbuddy/sessionMetadata.js` | 50 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/zai/account.js` | 101 | `limitsproviders.rs` | partial | 主 lane 已接；通用 account-slot runtime-state/alias retirement/onAccountSlotResolved 面未完全关闭。 |
+| `src/shared/providers/zai/limits.js` | 872 | `limitsproviders.rs` | partial | 主 lane 已接；通用 account-slot runtime-state/alias retirement/onAccountSlotResolved 面未完全关闭。 |
+| `src/shared/providers/zai/zcodeDiscovery.js` | 358 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | partial | 主 lane 已接；通用 account-slot runtime-state/alias retirement/onAccountSlotResolved 面未完全关闭。 |
+| `src/shared/providers/zaiteam/account.js` | 89 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/zaiteam/limits.js` | 127 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/zcode/sessionMetadata.js` | 154 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/zed/account.js` | 49 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/zed/limits.js` | 275 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+
+### shared core
+
+| JS 模块 | 行数 | Rust 对应位置 | 状态 | 证据/缺口 |
+| --- | ---: | --- | --- | --- |
+| `src/shared/selfSyncThrottle.js` | 406 | `selfsync.rs` | partial | source queue/floor/failure restore 已接；manual force/refreshClient 是 Electron 控制面。 |
+| `src/shared/sessionActivityProjection.js` | 289 | `sessionactivity.rs` | partial | headless 每次 collect 的 materialize/projection Codex 路径已具备；长轮询 cache/activityPatch/applyActivityPatch 是 polling lane。 |
+| `src/shared/sessionActivityProviders.js` | 18 | `sessionactivity.rs/collect.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/sessionActivityRegistry.js` | 71 | `sessionactivity.rs/collect.rs` | partial | registry/refresh/pre-token T3 enrichment 已具备；Claude adapter 未接。 |
+| `src/shared/sessionActivityScheduler.js` | 56 | `未接（widget lane）` | 非 headless 可达 | E2 |
+| `src/shared/sessionActivityWatch.js` | 101 | `未接（widget lane）` | 非 headless 可达 | E2 |
+| `src/shared/sessionContext.js` | 66 | `sessionmeta.rs/catpawcontext.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/sessionFiles.js` | 230 | `sessionactivity.rs/sessiontitles.rs` | partial | Codex/Claude 所需安全 id、preferred transcript 已具备；其余通用 helper 按使用点分散移植，需最终对照。 |
+| `src/shared/sessionLive.js` | 294 | `session-live-rs crate/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/sessionMetadata.js` | 616 | `sessionmeta.rs/sessiontitles.rs/sessionpropagation.rs` | partial | resolver/provenance/T3 propagation 主体已具备；sessionDetail resolver 不属于 headless，剩余边角需最终 harness 验证。 |
+| `src/shared/sessionPromptCache.js` | 61 | `sessiontitles.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/sqliteReadOnly.js` | 23 | `rusqlite read-only helpers` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/subprocessPriority.js` | 55 | `缺失` | missing | 尚未移植。 |
+| `src/shared/subprocessTermination.js` | 126 | `syncprocess.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/syncContent.js` | 200 | `sync-content-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/syncPayload.js` | 562 | `upload.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/syncUploadInterval.js` | 37 | `config.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/t3/sessionActivity.js` | 129 | `t3identity.rs/t3relations.rs/t3parents.rs/sessiontitles.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/t3/sessionIdentity.js` | 70 | `t3identity.rs/t3relations.rs/t3parents.rs/sessiontitles.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/t3/sessionMetadata.js` | 450 | `t3identity.rs/t3relations.rs/t3parents.rs/sessiontitles.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/tokscaleCapabilities.js` | 99 | `scan.rs/tokscalecapabilities-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/tokscaleClientMapping.js` | 73 | `tokscaleclientmapping-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/tokscaleConfig.js` | 60 | `scan.rs/tokscaleconfig-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/tokscalePlatform.js` | 15 | `scan.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/uploadDelta.js` | 60 | `upload.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/usage.js` | 2479 | `usage-rs crate/collect.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/usage/agentPid.js` | 19 | `pid.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/usage/deviceRuntime.js` | 242 | `deviceruntime.rs/continuous.rs` | partial | runOnce/run continuous/flush/stop 已接；reconfigure/refreshClient/clearLimits/diagnostics 无 headless 调用入口。 |
+| `src/shared/usage/deviceState.js` | 200 | `devicestate.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/usage/sessionUsageArchive.js` | 826 | `sessionarchive.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/usage/sessionUsageArchiveStore.js` | 476 | `sessionarchivestore.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/usage/usageRuntime.js` | 12 | `runtime.rs/continuous.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/watchPolicy.js` | 1068 | `watchpolicy.rs` | partial | watcher host、policy、stability、debounce、targeted exact delta 已接；少量 openWatch/event predicate 导出与平台边缘待最终对照。 |
+| `src/shared/watcherHost.js` | 360 | `watchhost.rs` | partial | 进程隔离宿主已接；Windows/process edge 与取消关闭矩阵需平台验证。 |
+| `src/shared/windowsKnownFolders.js` | 37 | `缺失` | missing | 尚未移植。 |
+| `src/shared/windowsProcessStarts.js` | 47 | `缺失` | missing | 尚未移植。 |
+| `src/shared/wslUsage.js` | 289 | `缺失` | missing | 尚未移植。 |
+
+
+## 当前执行优先级
+
+1. 第三十二竖切起接入四个剩余 limits provider：Claude、Codex、Antigravity、Typesafe。每个 provider 独立提交，先凭据/transport/请求形状/错误/取消/cache，再 CLI/PTYS/RPC/进程发现。
+2. 关闭 generic account-slot/runtime-state/alias retirement/onAccountSlotResolved 与 Alibaba previousLimits、Windows `.mjs` 引导边界；审计中确认的其他 provider bug 用独立 `fix(<id>):` 提交。
+3. 接入 Claude session activity adapter、T3 activity batching/process-start 共享语义、Codex local usage lane；确认 Reasonix/sessionDetail 非 headless 证据保持有效。
+4. 关闭 WSL usage/status、Windows process starts/priority/known folders/registry/os metadata 等 A9 边缘。
+5. 建立 Node-vs-Rust 对照 harness（同一隔离 HOME/shared-dir/fake tokscale/local hub sink），覆盖 `--once --dry-run`、`--once --hub`、continuous watch、limits fixture、archive/history、title sync、错误路径。
+6. 三平台构建与四条 cargo 验证。
 
 ## 验证策略
 
-1. 纯函数单元继续走 `bridge/record/diff/gate`;输入优先从原仓库 node:test 捕获。
-2. agent 不是 HTTP server,且 `rust/app` 已被 hub 占用;`rust-anything app` 的单应用假设不适用于本仓库第二个产品二进制。agent shell 的对照 harness 手工建在 `rust/agent`(或使用上游未来多 app 能力),不走 hub 的 `rust/app-cases`。
-3. 受控夹具必须隔离 HOME、TOKEN_MONITOR_SHARED_DIR、tokscale 缓存与 hub sink。动态字段(墙钟、receivedAt、duration、pid、路径前缀)只能用明确 normalizer;扫描结果本身不得伪造。
-4. 第一行为里程碑不是全功能 parity,而是 usage-only `--once`:limits/archive/watch/title-sync 关闭时,Rust 与 Node 在同一夹具 HOME 下产生一致 summary 与 HTTP effect。其后每个阶段扩展功能矩阵。
+1. 纯函数单元继续走既有 `bridge/record/diff/gate` 或直接 Rust deterministic tests；输入优先从原仓库 node:test 捕获。
+2. agent 不是 HTTP server，且 `rust/app` 已被 hub 占用；`rust-anything app` 的单应用假设不适用于本仓库第二个产品二进制。agent shell 的对照 harness 建在 `rust/agent`，不走 hub 的 `rust/app-cases`。
+3. 受控夹具必须隔离 HOME、TOKEN_MONITOR_SHARED_DIR、tokscale 缓存与 hub sink。动态字段（墙钟、receivedAt、duration、pid、路径前缀）只能用明确 normalizer；扫描结果本身不得伪造。
+4. 覆盖矩阵：`--once --dry-run`、`--once --hub`、continuous 加 watch 事件、limits 开启（fixture providers）、archive/history、title sync、错误路径。test/verify 路径不得下载 tokscale。
 
 ## 明确不做
 

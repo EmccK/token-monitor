@@ -1,6 +1,12 @@
-# HANDOFF.md — 移植交接(2026-11-27 lift 完成)
+# HANDOFF.md — 移植交接
 
+## 全量迁移进度（2026-12-09 审计基线）
 
+- **基线**：HEAD `371b2eb5 feat(limits): 接入 MiniMax headless probe 第三十一竖切`，与 `origin/rust-port` 同步；工作区仅有本次文档更新。基线完整 `cargo test` 已在 `rust/agent` 通过（671 个 lib 测试及全部 integration target），本次提交前仍会按四条命令复核。
+- **已完成**：usage scan/collect 主体、watch/runtime 编排、session/daily archive、usage anchor/cold start、native ranges/daily pages、fixed-range/compact/history/titleSync wire、provider/T3/catalog title 与 project provenance、Codex session activity/pre-token T3 enrichment、Antigravity self-sync、Cursor lane、31 个 limits provider（OpenRouter 到 MiniMax）。
+- **剩余实现**：Claude、Codex、Antigravity、Typesafe 四个 limits provider；generic account-slot runtime-state/alias retirement/onAccountSlotResolved；Alibaba scope/removal previousLimits 与 Windows npm `.mjs` 引导；Claude session activity adapter 与 process-start 共享语义；Codex local usage lane；未知 client `--help` capability probe；WSL usage/status、Windows process starts/priority/known folders/registry metadata 等 A9 边缘；Node-vs-Rust 对照 harness。
+- **非 headless 可达已写证据**：manual refresh/reconfigure/diagnostics 控制面、sessionActivity scheduler/watch polling lane、用户 customScanPaths 配置面、visibleDiagnosticRoots runtime caller、Reasonix native/sessionDetail 全量 replay。权威逐模块清单在 `rust/AGENTMAP.md`。
+- **待决策**：Typesafe 的 Node TLS 与 Rust/reqwest+rustls 在 Cloudflare managed challenge 上历史复测不一致。按全量目标会先尝试现有 reqwest/rustls 配置复刻 Node；若必须引入新依赖，则完整实现合约与 fixture 测试，并把生产可达性差异和依赖选择留在此处决策。当前没有新增依赖需求。
 
 ## 第三十一竖切：MiniMax（当前 HEAD 目标）
 
