@@ -60,9 +60,9 @@
 | `src/shared/clientIdentitySplits.js` | 119 | `clientidentitysplits-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/clientSourceObservations.js` | 101 | `sources.rs/clienthealth.rs` | done | stat probe/status/health 已接；visibleDiagnosticRoots 唯一消费者是 electron/clientSourceIpc.js（collector.js:3873 纯 re-export），非 headless 可达。 |
 | `src/shared/clientSourceRegistration.js` | 120 | `clientregistration-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/clientSources.js` | 614 | `sources.rs` | partial | watch roots/attribution 已接；event predicates/openWatch 的少量导出需逐项对照。 |
+| `src/shared/clientSources.js` | 614 | `sources.rs` | done | 逐项导出对照完成（2026-12-11）：`antigravityCliDataDir`/`canonicalWatchPath`/`canonicalWatchFilePath`/`cherryStudioTranscriptRoots`/`clientSourceRoots`/`copilotExporterWatch` 全部在 sources.rs/watchpolicy.rs 接线。 |
 | `src/shared/clientTracking.js` | 57 | `clienttracking-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/collector.js` | 3928 | `collect.rs + scan/watch/session 模块` | partial | 主体已移植且 harness 六项矩阵字节级一致；WSL/进程优先级/process-start/unknown-client probe 已落地，custom scan input 证据关闭。剩余精确项：win32-only WSL anchor capture 差异（HANDOFF）、8 个 cfg(windows) 编译警告清理。 |
+| `src/shared/collector.js` | 3928 | `collect.rs + scan/watch/session 模块` | partial | 主体已移植且 harness 六项矩阵字节级一致；WSL/进程优先级/process-start/unknown-client probe 已落地，custom scan input 证据关闭。剩余精确项：win32-only WSL anchor capture 差异（ADR-015 决策记录）。cfg(windows) 编译警告已清零（交叉 check 实证）。 |
 | `src/shared/config.js` | 157 | `config.rs/paths.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/credentialStore.js` | 457 | `credentialstore.rs/titlesync.rs` | done | headless 所需的 title-sync credential 文件原子读写/权限/no-follow 已具备；Electron settings migration/storePath 控制面无 headless 入口（agent.js 不注入）。 |
 | `src/shared/customScanPaths.js` | 209 | `scan.rs/sources.rs` | done | 纯函数与 fingerprint 已移植；`rg customScanPaths src/agent/agent.js` 为空——生产配置面非 headless 可达。 |
@@ -293,9 +293,8 @@
 | `src/shared/sessionActivityScheduler.js` | 56 | `未接（widget lane）` | 非 headless 可达 | E2 |
 | `src/shared/sessionActivityWatch.js` | 101 | `未接（widget lane）` | 非 headless 可达 | E2 |
 | `src/shared/sessionContext.js` | 66 | `sessionmeta.rs/catpawcontext.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/sessionFiles.js` | 230 | `sessionactivity.rs/sessiontitles.rs` | partial | Codex/Claude 所需安全 id、preferred transcript 已具备；其余通用 helper 按使用点分散移植，需最终对照。 |
 | `src/shared/sessionLive.js` | 294 | `session-live-rs crate/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/sessionMetadata.js` | 616 | `sessionmeta.rs/sessiontitles.rs/sessionpropagation.rs` | partial | resolver/provenance/T3 propagation 主体已具备；sessionDetail resolver 不属于 headless，剩余边角需最终 harness 验证。 |
+| `src/shared/sessionMetadata.js` | 616 | `sessionmeta.rs/sessiontitles.rs/sessionpropagation.rs` | done | 逐项导出对照完成（2026-12-11）：`applySessionTimestamps`/`sessionTimestampMap` 实证为 `applySessionMetadata`/`sessionMetadataMap` 别名；`applySessionIdentities` 已由 `t3parents::apply_codex_session_identities` 接线（collect.rs scan 流程）；`sessionDetail` resolver 非 headless 可达。 |
 | `src/shared/sessionPromptCache.js` | 61 | `sessiontitles.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/sqliteReadOnly.js` | 23 | `rusqlite read-only helpers` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/subprocessPriority.js` | 55 | `subprocesspriority.rs` | done | Windows-only lowering/10s restore/exit 取消与 libuv 映射逐值复刻；两个 JS 接线点（scan funnel、antigravity sync）已接，cursor sync 按 JS 不 lower。 |
@@ -318,11 +317,11 @@
 | `src/shared/usage/sessionUsageArchive.js` | 826 | `sessionarchive.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/usage/sessionUsageArchiveStore.js` | 476 | `sessionarchivestore.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/usage/usageRuntime.js` | 12 | `runtime.rs/continuous.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/watchPolicy.js` | 1068 | `watchpolicy.rs` | partial | watcher host、policy、stability、debounce、targeted exact delta 已接；少量 openWatch/event predicate 导出与平台边缘待最终对照。 |
+| `src/shared/watchPolicy.js` | 1068 | `watchpolicy.rs` | done | 逐项导出对照完成（2026-12-11）：`watcherOptions`/`openWatch` 是 chokidar 实现面，Rust 以 notify 行为等价落地并由 harness continuous-watch 矩阵实证；`watchPathsForClients` 为 `watchClientRootsForClients` 扁平包装（已接）；`isCodexHome`/`customCodexHomes` 重检仅服务 custom scan paths——JS/Rust headless 输入面均无此配置（`src/agent/` 零引用实证），非 headless 可达；`watchIgnoreMatcher`/`antigravitySummaryWatchSources`/`isSelfWatchSqliteSidecarEvent`/polling 决策族均已接线。 |
 | `src/shared/watcherHost.js` | 360 | `watchhost.rs` | partial | 进程隔离宿主已接；Windows/process edge 与取消关闭矩阵需平台验证。 |
 | `src/shared/windowsKnownFolders.js` | 37 | `sources.rs` | done | shell32/ole32 FFI（SHGetKnownFolderPath/CoTaskMemFree/CoInitializeEx）已具备并进程级 memo 化（对齐 JS 缓存语义）；tokscaleConfigDir 全部 headless 调用点（sources path_options、pricing config_dir/custom_pricing_path、selfsync sync.lock）已注入 windowsFolders。Windows 运行时行为未经实机验证，仅编译级交叉验证。 |
 | `src/shared/windowsProcessStarts.js` | 47 | `processstarts.rs` | done | CreateToolhelp32Snapshot lane 已实现并随 batch 接入；待 win32 运行时验证。 |
-| `src/shared/wslUsage.js` | 289 | `wslusage.rs + collect.rs` | partial | 采集/merge/status/anchor/persist/来源接线已落地（`09bdd792`）；win32-only 差异三项见 HANDOFF（anchor windows-only capture、scopedHome 装饰、refreshWsl 对应）；`detectWslClientsAsync` 仅 Electron 消费（clientSourceIpc.js/main.js），非 headless 可达不移植。 |
+| `src/shared/wslUsage.js` | 289 | `wslusage.rs + collect.rs` | done | 采集/merge/status/anchor/persist/来源接线已落地（`09bdd792`）；win32-only anchor capture 与 scopedHome 装饰差异经 ADR-015 决策记录为受控差异（mac/linux identity 实证，win32 待实机验证反转）；`refreshWsl` 的 Rust 对应为 full scan 重扫；`detectWslClientsAsync` 仅 Electron 消费，非 headless 可达。 |
 
 
 ## 当前执行优先级
