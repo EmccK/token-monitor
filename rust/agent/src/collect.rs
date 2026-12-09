@@ -1551,6 +1551,25 @@ async fn collect_usage_once_with_command(
     } else {
         (crate::wslusage::empty_wsl_bundle_value(), Vec::new())
     };
+    // collector.js:1608-1630: decoration write-back precedes the final
+    // normalize — the rebuild pass re-keys sessions in merge order. Today is
+    // always normalized (freshly decorated even on watch ticks); broader
+    // periods only on full scans, where delta merges already normalize what
+    // Today touched.
+    if let Some(value) = title_periods.remove("today") {
+        today = value;
+    }
+    if let Some(value) = title_periods.remove("month") {
+        month = value;
+    }
+    if let Some(value) = title_periods.remove("allTime") {
+        all_time = value;
+    }
+    today = usage_rs::port::normalize_period(Some(vec![today]))?;
+    if full_scan && !clients.is_empty() {
+        month = usage_rs::port::normalize_period(Some(vec![month]))?;
+        all_time = usage_rs::port::normalize_period(Some(vec![all_time]))?;
+    }
     for (target, name) in [
         (&mut today, "today"),
         (&mut month, "month"),
@@ -1605,15 +1624,6 @@ async fn collect_usage_once_with_command(
     // empty one clears any previously frozen contribution.
     let wsl_commit_bundle: Option<Value> = Some(wsl_bundle.clone());
 
-    if let Some(value) = title_periods.remove("today") {
-        today = value;
-    }
-    if let Some(value) = title_periods.remove("month") {
-        month = value;
-    }
-    if let Some(value) = title_periods.remove("allTime") {
-        all_time = value;
-    }
     const SESSION_IDENTITY_VERSION: u64 = 3;
     let upgrade_identities = !full_scan
         && watch_anchor
@@ -6458,7 +6468,7 @@ else: print(_dumps({'entries':[dict(row)]}))
             crate::sessionmeta::project_identity("/workspace/private-dsh", &data_dir);
         for period in ["today", "month", "allTime"] {
             let row = &initial.summary[period]["sessions"]["dsh:session_d"];
-            assert_eq!(row["title"], "  Initial   DSH title  ", "{period}");
+            assert_eq!(row["title"], "Initial DSH title", "{period}");
             assert_eq!(
                 row["startedAt"],
                 crate::archivehelpers::iso_string(1750000000000),
@@ -6495,7 +6505,7 @@ else: print(_dumps({'entries':[dict(row)]}))
         for period in ["today", "month", "allTime"] {
             let row = &renamed.summary[period]["sessions"]["dsh:session_d"];
             let before = &initial.summary[period]["sessions"]["dsh:session_d"];
-            assert_eq!(row["title"], "  Renamed   DSH title  ", "{period}");
+            assert_eq!(row["title"], "Renamed DSH title", "{period}");
             assert_eq!(row["lastUsedAt"], renamed_mtime_iso, "{period}");
             assert_eq!(row["startedAt"], before["startedAt"], "{period}");
             assert_eq!(row["projectId"], before["projectId"], "{period}");
@@ -6668,7 +6678,7 @@ else: print(_dumps({'entries':[dict(row)]}))
             crate::sessionmeta::project_identity("/workspace/private-opencode", &data_dir);
         for period in ["today", "month", "allTime"] {
             let row = &initial.summary[period]["sessions"]["opencode:session_o"];
-            assert_eq!(row["title"], "Initial   OpenCode title", "{period}");
+            assert_eq!(row["title"], "Initial OpenCode title", "{period}");
             assert_eq!(row["startedAt"], "2027-09-28T12:35:29.829Z", "{period}");
             assert_eq!(row["lastUsedAt"], "2027-09-28T12:51:40.045Z", "{period}");
             assert_eq!(row["projectId"], first_project["projectId"], "{period}");
