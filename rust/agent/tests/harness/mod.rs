@@ -371,9 +371,9 @@ pub fn diff_json(js: &Value, rs: &Value) -> DiffReport {
 /// entry payloads: the scan-row decoder's internal key ordering inside
 /// sqlite TEXT columns is a documented open parity gap (see HANDOFF) that
 /// never crosses the wire unmodified — wire comparisons stay strict.
-pub fn diff_json_lenient(js: &Value, rs: &Value) -> DiffReport {
+pub fn diff_json_ordered(js: &Value, rs: &Value) -> DiffReport {
     let mut diffs = Vec::new();
-    diff_values_ordered("$", js, rs, &mut diffs, 0, false);
+    diff_values_ordered("$", js, rs, &mut diffs, 0, true);
     DiffReport { diffs }
 }
 
@@ -487,7 +487,7 @@ pub fn diff_state_trees(js_root: &Path, rs_root: &Path, run_start_ms: i64) -> Di
             let mut rs_dump = sqlite_logical_dump(&rs_path);
             normalize(&mut js_dump, run_start_ms);
             normalize(&mut rs_dump, run_start_ms);
-            let report = diff_json_lenient(&js_dump, &rs_dump);
+            let report = diff_json_ordered(&js_dump, &rs_dump);
             for diff in report.diffs {
                 diffs.push(format!("state {rel}: {diff}"));
             }
