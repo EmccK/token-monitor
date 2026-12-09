@@ -783,29 +783,10 @@ async fn copilot_retry_after_enters_runtime_backoff() {
 }
 
 #[tokio::test]
-async fn copilot_dispatch_registry_regression_and_unported_ids_stay_not_configured() {
+async fn copilot_dispatch_registry_regression_and_unknown_ids_stay_not_configured() {
     let production = registry_from_env(HashMap::new());
-    for provider in [
-        "openrouter",
-        "opendesign",
-        "zaiteam",
-        "zed",
-        "notion",
-        "trae",
-        "commandcode",
-        "stepfun",
-        "mistral",
-        "qoder",
-        "workbuddy",
-        "kimi",
-        "muse",
-        "deepseek",
-        "copilot",
-        "devin",
-        "ollama",
-        "factory",
-    ] {
+    for provider in limitproviders_rs::port::catalog_ids() {
         assert!(production(provider).is_some(), "{provider}");
     }
-    assert!(production("claude").is_none(), "claude");
+    assert!(production("definitely-unknown-provider").is_none());
 }
