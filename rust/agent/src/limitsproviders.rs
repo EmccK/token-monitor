@@ -30963,6 +30963,48 @@ fn existing_bailian_cli(env: &HashMap<String, String>) -> Option<std::path::Path
     None
 }
 
+fn alibaba_cli_invocation_for_platform(
+    command: &std::path::Path,
+    env: &HashMap<String, String>,
+    windows: bool,
+) -> Option<(std::path::PathBuf, Vec<String>)> {
+    if !windows || command.extension().and_then(|ext| ext.to_str()) != Some("mjs") {
+        return Some((command.to_path_buf(), Vec::new()));
+    }
+    // npm's global Windows layout installs the `.mjs` entry beside a cmd shim;
+    // the shim itself is never interpreted. It must be bootstrapped by a real
+    // node.exe found beside the package prefix first, then on PATH.
+    let mut npm_dir = command.parent()?.to_path_buf();
+    for _ in 0..3 {
+        npm_dir = npm_dir.parent()?.to_path_buf();
+    }
+    let path_text = env
+        .get("PATH")
+        .or_else(|| env.get("Path"))
+        .cloned()
+        .unwrap_or_default();
+    let mut dirs = vec![npm_dir];
+    dirs.extend(
+        path_text
+            .split(';')
+            .filter(|part| !part.is_empty())
+            .map(std::path::PathBuf::from),
+    );
+    let node = dirs
+        .into_iter()
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("node.exe"))
+        .find(|node| alibaba_executable(node))?;
+    Some((node, vec![command.to_string_lossy().into_owned()]))
+}
+
+fn alibaba_cli_invocation(
+    command: &std::path::Path,
+    env: &HashMap<String, String>,
+) -> Option<(std::path::PathBuf, Vec<String>)> {
+    alibaba_cli_invocation_for_platform(command, env, cfg!(windows))
+}
+
 async fn run_bailian_cli(
     command: &std::path::Path,
     args: &[String],
@@ -31049,6 +31091,9 @@ async fn fetch_bailian_cli(
     let Some(command) = existing_bailian_cli(env) else {
         return Ok(None);
     };
+    let Some((executable, invocation_prefix)) = alibaba_cli_invocation(&command, env) else {
+        return Ok(None);
+    };
     let child_env = alibaba_cli_environment(env, variant);
     let delimiter = if cfg!(windows) { ';' } else { ':' };
     let mut absolute: Vec<String> = child_env
@@ -31124,8 +31169,10 @@ async fn fetch_bailian_cli(
         ];
         let elapsed = started.elapsed().as_millis() as u64;
         let cli_remaining = ALIBABA_CLI_TIMEOUT_MS.saturating_sub(elapsed).max(1);
+        let mut full_args = invocation_prefix.clone();
+        full_args.extend(args);
         let usage_text =
-            run_bailian_cli(&command, &args, &child_env, context, cli_remaining).await?;
+            run_bailian_cli(&executable, &full_args, &child_env, context, cli_remaining).await?;
         return Ok(Some(AlibabaCliResult {
             usage_text: Some(usage_text),
             team: None,
@@ -31151,7 +31198,10 @@ async fn fetch_bailian_cli(
         ];
         let elapsed = started.elapsed().as_millis() as u64;
         let cli_remaining = ALIBABA_CLI_TIMEOUT_MS.saturating_sub(elapsed).max(1);
-        let text = run_bailian_cli(&command, &args, &child_env, context, cli_remaining).await?;
+        let mut full_args = invocation_prefix.clone();
+        full_args.extend(args);
+        let text =
+            run_bailian_cli(&executable, &full_args, &child_env, context, cli_remaining).await?;
         let page: Value = serde_json::from_str(&text).map_err(|_| AlibabaFailure::unavailable())?;
         let data = page
             .get("Data")
@@ -31287,6 +31337,57 @@ async fn fetch_bailian_cli(
     Err(AlibabaFailure::unavailable())
 }
 
+fn alibaba_selected_rows(provider_row: Value, config: &Value) -> Vec<Value> {
+    let identity = crate::limitsscope::account_identity_part(&provider_row);
+    let provider_region = provider_row.get("region").cloned().unwrap_or(Value::Null);
+    let mut rows = vec![provider_row.clone()];
+    let Some(previous) = config
+        .get("previousLimits")
+        .and_then(|limits| limits.get("providers"))
+        .and_then(Value::as_array)
+    else {
+        return rows;
+    };
+    for previous_row in previous {
+        if previous_row.get("provider").and_then(Value::as_str) != Some("alibaba") {
+            continue;
+        }
+        let region = previous_row.get("region").cloned().unwrap_or(Value::Null);
+        if jssemantics::truthy(&region) && region != provider_region {
+            continue;
+        }
+        if crate::limitsscope::account_identity_part(previous_row) == identity {
+            continue;
+        }
+        let mut removal = Map::new();
+        removal.insert(String::from("provider"), json!("alibaba"));
+        for key in [
+            "accountKey",
+            "accountName",
+            "accountEmail",
+            "accountLabel",
+            "region",
+        ] {
+            if let Some(value) = previous_row.get(key) {
+                removal.insert(String::from(key), value.clone());
+            }
+        }
+        removal.insert(String::from("removed"), json!(true));
+        let mut replacement = Map::new();
+        for key in ["accountKey", "accountLabel", "region"] {
+            if let Some(value) = provider_row.get(key) {
+                replacement.insert(String::from(key), value.clone());
+            }
+        }
+        removal.insert(
+            String::from("replacementAccount"),
+            Value::Object(replacement),
+        );
+        rows.push(Value::Object(removal));
+    }
+    rows
+}
+
 async fn fetch_alibaba(
     request: DispatchRequest,
     context: ProbeContext,
@@ -31295,8 +31396,51 @@ async fn fetch_alibaba(
     endpoints: AlibabaEndpoints,
 ) -> ProbeOutcome {
     let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
-    let variant = alibaba_variant(&request.config, &env, &endpoints);
-    let cookie = alibaba_cookie(&request.config, &env);
+    let mut effective_config = request.config.clone();
+    let scope = &request.scope;
+    let alibaba_scope = scope.get("provider").and_then(Value::as_str) == Some("alibaba");
+    if alibaba_scope
+        && let Some(region) = scope.get("region")
+        && jssemantics::truthy(region)
+        && let Some(config) = effective_config.as_object_mut()
+    {
+        config.insert(String::from("alibabaVariant"), region.clone());
+    }
+    let force_web = alibaba_scope
+        && scope.get("accountKey").is_some_and(jssemantics::truthy)
+        && !effective_config
+            .get("previousLimits")
+            .and_then(|limits| limits.get("providers"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|row| {
+                row.get("provider").and_then(Value::as_str) == Some("alibaba")
+                    && row.get("source").and_then(Value::as_str) == Some("cli")
+            })
+            .any(|row| crate::limitsscope::row_matches_scope(row, scope));
+    if force_web {
+        let existing = effective_config
+            .get("previousLimits")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut previous = existing.clone();
+        let providers = existing
+            .get("providers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|row| row.get("source").and_then(Value::as_str) != Some("cli"))
+            .cloned()
+            .collect::<Vec<_>>();
+        previous.insert(String::from("providers"), Value::Array(providers));
+        if let Some(config) = effective_config.as_object_mut() {
+            config.insert(String::from("previousLimits"), Value::Object(previous));
+        }
+    }
+    let variant = alibaba_variant(&effective_config, &env, &endpoints);
+    let cookie = alibaba_cookie(&effective_config, &env);
     if context.cancel.is_cancelled() {
         return ProbeOutcome::Rows(vec![alibaba_row(
             "unavailable",
@@ -31308,7 +31452,11 @@ async fn fetch_alibaba(
             Vec::new(),
         )]);
     }
-    let cli_result = fetch_bailian_cli(&variant, &env, &context).await;
+    let cli_result: Result<Option<AlibabaCliResult>, AlibabaFailure> = if force_web {
+        Ok(None)
+    } else {
+        fetch_bailian_cli(&variant, &env, &context).await
+    };
     match cli_result {
         Ok(Some(result)) => {
             if variant.personal {
@@ -31324,7 +31472,7 @@ async fn fetch_alibaba(
                         } else {
                             hash_key(&["alibaba", &usage.uid])
                         };
-                        ProbeOutcome::Rows(vec![alibaba_row(
+                        let row = alibaba_row(
                             "ok",
                             &updated_at,
                             "cli",
@@ -31332,7 +31480,8 @@ async fn fetch_alibaba(
                             &key,
                             &usage.plan_name,
                             alibaba_personal_windows(&usage),
-                        )])
+                        );
+                        ProbeOutcome::Rows(alibaba_selected_rows(row, &effective_config))
                     }
                     Err(error) => ProbeOutcome::Rows(vec![alibaba_row(
                         if error.status == "windowsUnavailable" {
@@ -31355,7 +31504,7 @@ async fn fetch_alibaba(
             } else {
                 hash_key(&["alibaba", &summary.uid])
             };
-            return ProbeOutcome::Rows(vec![alibaba_row(
+            let row = alibaba_row(
                 "ok",
                 &updated_at,
                 "cli",
@@ -31363,7 +31512,8 @@ async fn fetch_alibaba(
                 &key,
                 &summary.plan_name,
                 alibaba_team_windows(&summary),
-            )]);
+            );
+            return ProbeOutcome::Rows(alibaba_selected_rows(row, &effective_config));
         }
         Ok(None) => {}
         Err(error) => {
@@ -31428,7 +31578,7 @@ async fn fetch_alibaba(
             } else {
                 hash_key(&["alibaba", &summary.uid])
             };
-            ProbeOutcome::Rows(vec![alibaba_row(
+            let row = alibaba_row(
                 "ok",
                 &updated_at,
                 "web",
@@ -31436,7 +31586,8 @@ async fn fetch_alibaba(
                 &key,
                 &summary.plan_name,
                 alibaba_team_windows(&summary),
-            )])
+            );
+            ProbeOutcome::Rows(alibaba_selected_rows(row, &effective_config))
         }
         Ok((None, usage)) => {
             let key = if usage.uid.is_empty() {
@@ -31444,7 +31595,7 @@ async fn fetch_alibaba(
             } else {
                 hash_key(&["alibaba", &usage.uid])
             };
-            ProbeOutcome::Rows(vec![alibaba_row(
+            let row = alibaba_row(
                 "ok",
                 &updated_at,
                 "web",
@@ -31452,7 +31603,8 @@ async fn fetch_alibaba(
                 &key,
                 &usage.plan_name,
                 alibaba_personal_windows(&usage),
-            )])
+            );
+            ProbeOutcome::Rows(alibaba_selected_rows(row, &effective_config))
         }
         Err(error) => ProbeOutcome::Rows(vec![alibaba_row(
             if error.status == "windowsUnavailable" {
@@ -41012,6 +41164,42 @@ mod tests {
             authorization.split("Signature=").nth(1),
             Some("68ffeb3bf30b0dc6b2bf535890a9dea4390245346b12a8035b940b83043cf7c0")
         );
+    }
+
+    #[test]
+    fn alibaba_windows_mjs_entry_is_bootstrapped_by_node_exe() {
+        let root = std::env::temp_dir().join(format!(
+            "alibaba-node-bootstrap-{}-{}",
+            std::process::id(),
+            wall_now_ms() as u64
+        ));
+        let dist = root.join("node_modules").join("bailian-cli").join("dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        let entry = dist.join("bailian.mjs");
+        std::fs::write(&entry, "console.log('x')").unwrap();
+        let node = root.join("node.exe");
+        std::fs::write(&node, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&node).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&node, permissions).unwrap();
+        }
+        let env = HashMap::new();
+        let (executable, prefix) =
+            alibaba_cli_invocation_for_platform(&entry, &env, true).expect("node bootstrap");
+        assert_eq!(executable, node);
+        assert_eq!(prefix, vec![entry.to_string_lossy().into_owned()]);
+        let missing = root.join("missing");
+        std::fs::create_dir_all(&missing).unwrap();
+        let orphaned = missing
+            .join("node_modules")
+            .join("bailian-cli")
+            .join("dist")
+            .join("bailian.mjs");
+        assert!(alibaba_cli_invocation_for_platform(&orphaned, &env, true).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

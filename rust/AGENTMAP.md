@@ -77,7 +77,7 @@
 | `src/shared/http.js` | 98 | `upload.rs（仅 MAX_JSON_BODY_BYTES 合约）` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/hubDelta.js` | 119 | `upload.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/hubProtocol.js` | 277 | `hub-protocol-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/limits/accountScope.js` | 78 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | scope/previous/removal 已覆盖多数 provider；Alibaba 等边界和统一 negative assertion 未关闭。 |
+| `src/shared/limits/accountScope.js` | 78 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless scope/previous/removal 语义已覆盖；generic account-slot fetcher 自身仍单独列为 partial。 |
 | `src/shared/limits/accountSlotFetcher.js` | 356 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | account-slot fetch seam 存在；runtime-state/alias retirement/onAccountSlotResolved 全量语义未完整。 |
 | `src/shared/limits/accountSlots.js` | 124 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | 声明解析已覆盖已接 provider；通用 slot runtime-state/alias retirement 未完整。 |
 | `src/shared/limits/accounts.js` | 302 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | credential 声明/优先级在已接 provider 中落地；统一 catalog 完成前仍 partial。 |
@@ -110,10 +110,10 @@
 
 | JS 模块 | 行数 | Rust 对应位置 | 状态 | 证据/缺口 |
 | --- | ---: | --- | --- | --- |
-| `src/shared/providers/alibaba/account.js` | 118 | `limitsproviders.rs` | partial | 主 lane 已接；HANDOFF 记录 scope/removal previousLimits 补充行与 Windows npm .mjs node.exe 引导未关闭。 |
-| `src/shared/providers/alibaba/cli.js` | 195 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | partial | 主 lane 已接；HANDOFF 记录 scope/removal previousLimits 补充行与 Windows npm .mjs node.exe 引导未关闭。 |
+| `src/shared/providers/alibaba/account.js` | 118 | `limitsproviders.rs` | done | headless direct auto lane、scope/removal previousLimits 与 Windows `.mjs` 引导已补齐；configured slots 属 generic account-slot seam。 |
+| `src/shared/providers/alibaba/cli.js` | 195 | `limitsproviders.rs` | done | headless CLI discovery、env、deadline、stdout bound、Windows `.mjs` node.exe 引导与输出校验已移植。 |
 | `src/shared/providers/alibaba/corePolicy.js` | 6 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/providers/alibaba/limits.js` | 1062 | `limitsproviders.rs` | partial | 主 lane 已接；HANDOFF 记录 scope/removal previousLimits 补充行与 Windows npm .mjs node.exe 引导未关闭。 |
+| `src/shared/providers/alibaba/limits.js` | 1062 | `limitsproviders.rs` | done | headless direct auto lane、scope/region、unproven-CLI fallback、replacement/removal rows 与 Windows `.mjs` 引导已移植；configured slots 属 generic account-slot seam。 |
 | `src/shared/providers/alibaba/runtimeIdentity.js` | 33 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/antigravity/account.js` | 28 | settings-only managed-account metadata；headless 无输入 | 非 headless 可达 | `src/agent/agent.js` 不注入 `antigravityManagedAccounts`/`antigravityAccountSlots`（E5）。 |
 | `src/shared/providers/antigravity/acpPaths.js` | 35 | `selfsync.rs/sources.rs/sessiontitles.rs；limits lane 缺失` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
@@ -328,7 +328,7 @@
 ## 当前执行优先级
 
 1. 第三十五竖切已接入 Claude；limits catalog production fetcher 已齐。继续关闭 account-slot 通用边界与既有 provider HANDOFF 缺口。
-2. 关闭 generic account-slot/runtime-state/alias retirement/onAccountSlotResolved 与 Alibaba previousLimits、Windows `.mjs` 引导边界；审计中确认的其他 provider bug 用独立 `fix(<id>):` 提交。
+2. 关闭 generic account-slot/runtime-state/alias retirement/onAccountSlotResolved；审计中确认的其他 provider bug 用独立 `fix(<id>):` 提交。
 3. 接入 Claude session activity adapter、T3 activity batching/process-start 共享语义、Codex local usage lane；确认 Reasonix/sessionDetail 非 headless 证据保持有效。
 4. 关闭 WSL usage/status、Windows process starts/priority/known folders/registry/os metadata 等 A9 边缘。
 5. 建立 Node-vs-Rust 对照 harness（同一隔离 HOME/shared-dir/fake tokscale/local hub sink），覆盖 `--once --dry-run`、`--once --hub`、continuous watch、limits fixture、archive/history、title sync、错误路径。

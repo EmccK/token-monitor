@@ -193,6 +193,27 @@ async fn rows(registry: &LimitsFetcherRegistry, config: Value) -> Vec<Value> {
         .0
 }
 
+async fn rows_with_scope(
+    registry: &LimitsFetcherRegistry,
+    config: Value,
+    scope: Value,
+) -> Vec<Value> {
+    let mut request = dispatch(config);
+    request.scope = scope;
+    let ProbeOutcome::Rows(rows) = registry("alibaba").unwrap()(
+        request,
+        ProbeContext {
+            report_retry_after: Arc::new(|_| {}),
+            cancel: CancellationToken::default(),
+        },
+    )
+    .await
+    else {
+        panic!("rows")
+    };
+    rows
+}
+
 fn team_success_route(request: &Recorded) -> (u16, String, String, String) {
     if request.method == "GET" && request.path.starts_with("/cn-beijing") {
         return (
@@ -312,6 +333,93 @@ async fn team_web_success_matches_js_normalize_request_order_headers_redirect_an
             .iter()
             .all(|request| request.headers["user-agent"].contains("Chrome/143"))
     );
+}
+
+#[tokio::test]
+async fn successful_probe_retires_previous_rows_only_in_the_same_region() {
+    let home = temp_dir("retire");
+    let fixture = start_fixture(team_success_route);
+    let mut env = base_env(&home);
+    env.insert("ALIBABA_TOKEN_PLAN_COOKIE".into(), "a=b".into());
+    let registry = alibaba_registry(env, endpoints(&fixture.base));
+    let current = sha256_alibaba_uid("123456");
+    let out = rows(
+        &registry,
+        json!({"previousLimits":{"providers":[
+            {"provider":"alibaba","accountKey":"sha256:old","accountName":"Old","accountEmail":"old@example.com","accountLabel":"Old plan","region":"cn"},
+            {"provider":"alibaba","accountKey":current,"accountLabel":"Token Plan","region":"cn"},
+            {"provider":"alibaba","accountKey":"sha256:other-region","accountLabel":"Other","region":"intl"},
+            {"provider":"minimax","accountKey":"sha256:unrelated","region":"cn"}
+        ]}}),
+    )
+    .await;
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0]["status"], json!("ok"));
+    assert_eq!(out[1]["provider"], json!("alibaba"));
+    assert_eq!(out[1]["accountKey"], json!("sha256:old"));
+    assert_eq!(out[1]["accountName"], json!("Old"));
+    assert_eq!(out[1]["accountEmail"], json!("old@example.com"));
+    assert_eq!(out[1]["accountLabel"], json!("Old plan"));
+    assert_eq!(out[1]["region"], json!("cn"));
+    assert_eq!(out[1]["removed"], json!(true));
+    assert!(out[1].get("source").is_none());
+    assert_eq!(
+        out[1]["replacementAccount"],
+        json!({"accountKey":current,"accountLabel":"Token Plan","region":"cn"})
+    );
+}
+
+#[tokio::test]
+async fn unproven_cli_scope_forces_web_and_scope_region_overrides_variant() {
+    let home = temp_dir("scope");
+    let fixture = start_fixture(team_success_route);
+    let script = r#"#!/bin/sh
+printf '%s' '{"Success":true,"Data":{"Items":[],"Total":0,"PageNo":1,"PageSize":10}}'
+"#;
+    let bin = write_fake_cli(&home, script);
+    let mut env = base_env(&home);
+    env.insert("PATH".into(), bin.to_string_lossy().into_owned());
+    env.insert("ALIBABA_TOKEN_PLAN_COOKIE".into(), "a=b".into());
+    let registry = alibaba_registry(env, endpoints(&fixture.base));
+    let out = rows_with_scope(
+        &registry,
+        json!({"previousLimits":{"providers":[]}}),
+        json!({"provider":"alibaba","accountKey":"sha256:missing","region":"intl"}),
+    )
+    .await;
+    assert_eq!(out[0]["status"], json!("ok"));
+    assert_eq!(out[0]["source"], json!("web"));
+    assert_eq!(out[0]["region"], json!("intl"));
+    let requests = fixture.requests.lock().unwrap().clone();
+    assert!(!requests.is_empty());
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.body.contains("region=ap-southeast-1"))
+    );
+}
+
+#[tokio::test]
+async fn proven_cli_scope_keeps_the_cli_lane() {
+    let home = temp_dir("scope-proven");
+    let fixture = start_fixture(|_| (500, String::new(), "{}".into(), "application/json".into()));
+    let script = r#"#!/bin/sh
+printf '%s' '{"Success":true,"Data":{"Items":[],"Total":0,"PageNo":1,"PageSize":10}}'
+"#;
+    let bin = write_fake_cli(&home, script);
+    let mut env = base_env(&home);
+    env.insert("PATH".into(), bin.to_string_lossy().into_owned());
+    env.insert("ALIBABA_TOKEN_PLAN_COOKIE".into(), "a=b".into());
+    let registry = alibaba_registry(env, endpoints(&fixture.base));
+    let out = rows_with_scope(
+        &registry,
+        json!({"previousLimits":{"providers":[{"provider":"alibaba","source":"cli","accountKey":"sha256:wanted","region":"cn"}]}}),
+        json!({"provider":"alibaba","accountKey":"sha256:wanted","region":"cn"}),
+    )
+    .await;
+    assert_eq!(out[0]["status"], json!("ok"));
+    assert_eq!(out[0]["source"], json!("cli"));
+    assert_eq!(fixture.requests.lock().unwrap().len(), 0);
 }
 
 #[tokio::test]
