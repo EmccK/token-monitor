@@ -19,6 +19,14 @@
 - 仍开放的差距：无（--once --dry-run 矩阵项字节级一致，动态字段按白名单归一化）。
 - 覆盖矩阵待扩展：`--once --hub`（假 hub sink）、continuous+watch、limits fixture、archive/history、title sync、错误路径。
 
+### scan/collect flake 根因调查线索（未修复）
+
+- 失败签名：fake-tokscale shell 脚本单次 spawn 超出 1000ms（scan）/5000ms（collect）预算。超时实现是 per-spawn `tokio::time::timeout(timeout, child.wait())`（tokscale.rs:310），非共享 deadline。
+- 实证：scan::tests 单独跑（全并行，5 次循环）零失败；`--test-threads=2` 亦零失败——flake 只在全量 686 测试并行时出现，与总负载强相关。
+- 实证：全量测试期间机器 shell spawn 延迟仅 ~9ms（p90），排除系统级 spawn 瓶颈——瓶颈在 tokio runtime 侧的 process reaping/timer 调度饥饿（数百测试各自创建 multi_thread runtime，线程oversubscription）。
+- 失败模式聚集于"多次串行 spawn"的用例（window 不支持→serial fallback、capability probe+retry、full scan 32 窗口）。
+- 可选修复方向（未实施）：a) 把计时敏感测试改为 `#[tokio::test(flavor = "current_thread")]` 削减线程数；b) 串行化 fake-tokscale 用例（shared mutex）；c) 提高测试用超时预算（非断言语义，但不除根）。修复时不得削弱断言语义。
+
 ## Z.ai account-slot 修复
 
 - 补齐 `zai` 在 generic account-slot wrapper 下的 headless 可达编排：ZCode discovered account 与 environment account 按指纹串行分派/成功复用，`accountSlotDiscovered` 与 `accountSlotSaved:false` 只作用于 discovered/combined lane，environment lane 继续抑制 ZCode plan lane；同 key+region 的 combined credential 只发一行，distinct credential 保持 app/api 两行。
