@@ -192,7 +192,7 @@ pub fn production_pid_alive(pid: i64) -> bool {
     const STILL_ACTIVE: u32 = 259;
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
-        if handle == 0 {
+        if handle.is_null() {
             return false;
         }
         let mut code: u32 = 0;

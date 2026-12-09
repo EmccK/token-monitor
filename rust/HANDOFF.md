@@ -576,7 +576,7 @@ linux x86_64(arm64 容器原生速度交叉):
 ```
 docker run --rm --platform linux/arm64 -v /path/to/rust:/src:ro -v /tmp/out:/out <image> bash -c '
   rustup target add x86_64-unknown-linux-gnu &&
-  apt-get update -qq && apt-get install -y -qq gcc-x86-64-linux-gnu &&
+  apt-get update -qq && apt-get install -y -qq gcc-x86-64-linux-gnu g++-x86-64-linux-gnu cmake nasm perl golang-go libclang-dev clang &&
   cp -r /src /work && cd /work/app &&
   CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
@@ -595,7 +595,7 @@ windows x86_64-gnu(关键:stub libnode.dll 绕过 napi 3.16.3 build.rs 的 windo
 ```
 docker run --rm --platform linux/arm64 -v /path/to/rust:/src:ro -v /tmp/out:/out <image> bash -c '
   rustup target add x86_64-pc-windows-gnu &&
-  apt-get update -qq && apt-get install -y -qq gcc-x86-64-linux-gnu mingw-w64 &&
+  apt-get update -qq && apt-get install -y -qq gcc-x86-64-linux-gnu mingw-w64 cmake nasm perl golang-go libclang-dev clang llvm-dev &&
   mkdir -p /tmp/stubnode && printf "void __napi_noop(void) {}\n" > /tmp/stubnode/empty.c &&
   x86_64-w64-mingw32-gcc -shared -o /tmp/stubnode/libnode.dll /tmp/stubnode/empty.c &&
   cp -r /src /work && cd /work/app &&
@@ -612,6 +612,8 @@ docker run --rm --platform linux/arm64 -v /path/to/rust:/src:ro -v /tmp/out:/out
 实证结果(2026-12-09 重建,HEAD `79555e22` 最终代码):linux x86_64 ELF 31,347,352 字节构建成功且 qemu linux/amd64 启动 smoke 通过（启动日志/35 provider 默认 limits 列表/无 tokscale 时优雅失败均正确）；windows x86_64-gnu PE32+ 41,170,683 字节链接成功、导入表仍仅系统 dll 无 libnode.dll；macOS arm64 26,652,448 字节 `cargo build --release` 成功。未知 client `--help` capability probe 已关闭：cancel 污染修复（probe 独立于 collector abort，`05590994`）+ warn-once 诊断补齐；in-flight 并发去重（JS pending map）未复刻——headless scan 串行触发概率极低，记为已知近似。
 
 实证结果(2026-12-09,agent crate):用 `rust:1.100-bookworm` 官方镜像(旧 rustify-ci 镜像 stable 过旧,workspace crates 要求 rust 1.97+)按同一流程构建 `token-monitor-agent`。linux x86_64 ELF 31,002,176 字节构建成功,且 qemu linux/amd64 容器 runtime smoke 通过:bundled 布局 fake tokscale(`node_modules/@tokscale/cli-linux-x64-gnu/bin/tokscale`)下 `--once --dry-run` 完整收集管线跑通、exit=0、summary JSON 正确。windows x86_64-gnu PE32+ 40,905,206 字节链接成功,导入表仅 ADVAPI32/bcrypt/KERNEL32/msvcrt/ntdll/ole32/SHELL32/USERENV/WS2_32/api-ms-win-core-synch 系统 dll,无 libnode.dll(沿用 ADR-012 stub libnode 手法)。windows 构建有 8 个 cfg(windows)-only warnings(unused variable/dead code,仅 windows 编译路径可见),host clippy 不可见,后续清理。宿主侧注意:macOS PATH 中 Homebrew rust 抢占 rustup shim,宿主直接交叉检查必须显式前置 toolchain bin——容器内无此问题。
+
+实证结果(2026-12-09 wreq 时代,HEAD `beaa9d3b`+文档提交):typesafe wreq 通道引入 BoringSSL(btls-sys)后三平台重建。apt 依赖链扩充 `cmake nasm perl golang-go libclang-dev clang`(llvm-dev for mingw)——BoringSSL 的 bindgen+cmake+nasm 构建链;**mingw 交叉实证可行**(独立 probe crate wreqx.exe 13.4MB 编译+链接全过,覆盖 issue cloudflare/boring#71 疑虑——debian bookworm mingw-w64 元包含 dlltool 工具链完整)。macOS arm64 release 33,295,296 字节;linux x86_64 ELF 38,768,864 字节且 qemu linux/amd64 runtime smoke 通过(启动日志/35 provider 列表含 typesafe/tokscale discovery→spawn→JSON parse→window 形状校验全链路运行,无 tokscale 时优雅失败);windows 尺寸见下条(构建进行中)。注意:brew upgrade rust 连带升级 llhttp 会断裂 node 动态库——`brew reinstall node` 修复,属宿主环境维护知识。
 
 ## A8 provider wave 第七竖切：Command Code headless probe 已接
 
