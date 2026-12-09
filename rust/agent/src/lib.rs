@@ -70,6 +70,7 @@ pub mod catpawcontext;
 pub mod claudeactivity;
 pub mod clienthealth;
 pub mod codexidentity;
+pub mod codexlocalexec;
 pub mod codexlocalusage;
 pub mod codextranscript;
 pub mod collect;

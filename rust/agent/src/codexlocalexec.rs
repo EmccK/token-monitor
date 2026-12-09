@@ -1,0 +1,215 @@
+//! Codex local executor discovery (localExecutor.js parity): the desktop
+//! launches `codex exec-server --environment-id <id>`; matching that process
+//! is evidence of this computer's executor. Command lines are never retained
+//! or logged.
+
+use regex::Regex;
+use std::collections::BTreeSet;
+use std::sync::OnceLock;
+
+fn assignment_re_fragment() -> &'static str {
+    r#"(?:[A-Za-z0-9_.-]+=(?:\\"|[^\s"']|"(?:[^"\\]|\\.)*"|'[^']*')+|"[A-Za-z0-9_.-]+=(?:[^"\\]|\\.)*"|'[A-Za-z0-9_.-]+=[^']*')"#
+}
+
+fn executor_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(&format!(
+            r#"^\s*(?:"(?:[^"]*[\\/])?codex(?:\.exe)?"|(?:[^\s"]*[\\/])?codex(?:\.exe)?)(?:\s+(?:-c|--config)\s+{})*\s+exec-server\s"#,
+            assignment_re_fragment()
+        ))
+        .expect("executor regex compiles")
+    })
+}
+
+fn environment_id_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?:^|\s)--environment-id\s+"?([A-Za-z0-9_-]+)(?:"|\s|$)"#)
+            .expect("environment-id regex compiles")
+    })
+}
+
+pub fn executor_ids_from_processes(text: &str) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    let executor = executor_re();
+    let env_id = environment_id_re();
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let Some(command) = executor.find(line) else {
+            continue;
+        };
+        if let Some(captures) = env_id.captures(&line[command.end()..]) {
+            ids.insert(captures[1].to_string());
+        }
+    }
+    ids
+}
+
+pub fn dots_originators() -> [&'static str; 2] {
+    ["codex_work_cca", "codex_work_web"]
+}
+
+pub fn dots_thread_source(originator: &str) -> Option<&'static str> {
+    match originator {
+        "codex_work_cca" => Some("aeon_child"),
+        "codex_work_web" => Some("user"),
+        _ => None,
+    }
+}
+
+/// localThreadEnvironment (localExecutor.js:74): admits exactly one local
+/// environment owned by a live executor, an absolute cwd, a non-empty id and
+/// model, and no path/ephemeral markers.
+pub fn local_thread_environment(
+    thread: &serde_json::Value,
+    executor_ids: &BTreeSet<String>,
+) -> Option<(String, String)> {
+    let originator = thread
+        .get("originator")
+        .and_then(serde_json::Value::as_str)?;
+    let expected_source = dots_thread_source(originator)?;
+    if thread
+        .get("threadSource")
+        .and_then(serde_json::Value::as_str)
+        != Some(expected_source)
+    {
+        return None;
+    }
+    // JS truthiness: `thread.path || thread.ephemeral` rejects on any truthy
+    // value — a missing/null/false/empty-string/0 marker still admits the thread.
+    let truthy = |key: &str| match thread.get(key) {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => !s.is_empty(),
+        Some(serde_json::Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
+        Some(_) => true,
+    };
+    if truthy("path") || truthy("ephemeral") {
+        return None;
+    }
+    let id = thread.get("id").and_then(serde_json::Value::as_str)?;
+    if id.is_empty() {
+        return None;
+    }
+    let model = thread.get("model").and_then(serde_json::Value::as_str)?;
+    if model.is_empty() {
+        return None;
+    }
+    let environments = thread
+        .get("environments")
+        .and_then(serde_json::Value::as_array)?;
+    if environments.len() != 1 {
+        return None;
+    }
+    let environment = &environments[0];
+    let environment_id = environment
+        .get("environmentId")
+        .and_then(serde_json::Value::as_str)?;
+    if !executor_ids.contains(environment_id) {
+        return None;
+    }
+    let cwd = environment.get("cwd").and_then(serde_json::Value::as_str)?;
+    if cwd.is_empty() {
+        return None;
+    }
+    let absolute = cwd.starts_with('/')
+        || cwd.starts_with("\\\\")
+        || (cwd.len() >= 3
+            && cwd.as_bytes()[0].is_ascii_alphabetic()
+            && cwd.as_bytes()[1] == b':'
+            && (cwd.as_bytes()[2] == b'/' || cwd.as_bytes()[2] == b'\\'));
+    if !absolute {
+        return None;
+    }
+    Some((environment_id.to_string(), cwd.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(text: &str) -> Vec<String> {
+        executor_ids_from_processes(text).into_iter().collect()
+    }
+
+    #[test]
+    fn executor_ids_match_js_vectors() {
+        assert_eq!(
+            ids("codex exec-server --environment-id abc123 --other"),
+            ["abc123"]
+        );
+        assert_eq!(
+            ids("/usr/local/bin/codex exec-server --environment-id abc_def-1 x"),
+            ["abc_def-1"]
+        );
+        assert_eq!(
+            ids("\"/usr/local/bin/codex\" exec-server --environment-id q1 rest"),
+            ["q1"]
+        );
+        assert_eq!(
+            ids("codex -c foo=bar exec-server --environment-id c1 rest"),
+            ["c1"]
+        );
+        assert_eq!(
+            ids("codex --config foo=\"a b\" exec-server --environment-id c2 rest"),
+            ["c2"]
+        );
+        assert_eq!(
+            ids("codex.exe exec-server --environment-id w1 rest"),
+            ["w1"]
+        );
+        assert!(ids("codex shell --environment-id nope").is_empty());
+        assert!(ids("codex other exec-serverx --environment-id nope").is_empty());
+        assert_eq!(
+            ids("codex exec-server --environment-id \"qid9\" rest"),
+            ["qid9"]
+        );
+        assert_eq!(
+            ids(
+                "noise\ncodex exec-server --environment-id first x\nmore\ncodex exec-server --environment-id second y"
+            ),
+            ["first", "second"]
+        );
+    }
+
+    #[test]
+    fn local_thread_environment_contract() {
+        let executors = BTreeSet::from([String::from("env1")]);
+        let good = serde_json::json!({
+            "originator": "codex_work_cca", "threadSource": "aeon_child",
+            "id": "t1", "model": "gpt-5", "environments": [{"environmentId": "env1", "cwd": "/home/u/p"}]
+        });
+        assert_eq!(
+            local_thread_environment(&good, &executors),
+            Some((String::from("env1"), String::from("/home/u/p")))
+        );
+        let mut wrong_source = good.clone();
+        wrong_source["threadSource"] = serde_json::json!("user");
+        assert_eq!(local_thread_environment(&wrong_source, &executors), None);
+        let mut with_path = good.clone();
+        with_path["path"] = serde_json::json!("/tmp/x");
+        assert_eq!(local_thread_environment(&with_path, &executors), None);
+        let mut two_envs = good.clone();
+        two_envs["environments"] = serde_json::json!([
+            {"environmentId": "env1", "cwd": "/a"},
+            {"environmentId": "env1", "cwd": "/b"}
+        ]);
+        assert_eq!(local_thread_environment(&two_envs, &executors), None);
+        let mut unknown_exec = good.clone();
+        unknown_exec["environments"] = serde_json::json!([{"environmentId": "other", "cwd": "/a"}]);
+        assert_eq!(local_thread_environment(&unknown_exec, &executors), None);
+        let mut relative_cwd = good.clone();
+        relative_cwd["environments"] =
+            serde_json::json!([{"environmentId": "env1", "cwd": "rel/path"}]);
+        assert_eq!(local_thread_environment(&relative_cwd, &executors), None);
+        let web = serde_json::json!({
+            "originator": "codex_work_web", "threadSource": "user",
+            "id": "t2", "model": "gpt-5", "environments": [{"environmentId": "env1", "cwd": "C:\\work"}]
+        });
+        assert_eq!(
+            local_thread_environment(&web, &executors),
+            Some((String::from("env1"), String::from("C:\\work")))
+        );
+    }
+}

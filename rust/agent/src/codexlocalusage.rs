@@ -240,6 +240,142 @@ impl LocalUsageStore {
     /// JS `rows()`: every request joined with its thread metadata, ordered by
     /// observed_at then checkpoint_total, metadata spread first then explicit
     /// fields (explicit keys win in JS object spread order).
+    /// JS `updateThread`: merge one metadata patch into the stored thread row;
+    /// reports whether the serialized metadata actually changed. Missing rows
+    /// are a no-op, matching the JS `previous &&` chain.
+    pub fn update_thread(&mut self, account_key: &str, thread_id: &str, patch: &Value) -> bool {
+        let Some(conn) = self.open(false) else {
+            return false;
+        };
+        let mut stmt = match conn
+            .prepare("SELECT metadata FROM threads WHERE account_key = ?1 AND thread_id = ?2")
+        {
+            Ok(stmt) => stmt,
+            Err(_) => return false,
+        };
+        let previous: Option<Value> = stmt
+            .query_row(rusqlite::params![account_key, thread_id], |row| {
+                row.get::<_, String>(0)
+            })
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok());
+        let Some(previous) = previous else {
+            return false;
+        };
+        let mut next = previous.clone();
+        if let (Some(base), Some(overlay)) = (next.as_object_mut(), patch.as_object()) {
+            for (key, value) in overlay {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+        if next == previous {
+            return false;
+        }
+        // JS wraps read+write in BEGIN IMMEDIATE: the metadata merge must not
+        // interleave with another process writing the same row.
+        let ok = conn.execute_batch("BEGIN IMMEDIATE").is_ok()
+            && conn
+                .execute(
+                    "UPDATE threads SET metadata = ?1 WHERE account_key = ?2 AND thread_id = ?3",
+                    rusqlite::params![
+                        serde_json::to_string(&next).unwrap_or_default(),
+                        account_key,
+                        thread_id
+                    ],
+                )
+                .is_ok()
+            && conn.execute_batch("COMMIT").is_ok();
+        if !ok {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        ok
+    }
+
+    /// JS `claimObserver`: singleton lease with a 30s expiry. Allowed when the
+    /// row is absent, owned by the same caller, expired, or its pid is dead.
+    pub fn claim_observer(
+        &mut self,
+        owner: &str,
+        pid: i64,
+        at_ms: i64,
+        alive: impl Fn(i64) -> bool,
+    ) -> bool {
+        let Some(conn) = self.open(true) else {
+            return false;
+        };
+        // JS BEGIN IMMEDIATE around check+insert: two processes racing the
+        // lease must serialize on the singleton row, not both read it absent.
+        if conn.execute_batch("BEGIN IMMEDIATE").is_err() {
+            return false;
+        }
+        let previous = conn
+            .query_row(
+                "SELECT owner, pid, expires_at FROM observer WHERE singleton = 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .ok();
+        let allowed = match &previous {
+            None => true,
+            Some((owner_, _, _)) if owner_ == owner => true,
+            Some((_, _, expires_at)) if *expires_at <= at_ms => true,
+            Some((_, pid_, _)) => !alive(*pid_),
+        };
+        if allowed {
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO observer VALUES (1, ?1, ?2, ?3)",
+                rusqlite::params![owner, pid, at_ms + 30000],
+            );
+        }
+        let _ = conn.execute_batch("COMMIT");
+        allowed
+    }
+
+    pub fn release_observer(&mut self, owner: &str) {
+        if let Some(conn) = self.open(false) {
+            let _ = conn.execute(
+                "DELETE FROM observer WHERE owner = ?1",
+                rusqlite::params![owner],
+            );
+        }
+    }
+
+    pub fn request_agent_observer(&mut self, pid: i64, at_ms: i64) {
+        if let Some(conn) = self.open(true) {
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO agent_observer_intent VALUES (1, ?1, ?2)",
+                rusqlite::params![pid, at_ms + 60000],
+            );
+        }
+    }
+
+    pub fn agent_observer_requested(&mut self, at_ms: i64) -> bool {
+        let Some(conn) = self.open(false) else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT expires_at FROM agent_observer_intent WHERE singleton = 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .is_ok_and(|expires_at| expires_at > at_ms)
+    }
+
+    pub fn release_agent_observer(&mut self, pid: i64) {
+        if let Some(conn) = self.open(false) {
+            let _ = conn.execute(
+                "DELETE FROM agent_observer_intent WHERE pid = ?1",
+                rusqlite::params![pid],
+            );
+        }
+    }
+
     pub fn rows(&mut self) -> Vec<Value> {
         let Some(conn) = self.open(false) else {
             return Vec::new();
