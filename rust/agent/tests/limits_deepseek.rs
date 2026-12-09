@@ -696,7 +696,7 @@ async fn deepseek_runtime_dispatch_and_ported_provider_registry_regression() {
     ] {
         assert!(registry(id).is_some(), "{id}");
     }
-    assert!(registry("claude").is_none(), "claude");
+    assert!(registry("claude").is_some(), "claude");
     let dir = temp_dir("runtime");
     let f = fixture(|req, _| {
         if req.path == "/balance" {

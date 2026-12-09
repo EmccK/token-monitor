@@ -50,3 +50,6 @@ rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"
 zstd = { version = "0.14.5", default-features = false, features = ["vendored"] }
 
 [workspace]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Security_Credentials"] }

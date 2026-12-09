@@ -6,7 +6,7 @@
 
 - `src/agent/agent.js` 本地 require 闭包:**267 文件 / 65245 行**（含 `package.json` 元数据）。下表逐个模块列出 Rust 对应位置与状态。
 - 状态含义：`done` 表示该文件的 headless 可达合约已按现有证据移植；`partial` 表示仍有明确缺口；`missing` 表示尚无对应实现；`非 headless 可达` 只对能由 JS 入口证明 headless agent 不会执行的面使用。
-- 最大剩余面积不再是 collector 主体或上传 wire：它们已经成体系；剩余集中在 Claude 这一个 limits provider、account-slot 通用边界、Claude session activity、Codex local usage、WSL/Windows 进程面与端到端对照 harness。
+- 最大剩余面积不再是 collector 主体或上传 wire：它们已经成体系；剩余集中在 account-slot 通用边界、Claude session activity、Codex local usage、WSL/Windows 进程面与端到端对照 harness。
 - `tokscale` 扫描器本身已是 Rust 二进制;agent 移植的边界是编排、归一化、状态、持久化、上传与 OS 集成,不重写 tokscale 扫描器。
 
 ## 非 headless 可达证据
@@ -30,7 +30,7 @@
 | A5 | 持久化与归档 | session/daily archive、anchor、cold start、strict failure | done（headless 可达面） |
 | A6 | watch 与常驻进程 | watcherHost/fileWatcher/watchPolicy、3-5s 更新契约、interval fallback | done（headless 可达面；平台边缘并入 A9） |
 | A7 | syncPayload 与 titleSync | 上传分页/delta/content、title 协商/撤销/清理 journal | done |
-| A8 | limits runtime 与 providers | 调度/并发/退避/凭据；catalog 全 provider production fetcher | partial（34 个已接；claude missing，account-slot 边界 partial） |
+| A8 | limits runtime 与 providers | 调度/并发/退避/凭据；catalog 全 provider production fetcher | partial（35 个已接；account-slot 边界 partial） |
 | A9 | OS/WSL/跨平台 | macOS/Linux/Windows、WSL、进程优先级、路径、SQLite/文件系统边缘 | partial（Unix 主体可用；WSL usage/status、Windows registry/process/start/priority/path 未闭环） |
 
 ## 逐模块差距清单
@@ -126,15 +126,15 @@
 | `src/shared/providers/catpaw/paths.js` | 57 | `sources.rs/watchpolicy.rs/paths.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/catpaw/sessionContext.js` | 154 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/catpaw/sessionMetadata.js` | 26 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/providers/claude/account.js` | 93 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/claude/account.js` | 93 | `limitsproviders/claude.rs` | done | headless 可达的 automatic OAuth/CLI account lane 已移植；settings-owned Web/managed lane 非 headless 可达（`agent.js` 固定空 cookie 且不注入 slots/hooks）。 |
 | `src/shared/providers/claude/desktopSessionTitles.js` | 118 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/providers/claude/limits.js` | 2326 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/claude/limits.js` | 2326 | `limitsproviders/claude.rs` | done | headless 可达 OAuth/CLI lane 已移植；Web/managed lane 非 headless 可达。 |
 | `src/shared/providers/claude/linuxProcessIdentity.js` | 37 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | partial | Linux pid-domain/start 证据尚未随 Claude activity adapter 接入。 |
 | `src/shared/providers/claude/paths.js` | 27 | `sources.rs/watchpolicy.rs/paths.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/providers/claude/probe.js` | 107 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/claude/probe.js` | 107 | `limitsproviders/claude.rs` | done | probe dir、受限 args、PTY/printed usage 安全边界已移植。 |
 | `src/shared/providers/claude/sessionActivity.js` | 225 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | partial | Claude registry/T3/native pre-token activity adapter 未接；Codex adapter 已接。 |
 | `src/shared/providers/claude/sessionMetadata.js` | 805 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/providers/claude/webAccounts.js` | 43 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/claude/webAccounts.js` | 43 | `limitsproviders/claude.rs` | 非 headless 可达 | settings-owned Web/managed accounts；`agent.js` 不注入 accounts/slots/renewal hooks。 |
 | `src/shared/providers/cline/account.js` | 57 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/cline/limits.js` | 602 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/codebuddy/extension.js` | 278 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
@@ -327,7 +327,7 @@
 
 ## 当前执行优先级
 
-1. 第三十四竖切已接入 Codex；继续接入最后一个剩余 limits provider：Claude。先凭据/transport/请求形状/错误/取消/cache，再 OAuth/session/local 状态与 CLI 边界。
+1. 第三十五竖切已接入 Claude；limits catalog production fetcher 已齐。继续关闭 account-slot 通用边界与既有 provider HANDOFF 缺口。
 2. 关闭 generic account-slot/runtime-state/alias retirement/onAccountSlotResolved 与 Alibaba previousLimits、Windows `.mjs` 引导边界；审计中确认的其他 provider bug 用独立 `fix(<id>):` 提交。
 3. 接入 Claude session activity adapter、T3 activity batching/process-start 共享语义、Codex local usage lane；确认 Reasonix/sessionDetail 非 headless 证据保持有效。
 4. 关闭 WSL usage/status、Windows process starts/priority/known folders/registry/os metadata 等 A9 边缘。

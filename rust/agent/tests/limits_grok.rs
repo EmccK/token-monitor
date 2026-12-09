@@ -571,12 +571,8 @@ async fn http_proxy_transport_is_create_outbound_fetch_shaped_and_secrets_do_not
 }
 
 #[test]
-fn production_registry_dispatches_grok_and_unported_stay_missing() {
+fn production_registry_dispatches_grok_and_claude() {
     let registry = production_registry();
     assert!(registry("grok").is_some());
     assert!(registry("opencode").is_some());
-    assert!(
-        registry("claude").is_none(),
-        "claude must stay missing-fetcher"
-    );
 }

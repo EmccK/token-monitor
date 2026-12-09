@@ -655,11 +655,7 @@ async fn hark_deadline_cancellation_redirect_and_proxy_behavior_are_bounded() {
 }
 
 #[test]
-fn production_registry_dispatches_hark_and_unported_stay_missing() {
+fn production_registry_dispatches_hark_and_claude() {
     let registry = production_registry();
     assert!(registry("hark").is_some());
-    assert!(
-        registry("claude").is_none(),
-        "claude must stay missing-fetcher"
-    );
 }

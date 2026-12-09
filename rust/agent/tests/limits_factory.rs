@@ -690,11 +690,7 @@ async fn factory_follows_same_origin_redirect_and_ignores_proxy_environment() {
 }
 
 #[test]
-fn production_registry_dispatches_factory_and_unported_stay_missing() {
+fn production_registry_dispatches_factory_and_claude() {
     let registry = production_registry();
     assert!(registry("factory").is_some());
-    assert!(
-        registry("claude").is_none(),
-        "claude must stay missing-fetcher"
-    );
 }

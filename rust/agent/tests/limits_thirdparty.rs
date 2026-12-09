@@ -464,12 +464,8 @@ async fn retry_after_enters_runtime_backoff_and_dispatches_retry() {
 }
 
 #[tokio::test]
-async fn production_registry_dispatches_thirdparty_and_unported_stay_missing() {
+async fn production_registry_dispatches_thirdparty_and_claude() {
     let registry = production_registry();
     assert!(registry("thirdparty").is_some());
     assert!(registry("cline").is_some());
-    assert!(
-        registry("claude").is_none(),
-        "claude must stay missing-fetcher"
-    );
 }

@@ -1,8 +1,7 @@
-//! First ported provider fetchers behind the probe registry seam.
+//! Ported provider fetchers behind the probe registry seam.
 //!
-//! The registry deliberately contains only providers whose headless contract
-//! has been ported. Other catalog providers have no entry and therefore keep
-//! the driver's missing-fetcher `notConfigured` behavior unchanged.
+//! Every catalog provider has an entry here. Unknown ids still have no entry
+//! and therefore keep the driver's missing-fetcher `notConfigured` behavior.
 
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -18,6 +17,10 @@ use crate::limitsdriver::{
 };
 use crate::limitsretry::parse_retry_after_header;
 use crate::limitsruntime::{DispatchRequest, ProbeOutcome};
+
+mod claude;
+
+pub use claude::claude_registry_with_endpoints;
 
 const OPENROUTER_KEY_URL: &str = "https://openrouter.ai/api/v1/key";
 const OPENROUTER_CREDITS_URL: &str = "https://openrouter.ai/api/v1/credits";
@@ -188,6 +191,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
     let typesafe = typesafe_registry(env.clone(), String::from(TYPESAFE_ORIGIN));
     let antigravity = antigravity_registry(env.clone());
     let codex = codex_registry(env.clone());
+    let claude = claude::claude_registry(env.clone());
     let cline = cline_registry(env, String::from(CLINE_API_BASE));
     Arc::new(move |provider| {
         openrouter(provider)
@@ -224,6 +228,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| typesafe(provider))
             .or_else(|| antigravity(provider))
             .or_else(|| codex(provider))
+            .or_else(|| claude(provider))
     })
 }
 
@@ -41010,37 +41015,14 @@ mod tests {
     }
 
     #[test]
-    fn production_shape_registry_dispatches_only_ported_providers() {
+    fn production_shape_registry_dispatches_every_catalog_provider() {
         let registry = registry_from_env(HashMap::new());
-        assert!(registry("openrouter").is_some());
-        assert!(registry("opendesign").is_some());
-        assert!(registry("zaiteam").is_some());
-        assert!(registry("zed").is_some());
-        assert!(registry("notion").is_some());
-        assert!(registry("trae").is_some());
-        assert!(registry("commandcode").is_some());
-        assert!(registry("stepfun").is_some());
-        assert!(registry("mistral").is_some());
-        assert!(registry("qoder").is_some());
-        assert!(registry("workbuddy").is_some());
-        assert!(registry("kimi").is_some());
-        assert!(registry("deepseek").is_some());
-        assert!(registry("copilot").is_some());
-        assert!(registry("ollama").is_some());
-        assert!(registry("muse").is_some());
-        assert!(registry("kiro").is_some());
-        assert!(registry("factory").is_some());
-        assert!(registry("hark").is_some());
-        assert!(registry("manus").is_some());
-        assert!(registry("cline").is_some());
-        assert!(registry("cursor").is_some());
-        assert!(registry("volcengine").is_some());
-        assert!(registry("opencode").is_some());
-        assert!(registry("grok").is_some());
-        assert!(registry("zai").is_some());
-        assert!(registry("alibaba").is_some());
-        assert!(registry("mimo").is_some());
-        assert!(registry("minimax").is_some());
-        assert!(registry("claude").is_none());
+        for id in limitproviders_rs::port::catalog_ids() {
+            assert!(
+                registry(id).is_some(),
+                "{id} must have a production fetcher"
+            );
+        }
+        assert!(registry("not-a-catalog-provider").is_none());
     }
 }

@@ -663,10 +663,10 @@ async fn zai_global_fetch_transport_follows_redirect_and_ignores_proxy_env() {
 }
 
 #[tokio::test]
-async fn zai_production_registry_dispatches_zai_and_other_unported_remain_missing() {
+async fn zai_production_registry_dispatches_zai_and_other_providers_are_dispatched() {
     let registry = production_registry();
     assert!(registry("zai").is_some());
-    assert!(registry("claude").is_none());
+    assert!(registry("claude").is_some());
 }
 
 #[tokio::test]

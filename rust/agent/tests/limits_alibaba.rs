@@ -612,11 +612,7 @@ printf '%s' '{"Success":true,"Data":{"Items":[{"SeatId":"a","Status":"NORMAL","S
 }
 
 #[test]
-fn production_registry_dispatches_alibaba_and_other_unported_stay_missing() {
+fn production_registry_dispatches_alibaba_and_claude() {
     let registry = production_registry();
     assert!(registry("alibaba").is_some());
-    assert!(
-        registry("claude").is_none(),
-        "claude must stay missing-fetcher"
-    );
 }

@@ -668,8 +668,8 @@ async fn cancellation_is_cooperative_and_does_not_publish_success() {
 }
 
 #[tokio::test]
-async fn production_registry_dispatches_opencode_and_keeps_unported_negative() {
+async fn production_registry_dispatches_opencode_and_keeps_catalog_positive() {
     let registry = registry_from_env(HashMap::new());
     assert!(registry("opencode").is_some());
-    assert!(registry("claude").is_none());
+    assert!(registry("claude").is_some());
 }

@@ -1188,8 +1188,8 @@ async fn http_deadline_is_transport_unavailable() {
 }
 
 #[test]
-fn production_registry_dispatches_minimax_and_remaining_candidates_stay_missing() {
+fn production_registry_dispatches_minimax_and_remaining_candidates_are_dispatched() {
     let registry = production_registry();
     assert!(registry("minimax").is_some());
-    assert!(registry("claude").is_none(), "claude");
+    assert!(registry("claude").is_some(), "claude");
 }

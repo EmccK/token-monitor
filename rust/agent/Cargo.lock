@@ -1696,6 +1696,7 @@ dependencies = [
  "tokscalecapabilities-rs",
  "tokscaleconfig-rs",
  "usage-rs",
+ "windows-sys 0.61.2",
  "zstd",
 ]
 

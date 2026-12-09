@@ -393,8 +393,8 @@ async fn scoped_membership_returns_only_membership_and_unavailable_read_suppress
 }
 
 #[test]
-fn production_registry_dispatches_mimo_and_remaining_candidates_stay_missing() {
+fn production_registry_dispatches_mimo_and_remaining_candidates_are_dispatched() {
     let registry = production_registry();
     assert!(registry("mimo").is_some());
-    assert!(registry("claude").is_none(), "claude");
+    assert!(registry("claude").is_some(), "claude");
 }

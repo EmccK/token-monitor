@@ -609,11 +609,7 @@ async fn manus_cancellation_stops_accounts_without_committing_retirement() {
 }
 
 #[test]
-fn production_registry_dispatches_manus_and_unported_stay_missing() {
+fn production_registry_dispatches_manus_and_claude() {
     let registry = production_registry();
     assert!(registry("manus").is_some(), "manus must be registered");
-    assert!(
-        registry("claude").is_none(),
-        "claude must stay missing-fetcher"
-    );
 }

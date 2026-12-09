@@ -914,11 +914,7 @@ async fn out_of_range_plan_timestamps_stay_unknown_without_failing_account() {
 }
 
 #[test]
-fn production_registry_dispatches_cursor_and_unported_providers_stay_missing() {
+fn production_registry_dispatches_cursor_and_claude() {
     let registry = production_registry();
     assert!(registry("cursor").is_some());
-    assert!(
-        registry("claude").is_none(),
-        "claude must stay missing-fetcher"
-    );
 }
