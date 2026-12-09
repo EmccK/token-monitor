@@ -483,6 +483,77 @@ pub fn parse_dry_run_summary(run: &AgentRun) -> Value {
     })
 }
 
+// ---------- continuous process management ----------
+
+pub struct AgentProcess {
+    child: std::process::Child,
+    pub stdout: String,
+}
+
+impl AgentProcess {
+    pub fn terminate(&mut self) {
+        unsafe {
+            libc::kill(self.child.id() as i32, libc::SIGTERM);
+        }
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for AgentProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_command(
+    program: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+) -> AgentProcess {
+    let child = Command::new(program)
+        .args(args)
+        .env_clear()
+        .envs(env)
+        .current_dir(cwd)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap_or_else(|error| panic!("failed to spawn {program}: {error}"));
+    AgentProcess {
+        child,
+        stdout: String::new(),
+    }
+}
+
+pub fn spawn_js_agent(fixture: &Fixture, args: &[String]) -> AgentProcess {
+    let env = fixture.env(&fixture.shared_js);
+    let agent = repo_root().join("src/agent/agent.js");
+    let mut full_args = vec![agent.to_string_lossy().into_owned()];
+    full_args.extend(args.iter().cloned());
+    spawn_command("node", &full_args, &env, &fixture.root)
+}
+
+pub fn spawn_rust_agent(fixture: &Fixture, args: &[String]) -> AgentProcess {
+    let env = fixture.env(&fixture.shared_rs);
+    let bin = env!("CARGO_BIN_EXE_token-monitor-agent");
+    spawn_command(bin, args, &env, &fixture.root)
+}
+
+/// Polls the recorder until `target` requests have arrived or the deadline
+/// passes. Continuous entries drive both agents through identical phases.
+pub fn wait_for_requests(hub: &HubRecorder, target: usize, timeout_ms: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    while std::time::Instant::now() < deadline {
+        if hub.captured_count() >= target {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
 // ---------- fake hub sink ----------
 
 pub struct CapturedRequest {
@@ -495,7 +566,8 @@ pub struct CapturedRequest {
 pub struct HubRecorder {
     pub url: String,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    handle: Option<std::thread::JoinHandle<Vec<CapturedRequest>>>,
+    captured: std::sync::Arc<std::sync::Mutex<Vec<CapturedRequest>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl HubRecorder {
@@ -506,10 +578,11 @@ impl HubRecorder {
         let address = listener.local_addr().unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_thread = std::sync::Arc::clone(&stop);
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_thread = std::sync::Arc::clone(&captured);
         let handle = std::thread::spawn(move || {
             use std::io::{Read, Write};
             listener.set_nonblocking(true).unwrap();
-            let mut captured = Vec::new();
             loop {
                 if stop_thread.load(std::sync::atomic::Ordering::SeqCst) {
                     break;
@@ -557,12 +630,15 @@ impl HubRecorder {
                 if stream.read_exact(&mut body).is_err() {
                     break;
                 }
-                captured.push(CapturedRequest {
-                    method,
-                    path,
-                    headers,
-                    body: String::from_utf8_lossy(&body).into_owned(),
-                });
+                captured_thread
+                    .lock()
+                    .expect("captured mutex")
+                    .push(CapturedRequest {
+                        method,
+                        path,
+                        headers,
+                        body: String::from_utf8_lossy(&body).into_owned(),
+                    });
                 let payload = "{\"ok\":true}";
                 let response = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
@@ -572,13 +648,28 @@ impl HubRecorder {
                 let _ = stream.write_all(response.as_bytes());
                 let _ = stream.flush();
             }
-            captured
         });
         Self {
             url: format!("http://127.0.0.1:{}", address.port()),
             stop,
+            captured,
             handle: Some(handle),
         }
+    }
+
+    /// Live snapshot of the requests captured so far — continuous matrix
+    /// entries poll this while the agents are still running.
+    pub fn captured_count(&self) -> usize {
+        self.captured.lock().expect("captured mutex").len()
+    }
+
+    pub fn captured_snapshot(&self) -> Vec<(String, String)> {
+        self.captured
+            .lock()
+            .expect("captured mutex")
+            .iter()
+            .map(|request| (request.method.clone(), request.path.clone()))
+            .collect()
     }
 
     pub fn finish(mut self) -> Vec<CapturedRequest> {
@@ -591,7 +682,8 @@ impl HubRecorder {
             .take()
             .expect("finish once")
             .join()
-            .expect("recorder thread")
+            .expect("recorder thread");
+        std::mem::take(&mut *self.captured.lock().expect("captured mutex"))
     }
 }
 
