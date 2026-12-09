@@ -20,9 +20,9 @@ use std::path::{Path, PathBuf};
 
 const MAX_SESSIONS: usize = 256;
 const RUNNING_WINDOW_MS: i64 = 600_000;
-const RENEW_INTERVAL_MS: i64 = 10_000;
-const LIVE_ACTIVITY_TTL_MS: i64 = 30_000;
-const PERIODS: [&str; 7] = [
+pub(crate) const RENEW_INTERVAL_MS: i64 = 10_000;
+pub(crate) const LIVE_ACTIVITY_TTL_MS: i64 = 30_000;
+pub(crate) const PERIODS: [&str; 7] = [
     "today",
     "month",
     "allTime",
@@ -31,7 +31,7 @@ const PERIODS: [&str; 7] = [
     "last7",
     "last30",
 ];
-const NATIVE_PERIODS: [&str; 3] = ["today", "month", "allTime"];
+pub(crate) const NATIVE_PERIODS: [&str; 3] = ["today", "month", "allTime"];
 const REQUEST_KINDS: [&str; 6] = [
     "command",
     "file-read",
@@ -48,7 +48,7 @@ pub(crate) struct LiveReading {
 }
 
 impl LiveReading {
-    fn value(&self) -> Value {
+    pub(crate) fn value(&self) -> Value {
         serde_json::json!({"state": self.state, "observedAt": self.observed_at})
     }
 }
@@ -72,30 +72,30 @@ impl<V> Default for OrderedMap<V> {
 }
 
 impl<V> OrderedMap<V> {
-    fn insert(&mut self, key: String, value: V) {
+    pub(crate) fn insert(&mut self, key: String, value: V) {
         if !self.map.contains_key(&key) {
             self.order.push(key.clone());
         }
         self.map.insert(key, value);
     }
 
-    fn get(&self, key: &str) -> Option<&V> {
+    pub(crate) fn get(&self, key: &str) -> Option<&V> {
         self.map.get(key)
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.map.len()
     }
 
-    fn contains_key(&self, key: &str) -> bool {
+    pub(crate) fn contains_key(&self, key: &str) -> bool {
         self.map.contains_key(key)
     }
 
-    fn keys(&self) -> impl Iterator<Item = &String> {
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &String> {
         self.order.iter()
     }
 
-    fn iter(&self) -> impl Iterator<Item = (&String, &V)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &V)> {
         self.order
             .iter()
             .filter_map(|key| self.map.get(key).map(|value| (key, value)))
@@ -120,6 +120,11 @@ pub(crate) struct ActivityOptions<'a> {
     pub(crate) custom_scan_paths: Option<&'a [PathBuf]>,
     pub(crate) process_starts: Option<HashMap<i64, i64>>,
     pub(crate) scoped_home: bool,
+    /// JS `createProcessStartBatch`: one collection shares the memoized batch
+    /// across the registry and T3 readers. `process_starts` is the test
+    /// injection seam and wins when present, exactly like JS
+    /// `options.readProcessStarts`.
+    pub(crate) batch: Option<&'a std::cell::RefCell<crate::processstarts::ProcessStartBatch>>,
 }
 
 fn object() -> Map<String, Value> {
@@ -301,7 +306,7 @@ fn range_held(summary: &Value, name: &str) -> bool {
             .is_some_and(|ranges| ranges.contains_key(name))
 }
 
-fn period_named<'a>(summary: &'a Value, name: &str) -> Option<&'a Value> {
+pub(crate) fn period_named<'a>(summary: &'a Value, name: &str) -> Option<&'a Value> {
     if range_held(summary, name) {
         return summary
             .get("nativeRanges")
@@ -311,13 +316,13 @@ fn period_named<'a>(summary: &'a Value, name: &str) -> Option<&'a Value> {
     periods_of(summary).get(name)
 }
 
-fn is_archived(session: &Value) -> bool {
+pub(crate) fn is_archived(session: &Value) -> bool {
     session.get("archived") == Some(&Value::Bool(true))
         || session.get("deleted") == Some(&Value::Bool(true))
         || session.get("sourceDeleted") == Some(&Value::Bool(true))
 }
 
-fn normalize_live_reading(value: &Value) -> Option<LiveReading> {
+pub(crate) fn normalize_live_reading(value: &Value) -> Option<LiveReading> {
     let state = value.get("state").and_then(Value::as_str)?;
     if !matches!(state, "running" | "waiting" | "idle" | "unknown") {
         return None;
@@ -339,18 +344,20 @@ fn normalize_live_reading(value: &Value) -> Option<LiveReading> {
 /// non-canonical keys at all (only those get a cold all-key scan), and which
 /// codex sessions carry a still-valid live lease. The lease clock is the
 /// summary's own `updatedAt`, so a stale publication does not extend a lease.
-struct SummaryIndex {
+pub(crate) struct SummaryIndex {
     legacy_periods: HashSet<String>,
-    leased: Vec<String>,
+    leased: HashMap<String, Vec<String>>,
 }
 
-fn index_summary(summary: &Value) -> SummaryIndex {
+pub(crate) fn index_summary(summary: &Value) -> SummaryIndex {
     let clock = summary
         .get("updatedAt")
         .and_then(Value::as_str)
         .and_then(jssemantics::parse_lenient_date_ms);
     let mut legacy_periods = HashSet::new();
-    let mut leased = Vec::new();
+    // `indexFor` leases per activity client: a claude row's still-valid reading
+    // leases the claude adapter exactly the way a codex row's leases codex.
+    let mut leased: HashMap<String, Vec<String>> = HashMap::new();
     let mut leased_seen = HashSet::new();
     for name in PERIODS {
         let Some(period) = period_named(summary, name) else {
@@ -372,7 +379,7 @@ fn index_summary(summary: &Value) -> SummaryIndex {
             if key != &format!("{client}:{session_id}") {
                 legacy_periods.insert(name.to_string());
             }
-            if client != "codex" || is_archived(row) {
+            if is_archived(row) {
                 continue;
             }
             let reading = period
@@ -391,9 +398,13 @@ fn index_summary(summary: &Value) -> SummaryIndex {
                     .is_some_and(|observed| observed + LIVE_ACTIVITY_TTL_MS > clock),
                 None => true,
             };
-            if valid && !leased_seen.contains(session_id) {
-                leased_seen.insert(session_id.to_string());
-                leased.push(session_id.to_string());
+            let seen_key = (client.to_string(), session_id.to_string());
+            if valid && !leased_seen.contains(&seen_key) {
+                leased_seen.insert(seen_key);
+                leased
+                    .entry(client.to_string())
+                    .or_default()
+                    .push(session_id.to_string());
             }
         }
     }
@@ -436,7 +447,7 @@ fn locations_for(
     out
 }
 
-fn has_known_session(
+pub(crate) fn has_known_session(
     summary: &Value,
     index: &SummaryIndex,
     client: &str,
@@ -650,53 +661,11 @@ fn discover_files(
 
 // --- T3 server activity (port of src/shared/t3/sessionActivity.js) ---
 
-fn process_start_times_unix(pids: &[i64]) -> HashMap<i64, i64> {
-    let mut out = HashMap::new();
-    if pids.is_empty() || !matches!(std::env::consts::OS, "macos" | "linux") {
-        return out;
-    }
-    let list = pids
-        .iter()
-        .map(i64::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    let Ok(result) = std::process::Command::new("ps")
-        .args(["-p", &list, "-o", "pid=", "-o", "stat=", "-o", "lstart="])
-        .env("LC_ALL", "C")
-        .env("TZ", "UTC")
-        .output()
-    else {
-        return out;
-    };
-    for line in String::from_utf8_lossy(&result.stdout).lines() {
-        let trimmed = line.trim();
-        let Some(captures) = trimmed.split_once(char::is_whitespace) else {
-            continue;
-        };
-        let pid_text = captures.0;
-        let rest = captures.1.trim_start();
-        let Some(status_end) = rest.find(char::is_whitespace) else {
-            continue;
-        };
-        let status = &rest[..status_end];
-        let date = rest[status_end..].trim_start();
-        if status.starts_with(['Z', 'X', 'x']) {
-            continue;
-        }
-        if let (Ok(pid), Some(start)) = (
-            pid_text.parse::<i64>(),
-            jssemantics::parse_lenient_date_ms(&format!("{date} UTC")),
-        ) {
-            out.insert(pid, start);
-        }
-    }
-    out
-}
-
-fn read_t3_activity(
+pub(crate) fn read_t3_activity(
     home: &Path,
     env: &HashMap<String, String>,
     now: i64,
+    driver: &str,
     options: &ActivityOptions<'_>,
 ) -> OrderedMap<LiveReading> {
     let mut result = OrderedMap::default();
@@ -745,8 +714,15 @@ fn read_t3_activity(
         }
         let starts = if let Some(starts) = &options.process_starts {
             starts.clone()
+        } else if let Some(batch) = options.batch {
+            batch
+                .borrow_mut()
+                .starts(&[pid], crate::processstarts::host_platform())
         } else {
-            process_start_times_unix(&[pid])
+            crate::processstarts::process_starts_for_platform(
+                &[pid],
+                crate::processstarts::host_platform(),
+            )
         };
         if starts
             .get(&pid)
@@ -817,7 +793,7 @@ FROM (
             .collect::<Vec<_>>();
         params.push(rusqlite::types::Value::Text(runtime_started.clone()));
         params.push(rusqlite::types::Value::Text(runtime_started.clone()));
-        params.push(rusqlite::types::Value::Text(String::from("codex")));
+        params.push(rusqlite::types::Value::Text(driver.to_string()));
         params.push(rusqlite::types::Value::Text(runtime_started));
         params.push(rusqlite::types::Value::Integer(MAX_SESSIONS as i64));
         let Ok(rows) = statement.query_map(rusqlite::params_from_iter(params), |row| {
@@ -1109,7 +1085,7 @@ pub(crate) fn read_codex_session_activity(
     options: &ActivityOptions<'_>,
 ) -> CodexActivity {
     let index = index_summary(summary);
-    let t3 = read_t3_activity(home, env, now, options);
+    let t3 = read_t3_activity(home, env, now, "codex", options);
     let files = discover_files(home, env, options, &t3, summary, &index, now);
     let mut readings = OrderedMap::default();
     let candidates = codex_activity_candidates(summary, &index, t3.keys().cloned(), &files);
@@ -1265,7 +1241,7 @@ pub(crate) fn read_codex_session_activity(
 
 // --- projection (port of projectSessionActivity) ---
 
-fn compact_activity(period: &Value, clock: i64) -> Map<String, Value> {
+pub(crate) fn compact_activity(period: &Value, clock: i64) -> Map<String, Value> {
     let mut out = object();
     if let Some(readings) = period.get("sessionActivity").and_then(Value::as_object) {
         for (key, reading) in readings {
@@ -1294,9 +1270,10 @@ fn session_with_overlay(period: &Value, key: &str, row: &Value) -> Value {
     .unwrap_or_else(|_| row.clone())
 }
 
-fn activity_entries(
+pub(crate) fn activity_entries(
     summary: &Value,
     index: &SummaryIndex,
+    client: &str,
     ids: impl Iterator<Item = String>,
 ) -> Vec<(String, String, Value)> {
     let mut selected: Vec<String> = Vec::new();
@@ -1306,14 +1283,16 @@ fn activity_entries(
             selected.push(id);
         }
     }
-    for id in &index.leased {
-        if seen.insert(id.clone()) {
-            selected.push(id.clone());
+    if let Some(leased) = index.leased.get(client) {
+        for id in leased {
+            if seen.insert(id.clone()) {
+                selected.push(id.clone());
+            }
         }
     }
     let mut out = Vec::new();
     for id in selected {
-        for (name, key) in locations_for(summary, index, "codex", &id) {
+        for (name, key) in locations_for(summary, index, client, &id) {
             let Some(period) = period_named(summary, &name) else {
                 continue;
             };
@@ -1344,9 +1323,10 @@ fn truthy(value: Option<&Value>) -> bool {
     }
 }
 
-fn native_sessions_for_period(
+pub(crate) fn native_sessions_for_period(
     summary: &Value,
     index: &SummaryIndex,
+    client: &str,
     sessions: &Map<String, Value>,
     name: &str,
 ) -> Map<String, Value> {
@@ -1355,7 +1335,7 @@ fn native_sessions_for_period(
         let Some(id) = row.get("sessionId").and_then(Value::as_str) else {
             continue;
         };
-        if has_known_session(summary, index, "codex", id, Some(name), false) {
+        if has_known_session(summary, index, client, id, Some(name), false) {
             continue;
         }
         let mut linked = row.as_object().cloned().unwrap_or_default();
@@ -1430,7 +1410,7 @@ pub(crate) fn project_codex_session_activity(
 ) -> Option<Value> {
     let index = index_summary(summary);
     let mut next: Option<Value> = None;
-    let entries = activity_entries(summary, &index, activity.readings.keys().cloned());
+    let entries = activity_entries(summary, &index, "codex", activity.readings.keys().cloned());
     for name in NATIVE_PERIODS {
         let mut sessions: Option<Map<String, Value>> = None;
         for (_, key, session) in entries
@@ -1509,6 +1489,7 @@ pub(crate) fn project_codex_session_activity(
             Value::Object(native_sessions_for_period(
                 summary,
                 &index,
+                "codex",
                 &activity.sessions,
                 name,
             )),
@@ -1650,6 +1631,9 @@ pub(crate) fn materialize_activity(summary: &Value) -> Value {
     Value::Object(result)
 }
 
+/// Test-only composition of the read→project→materialize→restore primitives;
+/// production orchestration (chained with the claude adapter) lives in collect.rs.
+#[cfg(test)]
 pub(crate) fn refresh_codex_session_activity(
     summary: &Value,
     home: &Path,
@@ -2102,7 +2086,7 @@ mod tests {
         fixture.write(&[started()], NOW);
         write_t3_store(&fixture.root, NATIVE);
         let summary = usage_summary(&fixture.id);
-        let t3 = read_t3_activity(&fixture.root, &HashMap::new(), NOW, &t3_options());
+        let t3 = read_t3_activity(&fixture.root, &HashMap::new(), NOW, "codex", &t3_options());
         assert_eq!(
             t3.get(NATIVE).map(|reading| reading.state.as_str()),
             Some("waiting")
@@ -2115,13 +2099,15 @@ mod tests {
                 process_starts: Some(starts),
                 ..ActivityOptions::default()
             };
-            assert!(read_t3_activity(&fixture.root, &HashMap::new(), NOW, &options).len() == 0);
+            assert!(
+                read_t3_activity(&fixture.root, &HashMap::new(), NOW, "codex", &options).len() == 0
+            );
         }
         let scoped = ActivityOptions {
             scoped_home: true,
             ..t3_options()
         };
-        assert!(read_t3_activity(&fixture.root, &HashMap::new(), NOW, &scoped).len() == 0);
+        assert!(read_t3_activity(&fixture.root, &HashMap::new(), NOW, "codex", &scoped).len() == 0);
 
         // A missing database with a leftover runtime marker never probes at all.
         std::fs::rename(
@@ -2129,7 +2115,10 @@ mod tests {
             fixture.root.join(".t3/userdata/statev2.sqlite.removed"),
         )
         .unwrap();
-        assert!(read_t3_activity(&fixture.root, &HashMap::new(), NOW, &t3_options()).len() == 0);
+        assert!(
+            read_t3_activity(&fixture.root, &HashMap::new(), NOW, "codex", &t3_options()).len()
+                == 0
+        );
         let _ = summary;
         fixture.cleanup();
     }

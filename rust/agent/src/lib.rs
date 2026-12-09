@@ -67,6 +67,7 @@ pub mod testprobe {
 pub mod archivehelpers;
 pub mod cancellation;
 pub mod catpawcontext;
+pub mod claudeactivity;
 pub mod clienthealth;
 pub mod codexidentity;
 pub mod codexlocalusage;
@@ -103,6 +104,7 @@ pub mod ordered_sink;
 pub mod paths;
 pub mod pid;
 pub mod pricing;
+pub mod processstarts;
 pub mod promasessionguard;
 pub mod random;
 pub mod runtime;

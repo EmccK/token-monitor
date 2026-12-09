@@ -158,9 +158,9 @@ pub struct ClaudeTitleCache {
 }
 
 #[derive(Clone, Debug, Default)]
-struct ClaudeTranscriptEvidence {
-    last_used_at: String,
-    title: String,
+pub(crate) struct ClaudeTranscriptEvidence {
+    pub(crate) last_used_at: String,
+    pub(crate) title: String,
     turn_ended: Option<bool>,
     latest_model: Option<Value>,
     reasoning_effort: Option<Value>,
@@ -278,6 +278,12 @@ pub struct SessionTitleCache {
     zcode: ZcodeTitleCache,
     dsh: crate::dshsession::DshSessionCache,
     catpaw: crate::catpawcontext::CatPawContextCache,
+}
+
+impl SessionTitleCache {
+    pub(crate) fn claude_mut(&mut self) -> &mut ClaudeTitleCache {
+        &mut self.claude
+    }
 }
 
 impl SessionTitleCache {
@@ -1764,7 +1770,7 @@ fn claude_evidence(index: &ClaudeTranscriptIndex) -> ClaudeTranscriptEvidence {
     }
 }
 
-fn scan_claude_transcript_evidence(
+pub(crate) fn scan_claude_transcript_evidence(
     path: &Path,
     cache: &mut ClaudeTitleCache,
 ) -> ClaudeTranscriptEvidence {

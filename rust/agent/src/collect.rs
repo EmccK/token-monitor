@@ -2217,17 +2217,72 @@ async fn collect_usage_once_with_command(
             Value::Array(codex_local_session_keys.clone()),
         );
     }
-    if clients.split(',').any(|client| client.trim() == "codex") {
+    let claude_tracked = clients.split(',').any(|client| client.trim() == "claude");
+    let codex_tracked = clients.split(',').any(|client| client.trim() == "codex");
+    if claude_tracked || codex_tracked {
+        // JS `refreshSessionActivity` (collector.js:2000): the providers chain
+        // in registry order — claude first, then codex reads and projects on
+        // the claude-projected summary. `materializeActivity` and the scan-stamp
+        // restoration run once, after both.
         let before_activity = Value::Object(summary.clone());
         let activity_now = crate::sessionactivity::current_time_ms();
-        let refreshed = crate::sessionactivity::refresh_codex_session_activity(
-            &before_activity,
-            Path::new(&home),
-            env,
-            &mut state.session_title_cache,
-            activity_now,
-            &crate::sessionactivity::ActivityOptions::default(),
-        );
+        let batch = std::cell::RefCell::new(crate::processstarts::ProcessStartBatch::default());
+        let mut working = before_activity.clone();
+        if claude_tracked {
+            let claude_options = crate::claudeactivity::ClaudeActivityOptions {
+                platform: crate::processstarts::host_platform(),
+                scoped_home: false,
+                linux_proc_root: "/proc",
+                linux_machine_id_file: "/etc/machine-id",
+                batch: &batch,
+                injected_starts: None,
+            };
+            let index = crate::sessionactivity::index_summary(&working);
+            let activity = crate::claudeactivity::read_claude_summary_activity(
+                &working,
+                &index,
+                Path::new(&home),
+                env,
+                activity_now,
+                &claude_options,
+                state.session_title_cache.claude_mut(),
+            );
+            if let Some(projected) = crate::claudeactivity::project_claude_session_activity(
+                &working,
+                &activity,
+                activity_now,
+            ) {
+                working = projected;
+            }
+        }
+        if codex_tracked {
+            let activity = crate::sessionactivity::read_codex_session_activity(
+                &working,
+                Path::new(&home),
+                env,
+                &mut state.session_title_cache,
+                activity_now,
+                &crate::sessionactivity::ActivityOptions {
+                    batch: Some(&batch),
+                    ..Default::default()
+                },
+            );
+            if let Some(projected) = crate::sessionactivity::project_codex_session_activity(
+                &working,
+                &activity,
+                activity_now,
+            ) {
+                working = projected;
+            }
+        }
+        let mut refreshed = crate::sessionactivity::materialize_activity(&working);
+        // Activity is observed after the scans; it must not re-date their
+        // accounting snapshot (collector.js restores the original stamp).
+        if let Some(updated_at) = before_activity.get("updatedAt").cloned()
+            && let Some(object) = refreshed.as_object_mut()
+        {
+            object.insert(String::from("updatedAt"), updated_at);
+        }
         summary = refreshed.as_object().cloned().unwrap_or(summary);
     }
     if summary.contains_key("nativeSessions") {

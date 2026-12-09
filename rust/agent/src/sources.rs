@@ -99,7 +99,7 @@ fn nonblank_path(env: &HashMap<String, String>, key: &str, fallback: String) -> 
     nonblank(env, key).unwrap_or(&fallback).to_string()
 }
 
-fn env_json(env: &HashMap<String, String>) -> Value {
+pub(crate) fn env_json(env: &HashMap<String, String>) -> Value {
     Value::Object(
         env.iter()
             .map(|(key, value)| (key.clone(), Value::String(value.clone())))
