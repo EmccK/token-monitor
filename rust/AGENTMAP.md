@@ -24,14 +24,14 @@
 | --- | --- | --- | --- |
 | A0 | 移植决策、依赖闭包、单元波次 | ADR-013 + 本地图 | done |
 | A1 | 配置与客户端身份叶子单元 | clientCatalog/clientTracking/clientIdentitySplits/tokscaleClientMapping 过 gate | done |
-| A2 | collector 纯函数切片与 collector 主体 | scan/capability/history/native range/anchor/health/watch 组合接入 | partial（WSL、Windows process/priority、custom scan input、未知 client `--help` probe 未关闭） |
+| A2 | collector 纯函数切片与 collector 主体 | scan/capability/history/native range/anchor/health/watch 组合接入 | partial（主体 done 且 harness 六项矩阵字节级一致；剩余精确项：win32-only WSL anchor capture 差异——JS anchor 为活引用+merge 行级共享，精确复刻风险大于 win32 收益，见 HANDOFF 待决策级记录） |
 | A3 | usage-only `--once` 骨架 | Rust shell 调 tokscale、组 wire summary、dry-run/POST | done（既有 smoke/集成测试；最终仍需 Node-vs-Rust harness 复核） |
 | A4 | runtime 状态编排 | orderedSink/deviceState/deviceRuntime、错误路径、flush/stop | done（headless 可达面） |
 | A5 | 持久化与归档 | session/daily archive、anchor、cold start、strict failure | done（headless 可达面） |
 | A6 | watch 与常驻进程 | watcherHost/fileWatcher/watchPolicy、3-5s 更新契约、interval fallback | done（headless 可达面；平台边缘并入 A9） |
 | A7 | syncPayload 与 titleSync | 上传分页/delta/content、title 协商/撤销/清理 journal | done |
-| A8 | limits runtime 与 providers | 调度/并发/退避/凭据；catalog 全 provider production fetcher | partial（35 个已接；account-slot 边界 partial） |
-| A9 | OS/WSL/跨平台 | macOS/Linux/Windows、WSL、进程优先级、路径、SQLite/文件系统边缘 | partial（Unix 主体可用；WSL usage/status、Windows registry/process/start/priority/path 未闭环） |
+| A8 | limits runtime 与 providers | 调度/并发/退避/凭据；catalog 全 provider production fetcher | done（35 个已接；account-slot 边界已证据关闭；typesafe 生产可达性差异按任务规定记录于待决策） |
+| A9 | OS/WSL/跨平台 | macOS/Linux/Windows、WSL、进程优先级、路径、SQLite/文件系统边缘 | partial（WSL/registry/process/start/priority/knownFolders 均已落地；剩余：win32-only WSL 差异同 A2、8 个 cfg(windows) 编译警告、win32 实机验证为外部事实） |
 
 ## 逐模块差距清单
 
