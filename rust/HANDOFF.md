@@ -19,7 +19,7 @@
 - 仍开放的差距：无（已接入矩阵项全部字节级一致，动态字段按白名单归一化）。
 - 已转绿矩阵项：`--once --dry-run`、`--once --hub`（含持久化状态树对比：文件列表+sqlite 逻辑转储+内嵌 JSON 归一）、continuous+watch（startup ingest→夹具追加→watch 驱动 ingest 全序列）、错误路径（hub 全量 500 下的退出码+尝试次数+状态持久化）、limits fixture（claude CLI lane fake 二进制全 summary 对比，含 vacuous 守卫）。continuous 项用 1h interval 保证首 ingest 后一切请求皆 watch 驱动；错误路径项含 vacuous-coverage 守卫。
 - 覆盖矩阵待扩展：title sync 专项。
-- **开放调查项**：continuous+watch 矩阵项在隔离复跑中稳定通过（3/3），但全量并行负载下观察到一次 watch ingest 数据陈旧（rust month=150 vs js month=430）——watch 触发扫描与文件写入稳定的时序敏感性，需专项二分定位是 parity bug 还是 harness 时序 flake。archive/history 已被 once+hub 的 sqlite 状态树对比隐含覆盖；title sync negotiate 请求已在 once+hub 序列中对比。
+- ~~开放调查项~~ **已关闭——非 parity bug，系 harness 竞态**：controlled repro 实证 startup tick 完全沉淀后两侧逐字节一致（JS 与 rust 均发 5 请求、同位同形，watch ingest month 均=150——delta 推导漏掉旧日期追加是 JS 文档化语义，小时级 full scan 兜底）。分歧仅出现在 append 落入 mid-tick 窗口时：首个 ingest POST 并不代表 startup 流水线沉淀（native range/fixed-range/title 尾随），交织方式对两侧都时序敏感。修复：append 前等待 800ms 请求静默期；修复后隔离 6/6、全量并行 1058/0 双跑全绿。archive/history 已被 once+hub 的 sqlite 状态树对比隐含覆盖；title sync negotiate 请求已在 once+hub 序列中对比。
 - 如实记录的开放微差距：sqlite 归档 entry payload 内 `promptCache`/`latestModel` 键序相反（JS `["promptCache","latestModel"]`，Rust 相反）；两侧解码器 normalizeSession 都是 latestModel 先插入（usage.js:931-932 与 port.rs 同序），反转发生在更下游合并/拷贝路径，机制未根修。该顺序不跨越 wire——wire 对比全严格且绿；sqlite 转储对比暂 lenient。
 
 ### scan/collect flake 根因——已根修

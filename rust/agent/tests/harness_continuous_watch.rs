@@ -61,6 +61,27 @@ fn drive_continuous(fixture: &Fixture, rust: bool, run_start_ms: i64) -> Vec<Cap
             if rust { "rust" } else { "js" }
         );
     }
+    // The first ingest hitting the hub does not mean the startup tick has
+    // settled: native-range uploads, fixed-range PUTs and title negotiation
+    // trail it. A watch event landing mid-tick interleaves with pipeline state
+    // in timing-dependent ways — for both agents — which no comparison can
+    // align. Wait for a request-quiet window so the append always meets a
+    // settled pipeline.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(30_000);
+    loop {
+        let before = hub.captured_count();
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        if hub.captured_count() == before {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            agent.terminate();
+            panic!(
+                "{} agent startup pipeline never settled",
+                if rust { "rust" } else { "js" }
+            );
+        }
+    }
     let startup_count = hub.captured_count();
     append_usage(fixture);
     // Wait for the watch-driven ingest: the hub must see at least one more
