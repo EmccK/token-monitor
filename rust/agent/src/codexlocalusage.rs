@@ -252,43 +252,41 @@ impl LocalUsageStore {
             Ok(stmt) => stmt,
             Err(_) => return Vec::new(),
         };
-        stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, String>(8)?,
-                ))
-            })
-            .map(|mapped| {
-                mapped
-                    .filter_map(|r| r.ok())
-                    .map(
-                        |(thread_id, observed_at, turn_id, model, cwd, usage, metadata)| {
-                            let mut out = serde_json::from_str::<Value>(&metadata)
-                                .unwrap_or_else(|_| json!({}));
-                            if let Some(obj) = out.as_object_mut() {
-                                obj.insert(String::from("threadId"), json!(thread_id));
-                                obj.insert(String::from("turnId"), json!(turn_id));
-                                obj.insert(String::from("model"), json!(model));
-                                obj.insert(String::from("cwd"), json!(cwd));
-                                obj.insert(String::from("observedAt"), json!(observed_at));
-                                obj.insert(
-                                    String::from("usage"),
-                                    serde_json::from_str::<Value>(&usage)
-                                        .unwrap_or_else(|_| json!({})),
-                                );
-                            }
-                            out
-                        },
-                    )
-                    .collect()
-            })
-            .unwrap_or_default()
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+            ))
+        })
+        .map(|mapped| {
+            mapped
+                .filter_map(|r| r.ok())
+                .map(
+                    |(thread_id, observed_at, turn_id, model, cwd, usage, metadata)| {
+                        let mut out =
+                            serde_json::from_str::<Value>(&metadata).unwrap_or_else(|_| json!({}));
+                        if let Some(obj) = out.as_object_mut() {
+                            obj.insert(String::from("threadId"), json!(thread_id));
+                            obj.insert(String::from("turnId"), json!(turn_id));
+                            obj.insert(String::from("model"), json!(model));
+                            obj.insert(String::from("cwd"), json!(cwd));
+                            obj.insert(String::from("observedAt"), json!(observed_at));
+                            obj.insert(
+                                String::from("usage"),
+                                serde_json::from_str::<Value>(&usage).unwrap_or_else(|_| json!({})),
+                            );
+                        }
+                        out
+                    },
+                )
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
     pub fn close(&mut self) {
@@ -322,6 +320,269 @@ pub fn estimated_cost(usage: &Value, pricing: Option<&Value>) -> (f64, f64) {
         }
     }
     (cost, unpriced)
+}
+
+fn local_midnight_ms(year: i64, month: u32, day: u32) -> i64 {
+    let date = jiff::civil::date(year as i16, month as i8, day as i8);
+    let zoned = jiff::tz::TimeZone::system()
+        .to_zoned(date.at(0, 0, 0, 0))
+        .expect("system timezone resolves civil midnight");
+    zoned.timestamp().as_millisecond() as i64
+}
+
+fn local_ymd(ms: i64) -> (i64, u32, u32) {
+    let zoned = jiff::Timestamp::from_millisecond(ms)
+        .expect("ms in jiff range")
+        .to_zoned(jiff::tz::TimeZone::system());
+    (
+        zoned.year() as i64,
+        zoned.month() as u32,
+        zoned.day() as u32,
+    )
+}
+
+fn local_day_key(ms: i64) -> String {
+    let (y, m, d) = local_ymd(ms);
+    format!("{y}-{m:02}-{d:02}")
+}
+
+/// JS `buildLocalUsageView`: turn ledger rows into today/month/allTime periods,
+/// per-day graph contributions and the session key list. Mirrors the exact
+/// skip rules, entry shape and session metadata injection in localUsage.js.
+pub fn build_local_usage_view(
+    rows: &[Value],
+    now_ms: i64,
+    all_time_since: &str,
+    native_period: Option<&Value>,
+    pricing_by_model: &std::collections::HashMap<String, Option<Value>>,
+    projects_enabled: bool,
+    project_identity: &dyn Fn(&str) -> Value,
+) -> Value {
+    let (y, m, d) = local_ymd(now_ms);
+    let today_start = local_midnight_ms(y, m, d);
+    let month_start = local_midnight_ms(y, m, 1);
+    let since = jssemantics::parse_iso_ms(all_time_since).unwrap_or(0);
+
+    // UUIDs of native-backed sessions: any codex session id or embedded UUID.
+    let mut native_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(period) = native_period
+        && let Some(sessions) = period.get("sessions").and_then(Value::as_object)
+    {
+        let uuid_re =
+            regex::Regex::new("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}").expect("uuid regex");
+        for session in sessions.values() {
+            if session.get("client").and_then(Value::as_str) != Some("codex") {
+                continue;
+            }
+            if let Some(id) = session.get("nativeSessionId").and_then(Value::as_str) {
+                native_ids.insert(String::from(id));
+            }
+            if let Some(id) = session.get("sessionId").and_then(Value::as_str) {
+                for hit in uuid_re.find_iter(id) {
+                    native_ids.insert(String::from(hit.as_str()));
+                }
+            }
+        }
+    }
+
+    let mut entries: Vec<Value> = Vec::new();
+    let mut metadata: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+    let mut session_key_order: Vec<String> = Vec::new();
+    let mut days: Vec<Value> = Vec::new();
+
+    for row in rows {
+        let thread_id = row.get("threadId").and_then(Value::as_str).unwrap_or("");
+        if native_ids.contains(thread_id) || row.get("nativeBacked") == Some(&json!(true)) {
+            continue;
+        }
+        let observed = row.get("observedAt").and_then(Value::as_str).unwrap_or("");
+        let at = jssemantics::parse_iso_ms(observed).unwrap_or(-1);
+        if at < 0 || at > now_ms {
+            continue;
+        }
+        let usage = row.get("usage").cloned().unwrap_or_else(|| json!({}));
+        let model = row.get("model").and_then(Value::as_str).unwrap_or("");
+        let pricing = if model == "unknown" {
+            None
+        } else {
+            pricing_by_model
+                .get(&model.to_lowercase())
+                .cloned()
+                .flatten()
+        };
+        let (cost, unpriced) = estimated_cost(&usage, pricing.as_ref());
+
+        let mut entry = serde_json::Map::new();
+        entry.insert(String::from("client"), json!("codex"));
+        entry.insert(String::from("provider"), json!("openai"));
+        entry.insert(String::from("sessionId"), json!(thread_id));
+        entry.insert(String::from("model"), json!(model));
+        if let Some(obj) = usage.as_object() {
+            for (key, value) in obj {
+                entry.insert(key.clone(), value.clone());
+            }
+        }
+        let output = usage.get("output").and_then(Value::as_i64).unwrap_or(0)
+            - usage.get("reasoning").and_then(Value::as_i64).unwrap_or(0);
+        entry.insert(String::from("output"), json!(output));
+        entry.insert(String::from("cost"), json!(cost));
+        if unpriced > 0.0 {
+            entry.insert(String::from("unpricedTokens"), json!(unpriced));
+        }
+        entry.insert(String::from("messageCount"), json!(1));
+        entry.insert(
+            String::from("sessionTitle"),
+            row.get("title").cloned().unwrap_or_else(|| json!("")),
+        );
+        entry.insert(String::from("startedAt"), json!(observed));
+        entry.insert(String::from("lastUsedAt"), json!(observed));
+        if projects_enabled
+            && let Some(obj) =
+                project_identity(row.get("cwd").and_then(Value::as_str).unwrap_or("")).as_object()
+        {
+            for (key, value) in obj {
+                entry.insert(key.clone(), value.clone());
+            }
+        }
+        entry.remove("total");
+        entries.push(Value::Object(entry));
+
+        if !metadata.contains_key(thread_id) {
+            session_key_order.push(String::from(thread_id));
+        }
+        metadata.insert(String::from(thread_id), row.clone());
+
+        // graph contributions: per local day per model token/cost/message sums
+        let date = local_day_key(at);
+        let mut day = days
+            .iter_mut()
+            .find(|day| day.get("date") == Some(&json!(date.clone())));
+        if day.is_none() {
+            days.push(json!({"date": date, "clients": []}));
+            day = days.last_mut();
+        }
+        let day = day.expect("day just inserted");
+        let clients = day
+            .get_mut("clients")
+            .and_then(Value::as_array_mut)
+            .expect("clients array");
+        let position = clients
+            .iter()
+            .position(|item| item.get("modelId") == Some(&json!(model)));
+        if position.is_none() {
+            clients.push(json!({
+                "client": "codex", "modelId": model,
+                "tokens": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0},
+                "cost": 0, "messages": 0
+            }));
+        }
+        let index = position.unwrap_or(clients.len() - 1);
+        let item = &mut clients[index];
+        let cost_now = item.get("cost").and_then(Value::as_f64).unwrap_or(0.0);
+        let prev_unpriced = item
+            .get("unpricedTokens")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let messages_now = item.get("messages").and_then(Value::as_i64).unwrap_or(0);
+        {
+            let tokens = item
+                .get_mut("tokens")
+                .and_then(Value::as_object_mut)
+                .expect("tokens");
+            for key in ["input", "output", "cacheRead", "cacheWrite", "reasoning"] {
+                let amount = if key == "output" {
+                    usage.get("output").and_then(Value::as_i64).unwrap_or(0)
+                        - usage.get("reasoning").and_then(Value::as_i64).unwrap_or(0)
+                } else {
+                    usage.get(key).and_then(Value::as_i64).unwrap_or(0)
+                };
+                let current = tokens.get(key).and_then(Value::as_i64).unwrap_or(0);
+                tokens.insert(String::from(key), json!(current + amount));
+            }
+        }
+        let item_obj = item.as_object_mut().expect("model object");
+        item_obj.insert(String::from("cost"), json!(cost_now + cost));
+        if unpriced > 0.0 {
+            item_obj.insert(
+                String::from("unpricedTokens"),
+                json!(prev_unpriced + unpriced),
+            );
+        }
+        item_obj.insert(String::from("messages"), json!(messages_now + 1));
+    }
+
+    let period = |start: i64| -> Value {
+        let filtered: Vec<Value> = entries
+            .iter()
+            .filter(|entry| {
+                jssemantics::parse_iso_ms(
+                    entry
+                        .get("lastUsedAt")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                )
+                .map(|at| at >= start)
+                .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        let mut result = usage_rs::port::extract_usage_from_tokscale(Some(vec![json!({
+            "entries": filtered
+        })]))
+        .unwrap_or_else(|_| json!({}));
+        if let Some(sessions) = result.get_mut("sessions").and_then(Value::as_object_mut) {
+            for session in sessions.values_mut() {
+                let id = session
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let Some(row) = metadata.get(id) else {
+                    continue;
+                };
+                session
+                    .as_object_mut()
+                    .expect("session object")
+                    .insert(String::from("usageSource"), json!("codex-dots-local"));
+                session
+                    .as_object_mut()
+                    .expect("session object")
+                    .insert(String::from("usageCoverage"), json!("observed-only"));
+                session.as_object_mut().expect("session object").insert(
+                    String::from("turnEnded"),
+                    json!(row.get("turnEnded") == Some(&json!(true))),
+                );
+                session.as_object_mut().expect("session object").insert(
+                    String::from("contextTokens"),
+                    json!(
+                        row.get("contextTokens")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                    ),
+                );
+                session.as_object_mut().expect("session object").insert(
+                    String::from("contextWindow"),
+                    json!(
+                        row.get("contextWindow")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                    ),
+                );
+            }
+        }
+        result
+    };
+
+    let session_keys: Vec<Value> = session_key_order
+        .iter()
+        .map(|id| json!(format!("codex:{id}")))
+        .collect();
+    json!({
+        "today": period(today_start),
+        "month": period(month_start),
+        "allTime": period(since),
+        "graph": { "contributions": days },
+        "sessionKeys": session_keys,
+    })
 }
 
 #[cfg(test)]
@@ -506,6 +767,130 @@ mod tests {
         ));
         store.close();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (row_ms, now_ms) on the same local day: 10:00 and 20:00 local time.
+    fn same_day_local_times() -> (i64, i64) {
+        let base = jssemantics::parse_iso_ms("2026-01-10T12:00:00.000Z").unwrap();
+        let (y, m, d) = local_ymd(base);
+        let midnight = local_midnight_ms(y, m, d);
+        (midnight + 10 * 3_600_000, midnight + 20 * 3_600_000)
+    }
+
+    fn iso(ms: i64) -> String {
+        crate::runtime::iso_from_ms(ms)
+    }
+
+    fn view_row(thread: &str, model: &str, observed: &str, usage: Value) -> Value {
+        json!({
+            "title": "t", "turnEnded": true, "contextTokens": 500, "contextWindow": 272000,
+            "threadId": thread, "turnId": "turn-1", "model": model, "cwd": "/repo",
+            "observedAt": observed, "usage": usage
+        })
+    }
+
+    fn usage_bucket(input: i64, output: i64, reasoning: i64) -> Value {
+        json!({"input": input, "cacheRead": 0, "cacheWrite": 0, "output": output, "reasoning": reasoning, "total": input + output})
+    }
+
+    #[test]
+    fn view_builds_periods_sessions_and_graph_like_js() {
+        let (row_ms, now) = same_day_local_times();
+        let rows = vec![view_row(
+            "thread-1",
+            "gpt-5",
+            &iso(row_ms),
+            usage_bucket(100, 40, 15),
+        )];
+        let mut pricing = std::collections::HashMap::new();
+        pricing.insert(
+            String::from("gpt-5"),
+            Some(json!({"inputCostPerToken": 0.001, "outputCostPerToken": 0.004})),
+        );
+        let view = build_local_usage_view(
+            &rows,
+            now,
+            "2020-01-01T00:00:00.000Z",
+            None,
+            &pricing,
+            true,
+            &|_cwd| json!({"projectId": "p1"}),
+        );
+        for period in ["today", "month", "allTime"] {
+            let sessions = view[period]["sessions"].as_object().unwrap();
+            assert!(!sessions.is_empty(), "{period} carries the session");
+        }
+        let session = view["allTime"]["sessions"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        assert_eq!(session["usageSource"], json!("codex-dots-local"));
+        assert_eq!(session["usageCoverage"], json!("observed-only"));
+        assert_eq!(session["turnEnded"], json!(true));
+        assert_eq!(session["contextTokens"], json!(500));
+        assert_eq!(session["contextWindow"], json!(272000));
+        // entry carries disjoint output 25; the decoder rebuilds inclusive 40
+        assert_eq!(session["outputTokens"], json!(40));
+        assert_eq!(session["reasoningTokens"], json!(15));
+        assert_eq!(session["inputTokens"], json!(100));
+        assert_eq!(session["totalTokens"], json!(140));
+        // JS estimatedCost charges the inclusive output bucket: 100*0.001 + 40*0.004 = 0.26
+        assert!((session["costUsd"].as_f64().unwrap() - 0.26).abs() < 1e-9);
+        assert_eq!(view["sessionKeys"], json!(["codex:thread-1"]));
+        let contributions = view["graph"]["contributions"].as_array().unwrap();
+        assert_eq!(contributions.len(), 1);
+        let bucket = &contributions[0]["clients"][0];
+        assert_eq!(bucket["tokens"]["output"], json!(25));
+        assert_eq!(bucket["tokens"]["input"], json!(100));
+        assert_eq!(bucket["tokens"]["reasoning"], json!(15));
+        assert_eq!(bucket["messages"], json!(1));
+    }
+
+    #[test]
+    fn view_skips_native_future_and_unknown_pricing_like_js() {
+        let (row_ms, now) = same_day_local_times();
+        let mut native_backed =
+            view_row("thread-nb", "gpt-5", &iso(row_ms), usage_bucket(100, 40, 0));
+        native_backed["nativeBacked"] = json!(true);
+        let future = view_row(
+            "thread-future",
+            "gpt-5",
+            &iso(now + 3_600_000),
+            usage_bucket(100, 40, 0),
+        );
+        let uuid_thread = "123e4567-e89b-42d3-a456-426614174000";
+        let native_overlap = view_row(uuid_thread, "gpt-5", &iso(row_ms), usage_bucket(100, 40, 0));
+        let unknown_model = view_row(
+            "thread-u",
+            "unknown",
+            &iso(row_ms),
+            usage_bucket(100, 40, 0),
+        );
+        let rows = vec![native_backed, future, native_overlap, unknown_model];
+        let native_period = json!({"sessions": {"s1": {"client": "codex", "sessionId": format!("codex-{uuid_thread}-x")}}});
+        let view = build_local_usage_view(
+            &rows,
+            now,
+            "",
+            Some(&native_period),
+            &std::collections::HashMap::new(),
+            false,
+            &|_cwd| json!({}),
+        );
+        assert_eq!(view["sessionKeys"], json!(["codex:thread-u"]));
+        let contributions = view["graph"]["contributions"].as_array().unwrap();
+        assert_eq!(contributions.len(), 1);
+        // unknown model: no pricing lookup, cost 0, everything unpriced
+        let session = view["allTime"]["sessions"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(session["costUsd"], json!(0));
     }
 
     #[test]
