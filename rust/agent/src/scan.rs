@@ -922,19 +922,19 @@ mod tests {
 
     #[cfg(unix)]
     fn fake_tokscale(script: &str, identity: &str) -> TokscaleCommand {
-        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
         let path = std::env::temp_dir().join(format!(
             "token-monitor-agent-test-{}-{}",
             identity,
             std::process::id()
         ));
         std::fs::write(&path, script).unwrap();
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&path, permissions).unwrap();
+        // macOS 对新建可执行文件的首次 exec 有数百毫秒至数秒级扫描开销（实测
+        // 串行 730ms、并行 p50 2082ms），scan 测试的 1000ms 预算因此被吃掉。
+        // 经 /bin/sh 解释执行则脚本只是数据文件，同一负载下 p50 9ms。
         TokscaleCommand {
-            bin: path,
-            prefix_args: vec![],
+            bin: PathBuf::from("/bin/sh"),
+            prefix_args: vec![path.to_string_lossy().into_owned()],
             env: vec![],
             identity: identity.into(),
         }

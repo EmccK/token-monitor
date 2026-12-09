@@ -2614,19 +2614,27 @@ mod tests {
 
     #[cfg(unix)]
     fn fake_tokscale(script: &str, identity: &str) -> crate::tokscale::TokscaleCommand {
-        use std::os::unix::fs::PermissionsExt;
         let path = std::env::temp_dir().join(format!(
             "token-monitor-agent-collect-{}-{}",
             identity,
             std::process::id()
         ));
         std::fs::write(&path, script).unwrap();
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&path, permissions).unwrap();
+        // 按 shebang 选择解释器：脚本不再直接 exec，解释器二进制本身是系统
+        // 常驻文件，无首次执行扫描开销。env 形式的 shebang 依赖默认 PATH
+        // （/usr/bin:/bin），python3/sh 均在其中。
+        let shebang = script.lines().next().unwrap_or("");
+        let interpreter = if shebang.contains("python3") {
+            std::path::PathBuf::from("/usr/bin/python3")
+        } else {
+            std::path::PathBuf::from("/bin/sh")
+        };
+        // 见 scan.rs fake_tokscale 注释：经解释器执行规避 macOS 新建可执行
+        // 文件的首次 exec 扫描开销，否则超时预算在并行负载下被打穿。
+        // collect 测试的 fake 脚本均为 python3（shebang #!/usr/bin/env python3）。
         crate::tokscale::TokscaleCommand {
-            bin: path,
-            prefix_args: vec![],
+            bin: interpreter.clone(),
+            prefix_args: vec![path.to_string_lossy().into_owned()],
             env: vec![],
             identity: identity.into(),
         }
@@ -2738,10 +2746,18 @@ mod tests {
         std::fs::create_dir_all(&data_dir).unwrap();
         let collected_ms = collection_clock_ms();
         let script = r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 args = sys.argv[1:]
 if 'pricing' in args:
-    print(json.dumps({'pricing': {'inputCostPerToken': 0.001, 'outputCostPerToken': 0.004}}))
+    print(_dumps({'pricing': {'inputCostPerToken': 0.001, 'outputCostPerToken': 0.004}}))
 elif '--help' in args or '-h' in args:
     print('Usage: tokscale [options]\n--client <clients> [possible values: codex]')
 elif '--window' in args:
@@ -2750,9 +2766,9 @@ elif '--window' in args:
         if arg == '--window' and index + 1 < len(sys.argv):
             name = sys.argv[index + 1].split(':', 1)[0]
             windows[name] = {'entries': []}
-    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+    print(_dumps({'schemaVersion': 1, 'windows': windows}))
 else:
-    print(json.dumps({'entries': [], 'sessions': []}))
+    print(_dumps({'entries': [], 'sessions': []}))
 "#;
         let command = fake_tokscale(script, "codexlu-merge-test");
         let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
@@ -2845,7 +2861,15 @@ else:
     async fn pi_empty_scan_title_clears_only_pi_rows_across_watch_periods() {
         let command = fake_tokscale(
             r#"#!/usr/bin/env python3
-import json
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 entries = [
     {'client': 'pi', 'sessionId': 'clear', 'totalTokens': 10, 'costUsd': 0, 'model': 'm', 'date': '2026-11-28'},
     {'client': 'pi', 'sessionId': 'keep', 'totalTokens': 10, 'costUsd': 0, 'model': 'm', 'date': '2026-11-28'},
@@ -2856,7 +2880,7 @@ sessions = [
     {'client': 'pi', 'sessionId': 'keep'},
     {'client': 'claude', 'sessionId': 'c', 'title': ''}
 ]
-print(json.dumps({'entries': entries, 'sessions': sessions}))
+print(_dumps({'entries': entries, 'sessions': sessions}))
 "#,
             "pi-title-clear-test",
         );
@@ -2940,7 +2964,15 @@ print(json.dumps({'entries': entries, 'sessions': sessions}))
         let collected_ms = collection_clock_ms();
         let today_key = local_today_key(collected_ms).unwrap();
         let script = r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 args = sys.argv[1:]
 today = '__TODAY__'
 entries = [
@@ -2954,7 +2986,7 @@ sessions = [
 if '--help' in args or '-h' in args:
     print('Usage: tokscale [options] [command]\n--client <clients> [possible values: pi]')
 else:
-    print(json.dumps({'entries': entries, 'sessions': sessions}))
+    print(_dumps({'entries': entries, 'sessions': sessions}))
 "#
         .replace("__TODAY__", &today_key);
         let command = fake_tokscale(&script, "pi-pipeline-title-clear-test");
@@ -3053,7 +3085,15 @@ else:
         let collected_ms = collection_clock_ms();
         let today_key = local_today_key(collected_ms).unwrap();
         let script = r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 args = sys.argv[1:]
 today = '__TODAY__'
 workspace = '__WORKSPACE__'
@@ -3068,7 +3108,7 @@ native_entry = {
 if '--help' in args or '-h' in args:
     print('Usage: tokscale [options] [command]\n--client <clients> [possible values: claude]')
 else:
-    print(json.dumps({
+    print(_dumps({
         'entries': [entry, native_entry],
         'workspaces': [{'workspaceKey': 'w', 'path': workspace, 'label': 'new-project'}]
     }))
@@ -3202,7 +3242,15 @@ else:
     async fn targeted_watch_scan_replaces_partition_and_applies_exact_delta() {
         let command = fake_tokscale(
             r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 clients = ''
 for index, arg in enumerate(sys.argv):
     if arg == '--client' and index + 1 < len(sys.argv):
@@ -3232,7 +3280,7 @@ elif clients == 'codex':
     entries = [row('codex', 20, 'x')]
 elif clients == 'claude,codex':
     entries = [row('claude', 15, 'c'), row('codex', 20, 'x')]
-print(json.dumps({'entries': entries}))
+print(_dumps({'entries': entries}))
 "#,
             "targeted-delta-test",
         );
@@ -3305,7 +3353,15 @@ print(json.dumps({'entries': entries}))
     async fn cross_attributed_target_scan_falls_back_to_full_today() {
         let command = fake_tokscale(
             r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 clients = ''
 for index, arg in enumerate(sys.argv):
     if arg == '--client' and index + 1 < len(sys.argv):
@@ -3325,7 +3381,7 @@ elif clients == 'claude,codex':
     entries = [row('claude', 15, 'c'), row('codex', 20, 'x')]
 else:
     entries = []
-print(json.dumps({'entries': entries}))
+print(_dumps({'entries': entries}))
 "#,
             "cross-attribution-test",
         );
@@ -3390,12 +3446,20 @@ print(json.dumps({'entries': entries}))
     async fn restarted_all_client_watch_scan_rebuilds_missing_anchor_partitions() {
         let command = fake_tokscale(
             r#"#!/usr/bin/env python3
-import json
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 entries = [
     {'client': 'claude', 'sessionId': 'c', 'totalTokens': 15, 'costUsd': 0, 'model': 'm', 'date': '2026-11-28'},
     {'client': 'codex', 'sessionId': 'x', 'totalTokens': 20, 'costUsd': 0, 'model': 'm', 'date': '2026-11-28'}
 ]
-print(json.dumps({'entries': entries}))
+print(_dumps({'entries': entries}))
 "#,
             "restarted-all-client-watch-test",
         );
@@ -3458,7 +3522,15 @@ print(json.dumps({'entries': entries}))
         let command = fake_tokscale(
             &format!(
                 r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 clients = ''
 for index, arg in enumerate(sys.argv):
     if arg == '--client' and index + 1 < len(sys.argv):
@@ -3468,7 +3540,7 @@ def row(client, tokens, session):
     return {{'client': client, 'sessionId': session, 'totalTokens': tokens, 'costUsd': 0, 'model': 'm', 'date': '2026-11-28'}}
 entries = [row('claude', 10, 'c')] if clients == 'claude' else []
 report = {{'entries': entries}}
-print(json.dumps({{'schemaVersion': 1, 'windows': {{'today': report, 'month': report, 'allTime': report}}}}))
+print(_dumps({{'schemaVersion': 1, 'windows': {{'today': report, 'month': report, 'allTime': report}}}}))
 "#,
                 args_file.display()
             ),
@@ -3535,13 +3607,21 @@ print(json.dumps({{'schemaVersion': 1, 'windows': {{'today': report, 'month': re
         std::fs::create_dir_all(&root).unwrap();
         let command = fake_tokscale(
             r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 windows = {}
 for index, arg in enumerate(sys.argv):
     if arg == '--window' and index + 1 < len(sys.argv):
         name = sys.argv[index + 1].split(':', 1)[0]
         windows[name] = {'entries': [{'client': 'claude', 'sessionId': 's', 'totalTokens': 1, 'costUsd': 0, 'model': 'm', 'date': '2026-11-28'}]}
-print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+print(_dumps({'schemaVersion': 1, 'windows': windows}))
 "#,
             "native-days-test",
         );
@@ -3606,7 +3686,15 @@ print(json.dumps({'schemaVersion': 1, 'windows': windows}))
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();
             let script = r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 omit = 'd__OMIT__'
 windows = {}
 for index, arg in enumerate(sys.argv):
@@ -3614,7 +3702,7 @@ for index, arg in enumerate(sys.argv):
         name = sys.argv[index + 1].split(':', 1)[0]
         if name != omit:
             windows[name] = {'entries': [{'client': 'claude', 'sessionId': 's', 'totalTokens': 1, 'costUsd': 0, 'model': 'm', 'date': '2026-11-28'}]}
-print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+print(_dumps({'schemaVersion': 1, 'windows': windows}))
 "#
             .replace("__OMIT__", omit_day);
             let command = fake_tokscale(&script, &format!("missing-day-{omit_day}"));
@@ -4101,11 +4189,19 @@ print(json.dumps({'schemaVersion': 1, 'windows': windows}))
         let calendar_key = crate::scan::collection_calendar_key(collected_ms).unwrap();
         let log_file = root.join("tokscale-log.jsonl");
         let script = r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 args = sys.argv[1:]
 today = '__TODAY__'
 with open('__LOG__', 'a') as handle:
-    handle.write(json.dumps({'args': args}) + '\n')
+    handle.write(_dumps({'args': args}) + '\n')
 row = {
     'client': 'claude',
     'sessionId': 'rollover-session',
@@ -4121,7 +4217,7 @@ row = {
 if '--help' in args or '-h' in args:
     print('Usage: tokscale [options] [command]\n--client <clients> [possible values: claude]')
 elif 'graph' in args:
-    print(json.dumps({'contributions': [{
+    print(_dumps({'contributions': [{
         'date': today,
         'clients': [{
             'client': 'claude',
@@ -4146,9 +4242,9 @@ elif '--window' in args:
             index += 2
         else:
             index += 1
-    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+    print(_dumps({'schemaVersion': 1, 'windows': windows}))
 else:
-    print(json.dumps({'entries': [row]}))
+    print(_dumps({'entries': [row]}))
 "#
         .replace("__TODAY__", &today_key)
         .replace("__LOG__", &log_file.display().to_string());
@@ -4322,7 +4418,15 @@ else:
         let collected_ms = collection_clock_ms();
         let today_key = local_today_key(collected_ms).unwrap();
         let script = r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 args = sys.argv[1:]
 today = '__TODAY__'
 rows = [
@@ -4341,9 +4445,9 @@ elif '--window' in args:
             index += 2
         else:
             index += 1
-    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+    print(_dumps({'schemaVersion': 1, 'windows': windows}))
 else:
-    print(json.dumps({'entries': rows}))
+    print(_dumps({'entries': rows}))
 "#
         .replace("__TODAY__", &today_key);
         let command = fake_tokscale(&script, "t3-parent-link-test");
@@ -4542,7 +4646,15 @@ else:
         let collected_ms = collection_clock_ms();
         let today_key = local_today_key(collected_ms).unwrap();
         let script = r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 args = sys.argv[1:]
 today = '__TODAY__'
 row = {
@@ -4574,9 +4686,9 @@ elif '--window' in args:
             index += 2
         else:
             index += 1
-    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+    print(_dumps({'schemaVersion': 1, 'windows': windows}))
 else:
-    print(json.dumps({'entries': [row]}))
+    print(_dumps({'entries': [row]}))
 "#
         .replace("__TODAY__", &today_key);
         let command = fake_tokscale(&script, "t3-watch-metadata-test");
@@ -4825,7 +4937,15 @@ else:
         let collected_ms = collection_clock_ms();
         let today_key = local_today_key(collected_ms).unwrap();
         let script = r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 args = sys.argv[1:]
 today = '__TODAY__'
 row = {
@@ -4845,9 +4965,9 @@ elif '--window' in args:
             index += 2
         else:
             index += 1
-    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+    print(_dumps({'schemaVersion': 1, 'windows': windows}))
 else:
-    print(json.dumps({'entries': [row]}))
+    print(_dumps({'entries': [row]}))
 "#
         .replace("__TODAY__", &today_key);
         let command = fake_tokscale(&script, "antigravity-title-watch-test");
@@ -5032,7 +5152,15 @@ else:
         let collected_ms = collection_clock_ms();
         let today_key = local_today_key(collected_ms).unwrap();
         let script = r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 args = sys.argv[1:]
 today = '__TODAY__'
 row = {
@@ -5057,9 +5185,9 @@ elif '--window' in args:
             index += 2
         else:
             index += 1
-    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+    print(_dumps({'schemaVersion': 1, 'windows': windows}))
 else:
-    print(json.dumps(payload))
+    print(_dumps(payload))
 "#
         .replace("__TODAY__", &today_key);
         let command = fake_tokscale(&script, "droid-index-watch-test");
@@ -5200,7 +5328,15 @@ else:
         let collected_ms = collection_clock_ms();
         let today_key = local_today_key(collected_ms).unwrap();
         let script = r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 args = sys.argv[1:]
 today = '__TODAY__'
 row = {
@@ -5225,9 +5361,9 @@ elif '--window' in args:
             index += 2
         else:
             index += 1
-    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+    print(_dumps({'schemaVersion': 1, 'windows': windows}))
 else:
-    print(json.dumps(payload))
+    print(_dumps(payload))
 "#
         .replace("__TODAY__", &today_key);
         let command = fake_tokscale(&script, "devin-db-watch-test");
@@ -5372,7 +5508,15 @@ else:
         let collected_ms = collection_clock_ms();
         let today_key = local_today_key(collected_ms).unwrap();
         let script = r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 args = sys.argv[1:]
 today = '__TODAY__'
 def usage_row(session_id, tokens, cost):
@@ -5394,9 +5538,9 @@ elif '--window' in args:
             index += 2
         else:
             index += 1
-    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+    print(_dumps({'schemaVersion': 1, 'windows': windows}))
 else:
-    print(json.dumps(payload))
+    print(_dumps(payload))
 "#
         .replace("__TODAY__", &today_key);
         let command = fake_tokscale(&script, "zcode-db-watch-test");
@@ -5599,7 +5743,15 @@ else:
         let collected_ms = collection_clock_ms();
         let today_key = local_today_key(collected_ms).unwrap();
         let script = r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 args = sys.argv[1:]
 today = '__TODAY__'
 row = {
@@ -5621,9 +5773,9 @@ elif '--window' in args:
             index += 2
         else:
             index += 1
-    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+    print(_dumps({'schemaVersion': 1, 'windows': windows}))
 else:
-    print(json.dumps(payload))
+    print(_dumps(payload))
 "#
         .replace("__TODAY__", &today_key);
         let command = fake_tokscale(&script, "grok-summary-watch-test");
@@ -5767,7 +5919,15 @@ else:
         let collected_ms = collection_clock_ms();
         let today_key = local_today_key(collected_ms).unwrap();
         let script=r#"#!/usr/bin/env python3
-import json,sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 args=sys.argv[1:]
 row={'client':'kimi','sessionId':'session_k','totalTokens':10,'inputTokens':6,'outputTokens':4,'cacheReadTokens':0,'cacheCreationTokens':0,'costUsd':0.5,'messageCount':1,'model':'scan-model','date':'__TODAY__'}
 if '--help' in args or '-h' in args: print('Usage: tokscale [options] [command]\n--client <clients> [possible values: kimi]')
@@ -5776,8 +5936,8 @@ elif '--window' in args:
  while i<len(args):
   if args[i]=='--window' and i+1<len(args): w[args[i+1].split(':',1)[0]]={'entries':[dict(row)]};i+=2
   else:i+=1
- print(json.dumps({'schemaVersion':1,'windows':w}))
-else: print(json.dumps({'entries':[dict(row)]}))
+ print(_dumps({'schemaVersion':1,'windows':w}))
+else: print(_dumps({'entries':[dict(row)]}))
 "#.replace("__TODAY__",&today_key);
         let command = fake_tokscale(&script, "kimi-state-watch-test");
         let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
@@ -5899,7 +6059,15 @@ else: print(json.dumps({'entries':[dict(row)]}))
         let collected_ms = collection_clock_ms();
         let today_key = local_today_key(collected_ms).unwrap();
         let script = r#"#!/usr/bin/env python3
-import json,sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 args=sys.argv[1:]
 row={'client':'dsh','sessionId':'session_d','totalTokens':10,'inputTokens':6,'outputTokens':4,'cacheReadTokens':0,'cacheCreationTokens':0,'costUsd':0.5,'messageCount':1,'model':'scan-model','date':'__TODAY__'}
 if '--help' in args or '-h' in args: print('Usage: tokscale [options] [command]\n--client <clients> [possible values: dsh]')
@@ -5908,8 +6076,8 @@ elif '--window' in args:
  while i<len(args):
   if args[i]=='--window' and i+1<len(args): w[args[i+1].split(':',1)[0]]={'entries':[dict(row)]};i+=2
   else:i+=1
- print(json.dumps({'schemaVersion':1,'windows':w}))
-else: print(json.dumps({'entries':[dict(row)]}))
+ print(_dumps({'schemaVersion':1,'windows':w}))
+else: print(_dumps({'entries':[dict(row)]}))
 "#
         .replace("__TODAY__", &today_key);
         let command = fake_tokscale(&script, "dsh-transcript-watch-test");
@@ -6089,7 +6257,15 @@ else: print(json.dumps({'entries':[dict(row)]}))
         let collected_ms = collection_clock_ms();
         let today_key = local_today_key(collected_ms).unwrap();
         let script=r#"#!/usr/bin/env python3
-import json,sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 args=sys.argv[1:]
 row={'client':'opencode','sessionId':'session_o','totalTokens':10,'inputTokens':6,'outputTokens':4,'cacheReadTokens':0,'cacheCreationTokens':0,'costUsd':0.5,'messageCount':1,'model':'scan-model','date':'__TODAY__'}
 if '--help' in args or '-h' in args: print('Usage: tokscale [options] [command]\n--client <clients> [possible values: opencode]')
@@ -6098,8 +6274,8 @@ elif '--window' in args:
  while i<len(args):
   if args[i]=='--window' and i+1<len(args): w[args[i+1].split(':',1)[0]]={'entries':[dict(row)]};i+=2
   else:i+=1
- print(json.dumps({'schemaVersion':1,'windows':w}))
-else: print(json.dumps({'entries':[dict(row)]}))
+ print(_dumps({'schemaVersion':1,'windows':w}))
+else: print(_dumps({'entries':[dict(row)]}))
 "#.replace("__TODAY__",&today_key);
         let command = fake_tokscale(&script, "opencode-db-watch-test");
         let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
@@ -6265,7 +6441,15 @@ else: print(json.dumps({'entries':[dict(row)]}))
         let collected_ms = collection_clock_ms();
         let today_key = local_today_key(collected_ms).unwrap();
         let script = r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 args = sys.argv[1:]
 today = '__TODAY__'
 row = {
@@ -6285,9 +6469,9 @@ elif '--window' in args:
             index += 2
         else:
             index += 1
-    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+    print(_dumps({'schemaVersion': 1, 'windows': windows}))
 else:
-    print(json.dumps({'entries': [row]}))
+    print(_dumps({'entries': [row]}))
 "#
         .replace("__TODAY__", &today_key);
         let command = fake_tokscale(&script, "cursor-title-watch-test");
@@ -6496,7 +6680,15 @@ else:
         let collected_ms = collection_clock_ms();
         let today_key = local_today_key(collected_ms).unwrap();
         let script = r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 args = sys.argv[1:]
 today = '__TODAY__'
 row = {
@@ -6516,9 +6708,9 @@ elif '--window' in args:
             index += 2
         else:
             index += 1
-    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+    print(_dumps({'schemaVersion': 1, 'windows': windows}))
 else:
-    print(json.dumps({'entries': [row]}))
+    print(_dumps({'entries': [row]}))
 "#
         .replace("__TODAY__", &today_key)
         .replace("__LAST_USED__", &crate::runtime::iso_from_ms(collected_ms));
@@ -6778,7 +6970,15 @@ else:
         let today_key = local_today_key(collected_ms).unwrap();
         let session_id = "rollout-2026-01-02T03-04-05-123e4567-e89b-42d3-a456-426614174000";
         let script = r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 args = sys.argv[1:]
 today = '__TODAY__'
 row = {
@@ -6798,9 +6998,9 @@ elif '--window' in args:
             index += 2
         else:
             index += 1
-    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+    print(_dumps({'schemaVersion': 1, 'windows': windows}))
 else:
-    print(json.dumps({'entries': [row]}))
+    print(_dumps({'entries': [row]}))
 "#
         .replace("__TODAY__", &today_key)
         .replace("__SESSION_ID__", session_id)
@@ -7062,7 +7262,15 @@ else:
         let collected_ms = collection_clock_ms();
         let today_key = local_today_key(collected_ms).unwrap();
         let script = r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 args = sys.argv[1:]
 today = '__TODAY__'
 row = {
@@ -7088,9 +7296,9 @@ elif '--window' in args:
             index += 2
         else:
             index += 1
-    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+    print(_dumps({'schemaVersion': 1, 'windows': windows}))
 else:
-    print(json.dumps({'entries': [row]}))
+    print(_dumps({'entries': [row]}))
 "#
         .replace("__TODAY__", &today_key);
         let command = fake_tokscale(&script, "antigravity-parent-watch-test");
@@ -7322,10 +7530,62 @@ else:
         identity: &str,
     ) -> crate::tokscale::TokscaleCommand {
         let script = r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 scenario_file = '__SCENARIO__'
+def _loads(text):
+    pos = [0]
+    def skip():
+        while pos[0] < len(text) and text[pos[0]] in ' \t\n\r': pos[0] += 1
+    def parse():
+        skip()
+        ch = text[pos[0]]
+        if ch == chr(123):
+            pos[0] += 1; out = {}
+            skip()
+            if text[pos[0]] == chr(125): pos[0] += 1; return out
+            while True:
+                key = parse(); skip()
+                pos[0] += 1
+                out[key] = parse(); skip()
+                if text[pos[0]] == chr(125): pos[0] += 1; return out
+                pos[0] += 1
+        if ch == '[':
+            pos[0] += 1; out = []
+            skip()
+            if text[pos[0]] == ']': pos[0] += 1; return out
+            while True:
+                out.append(parse()); skip()
+                if text[pos[0]] == ']': pos[0] += 1; return out
+                pos[0] += 1
+        if ch == '"':
+            pos[0] += 1; buf = ''
+            while text[pos[0]] != '"':
+                if text[pos[0]] == '\\':
+                    pos[0] += 1
+                    esc = text[pos[0]]
+                    buf += {'n': '\n', 't': '\t', 'r': '\r'}.get(esc, esc)
+                    pos[0] += 1
+                else:
+                    buf += text[pos[0]]; pos[0] += 1
+            pos[0] += 1; return buf
+        start = pos[0]
+        while pos[0] < len(text) and text[pos[0]] not in ',]} \t\n\r': pos[0] += 1
+        token = text[start:pos[0]]
+        if token == 'true': return True
+        if token == 'false': return False
+        if token == 'null': return None
+        return float(token) if '.' in token or 'e' in token else int(token)
+    return parse()
 with open(scenario_file) as handle:
-    scenario = json.load(handle)
+    scenario = _loads(handle.read())
 args = sys.argv[1:]
 if '--help' in args or '-h' in args:
     print('Usage: tokscale [options] [command]\n--client <clients> [possible values: claude]')
@@ -7333,7 +7593,7 @@ elif 'graph' in args:
     if scenario.get('graphError'):
         print('forced graph failure', file=sys.stderr)
         sys.exit(7)
-    print(json.dumps({'contributions': scenario.get('contributions', [])}))
+    print(_dumps({'contributions': scenario.get('contributions', [])}))
 elif '--window' in args:
     windows = {}
     index = 0
@@ -7344,9 +7604,9 @@ elif '--window' in args:
             index += 2
         else:
             index += 1
-    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+    print(_dumps({'schemaVersion': 1, 'windows': windows}))
 else:
-    print(json.dumps({'entries': scenario.get('entries', [])}))
+    print(_dumps({'entries': scenario.get('entries', [])}))
 "#
         .replace("__SCENARIO__", &scenario_path.display().to_string());
         fake_tokscale(&script, identity)
@@ -7712,7 +7972,15 @@ else:
         let last_used = crate::runtime::iso_from_ms(collected_ms);
         let started = crate::runtime::iso_from_ms(collected_ms - 60_000);
         let script = r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 args = sys.argv[1:]
 row = {
     'client': 'catpaw', 'sessionId': '__SESSION_ID__', 'totalTokens': 10,
@@ -7731,9 +7999,9 @@ elif '--window' in args:
             index += 2
         else:
             index += 1
-    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+    print(_dumps({'schemaVersion': 1, 'windows': windows}))
 else:
-    print(json.dumps({'entries': [dict(row)]}))
+    print(_dumps({'entries': [dict(row)]}))
 "#
         .replace("__SESSION_ID__", &session_id)
         .replace("__TODAY__", &today_key)
@@ -7925,7 +8193,15 @@ else:
             date.day()
         );
         let script = r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 args = sys.argv[1:]
 if '--help' in args or '-h' in args:
     print('Usage: tokscale [options] [command]\n--client <clients> [possible values: codex]')
@@ -7938,9 +8214,9 @@ elif '--window' in args:
             index += 2
         else:
             index += 1
-    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+    print(_dumps({'schemaVersion': 1, 'windows': windows}))
 else:
-    print(json.dumps({'entries': []}))
+    print(_dumps({'entries': []}))
 "#;
         let command = fake_tokscale(script, "codex-activity-collect-test");
         let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
@@ -8073,7 +8349,15 @@ else:
         let native_id = "123e4567-e89b-42d3-a456-426614174000";
         let session_id = "rollout-2026-01-02T03-04-05-123e4567-e89b-42d3-a456-426614174000";
         let script = r#"#!/usr/bin/env python3
-import json, sys
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
 args = sys.argv[1:]
 today = '__TODAY__'
 row = {
@@ -8093,9 +8377,9 @@ elif '--window' in args:
             index += 2
         else:
             index += 1
-    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+    print(_dumps({'schemaVersion': 1, 'windows': windows}))
 else:
-    print(json.dumps({'entries': [row]}))
+    print(_dumps({'entries': [row]}))
 "#
         .replace("__TODAY__", &today_key)
         .replace("__SESSION_ID__", session_id);
