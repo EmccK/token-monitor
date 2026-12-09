@@ -93,7 +93,7 @@ Decision: Rust 的 anchor 留存 merged periods（WSL 贡献并入），不实�
 Consequences: mac/linux 上 empty-bundle merge 为 identity，行为与 JS 逐字节一致（harness 六项矩阵实证）。win32 上若用户同时有 host 与 WSL 用量，watch tick 的 exact-delta 会把冻结 WSL 贡献再计一次（双计边缘），且仅持续到下一次 full scan（小时级兜底校正）。Win32 实机验证取得后若确认影响，可用新 ADR 反转并实施流水线重排。WSL scan 的 scopedHome transcript 装饰（`applySessionMetadata(periods, home, {scopedHome:true})`）同因无法本机验证暂未接线，win32 上 WSL 行的 title/project metadata 缺失——同一 ADR 覆盖，待实机验证时一并处理。
 
 ## ADR-016: Codex local usage 写侧 observer 暂缓移植——opt-in 功能的依赖决策记录
-Status: accepted (2026-12-11)
+Status: superseded (2026-12-09)——依赖决策落定（用户批准 tokio-tungstenite），写侧 observer 已按 localUsageSource.js 合约完整移植并生产接线（`61bd84ac` WS 状态机+fixture 端到端、`c0a2e5b2` continuous 集成+executor 探测+pid_alive 跨平台），本 ADR 保留为决策历史。
 Context: `localUsageSource.js`（391 行）与 `localExecutor.js`（87 行）构成 Codex local usage 的写侧 observer：连接 `wss://codex-cloud-backend.chatgpt.com/` 接收 codex 本地 session 写入事件。该功能为 **opt-in**——collector 仅在 `codexDotsEnabled===true` 或 env `TOKEN_MONITOR_CODEX_LOCAL_USAGE=1` 时启动，headless 默认行为不涉及。读侧/merge parity 已完整落地（ledger schema、checkpoint 语义、pricing cache、`read_local_usage_view`、collector merge、`codexLocalSessionKeys`/`codexDotsUsage`/`codexLocalGraph` wire 面与集成测试）。写侧移植需要 WebSocket client 能力：Cargo.lock 无 websocket crate，而 AGENTS.md 约定新增依赖需先讨论；备选 tokio-tungstenite（生态标准）与手写最小 RFC6455 over rustls（约 250 行帧层）各有取舍。
 Decision: 暂缓写侧移植，记录为受控差异而非静默缺失。默认 headless 行为与 JS 逐字节一致（harness 实证）；仅在用户显式 opt-in codex local usage 时 Rust 缺少写侧事件流（读侧 ledger 仍完整工作）。反转路径明确：依赖决策落定后按 localUsageSource.js 合约移植，localExecutor 的 JSON-RPC 中继语义随之落地。
 Consequences: wire 面的 `codexDotsUsage`/`codexLocalGraph` 在 opt-in 场景下只反映读侧 ledger，不含写侧实时事件。该差异不影响默认部署；文档与 AGENTMAP 条目标记本 ADR，避免被误认为遗漏。

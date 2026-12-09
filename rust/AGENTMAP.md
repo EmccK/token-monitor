@@ -30,7 +30,7 @@
 | A5 | 持久化与归档 | session/daily archive、anchor、cold start、strict failure | done（headless 可达面） |
 | A6 | watch 与常驻进程 | watcherHost/fileWatcher/watchPolicy、3-5s 更新契约、interval fallback | done（headless 可达面；平台边缘并入 A9） |
 | A7 | syncPayload 与 titleSync | 上传分页/delta/content、title 协商/撤销/清理 journal | done |
-| A8 | limits runtime 与 providers | 调度/并发/退避/凭据；catalog 全 provider production fetcher | done（35 个已接；account-slot 边界已证据关闭；typesafe 生产可达性差异按任务规定记录于待决策） |
+| A8 | limits runtime 与 providers | 调度/并发/退避/凭据；catalog 全 provider production fetcher | done（35 个已接；account-slot 边界已证据关闭；typesafe 生产可达性经 wreq TLS 指纹通道落地） |
 | A9 | OS/WSL/跨平台 | macOS/Linux/Windows、WSL、进程优先级、路径、SQLite/文件系统边缘 | done（WSL/registry/process/start/priority/knownFolders 均已落地；cfg(windows) 编译警告清零（交叉 check 实证）；WSL anchor windows-only capture 已对齐（ADR-015 消解关闭）；win32 实机运行时验证为外部环境依赖，非代码缺口） |
 
 ## 逐模块差距清单
@@ -90,7 +90,7 @@
 | `src/shared/limits/products.js` | 13 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/limits/providerHelpers.js` | 268 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/limits/providerPolicies.js` | 28 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/limits/providers.js` | 151 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | catalog 内每个 provider 均有 production fetcher（claude/codex/antigravity/typesafe 第三十二至三十五竖切已接）。 |
+| `src/shared/limits/providers.js` | 151 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | catalog 内每个 provider 均有 production fetcher（claude/codex/antigravity/typesafe 第三十二至三十五竖切已接；typesafe 经 wreq Chrome143 TLS 指纹通道穿 Cloudflare）。 |
 | `src/shared/limits/registry.js` | 143 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | registry/endpoint injection/分派已具备；全部 provider 已注册。 |
 | `src/shared/limits/resetBoundary.js` | 79 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/limits/retryPolicy.js` | 66 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
@@ -145,10 +145,10 @@
 | `src/shared/providers/codex/account.js` | 26 | `limitsproviders.rs` | done | headless live lane 的 source/identity/account metadata 已接入；managed account declaration 只服务 settings/Electron 输入，`agent.js` 不注入。 |
 | `src/shared/providers/codex/auth.js` | 264 | `limitsproviders.rs` | done | auth.json/JWT identity 已接入；headless limits probe 不触发 token refresh/写回。 |
 | `src/shared/providers/codex/corePolicy.js` | 139 | `limitscore-rs`/`limitsproviders.rs`/`sessiontitles.rs`/`sessionmeta.rs` | done | windowRank/snapshotRank/transient retention 已落地；Codex local-usage 读侧 lane 已落地（写侧 observer 为 opt-in 且阻塞于 WebSocket 决策，见 HANDOFF 待决策）。 |
-| `src/shared/providers/codex/limits.js` | 1464 | `limitsproviders.rs` | done | headless live OAuth/RPC probe 已接入；`runCodexLogin` 与 managed-account orchestration 非 headless（`agent.js` 无对应 deps）；Codex local usage 写侧暂缓经 ADR-016 决策记录（opt-in 功能，读侧 parity 完整）。 |
-| `src/shared/providers/codex/localExecutor.js` | 87 | `暂缓` | done | 仅被 localUsageSource.js 引用——同属 opt-in observer 闭包；暂缓移植经 ADR-016 决策记录，反转路径明确。 |
+| `src/shared/providers/codex/limits.js` | 1464 | `limitsproviders.rs` | done | headless live OAuth/RPC probe 已接入；`runCodexLogin` 与 managed-account orchestration 非 headless（`agent.js` 无对应 deps）；Codex local usage 写侧 observer 已移植（ADR-016 superseded——tokio-tungstenite 批准落地）。 |
+| `src/shared/providers/codex/localExecutor.js` | 87 | `codexlocalexec.rs` | done | 正则提取/环境分类纯函数与 ps/PowerShell 生产探测（2s/15s timeout、4MiB 上限）已移植；ADR-016 superseded。 |
 | `src/shared/providers/codex/localUsage.js` | 187 | `codexlocalusage.rs` | done | buildLocalUsageView/pricing 旋转缓存/read 编排已复刻；collector merge 已接。 |
-| `src/shared/providers/codex/localUsageSource.js` | 391 | `暂缓` | done | 写侧 observer；**opt-in**（headless 默认不启动），读侧/merge parity 已完整落地；写侧暂缓移植经 ADR-016 决策记录（WebSocket 依赖待上游讨论），反转路径明确。 |
+| `src/shared/providers/codex/localUsageSource.js` | 391 | `codexlocalsource.rs` | done | 写侧 observer 完整移植：WS 连接状态机/JSON-RPC/线程订阅生命周期/usage_counters 严格验证/baseline checkpoint 语义/store 租约五方法/continuous 生产接线（env 门控+onChange channel 调度）；fixture 端到端实证；ADR-016 superseded。 |
 | `src/shared/providers/codex/localUsageStore.js` | 200 | `codexlocalusage.rs` | done | SQLite 账本 schema/权限/observe checkpoint 语义/rows join 已复刻。 |
 | `src/shared/providers/codex/sessionActivity.js` | 264 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/codex/sessionContext.js` | 203 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
@@ -263,7 +263,7 @@
 | `src/shared/providers/trae/account.js` | 96 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/trae/limits.js` | 265 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/typesafe/account.js` | 49 | `limitsproviders.rs` | done | typesafe 无 discoveredAccounts，headless 走 fast path 纯直通——单账号 lane 即完备；runtime-state/scope/slots 均无 headless 输入。 |
-| `src/shared/providers/typesafe/limits.js` | 306 | `limitsproviders.rs TypeSafe section` | done | 单账号 fetch 合约、cache、bundle discovery、usage/credits wire 已移植；生产 TLS 指纹差异在 HANDOFF 待决策。 |
+| `src/shared/providers/typesafe/limits.js` | 306 | `limitsproviders.rs TypeSafe section` | done | 单账号 fetch 合约、cache、bundle discovery、usage/credits wire 已移植；生产 TLS 指纹经 wreq Chrome143 emulation 穿防（实证 401 到达真实 API；Node/curl 全 403 challenge——功能强于 JS headless 的受控差异）。 |
 | `src/shared/providers/volcengine/account.js` | 101 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/volcengine/arkcli.js` | 279 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/volcengine/limits.js` | 806 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
