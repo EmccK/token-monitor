@@ -58,16 +58,16 @@
 | `src/shared/clientCatalog.js` | 142 | `clientcatalog-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/clientHealth.js` | 530 | `clienthealth.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/clientIdentitySplits.js` | 119 | `clientidentitysplits-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/clientSourceObservations.js` | 101 | `sources.rs/clienthealth.rs` | partial | stat probe/status/health 已接；visibleDiagnosticRoots 只被 collector re-export，无 headless runtime caller。 |
+| `src/shared/clientSourceObservations.js` | 101 | `sources.rs/clienthealth.rs` | done | stat probe/status/health 已接；visibleDiagnosticRoots 唯一消费者是 electron/clientSourceIpc.js（collector.js:3873 纯 re-export），非 headless 可达。 |
 | `src/shared/clientSourceRegistration.js` | 120 | `clientregistration-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/clientSources.js` | 614 | `sources.rs` | partial | watch roots/attribution 已接；event predicates/openWatch 的少量导出需逐项对照。 |
 | `src/shared/clientTracking.js` | 57 | `clienttracking-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/collector.js` | 3928 | `collect.rs + scan/watch/session 模块` | partial | 主体已移植；剩余 WSL usage/status、Windows 进程优先级、Windows process-start 批量语义、custom scan path 生产输入、未知 client --help 能力 probe。 |
+| `src/shared/collector.js` | 3928 | `collect.rs + scan/watch/session 模块` | partial | 主体已移植且 harness 六项矩阵字节级一致；WSL/进程优先级/process-start/unknown-client probe 已落地，custom scan input 证据关闭。剩余精确项：win32-only WSL anchor capture 差异（HANDOFF）、8 个 cfg(windows) 编译警告清理。 |
 | `src/shared/config.js` | 157 | `config.rs/paths.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/credentialStore.js` | 457 | `credentialstore.rs/titlesync.rs` | partial | headless 所需的 title-sync credential 文件原子读写/权限/no-follow 已具备；Electron settings migration/storePath 控制面无 headless 入口。 |
-| `src/shared/customScanPaths.js` | 209 | `scan.rs/sources.rs` | partial | 纯函数与 fingerprint 已移植；agent.js 未把用户 customScanPaths 传入 usageOptions，生产配置面无 headless 入口。 |
+| `src/shared/credentialStore.js` | 457 | `credentialstore.rs/titlesync.rs` | done | headless 所需的 title-sync credential 文件原子读写/权限/no-follow 已具备；Electron settings migration/storePath 控制面无 headless 入口（agent.js 不注入）。 |
+| `src/shared/customScanPaths.js` | 209 | `scan.rs/sources.rs` | done | 纯函数与 fingerprint 已移植；`rg customScanPaths src/agent/agent.js` 为空——生产配置面非 headless 可达。 |
 | `src/shared/dailyHistoryArchive.js` | 958 | `dailyhistoryarchive.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/deviceHardware.js` | 48 | `hostmeta.rs` | partial | macOS/Linux 分支已具备；Windows PowerShell/CIM 细节未跨平台验证。 |
+| `src/shared/deviceHardware.js` | 48 | `hostmeta.rs` | done | 三分支均已实现（win32 PowerShell CIM chassis types）；编译级交叉验证，win32 实机未验证。 |
 | `src/shared/deviceKind.js` | 13 | `hostmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/fileWatcher.js` | 8 | `watchruntime.rs/notify` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/fixedRangeClient.js` | 255 | `upload.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
@@ -144,7 +144,7 @@
 | `src/shared/providers/codebuddy/transcript.js` | 183 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/codex/account.js` | 26 | `limitsproviders.rs` | done | headless live lane 的 source/identity/account metadata 已接入；managed account declaration 只服务 settings/Electron 输入，`agent.js` 不注入。 |
 | `src/shared/providers/codex/auth.js` | 264 | `limitsproviders.rs` | done | auth.json/JWT identity 已接入；headless limits probe 不触发 token refresh/写回。 |
-| `src/shared/providers/codex/corePolicy.js` | 139 | `limitscore-rs`/`limitsproviders.rs`/`sessiontitles.rs`/`sessionmeta.rs` | partial | windowRank/snapshotRank/transient retention 已在 limitscore 或 provider lane 落地；Codex local-usage lane 仍缺失。 |
+| `src/shared/providers/codex/corePolicy.js` | 139 | `limitscore-rs`/`limitsproviders.rs`/`sessiontitles.rs`/`sessionmeta.rs` | done | windowRank/snapshotRank/transient retention 已落地；Codex local-usage 读侧 lane 已落地（写侧 observer 为 opt-in 且阻塞于 WebSocket 决策，见 HANDOFF 待决策）。 |
 | `src/shared/providers/codex/limits.js` | 1464 | `limitsproviders.rs` | partial | headless live OAuth/RPC probe 已接入；`runCodexLogin` 与 managed-account orchestration 非 headless（`agent.js` 无对应 deps），Codex local usage lane 仍缺失。 |
 | `src/shared/providers/codex/localExecutor.js` | 87 | `缺失` | missing | 仅被 localUsageSource.js 引用——同属 opt-in observer 闭包，随 WebSocket 决策一并处理。 |
 | `src/shared/providers/codex/localUsage.js` | 187 | `codexlocalusage.rs` | done | buildLocalUsageView/pricing 旋转缓存/read 编排已复刻；collector merge 已接。 |
@@ -286,7 +286,7 @@
 
 | JS 模块 | 行数 | Rust 对应位置 | 状态 | 证据/缺口 |
 | --- | ---: | --- | --- | --- |
-| `src/shared/selfSyncThrottle.js` | 406 | `selfsync.rs` | partial | source queue/floor/failure restore 已接；manual force/refreshClient 是 Electron 控制面。 |
+| `src/shared/selfSyncThrottle.js` | 406 | `selfsync.rs` | done | source queue/floor/failure restore 已接；manual force/refreshClient 为 Electron 控制面非 headless 可达。 |
 | `src/shared/sessionActivityProjection.js` | 289 | `sessionactivity.rs/claudeactivity.rs` | done | headless 每次 collect 的 materialize/projection 两 provider 路径已具备；长轮询 cache/activityPatch/applyActivityPatch 是 polling lane（E2 非 headless）。 |
 | `src/shared/sessionActivityProviders.js` | 18 | `sessionactivity.rs/collect.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/sessionActivityRegistry.js` | 71 | `sessionactivity.rs/claudeactivity.rs/collect.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
@@ -313,7 +313,7 @@
 | `src/shared/uploadDelta.js` | 60 | `upload.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/usage.js` | 2479 | `usage-rs crate/collect.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/usage/agentPid.js` | 19 | `pid.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/usage/deviceRuntime.js` | 242 | `deviceruntime.rs/continuous.rs` | partial | runOnce/run continuous/flush/stop 已接；reconfigure/refreshClient/clearLimits/diagnostics 无 headless 调用入口。 |
+| `src/shared/usage/deviceRuntime.js` | 242 | `deviceruntime.rs/continuous.rs` | done | runOnce/run continuous/flush/stop 已接；`rg 'refreshClient|clearLimits|reconfigure' src/agent/agent.js` 为空——控制面非 headless 可达。 |
 | `src/shared/usage/deviceState.js` | 200 | `devicestate.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/usage/sessionUsageArchive.js` | 826 | `sessionarchive.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/usage/sessionUsageArchiveStore.js` | 476 | `sessionarchivestore.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
