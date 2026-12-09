@@ -862,13 +862,27 @@ fn agent_publishes_full_then_delta_fixed_ranges_to_the_real_hub() {
             .any(|text| text.contains("\"indexDelta\":{")),
         "the published second revision must carry an indexDelta on page 0"
     );
+    // fixedRangeClient.js:177-178：headless 无 dailySessionPeriods（widget-only），
+    // batch 路径只能是 fixedRangeRequestBodies——多页 `{"pages":[` 或单页坍塌为
+    // 原始页面对象（`observedAt` 为首键）；daily envelope 的 firstPage 形状在
+    // headless 不可达。此前断言 daily envelope 是把 4489f8b9 修复前的错误行为
+    // 当成了契约。
     assert!(
-        second_texts.iter().any(|text| {
-            text.starts_with("{\"revision\":")
-                && text.contains("\"firstPage\":")
-                && text.contains("\"pages\":[")
+        second_texts.iter().all(|text| {
+            text.starts_with("{\"observedAt\":") || text.starts_with("{\"pages\":[")
         }),
-        "the published second revision must arrive through the daily batch envelope"
+        "every second-revision PUT must be a fixedRangeRequestBodies shape (single page or batch); bodies: {}",
+        second_texts
+            .iter()
+            .map(|text| text.chars().take(120).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    assert!(
+        !second_texts
+            .iter()
+            .any(|text| text.contains("\"firstPage\":")),
+        "the daily batch envelope is unreachable in headless (dailySessionPeriods is widget-only)"
     );
 
     let total_pages: u64 = index

@@ -548,6 +548,8 @@ js.rs 的 `number_to_string` 也是完整 ECMAScript Number::toString 实现（k
 - **持久化状态树对比已接入**:harness `diff_state_trees` 对比两 agent 私有 shared dir——文件列表、sqlite 逻辑转储(schema 空白归一+行值)、json 语义。sqlite TEXT 列内嵌 JSON 会解析后归一化以触及内嵌时间戳。
 - **已知开放 parity 微差距**:sqlite 归档 entry payload 内部 `promptCache`/`latestModel` 键序——JS 输出 promptCache 在前,Rust 相反。机制指向 usage-rs 解码器/merge 层构造顺序,未根修;该顺序不跨越 wire(wire 对比全严格且绿),故 sqlite 转储对比用 lenient 模式(值/结构严格、键序豁免),wire 层保持全严格。后续修复后应切回严格模式。
 - **Windows 交叉编译环境陷阱**:宿主 PATH 中 Homebrew rust 抢占 rustup shim,`rustup run` 不前置 toolchain bin——必须显式 `PATH=<toolchain>/bin:$PATH`。`metadata.volume_serial_number()`/`file_index()` 系 nightly-only(`windows_by_handle`),已用 windows-sys `GetFileInformationByHandle` 稳定实现替代(fileidentity.rs),调用方签名统一加 path 参数。
+- **scan/collect 调度 flake 根因已修复**:macOS 对新建可执行文件的首次 exec 有数百毫秒至数秒级扫描开销(实测:串行首次执行 p50 729ms,12 并行 p50 2082ms max 2983ms;同文件复用 p50 7ms)。测试 fake tokscale 每次写入新文件,1000ms 超时预算因此被 OS 层开销打穿——与 tokio/测试逻辑无关。修复:fixture 不再直接 exec 脚本,改为经解释器执行(`/bin/sh` 或按 shebang 的 `/usr/bin/python3`),脚本仅是数据文件(同负载 p50 9ms max 16ms)。修复后全量测试三连跑零 flake。
+- **fixedrange_hub 测试契约修正**:原断言"第二 revision 必须经 daily batch envelope 到达"把 4489f8b9 修复前的错误行为当契约——dailySessionPeriods 系 widget-only,headless 正确行为走 fixedRangeRequestBodies(多页 `{"pages":[` 或单页坍塌为 observedAt 首键的原始页面),firstPage daily envelope 不可达。断言已重写为当代正确契约(全 PUT 必须是合法 fixedRangeRequestBodies 形状 + firstPage 负断言)。二分定位证实该测试自 4489f8b9 起确定性失败,非 flake。
 
 ## 跨平台构建(ADR-012,2026-11-27 实证命令序列)
 
@@ -590,6 +592,8 @@ docker run --rm --platform linux/arm64 -v /path/to/rust:/src:ro -v /tmp/out:/out
 ```
 
 实证结果(2026-11-27):linux ELF x86-64 9,860,368 字节(未 strip 配置前;strip 后会更小——profile 是全平台生效的);windows PE32+ 15,304,398 字节,导入表仅 KERNEL32/USERENV/WS2_32/msvcrt/ntdll/bcryptprimitives 等系统 dll,无 libnode.dll。
+
+实证结果(2026-12-09,agent crate):用 `rust:1.100-bookworm` 官方镜像(旧 rustify-ci 镜像 stable 过旧,workspace crates 要求 rust 1.97+)按同一流程构建 `token-monitor-agent`。linux x86_64 ELF 31,002,176 字节构建成功,且 qemu linux/amd64 容器 runtime smoke 通过:bundled 布局 fake tokscale(`node_modules/@tokscale/cli-linux-x64-gnu/bin/tokscale`)下 `--once --dry-run` 完整收集管线跑通、exit=0、summary JSON 正确。windows x86_64-gnu PE32+ 40,905,206 字节链接成功,导入表仅 ADVAPI32/bcrypt/KERNEL32/msvcrt/ntdll/ole32/SHELL32/USERENV/WS2_32/api-ms-win-core-synch 系统 dll,无 libnode.dll(沿用 ADR-012 stub libnode 手法)。windows 构建有 8 个 cfg(windows)-only warnings(unused variable/dead code,仅 windows 编译路径可见),host clippy 不可见,后续清理。宿主侧注意:macOS PATH 中 Homebrew rust 抢占 rustup shim,宿主直接交叉检查必须显式前置 toolchain bin——容器内无此问题。
 
 ## A8 provider wave 第七竖切：Command Code headless probe 已接
 
