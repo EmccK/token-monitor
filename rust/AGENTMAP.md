@@ -24,14 +24,14 @@
 | --- | --- | --- | --- |
 | A0 | 移植决策、依赖闭包、单元波次 | ADR-013 + 本地图 | done |
 | A1 | 配置与客户端身份叶子单元 | clientCatalog/clientTracking/clientIdentitySplits/tokscaleClientMapping 过 gate | done |
-| A2 | collector 纯函数切片与 collector 主体 | scan/capability/history/native range/anchor/health/watch 组合接入 | done（主体 done 且 harness 六项矩阵字节级一致；win32-only WSL anchor capture 差异经 ADR-015 决策记录——JS anchor 为活引用+merge 行级共享，Rust 所有权模型无法低成本复刻，mac/linux identity 实证零差异） |
+| A2 | collector 纯函数切片与 collector 主体 | scan/capability/history/native range/anchor/health/watch 组合接入 | done（主体 done 且 harness 六项矩阵字节级一致；WSL anchor windows-only capture 已对齐 JS（normalize 后、merge 前 clone，行级共享顾虑实证不适用——ADR-015 消解关闭）） |
 | A3 | usage-only `--once` 骨架 | Rust shell 调 tokscale、组 wire summary、dry-run/POST | done（既有 smoke/集成测试；最终仍需 Node-vs-Rust harness 复核） |
 | A4 | runtime 状态编排 | orderedSink/deviceState/deviceRuntime、错误路径、flush/stop | done（headless 可达面） |
 | A5 | 持久化与归档 | session/daily archive、anchor、cold start、strict failure | done（headless 可达面） |
 | A6 | watch 与常驻进程 | watcherHost/fileWatcher/watchPolicy、3-5s 更新契约、interval fallback | done（headless 可达面；平台边缘并入 A9） |
 | A7 | syncPayload 与 titleSync | 上传分页/delta/content、title 协商/撤销/清理 journal | done |
 | A8 | limits runtime 与 providers | 调度/并发/退避/凭据；catalog 全 provider production fetcher | done（35 个已接；account-slot 边界已证据关闭；typesafe 生产可达性差异按任务规定记录于待决策） |
-| A9 | OS/WSL/跨平台 | macOS/Linux/Windows、WSL、进程优先级、路径、SQLite/文件系统边缘 | done（WSL/registry/process/start/priority/knownFolders 均已落地；cfg(windows) 编译警告清零（交叉 check 实证）；win32-only WSL anchor 差异经 ADR-015 决策记录；win32 实机运行时验证为外部环境依赖，非代码缺口） |
+| A9 | OS/WSL/跨平台 | macOS/Linux/Windows、WSL、进程优先级、路径、SQLite/文件系统边缘 | done（WSL/registry/process/start/priority/knownFolders 均已落地；cfg(windows) 编译警告清零（交叉 check 实证）；WSL anchor windows-only capture 已对齐（ADR-015 消解关闭）；win32 实机运行时验证为外部环境依赖，非代码缺口） |
 
 ## 逐模块差距清单
 
@@ -62,7 +62,7 @@
 | `src/shared/clientSourceRegistration.js` | 120 | `clientregistration-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/clientSources.js` | 614 | `sources.rs` | done | 逐项导出对照完成（2026-12-11）：`antigravityCliDataDir`/`canonicalWatchPath`/`canonicalWatchFilePath`/`cherryStudioTranscriptRoots`/`clientSourceRoots`/`copilotExporterWatch` 全部在 sources.rs/watchpolicy.rs 接线。 |
 | `src/shared/clientTracking.js` | 57 | `clienttracking-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/collector.js` | 3928 | `collect.rs + scan/watch/session 模块` | done | 主体已移植且 harness 六项矩阵字节级一致；WSL/进程优先级/process-start/unknown-client probe 已落地，custom scan input 证据关闭；win32-only WSL anchor capture 差异经 ADR-015 决策记录；cfg(windows) 编译警告已清零（交叉 check 实证）。 |
+| `src/shared/collector.js` | 3928 | `collect.rs + scan/watch/session 模块` | done | 主体已移植且 harness 六项矩阵字节级一致；WSL/进程优先级/process-start/unknown-client probe 已落地，custom scan input 证据关闭；WSL anchor windows-only capture 已对齐（ADR-015 消解关闭）；cfg(windows) 编译警告已清零（交叉 check 实证）。 |
 | `src/shared/config.js` | 157 | `config.rs/paths.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/credentialStore.js` | 457 | `credentialstore.rs/titlesync.rs` | done | headless 所需的 title-sync credential 文件原子读写/权限/no-follow 已具备；Electron settings migration/storePath 控制面无 headless 入口（agent.js 不注入）。 |
 | `src/shared/customScanPaths.js` | 209 | `scan.rs/sources.rs` | done | 纯函数与 fingerprint 已移植；`rg customScanPaths src/agent/agent.js` 为空——生产配置面非 headless 可达。 |

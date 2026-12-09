@@ -1570,6 +1570,10 @@ async fn collect_usage_once_with_command(
         month = usage_rs::port::normalize_period(Some(vec![month]))?;
         all_time = usage_rs::port::normalize_period(Some(vec![all_time]))?;
     }
+    // collector.js:1692: the anchor keeps the windows-only periods captured
+    // after decoration/normalize and before the WSL merge, so exact native
+    // watch deltas stay native even on win32.
+    let windows_only = (today.clone(), month.clone(), all_time.clone());
     for (target, name) in [
         (&mut today, "today"),
         (&mut month, "month"),
@@ -1993,14 +1997,9 @@ async fn collect_usage_once_with_command(
         committed_anchor = Some(UsageAnchor {
             date_key: today_key.clone(),
             calendar_key,
-            // NOTE: JS captures the windows-only periods here. We capture the merged
-            // periods instead: on non-win32 hosts the empty-bundle merge is the
-            // identity, so behavior is unchanged; on win32 the anchor retains the
-            // frozen WSL contribution inside the periods, which double-counts on
-            // exact watch deltas. Tracked as a known win32-only parity gap.
-            today: today.clone(),
-            month: month.clone(),
-            all_time: all_time.clone(),
+            today: windows_only.0.clone(),
+            month: windows_only.1.clone(),
+            all_time: windows_only.2.clone(),
             t3_titles,
             catalog_title_sources,
             catalog_projects: propagation_metadata.catalog_projects.clone(),
