@@ -6,7 +6,7 @@
 
 - `src/agent/agent.js` 本地 require 闭包:**267 文件 / 65245 行**（含 `package.json` 元数据）。下表逐个模块列出 Rust 对应位置与状态。
 - 状态含义：`done` 表示该文件的 headless 可达合约已按现有证据移植；`partial` 表示仍有明确缺口；`missing` 表示尚无对应实现；`非 headless 可达` 只对能由 JS 入口证明 headless agent 不会执行的面使用。
-- 最大剩余面积不再是 collector 主体或上传 wire：它们已经成体系；剩余集中在三个 limits provider（Claude、Codex、Antigravity）、account-slot 通用边界、Claude session activity、Codex local usage、WSL/Windows 进程面与端到端对照 harness。
+- 最大剩余面积不再是 collector 主体或上传 wire：它们已经成体系；剩余集中在两个 limits provider（Claude、Codex）、account-slot 通用边界、Claude session activity、Codex local usage、WSL/Windows 进程面与端到端对照 harness。
 - `tokscale` 扫描器本身已是 Rust 二进制;agent 移植的边界是编排、归一化、状态、持久化、上传与 OS 集成,不重写 tokscale 扫描器。
 
 ## 非 headless 可达证据
@@ -30,7 +30,7 @@
 | A5 | 持久化与归档 | session/daily archive、anchor、cold start、strict failure | done（headless 可达面） |
 | A6 | watch 与常驻进程 | watcherHost/fileWatcher/watchPolicy、3-5s 更新契约、interval fallback | done（headless 可达面；平台边缘并入 A9） |
 | A7 | syncPayload 与 titleSync | 上传分页/delta/content、title 协商/撤销/清理 journal | done |
-| A8 | limits runtime 与 providers | 调度/并发/退避/凭据；catalog 全 provider production fetcher | partial（32 个已接；claude/codex/antigravity missing，account-slot 边界 partial） |
+| A8 | limits runtime 与 providers | 调度/并发/退避/凭据；catalog 全 provider production fetcher | partial（33 个已接；claude/codex missing，account-slot 边界 partial） |
 | A9 | OS/WSL/跨平台 | macOS/Linux/Windows、WSL、进程优先级、路径、SQLite/文件系统边缘 | partial（Unix 主体可用；WSL usage/status、Windows registry/process/start/priority/path 未闭环） |
 
 ## 逐模块差距清单
@@ -115,12 +115,12 @@
 | `src/shared/providers/alibaba/corePolicy.js` | 6 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/alibaba/limits.js` | 1062 | `limitsproviders.rs` | partial | 主 lane 已接；HANDOFF 记录 scope/removal previousLimits 补充行与 Windows npm .mjs node.exe 引导未关闭。 |
 | `src/shared/providers/alibaba/runtimeIdentity.js` | 33 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/providers/antigravity/account.js` | 28 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/antigravity/account.js` | 28 | settings-only managed-account metadata；headless 无输入 | 非 headless 可达 | `src/agent/agent.js` 不注入 `antigravityManagedAccounts`/`antigravityAccountSlots`（E5）。 |
 | `src/shared/providers/antigravity/acpPaths.js` | 35 | `selfsync.rs/sources.rs/sessiontitles.rs；limits lane 缺失` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/providers/antigravity/corePolicy.js` | 45 | `selfsync.rs/sources.rs/sessiontitles.rs；limits lane 缺失` | partial | 通用 policy 已复用；Antigravity probe/limits lane 的完整 policy 组合仍缺失。 |
-| `src/shared/providers/antigravity/limits.js` | 245 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
-| `src/shared/providers/antigravity/oauth.js` | 579 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
-| `src/shared/providers/antigravity/probe.js` | 1027 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/antigravity/corePolicy.js` | 45 | `limitsproviders.rs` Antigravity section | done | quota group rank/label policy 已随 RPC lane 移植。 |
+| `src/shared/providers/antigravity/limits.js` | 245 | `limitsproviders.rs` Antigravity section | done | headless 可达 local RPC lane、previous/source failure rows 与 anonymous replacement removal 已移植；settings-only OAuth managed accounts 非 headless（E5）。 |
+| `src/shared/providers/antigravity/oauth.js` | 579 | settings-only managed OAuth lane | 非 headless 可达 | 只有 `antigravityManagedAccounts` 存在时才执行；headless `limitsOptions` 不注入该输入（E5）。 |
+| `src/shared/providers/antigravity/probe.js` | 1027 | `limitsproviders.rs` Antigravity section | done | 进程发现、端口/endpoint 解析、desktop socket ownership verification、quota/status RPC 与错误分类已移植。 |
 | `src/shared/providers/antigravity/selfSync.js` | 311 | `selfsync.rs/sources.rs/sessiontitles.rs；limits lane 缺失` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/antigravity/sessionMetadata.js` | 330 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/catpaw/paths.js` | 57 | `sources.rs/watchpolicy.rs/paths.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |

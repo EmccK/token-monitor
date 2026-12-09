@@ -185,6 +185,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
     let mimo = mimo_registry(env.clone(), MimoEndpoints::production());
     let minimax = minimax_registry(env.clone(), MinimaxEndpoints::production());
     let typesafe = typesafe_registry(env.clone(), String::from(TYPESAFE_ORIGIN));
+    let antigravity = antigravity_registry(env.clone());
     let cline = cline_registry(env, String::from(CLINE_API_BASE));
     Arc::new(move |provider| {
         openrouter(provider)
@@ -219,6 +220,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| mimo(provider))
             .or_else(|| minimax(provider))
             .or_else(|| typesafe(provider))
+            .or_else(|| antigravity(provider))
     })
 }
 
@@ -36472,6 +36474,1939 @@ pub fn typesafe_registry_with_timeout(
         })
     });
     registry_from_fetchers(vec![("typesafe", fetcher)])
+}
+
+const ANTIGRAVITY_PROBE_TIMEOUT_MS: u64 = 8_000;
+const ANTIGRAVITY_RPC_TIMEOUT_MS: u64 = 12_000;
+const ANTIGRAVITY_LS_SERVICE: &str = "exa.language_server_pb.LanguageServerService";
+fn antigravity_user_agent() -> String {
+    format!(
+        "token-monitor/{} (+https://github.com/Javis603/token-monitor)",
+        crate::hostmeta::app_version()
+    )
+}
+
+fn antigravity_clone_context(context: &ProbeContext) -> ProbeContext {
+    ProbeContext {
+        report_retry_after: context.report_retry_after.clone(),
+        cancel: context.cancel.clone(),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AntigravityFailure {
+    status: &'static str,
+    message: String,
+    http_status: Option<u16>,
+    source_failures: Vec<(String, String, &'static str)>,
+}
+
+impl AntigravityFailure {
+    fn new(status: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            http_status: None,
+            source_failures: Vec::new(),
+        }
+    }
+
+    fn http(status: &'static str, message: impl Into<String>, http_status: u16) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            http_status: Some(http_status),
+            source_failures: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AntigravityProcessInfo {
+    pid: u32,
+    kind: &'static str,
+    csrf_token: String,
+    desktop_rpc_port: Option<u16>,
+    extension_port: Option<u16>,
+    extension_csrf_token: Option<String>,
+    hub_port: Option<u16>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AntigravityEndpoint {
+    scheme: &'static str,
+    port: u16,
+    csrf_token: String,
+    desktop_pid: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+struct AntigravityDesktopHub {
+    http_port: u16,
+    csrf_token: String,
+    modified_at_ms: f64,
+}
+
+fn antigravity_extract_flag(flag: &str, command: &str) -> Option<String> {
+    let escaped = regex::escape(flag);
+    let re = Regex::new(&format!(r"(?i){escaped}[=\s]+([^\s]+)")).ok()?;
+    re.captures(command)
+        .and_then(|capture| capture.get(1))
+        .map(|value| value.as_str().to_string())
+}
+
+fn antigravity_extract_port_flag(flag: &str, command: &str) -> Option<u16> {
+    antigravity_extract_flag(flag, command)?
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port > 0)
+}
+
+fn antigravity_is_language_server_command(lower: &str) -> bool {
+    Regex::new(r"(?:^|[\s/\\])language(?:_|-)server(?:[_-][a-z0-9]+)*(?:\.exe)?(\s|$)")
+        .expect("antigravity language-server regex")
+        .is_match(lower)
+}
+
+fn antigravity_is_hub_mode(command: &str) -> bool {
+    Regex::new(r"(?:^|\s)--hub(?:\s|=|$)")
+        .expect("antigravity hub regex")
+        .is_match(command)
+}
+
+fn antigravity_process_kind(lower: &str) -> Option<&'static str> {
+    let is_anti = (lower.contains("--app_data_dir") && lower.contains("antigravity"))
+        || lower.contains("/antigravity/")
+        || lower.contains("\\antigravity\\")
+        || lower.contains("/antigravity.app/");
+    if antigravity_is_language_server_command(lower) && is_anti {
+        let ide = [
+            "antigravity ide.app/",
+            "antigravity ide.app\\",
+            "--app_data_dir antigravity-ide",
+            "--app_data_dir=antigravity-ide",
+            "/extensions/antigravity/bin/language_server",
+            "\\extensions\\antigravity\\bin\\language_server",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker));
+        return Some(if ide { "ide" } else { "app" });
+    }
+    let cli_name = Regex::new(r"(^|[/\\])(antigravity-cli|antigravity_cli)([\s/\\]|$)")
+        .expect("antigravity cli regex")
+        .is_match(lower);
+    let agy = Regex::new(r"(^|[/\\])agy(\.exe)?(\s|$)")
+        .expect("antigravity agy regex")
+        .is_match(lower);
+    if cli_name
+        || (agy
+            && (antigravity_is_language_server_command(lower) || antigravity_is_hub_mode(lower)))
+    {
+        return Some("cli");
+    }
+    None
+}
+
+fn antigravity_kind_rank(kind: &str) -> usize {
+    match kind {
+        "app" => 0,
+        "cli" => 1,
+        "ide" => 2,
+        _ => 3,
+    }
+}
+
+fn antigravity_command_for_matching(command: &str) -> String {
+    let command = command.trim();
+    let unquoted = if let Some(stripped) = command.strip_prefix('"') {
+        if let Some(end) = stripped.find('"') {
+            let rest = &stripped[end + 1..];
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                format!("{}{}", &stripped[..end], rest)
+            } else {
+                command.to_string()
+            }
+        } else {
+            command.to_string()
+        }
+    } else {
+        command.to_string()
+    };
+    unquoted.to_lowercase()
+}
+
+fn antigravity_is_desktop_hub_command(command: &str) -> bool {
+    Regex::new(r"(?:^|\s)--read_host_bridge_token_from_stdin(?:\s|$)")
+        .expect("desktop hub command regex")
+        .is_match(command)
+        && antigravity_extract_flag("--app_data_dir", command).as_deref() == Some("antigravity")
+}
+
+fn antigravity_read_desktop_hubs(home: &std::path::Path) -> HashMap<u32, AntigravityDesktopHub> {
+    let directory = home.join(".gemini").join("antigravity").join("daemon");
+    let mut hubs = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return hubs;
+    };
+    let filename_re = Regex::new(r"^hub_(\d+)\.json$").expect("desktop hub filename regex");
+    let csrf_re = Regex::new(r"(?i)^[a-f0-9-]{32,}$").expect("csrf regex");
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(capture) = filename_re.captures(&name) else {
+            continue;
+        };
+        let Ok(port) = capture[1].parse::<u16>() else {
+            continue;
+        };
+        if port == 0 {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() > 4096 {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let Some(pid) = value.get("pid").and_then(Value::as_u64) else {
+            continue;
+        };
+        let Some(csrf) = value.get("csrfToken").and_then(Value::as_str) else {
+            continue;
+        };
+        if pid == 0
+            || value.get("httpPort").and_then(Value::as_u64) != Some(u64::from(port))
+            || !csrf_re.is_match(csrf)
+        {
+            continue;
+        }
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis() as f64)
+            .unwrap_or(0.0);
+        let pid32 = pid as u32;
+        if hubs
+            .get(&pid32)
+            .is_none_or(|existing: &AntigravityDesktopHub| modified > existing.modified_at_ms)
+        {
+            hubs.insert(
+                pid32,
+                AntigravityDesktopHub {
+                    http_port: port,
+                    csrf_token: csrf.to_string(),
+                    modified_at_ms: modified,
+                },
+            );
+        }
+    }
+    hubs
+}
+
+fn antigravity_parse_process_line(
+    line: &str,
+    desktop_hubs: Option<&HashMap<u32, AntigravityDesktopHub>>,
+) -> Option<AntigravityProcessInfo> {
+    let trimmed = line.trim();
+    let split = trimmed.find(' ')?;
+    if split == 0 {
+        return None;
+    }
+    let pid = trimmed[..split].parse::<u32>().ok()?;
+    if pid == 0 {
+        return None;
+    }
+    let command = trimmed[split + 1..].trim();
+    if command.is_empty() {
+        return None;
+    }
+    let lower = antigravity_command_for_matching(command);
+    let kind = antigravity_process_kind(&lower)?;
+    let csrf = antigravity_extract_flag("--csrf_token", command).unwrap_or_default();
+    let desktop_hub =
+        if csrf.is_empty() && kind == "app" && antigravity_is_desktop_hub_command(&lower) {
+            desktop_hubs.and_then(|hubs| hubs.get(&pid))
+        } else {
+            None
+        };
+    let hub_mode = antigravity_is_hub_mode(command);
+    if (kind != "cli" || hub_mode) && csrf.is_empty() && desktop_hub.is_none() {
+        return None;
+    }
+    Some(AntigravityProcessInfo {
+        pid,
+        kind,
+        csrf_token: if csrf.is_empty() {
+            desktop_hub
+                .map(|hub| hub.csrf_token.clone())
+                .unwrap_or_default()
+        } else {
+            csrf
+        },
+        desktop_rpc_port: desktop_hub.map(|hub| hub.http_port),
+        extension_port: antigravity_extract_port_flag("--extension_server_port", command),
+        extension_csrf_token: antigravity_extract_flag("--extension_server_csrf_token", command),
+        hub_port: antigravity_extract_port_flag("--hub-port", command),
+    })
+}
+
+fn antigravity_process_infos_from_text(
+    stdout: &str,
+    desktop_hubs: Option<&HashMap<u32, AntigravityDesktopHub>>,
+) -> (Vec<AntigravityProcessInfo>, bool) {
+    let mut infos = Vec::new();
+    let mut tokenless = false;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(info) = antigravity_parse_process_line(trimmed, desktop_hubs) {
+            infos.push(info);
+            continue;
+        }
+        let Some(split) = trimmed.find(' ') else {
+            continue;
+        };
+        let lower = antigravity_command_for_matching(trimmed[split + 1..].trim());
+        let Some(kind) = antigravity_process_kind(&lower) else {
+            continue;
+        };
+        if antigravity_extract_flag("--csrf_token", trimmed).is_some() {
+            continue;
+        }
+        if kind != "cli" || antigravity_is_hub_mode(&lower) {
+            tokenless = true;
+        }
+    }
+    infos.sort_by(|left, right| {
+        antigravity_kind_rank(left.kind)
+            .cmp(&antigravity_kind_rank(right.kind))
+            .then(left.pid.cmp(&right.pid))
+    });
+    (infos, tokenless)
+}
+
+fn antigravity_resolve_command(command: &str, env: &HashMap<String, String>) -> String {
+    if command.contains('/') || command.contains('\\') {
+        return command.to_string();
+    }
+    let delimiter = if cfg!(windows) { ';' } else { ':' };
+    let Some(path) = env.get("PATH").or_else(|| env.get("Path")) else {
+        return command.to_string();
+    };
+    for directory in path.split(delimiter).filter(|entry| !entry.is_empty()) {
+        let candidate = std::path::Path::new(directory).join(command);
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    command.to_string()
+}
+
+async fn antigravity_run_text(
+    command: &str,
+    args: &[&str],
+    timeout_ms: u64,
+    context: &ProbeContext,
+    env: &HashMap<String, String>,
+    empty_on_exit_one: bool,
+) -> Result<String, AntigravityFailure> {
+    use tokio::io::AsyncReadExt;
+    if context.cancel.is_cancelled() {
+        return Err(AntigravityFailure::new("unavailable", "cancelled"));
+    }
+    let mut builder = tokio::process::Command::new(antigravity_resolve_command(command, env));
+    builder
+        .args(args)
+        .envs(env.iter())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = builder
+        .spawn()
+        .map_err(|error| AntigravityFailure::new("unavailable", error.to_string()))?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let read_stdout = tokio::spawn(async move {
+        let mut out = Vec::new();
+        stdout.read_to_end(&mut out).await.map(|_| out)
+    });
+    let read_stderr = tokio::spawn(async move {
+        let mut out = Vec::new();
+        stderr.read_to_end(&mut out).await.map(|_| out)
+    });
+    enum Exit {
+        Finished(std::io::Result<std::process::ExitStatus>),
+        Timeout,
+        Cancelled,
+    }
+    let timeout = tokio::time::sleep(std::time::Duration::from_millis(timeout_ms));
+    tokio::pin!(timeout);
+    let exit = tokio::select! {
+        result = child.wait() => Exit::Finished(result),
+        _ = &mut timeout => Exit::Timeout,
+        () = context.cancel.cancelled() => Exit::Cancelled,
+    };
+    if !matches!(exit, Exit::Finished(_)) {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+    let stdout = read_stdout
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("join")))
+        .map_err(|error| AntigravityFailure::new("unavailable", error.to_string()))?;
+    let stderr = read_stderr
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("join")))
+        .map_err(|error| AntigravityFailure::new("unavailable", error.to_string()))?;
+    if matches!(exit, Exit::Cancelled) || context.cancel.is_cancelled() {
+        return Err(AntigravityFailure::new("unavailable", "cancelled"));
+    }
+    if matches!(exit, Exit::Timeout) {
+        return Err(AntigravityFailure::new(
+            "unavailable",
+            format!("{command} timed out"),
+        ));
+    }
+    let stderr_text = String::from_utf8_lossy(&stderr).trim().to_string();
+    match exit {
+        Exit::Finished(Ok(status)) if status.success() => String::from_utf8(stdout)
+            .map_err(|_| AntigravityFailure::new("unavailable", "invalid process output")),
+        Exit::Finished(Ok(status))
+            if empty_on_exit_one && status.code() == Some(1) && stderr_text.is_empty() =>
+        {
+            Ok(String::new())
+        }
+        Exit::Finished(Ok(status)) => Err(AntigravityFailure::new(
+            "unavailable",
+            if stderr_text.is_empty() {
+                format!("{command} exited {}", status.code().unwrap_or(-1))
+            } else {
+                stderr_text
+            },
+        )),
+        Exit::Finished(Err(error)) => {
+            Err(AntigravityFailure::new("unavailable", error.to_string()))
+        }
+        Exit::Timeout | Exit::Cancelled => unreachable!(),
+    }
+}
+
+fn antigravity_home(env: &HashMap<String, String>) -> std::path::PathBuf {
+    if let Some(home) = env.get("HOME").filter(|value| !value.is_empty()) {
+        return std::path::PathBuf::from(home);
+    }
+    if let Some(home) = env.get("USERPROFILE").filter(|value| !value.is_empty()) {
+        return std::path::PathBuf::from(home);
+    }
+    std::path::PathBuf::new()
+}
+
+async fn antigravity_detect_process_infos(
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<Vec<AntigravityProcessInfo>, AntigravityFailure> {
+    let windows = cfg!(windows);
+    let stdout = if windows {
+        let script = "Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'language_server*' -or $_.Name -like 'language-server*' -or $_.Name -like 'agy*' -or $_.Name -like 'antigravity*' } | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }";
+        antigravity_run_text(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", script],
+            timeout_ms.min(10_000),
+            context,
+            env,
+            false,
+        )
+        .await?
+    } else {
+        antigravity_run_text(
+            "ps",
+            &["-ax", "-o", "pid=,command="],
+            timeout_ms.min(8_000),
+            context,
+            env,
+            false,
+        )
+        .await?
+    };
+    let hubs = if stdout.contains("--read_host_bridge_token_from_stdin") {
+        Some(antigravity_read_desktop_hubs(&antigravity_home(env)))
+    } else {
+        None
+    };
+    let (infos, tokenless) = antigravity_process_infos_from_text(&stdout, hubs.as_ref());
+    if !infos.is_empty() {
+        return Ok(infos);
+    }
+    if tokenless {
+        return Err(AntigravityFailure::new(
+            "unavailable",
+            "Antigravity LS missing --csrf_token",
+        ));
+    }
+    Err(AntigravityFailure::new(
+        "notConfigured",
+        "Antigravity language server not running",
+    ))
+}
+
+async fn antigravity_listening_ports(
+    pid: u32,
+    ipv4_loopback_only: bool,
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<Vec<u16>, AntigravityFailure> {
+    let windows = cfg!(windows);
+    let stdout = if windows {
+        let loopback = if ipv4_loopback_only {
+            " | Where-Object LocalAddress -eq '127.0.0.1'"
+        } else {
+            ""
+        };
+        let script = format!(
+            "Get-NetTCPConnection -OwningProcess {pid} -State Listen -ErrorAction SilentlyContinue{loopback} | Select-Object -ExpandProperty LocalPort"
+        );
+        antigravity_run_text(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", script.as_str()],
+            timeout_ms.min(6_000),
+            context,
+            env,
+            false,
+        )
+        .await?
+    } else {
+        let sockets = if ipv4_loopback_only {
+            "-i4TCP"
+        } else {
+            "-iTCP"
+        };
+        let pid_text = pid.to_string();
+        antigravity_run_text(
+            "lsof",
+            &[
+                "-nP",
+                sockets,
+                "-sTCP:LISTEN",
+                "-a",
+                "-p",
+                pid_text.as_str(),
+            ],
+            timeout_ms.min(6_000),
+            context,
+            env,
+            false,
+        )
+        .await
+        .map_err(|error| {
+            AntigravityFailure::new("unavailable", format!("lsof failed: {}", error.message))
+        })?
+    };
+    let mut ports = Vec::new();
+    if windows {
+        for line in stdout.lines() {
+            if let Ok(port) = line.trim().parse::<u16>()
+                && port > 0
+            {
+                ports.push(port);
+            }
+        }
+    } else {
+        let pattern = if ipv4_loopback_only {
+            r"\s127\.0\.0\.1:(\d+)\s+\(LISTEN\)"
+        } else {
+            r":(\d+)\s+\(LISTEN\)"
+        };
+        let re = Regex::new(pattern).expect("lsof port regex");
+        for capture in re.captures_iter(&stdout) {
+            if let Ok(port) = capture[1].parse::<u16>() {
+                ports.push(port);
+            }
+        }
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    if ports.is_empty() {
+        return Err(AntigravityFailure::new(
+            "unavailable",
+            "no listening ports for antigravity LS",
+        ));
+    }
+    Ok(ports)
+}
+
+fn antigravity_endpoint_candidates(
+    info: &AntigravityProcessInfo,
+    listen_ports: &[u16],
+) -> Vec<AntigravityEndpoint> {
+    if let Some(port) = info.desktop_rpc_port {
+        return if listen_ports.contains(&port) {
+            vec![AntigravityEndpoint {
+                scheme: "http",
+                port,
+                csrf_token: info.csrf_token.clone(),
+                desktop_pid: Some(info.pid),
+            }]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut candidates = Vec::new();
+    if let Some(port) = info.hub_port {
+        candidates.push(AntigravityEndpoint {
+            scheme: "https",
+            port,
+            csrf_token: info.csrf_token.clone(),
+            desktop_pid: None,
+        });
+        candidates.push(AntigravityEndpoint {
+            scheme: "http",
+            port,
+            csrf_token: info.csrf_token.clone(),
+            desktop_pid: None,
+        });
+    }
+    for port in listen_ports {
+        candidates.push(AntigravityEndpoint {
+            scheme: "https",
+            port: *port,
+            csrf_token: info.csrf_token.clone(),
+            desktop_pid: None,
+        });
+        candidates.push(AntigravityEndpoint {
+            scheme: "http",
+            port: *port,
+            csrf_token: info.csrf_token.clone(),
+            desktop_pid: None,
+        });
+    }
+    if let Some(port) = info.extension_port {
+        candidates.push(AntigravityEndpoint {
+            scheme: "http",
+            port,
+            csrf_token: info
+                .extension_csrf_token
+                .clone()
+                .unwrap_or_else(|| info.csrf_token.clone()),
+            desktop_pid: None,
+        });
+    }
+    candidates
+}
+
+fn antigravity_dedupe_candidates(candidates: Vec<AntigravityEndpoint>) -> Vec<AntigravityEndpoint> {
+    let mut out: Vec<AntigravityEndpoint> = Vec::new();
+    for candidate in candidates {
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+fn antigravity_prioritize_candidate(
+    resolved: &AntigravityEndpoint,
+    candidates: &[AntigravityEndpoint],
+) -> Vec<AntigravityEndpoint> {
+    let mut out = vec![resolved.clone()];
+    out.extend(
+        candidates
+            .iter()
+            .filter(|candidate| *candidate != resolved)
+            .cloned(),
+    );
+    out
+}
+
+fn antigravity_unleash_body() -> Value {
+    json!({
+        "context": {
+            "properties": {
+                "devMode": "false",
+                "extensionVersion": "unknown",
+                "hasAnthropicModelAccess": "true",
+                "ide": "antigravity",
+                "ideVersion": "unknown",
+                "installationId": "token-monitor",
+                "language": "UNSPECIFIED",
+                "os": if cfg!(windows) { "win32" } else if cfg!(target_os = "macos") { "darwin" } else { "linux" },
+                "requestedModelId": "MODEL_UNSPECIFIED"
+            }
+        }
+    })
+}
+
+async fn antigravity_desktop_socket_owned(
+    port: u16,
+    pid: u32,
+    local_port: u16,
+    timeout_ms: u64,
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+) -> Result<bool, AntigravityFailure> {
+    let windows = cfg!(windows);
+    if windows {
+        let script = format!(
+            "Get-NetTCPConnection -OwningProcess {pid} -State Established -LocalAddress 127.0.0.1 -LocalPort {port} -RemoteAddress 127.0.0.1 -RemotePort {local_port} -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess"
+        );
+        let output = antigravity_run_text(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", script.as_str()],
+            timeout_ms,
+            context,
+            env,
+            false,
+        )
+        .await?;
+        return Ok(output.lines().any(|line| line.trim() == pid.to_string()));
+    }
+    let pid_text = pid.to_string();
+    let output = antigravity_run_text(
+        "lsof",
+        &[
+            "-nP",
+            "-a",
+            "-p",
+            pid_text.as_str(),
+            "-i4TCP",
+            "-sTCP:ESTABLISHED",
+            "-Fn",
+        ],
+        timeout_ms,
+        context,
+        env,
+        true,
+    )
+    .await?;
+    Ok(output
+        .lines()
+        .any(|line| line == format!("n127.0.0.1:{port}->127.0.0.1:{local_port}")))
+}
+
+async fn antigravity_call_desktop_http(
+    endpoint: &AntigravityEndpoint,
+    method: &str,
+    body: &Value,
+    timeout_ms: u64,
+    context: &ProbeContext,
+    env: &HashMap<String, String>,
+) -> Result<Value, AntigravityFailure> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let pid = endpoint.desktop_pid.expect("desktop endpoint requires pid");
+    let connect = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, endpoint.port));
+    let mut socket =
+        match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), connect).await {
+            Ok(Ok(socket)) => socket,
+            Ok(Err(error)) => {
+                return Err(AntigravityFailure::new("unavailable", error.to_string()));
+            }
+            Err(_) => {
+                return Err(AntigravityFailure::new(
+                    "unavailable",
+                    format!("{method} timed out"),
+                ));
+            }
+        };
+    if context.cancel.is_cancelled() {
+        return Err(AntigravityFailure::new("unavailable", "cancelled"));
+    }
+    let local_port = socket
+        .local_addr()
+        .map_err(|error| AntigravityFailure::new("unavailable", error.to_string()))?
+        .port();
+    let mut owned =
+        antigravity_desktop_socket_owned(endpoint.port, pid, local_port, timeout_ms, env, context)
+            .await
+            .unwrap_or(false);
+    if !owned {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        owned = antigravity_desktop_socket_owned(
+            endpoint.port,
+            pid,
+            local_port,
+            timeout_ms,
+            env,
+            context,
+        )
+        .await
+        .unwrap_or(false);
+    }
+    if !owned {
+        return Err(AntigravityFailure::new(
+            "unavailable",
+            "Antigravity no longer owns the connected RPC socket",
+        ));
+    }
+    let payload = serde_json::to_vec(body).expect("serializable rpc body");
+    let request = format!(
+        "POST /{}/{method} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnect-protocol-version: 1\r\nx-codeium-csrf-token: {}\r\nuser-agent: {}\r\nconnection: close\r\n\r\n",
+        ANTIGRAVITY_LS_SERVICE,
+        endpoint.port,
+        payload.len(),
+        endpoint.csrf_token,
+        antigravity_user_agent()
+    );
+    let write = async {
+        socket.write_all(request.as_bytes()).await?;
+        socket.write_all(&payload).await?;
+        let mut bytes = Vec::new();
+        socket.read_to_end(&mut bytes).await?;
+        Ok::<Vec<u8>, std::io::Error>(bytes)
+    };
+    let response = match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), write)
+        .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(error)) => return Err(AntigravityFailure::new("unavailable", error.to_string())),
+        Err(_) => {
+            return Err(AntigravityFailure::new(
+                "unavailable",
+                format!("{method} timed out"),
+            ));
+        }
+    };
+    antigravity_parse_rpc_response(method, &response)
+}
+
+fn antigravity_decode_chunked_body(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0;
+    let mut out = Vec::new();
+    loop {
+        let line_end = bytes[pos..]
+            .windows(2)
+            .position(|window| window == b"\r\n")?
+            + pos;
+        let line = std::str::from_utf8(&bytes[pos..line_end]).ok()?;
+        let size = usize::from_str_radix(line.split(';').next()?.trim(), 16).ok()?;
+        pos = line_end + 2;
+        if size == 0 {
+            return Some(out);
+        }
+        if pos + size > bytes.len() {
+            return None;
+        }
+        out.extend_from_slice(&bytes[pos..pos + size]);
+        pos += size;
+        if bytes.get(pos..pos + 2)? != b"\r\n" {
+            return None;
+        }
+        pos += 2;
+    }
+}
+
+fn antigravity_parse_rpc_response(
+    method: &str,
+    response: &[u8],
+) -> Result<Value, AntigravityFailure> {
+    let text = String::from_utf8_lossy(response);
+    let Some(head_end) = text.find("\r\n\r\n") else {
+        return Err(AntigravityFailure::new(
+            "unavailable",
+            "malformed HTTP response",
+        ));
+    };
+    let head = &text[..head_end];
+    let body_bytes = &response[head_end + 4..];
+    let chunked = head.lines().any(|line| {
+        line.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && line.to_ascii_lowercase().contains("chunked")
+    });
+    let body = if chunked {
+        antigravity_decode_chunked_body(body_bytes)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_else(|| String::from_utf8_lossy(body_bytes).into_owned())
+    } else {
+        text[head_end + 4..].to_string()
+    };
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(0);
+    antigravity_rpc_body_result(method, status, &body)
+}
+
+fn antigravity_rpc_body_result(
+    method: &str,
+    status_code: u16,
+    text: &str,
+) -> Result<Value, AntigravityFailure> {
+    if status_code == 200 {
+        return serde_json::from_str::<Value>(text).map_err(|error| {
+            AntigravityFailure::new("unavailable", format!("parse error: {error}"))
+        });
+    }
+    let mut status = match status_code {
+        401 | 403 => "unauthorized",
+        429 => "sourceRateLimited",
+        _ => "unavailable",
+    };
+    if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+        let message = parsed
+            .get("message")
+            .or_else(|| parsed.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_lowercase();
+        if message.contains("csrf") {
+            status = "unauthorized";
+        }
+    }
+    Err(AntigravityFailure::http(
+        status,
+        format!("{method} returned {status_code}"),
+        status_code,
+    ))
+}
+
+async fn antigravity_call_ls(
+    endpoint: &AntigravityEndpoint,
+    method: &str,
+    body: &Value,
+    timeout_ms: u64,
+    context: &ProbeContext,
+    env: &HashMap<String, String>,
+) -> Result<Value, AntigravityFailure> {
+    if context.cancel.is_cancelled() {
+        return Err(AntigravityFailure::new("unavailable", "cancelled"));
+    }
+    if endpoint.desktop_pid.is_some() {
+        return antigravity_call_desktop_http(endpoint, method, body, timeout_ms, context, env)
+            .await;
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| AntigravityFailure::new("unavailable", error.to_string()))?;
+    let url = format!(
+        "{}://127.0.0.1:{}/{}/{}",
+        endpoint.scheme, endpoint.port, ANTIGRAVITY_LS_SERVICE, method
+    );
+    let request = client
+        .post(url)
+        .header("content-type", "application/json")
+        .header("connect-protocol-version", "1")
+        .header("x-codeium-csrf-token", endpoint.csrf_token.as_str())
+        .header("user-agent", antigravity_user_agent())
+        .body(serde_json::to_vec(body).expect("serializable rpc body"));
+    let send = request.send();
+    let response = tokio::select! {
+        result = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), send) => {
+            match result {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => return Err(AntigravityFailure::new("unavailable", error.to_string())),
+                Err(_) => return Err(AntigravityFailure::new("unavailable", format!("{method} timed out"))),
+            }
+        }
+        () = context.cancel.cancelled() => return Err(AntigravityFailure::new("unavailable", "cancelled")),
+    };
+    let status = response.status().as_u16();
+    let text = response
+        .text()
+        .await
+        .map_err(|error| AntigravityFailure::new("unavailable", error.to_string()))?;
+    antigravity_rpc_body_result(method, status, &text)
+}
+
+fn antigravity_parse_reset_time(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    if value.is_null() {
+        return None;
+    }
+    let ms = if let Some(number) = value.as_f64() {
+        if number > 20_000_000_000.0 {
+            number
+        } else {
+            number * 1000.0
+        }
+    } else {
+        let text = value.as_str()?;
+        if text.is_empty() {
+            return None;
+        }
+        jssemantics::parse_lenient_date_ms(text)? as f64
+    };
+    Some(crate::runtime::iso_from_ms(ms as i64))
+}
+
+fn antigravity_quota_remaining_fraction(bucket: &Value) -> Option<f64> {
+    if let Some(value) = bucket.get("remainingFraction").and_then(Value::as_f64) {
+        return Some(value);
+    }
+    let remaining = bucket.get("remaining")?;
+    if let Some(value) = remaining.get("remainingFraction").and_then(Value::as_f64) {
+        return Some(value);
+    }
+    if remaining.get("case").and_then(Value::as_str) == Some("remainingFraction") {
+        return remaining.get("value").and_then(Value::as_f64);
+    }
+    None
+}
+
+fn antigravity_quota_group_name(display_name: Option<&Value>) -> String {
+    let raw = display_name.and_then(Value::as_str).unwrap_or_default();
+    let name = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = name.to_lowercase();
+    if Regex::new(r"(?i)^gemini(?:\s+models)?$")
+        .expect("gemini quota regex")
+        .is_match(&lower)
+    {
+        return String::from("Gemini");
+    }
+    if Regex::new(r"(?i)^claude\s*(?:and|&|/)\s*gpt(?:\s+models)?$")
+        .expect("claude quota regex")
+        .is_match(&lower)
+    {
+        return String::from("Claude/GPT");
+    }
+    if lower == "gemini 4 argon" {
+        return String::from("Gemini 4 Argon");
+    }
+    if name.is_empty() {
+        return String::from("Quota");
+    }
+    let max_len = 32 - " 5-hour".len();
+    let clean = Regex::new(r"(?i)[^a-z0-9 +._/-]")
+        .expect("quota clean regex")
+        .replace_all(&name, "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if clean == name && clean.chars().count() <= max_len {
+        return clean;
+    }
+    let hash = hash_key(&["antigravity-quota-group", lower.as_str()]);
+    let suffix = format!("-{}", &hash[hash.len() - 8..]);
+    let keep = max_len.saturating_sub(suffix.len());
+    let prefix = if clean.is_empty() {
+        "Quota"
+    } else {
+        clean.as_str()
+    };
+    format!(
+        "{}{}",
+        prefix.chars().take(keep).collect::<String>().trim_end(),
+        suffix
+    )
+}
+
+fn antigravity_quota_bucket_kind(bucket: &Value) -> Option<&'static str> {
+    let aliases = ["session", "5h", "5-hour", "five hour", "five-hour"];
+    let mut candidates = Vec::new();
+    for key in ["window", "bucketId", "displayName"] {
+        let normalized = bucket
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase()
+            .replace('_', "-");
+        if normalized.is_empty() {
+            continue;
+        }
+        candidates.push(normalized.clone());
+        if let Some(stripped) = normalized.strip_suffix(" limit") {
+            candidates.push(stripped.to_string());
+        }
+    }
+    for candidate in candidates {
+        if candidate == "weekly" || candidate.ends_with("-weekly") {
+            return Some("weekly");
+        }
+        if aliases.contains(&candidate.as_str())
+            || aliases
+                .iter()
+                .any(|alias| candidate.ends_with(&format!("-{alias}")))
+        {
+            return Some("session");
+        }
+    }
+    None
+}
+
+fn antigravity_quota_group_rank(name: &str) -> usize {
+    match name.to_lowercase().as_str() {
+        "gemini" => 0,
+        "gemini 4 argon" => 1,
+        "claude/gpt" => 2,
+        _ => 3,
+    }
+}
+
+fn antigravity_quota_summary_windows(payload: &Value) -> Vec<Value> {
+    let summary = payload
+        .get("response")
+        .or_else(|| payload.get("summary"))
+        .unwrap_or(payload);
+    let mut groups = summary
+        .get("groups")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|group| {
+            (
+                antigravity_quota_group_name(group.get("displayName")),
+                group
+                    .get("buckets")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        })
+        .collect::<Vec<_>>();
+    groups.sort_by_key(|(name, _)| antigravity_quota_group_rank(name));
+    let mut windows = Vec::new();
+    for (name, buckets) in groups {
+        let mut session = Vec::new();
+        let mut weekly = Vec::new();
+        for bucket in buckets {
+            let Some(kind) = antigravity_quota_bucket_kind(&bucket) else {
+                continue;
+            };
+            let fraction = antigravity_quota_remaining_fraction(&bucket);
+            let disabled = bucket.get("disabled").and_then(Value::as_bool) == Some(true);
+            let target = if kind == "session" {
+                &mut session
+            } else {
+                &mut weekly
+            };
+            target.push(json!({
+                "kind": kind,
+                "name": format!("{name} {}", if kind == "session" { "5-hour" } else { "weekly" }),
+                "remainingFraction": if disabled { Value::Null } else { fraction.map_or(Value::Null, |value| json!(value)) },
+                "resetTime": antigravity_parse_reset_time(bucket.get("resetTime")),
+                "resetDescription": bucket.get("description").and_then(Value::as_str).unwrap_or_default(),
+                "showMeter": !disabled && fraction.is_some(),
+            }));
+        }
+        windows.extend(session);
+        windows.extend(weekly);
+    }
+    windows
+}
+
+async fn antigravity_resolve_working_endpoint(
+    candidates: Vec<AntigravityEndpoint>,
+    timeout_ms: u64,
+    context: &ProbeContext,
+    env: &HashMap<String, String>,
+) -> (Vec<AntigravityEndpoint>, Option<AntigravityFailure>) {
+    let mut last_error = AntigravityFailure::new("unavailable", "no endpoint candidates");
+    let total = candidates.len().max(1) as u64;
+    for (index, candidate) in candidates.iter().enumerate() {
+        let attempt_timeout = (timeout_ms / (total - index as u64)).max(1);
+        match antigravity_call_ls(
+            candidate,
+            "GetUnleashData",
+            &antigravity_unleash_body(),
+            attempt_timeout.min(ANTIGRAVITY_RPC_TIMEOUT_MS),
+            context,
+            env,
+        )
+        .await
+        {
+            Ok(_) => {
+                return (
+                    antigravity_prioritize_candidate(candidate, &candidates),
+                    None,
+                );
+            }
+            Err(error) => {
+                if error.http_status.is_some() {
+                    return (
+                        antigravity_prioritize_candidate(candidate, &candidates),
+                        None,
+                    );
+                }
+                last_error = error;
+            }
+        }
+    }
+    (candidates, Some(last_error))
+}
+
+#[derive(Clone)]
+struct AntigravitySnapshot {
+    account_plan: Option<String>,
+    account_email: Option<String>,
+    windows: Vec<Value>,
+    source_key: Option<String>,
+}
+
+async fn antigravity_grouped_quota(
+    candidates: Vec<AntigravityEndpoint>,
+    primary_csrf: &str,
+    source_key: &str,
+    previous_error: Option<AntigravityFailure>,
+    timeout_ms: u64,
+    context: &ProbeContext,
+    env: &HashMap<String, String>,
+) -> (Option<AntigravitySnapshot>, Option<AntigravityFailure>) {
+    let mut last_error = previous_error
+        .unwrap_or_else(|| AntigravityFailure::new("unavailable", "no endpoint candidates"));
+    for candidate in candidates {
+        match antigravity_call_ls(
+            &candidate,
+            "RetrieveUserQuotaSummary",
+            &json!({"forceRefresh": true}),
+            timeout_ms.min(ANTIGRAVITY_RPC_TIMEOUT_MS),
+            context,
+            env,
+        )
+        .await
+        {
+            Ok(summary) => {
+                let windows = antigravity_quota_summary_windows(&summary);
+                if windows
+                    .iter()
+                    .any(|window| !window.get("remainingFraction").is_none_or(Value::is_null))
+                {
+                    let identity = antigravity_call_ls(
+                        &candidate,
+                        "GetUserStatus",
+                        &json!({"metadata": {
+                            "ideName": "antigravity",
+                            "extensionName": "antigravity",
+                            "ideVersion": "unknown",
+                            "locale": "en"
+                        }}),
+                        1_000.min(timeout_ms.max(1)),
+                        context,
+                        env,
+                    )
+                    .await
+                    .ok();
+                    let status = identity.as_ref().and_then(|value| value.get("userStatus"));
+                    let tier = status
+                        .and_then(|value| value.get("userTier"))
+                        .and_then(|value| value.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty());
+                    let plan_info = status
+                        .and_then(|value| value.get("planStatus"))
+                        .and_then(|value| value.get("planInfo"));
+                    let plan_name = tier.map(str::to_string).or_else(|| {
+                        for key in [
+                            "planDisplayName",
+                            "displayName",
+                            "productName",
+                            "planName",
+                            "planShortName",
+                        ] {
+                            if let Some(text) = plan_info
+                                .and_then(|value| value.get(key))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|value| !value.is_empty())
+                            {
+                                return Some(text.to_string());
+                            }
+                        }
+                        None
+                    });
+                    let email = status
+                        .and_then(|value| value.get("email"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string);
+                    return (
+                        Some(AntigravitySnapshot {
+                            account_plan: plan_name,
+                            account_email: email,
+                            windows,
+                            source_key: (candidate.csrf_token == primary_csrf)
+                                .then(|| source_key.to_string()),
+                        }),
+                        Some(last_error),
+                    );
+                }
+                last_error = AntigravityFailure::new("unavailable", "empty quota summary");
+            }
+            Err(mut error) => {
+                if error.status == "unauthorized" && candidate.csrf_token != primary_csrf {
+                    error =
+                        AntigravityFailure::new("unavailable", "alternate RPC credential rejected");
+                }
+                if error.status == "unauthorized" || last_error.status != "unauthorized" {
+                    last_error = error;
+                }
+            }
+        }
+        if context.cancel.is_cancelled() {
+            break;
+        }
+    }
+    (None, Some(last_error))
+}
+
+struct AntigravityCandidateState {
+    info: AntigravityProcessInfo,
+    candidates: Vec<AntigravityEndpoint>,
+    fallback: Vec<AntigravityEndpoint>,
+    error: Option<AntigravityFailure>,
+}
+
+async fn antigravity_candidates_for_process(
+    info: AntigravityProcessInfo,
+    timeout_ms: u64,
+    context: ProbeContext,
+    env: HashMap<String, String>,
+) -> AntigravityCandidateState {
+    let explicit_hub = if info.hub_port.is_some() {
+        antigravity_endpoint_candidates(&info, &[])
+    } else {
+        Vec::new()
+    };
+    let discovery_env = env.clone();
+    let discovery_context = antigravity_clone_context(&context);
+    let discovery = async move {
+        antigravity_listening_ports(
+            info.pid,
+            info.desktop_rpc_port.is_some(),
+            &discovery_env,
+            &discovery_context,
+            timeout_ms,
+        )
+        .await
+    };
+    if !explicit_hub.is_empty() {
+        let discovery_handle = tokio::spawn(discovery);
+        let (resolved_hub, hub_error) = antigravity_resolve_working_endpoint(
+            explicit_hub.clone(),
+            timeout_ms / 2,
+            &context,
+            &env,
+        )
+        .await;
+        if hub_error.is_none() {
+            let fallback = match discovery_handle.await {
+                Ok(Ok(ports)) => {
+                    let discovered = antigravity_endpoint_candidates(&info, &ports)
+                        .into_iter()
+                        .filter(|candidate| Some(candidate.port) != info.hub_port)
+                        .collect::<Vec<_>>();
+                    let (resolved, _) = antigravity_resolve_working_endpoint(
+                        discovered, timeout_ms, &context, &env,
+                    )
+                    .await;
+                    resolved
+                }
+                Ok(Err(_)) | Err(_) => Vec::new(),
+            };
+            return AntigravityCandidateState {
+                info: info.clone(),
+                candidates: resolved_hub,
+                fallback,
+                error: None,
+            };
+        }
+        let ports = match discovery_handle.await {
+            Ok(Ok(ports)) => ports,
+            Ok(Err(error)) => {
+                return AntigravityCandidateState {
+                    info: info.clone(),
+                    candidates: Vec::new(),
+                    fallback: Vec::new(),
+                    error: Some(error),
+                };
+            }
+            Err(_) => {
+                return AntigravityCandidateState {
+                    info: info.clone(),
+                    candidates: Vec::new(),
+                    fallback: Vec::new(),
+                    error: Some(AntigravityFailure::new(
+                        "unavailable",
+                        "discovery task failed",
+                    )),
+                };
+            }
+        };
+        let discovered = antigravity_endpoint_candidates(&info, &ports)
+            .into_iter()
+            .filter(|candidate| Some(candidate.port) != info.hub_port)
+            .collect::<Vec<_>>();
+        let (resolved, error) =
+            antigravity_resolve_working_endpoint(discovered, timeout_ms, &context, &env).await;
+        return AntigravityCandidateState {
+            info: info.clone(),
+            candidates: antigravity_dedupe_candidates(
+                resolved.into_iter().chain(explicit_hub).collect(),
+            ),
+            fallback: Vec::new(),
+            error: error.or(hub_error),
+        };
+    }
+    match discovery.await {
+        Ok(ports) => {
+            let discovered = antigravity_endpoint_candidates(&info, &ports);
+            let (resolved, error) =
+                antigravity_resolve_working_endpoint(discovered, timeout_ms, &context, &env).await;
+            AntigravityCandidateState {
+                info: info.clone(),
+                candidates: resolved,
+                fallback: Vec::new(),
+                error,
+            }
+        }
+        Err(error) => AntigravityCandidateState {
+            info: info.clone(),
+            candidates: Vec::new(),
+            fallback: Vec::new(),
+            error: Some(error),
+        },
+    }
+}
+
+async fn antigravity_probe(
+    env: HashMap<String, String>,
+    context: ProbeContext,
+) -> Result<(AntigravitySnapshot, &'static str), AntigravityFailure> {
+    let started = std::time::Instant::now();
+    let timeout_ms = ANTIGRAVITY_PROBE_TIMEOUT_MS;
+    let remaining = move || {
+        timeout_ms
+            .saturating_sub(started.elapsed().as_millis() as u64)
+            .max(1)
+    };
+    let infos = antigravity_detect_process_infos(&env, &context, remaining()).await?;
+    let mut last_error =
+        AntigravityFailure::new("notConfigured", "Antigravity language server not running");
+    let mut source_failures = Vec::new();
+    for kind in ["app", "cli", "ide"] {
+        let source_infos = infos
+            .iter()
+            .filter(|info| info.kind == kind)
+            .cloned()
+            .collect::<Vec<_>>();
+        if source_infos.is_empty() {
+            continue;
+        }
+        let mut candidate_tasks = tokio::task::JoinSet::new();
+        for info in source_infos.clone() {
+            let task_env = env.clone();
+            let task_context = antigravity_clone_context(&context);
+            let budget = remaining();
+            candidate_tasks.spawn(async move {
+                antigravity_candidates_for_process(info, budget, task_context, task_env).await
+            });
+        }
+        let mut states = Vec::new();
+        while let Some(result) = candidate_tasks.join_next().await {
+            if let Ok(state) = result {
+                states.push(state);
+            }
+        }
+        let mut quota_tasks = tokio::task::JoinSet::new();
+        for state in states.into_iter() {
+            let info = state.info.clone();
+            let pid_text = info.pid.to_string();
+            let source_key = hash_key(&[
+                "antigravity-rpc",
+                kind,
+                pid_text.as_str(),
+                info.csrf_token.as_str(),
+            ]);
+            if state.candidates.is_empty() {
+                if let Some(error) = state.error {
+                    source_failures.push((source_key.clone(), kind.to_string(), error.status));
+                    last_error = error;
+                }
+                continue;
+            }
+            let task_env = env.clone();
+            let task_context = antigravity_clone_context(&context);
+            let budget = remaining() / 2;
+            quota_tasks.spawn(async move {
+                let (mut snapshot, mut error) = antigravity_grouped_quota(
+                    state.candidates.clone(),
+                    &info.csrf_token,
+                    &source_key,
+                    state.error.clone(),
+                    budget.max(1),
+                    &task_context,
+                    &task_env,
+                )
+                .await;
+                if snapshot.is_none() && !state.fallback.is_empty() {
+                    let previous = error;
+                    let result = antigravity_grouped_quota(
+                        state.fallback.clone(),
+                        &info.csrf_token,
+                        &source_key,
+                        previous,
+                        budget.max(1),
+                        &task_context,
+                        &task_env,
+                    )
+                    .await;
+                    snapshot = result.0;
+                    error = result.1;
+                }
+                (source_key, snapshot, error)
+            });
+        }
+        let mut had_success = None;
+        let mut failures = Vec::new();
+        while let Some(result) = quota_tasks.join_next().await {
+            if let Ok((source_key, snapshot, error)) = result {
+                if let Some(snapshot) = snapshot {
+                    if had_success.is_none() {
+                        had_success = Some(snapshot);
+                    }
+                } else if let Some(error) = error {
+                    failures.push((source_key, error));
+                }
+            }
+        }
+        if let Some(snapshot) = had_success {
+            return Ok((snapshot, kind));
+        }
+        for (source_key, error) in failures {
+            source_failures.push((source_key, kind.to_string(), error.status));
+            last_error = error;
+        }
+        if context.cancel.is_cancelled() {
+            break;
+        }
+    }
+    if !source_failures.is_empty() {
+        last_error.source_failures = source_failures;
+    }
+    Err(last_error)
+}
+
+fn antigravity_window_row(window: &Value) -> Value {
+    let kind = window
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("session");
+    let fraction = window.get("remainingFraction").and_then(Value::as_f64);
+    let used = fraction.map(|value| ((1.0 - value) * 100.0).clamp(0.0, 100.0));
+    let mut object = Map::new();
+    object.insert(String::from("kind"), json!(kind));
+    object.insert(
+        String::from("label"),
+        window.get("name").cloned().unwrap_or(Value::Null),
+    );
+    object.insert(
+        String::from("usedPercent"),
+        used.map_or(Value::Null, |value| json!(value)),
+    );
+    object.insert(
+        String::from("resetsAt"),
+        window.get("resetTime").cloned().unwrap_or(Value::Null),
+    );
+    object.insert(
+        String::from("resetDescription"),
+        window
+            .get("resetDescription")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map_or(Value::Null, |value| json!(value)),
+    );
+    object.insert(
+        String::from("windowMinutes"),
+        json!(if kind == "session" { 300 } else { 10_080 }),
+    );
+    if window.get("showMeter").and_then(Value::as_bool) == Some(true) {
+        object.insert(String::from("showMeter"), json!(true));
+    }
+    Value::Object(object)
+}
+
+fn antigravity_account_key(
+    email: Option<&str>,
+    source_detail: &str,
+    source_key: Option<&str>,
+) -> String {
+    if let Some(email) = email.filter(|value| !value.is_empty()) {
+        return hash_key(&["antigravity", email]);
+    }
+    hash_key(&[
+        "antigravity",
+        format!("rpc:{source_detail}:{}", source_key.unwrap_or_default()).as_str(),
+    ])
+}
+
+fn antigravity_clean_plan_text(text: &str) -> String {
+    let mut clean = trim_js(text).to_string();
+    if clean.is_empty() || clean.contains('@') {
+        return String::new();
+    }
+    let re = Regex::new(r"(?i)^(?:google|ai)[\s_-]+").expect("antigravity plan prefix regex");
+    while re.is_match(&clean) {
+        clean = re.replace(&clean, "").to_string();
+    }
+    let mut collapsed = String::new();
+    let mut pending_space = false;
+    for char in clean.chars() {
+        if js_whitespace(char) || char == '_' || char == '-' {
+            pending_space = !collapsed.is_empty();
+        } else {
+            if pending_space {
+                collapsed.push(' ');
+                pending_space = false;
+            }
+            collapsed.extend(char.to_lowercase());
+        }
+    }
+    trim_js(&collapsed).to_string()
+}
+
+fn antigravity_display_plan_text(raw: &str) -> String {
+    raw.split(js_whitespace)
+        .filter(|word| !word.is_empty())
+        .map(display_plan_word)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn normalized_antigravity_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed antigravity row must normalize")
+}
+
+fn antigravity_snapshot_row(
+    snapshot: &AntigravitySnapshot,
+    source_detail: &str,
+    updated_at: &str,
+) -> Value {
+    let email = snapshot.account_email.as_deref();
+    let account_key = antigravity_account_key(email, source_detail, snapshot.source_key.as_deref());
+    let windows = snapshot
+        .windows
+        .iter()
+        .map(antigravity_window_row)
+        .collect::<Vec<_>>();
+    let plan = snapshot
+        .account_plan
+        .as_deref()
+        .map(antigravity_clean_plan_text)
+        .unwrap_or_default();
+    let mut row = json!({
+        "provider": "antigravity",
+        "status": if windows.is_empty() { "unavailable" } else { "ok" },
+        "accountKey": account_key,
+        "accountLabel": antigravity_display_plan_text(&plan),
+        "windows": windows,
+        "source": "rpc",
+        "sourceDetail": source_detail,
+        "updatedAt": updated_at,
+    });
+    if let Some(email) = email {
+        row["accountEmail"] = json!(email);
+    }
+    if let Some(source_key) = snapshot.source_key.as_deref() {
+        row["rpcSourceKey"] = json!(source_key);
+    }
+    row
+}
+
+fn antigravity_public_snapshot_row(
+    snapshot: &AntigravitySnapshot,
+    source_detail: &str,
+    updated_at: &str,
+) -> Value {
+    normalized_antigravity_row(antigravity_snapshot_row(
+        snapshot,
+        source_detail,
+        updated_at,
+    ))
+}
+
+#[derive(Default)]
+struct AntigravityState {
+    bindings: Vec<(String, String)>,
+}
+
+type SharedAntigravityState = Arc<std::sync::Mutex<AntigravityState>>;
+
+fn antigravity_bind(state: &SharedAntigravityState, row: &Value) {
+    let (Some(source), Some(detail), Some(account)) = (
+        row.get("source").and_then(Value::as_str),
+        row.get("sourceDetail").and_then(Value::as_str),
+        row.get("accountKey").and_then(Value::as_str),
+    ) else {
+        return;
+    };
+    if source != "rpc"
+        || detail.is_empty()
+        || account.is_empty()
+        || !row
+            .as_object()
+            .is_some_and(|object| object.contains_key("rpcSourceKey"))
+    {
+        return;
+    }
+    let binding_key = format!("{detail}:{account}");
+    let source_key = row
+        .get("rpcSourceKey")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mut state = state.lock().expect("antigravity state lock");
+    state
+        .bindings
+        .retain(|(existing, _)| existing != &binding_key);
+    if source_key.is_empty() {
+        return;
+    }
+    state
+        .bindings
+        .retain(|(_, bound_source)| bound_source != source_key);
+    state.bindings.push((binding_key, source_key.to_string()));
+    if state.bindings.len() > 16 {
+        let remove = state.bindings.len() - 16;
+        state.bindings.drain(..remove);
+    }
+}
+
+fn antigravity_lookup_binding(
+    state: &SharedAntigravityState,
+    source_detail: &str,
+    account_key: &str,
+) -> Option<String> {
+    let binding_key = format!("{source_detail}:{account_key}");
+    state
+        .lock()
+        .expect("antigravity state lock")
+        .bindings
+        .iter()
+        .find(|(key, _)| key == &binding_key)
+        .and_then(|(_, value)| {
+            if value.is_empty() {
+                None
+            } else {
+                Some(value.clone())
+            }
+        })
+}
+
+fn antigravity_removal_rows(
+    row: &Value,
+    previous: &[Value],
+    state: &SharedAntigravityState,
+) -> Vec<Value> {
+    if row.get("source").and_then(Value::as_str) != Some("rpc")
+        || row.get("status").and_then(Value::as_str) != Some("ok")
+    {
+        return Vec::new();
+    }
+    if row
+        .get("accountEmail")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        return Vec::new();
+    }
+    let Some(rpc_key) = row.get("rpcSourceKey").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let detail = row
+        .get("sourceDetail")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    previous
+        .iter()
+        .filter(|old| {
+            if old.get("provider").and_then(Value::as_str) != Some("antigravity")
+                || old.get("source").and_then(Value::as_str) != Some("rpc")
+                || old
+                    .get("accountEmail")
+                    .and_then(Value::as_str)
+                    .is_some_and(|email| !email.is_empty())
+                || old.get("sourceDetail").and_then(Value::as_str) != Some(detail)
+            {
+                return false;
+            }
+            let old_key = old
+                .get("accountKey")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            !old_key.is_empty()
+                && antigravity_lookup_binding(state, detail, old_key).as_deref() == Some(rpc_key)
+        })
+        .map(|old| {
+            json!({
+                "provider": "antigravity",
+                "accountKey": old.get("accountKey").cloned().unwrap_or(Value::Null),
+                "removed": true,
+                "replacementAccount": {
+                    "accountKey": row.get("accountKey").cloned().unwrap_or(Value::Null)
+                }
+            })
+        })
+        .collect()
+}
+
+fn antigravity_error_rows(
+    error: &AntigravityFailure,
+    previous: &[Value],
+    state: &SharedAntigravityState,
+    updated_at: &str,
+) -> Vec<Value> {
+    if !error.source_failures.is_empty() {
+        let rows = previous
+            .iter()
+            .filter(|old| {
+                old.get("provider").and_then(Value::as_str) == Some("antigravity")
+                    && old.get("source").and_then(Value::as_str) == Some("rpc")
+                    && old
+                        .get("accountKey")
+                        .and_then(Value::as_str)
+                        .is_some_and(|key| !key.is_empty())
+            })
+            .map(|old| {
+                let detail = old
+                    .get("sourceDetail")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let account = old
+                    .get("accountKey")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let key = antigravity_lookup_binding(state, detail, account);
+                let status = key
+                    .and_then(|key| {
+                        error
+                            .source_failures
+                            .iter()
+                            .find(|(source_key, _, _)| source_key == &key)
+                            .map(|(_, _, status)| *status)
+                    })
+                    .unwrap_or("unavailable");
+                normalized_antigravity_row(json!({
+                    "provider": "antigravity",
+                    "source": "rpc",
+                    "updatedAt": updated_at,
+                    "windows": [],
+                    "accountKey": old.get("accountKey").cloned().unwrap_or(Value::Null),
+                    "accountLabel": old.get("accountLabel").cloned().unwrap_or(Value::Null),
+                    "accountEmail": old.get("accountEmail").cloned().unwrap_or(Value::Null),
+                    "sourceDetail": detail,
+                    "status": status,
+                }))
+            })
+            .collect::<Vec<_>>();
+        if !rows.is_empty() {
+            return rows;
+        }
+    }
+    let status = if !error.source_failures.is_empty()
+        && previous.iter().any(|row| {
+            row.get("provider").and_then(Value::as_str) == Some("antigravity")
+                && row
+                    .get("windows")
+                    .and_then(Value::as_array)
+                    .is_some_and(|windows| !windows.is_empty())
+        }) {
+        "unavailable"
+    } else {
+        error.status
+    };
+    vec![normalized_antigravity_row(json!({
+        "provider": "antigravity",
+        "source": "rpc",
+        "status": status,
+        "windows": [],
+        "updatedAt": updated_at,
+    }))]
+}
+
+async fn fetch_antigravity(
+    request: &DispatchRequest,
+    context: ProbeContext,
+    env: HashMap<String, String>,
+    state: SharedAntigravityState,
+) -> ProbeOutcome {
+    let now_ms = wall_now_ms();
+    let updated_at = crate::runtime::iso_from_ms(now_ms as i64);
+    if context.cancel.is_cancelled() {
+        return ProbeOutcome::Rows(vec![json!({
+            "provider": "antigravity",
+            "status": "unavailable",
+            "windows": [],
+            "updatedAt": updated_at,
+        })]);
+    }
+    let scope = request
+        .config
+        .get("limitRefreshScope")
+        .filter(|value| value.get("provider").and_then(Value::as_str) == Some("antigravity"));
+    let previous_rows = request
+        .config
+        .get("previousLimits")
+        .and_then(|value| value.get("providers"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let local_enabled = request
+        .config
+        .get("antigravityLocalLimitsEnabled")
+        .and_then(Value::as_bool)
+        != Some(false);
+    if scope.is_some() || !local_enabled {
+        return ProbeOutcome::Rows(Vec::new());
+    }
+    let result = tokio::time::timeout(
+        std::time::Duration::from_millis(ANTIGRAVITY_PROBE_TIMEOUT_MS + 500),
+        antigravity_probe(env, antigravity_clone_context(&context)),
+    )
+    .await;
+    match result {
+        Ok(Ok((snapshot, source_detail))) if !context.cancel.is_cancelled() => {
+            let raw_row = antigravity_snapshot_row(&snapshot, source_detail, &updated_at);
+            let mut rows = vec![antigravity_public_snapshot_row(
+                &snapshot,
+                source_detail,
+                &updated_at,
+            )];
+            rows.extend(antigravity_removal_rows(&raw_row, &previous_rows, &state));
+            antigravity_bind(&state, &raw_row);
+            ProbeOutcome::Rows(rows)
+        }
+        Ok(Err(error)) => ProbeOutcome::Rows(antigravity_error_rows(
+            &error,
+            &previous_rows,
+            &state,
+            &updated_at,
+        )),
+        _ => ProbeOutcome::Rows(vec![json!({
+            "provider": "antigravity",
+            "status": "unavailable",
+            "windows": [],
+            "updatedAt": updated_at,
+        })]),
+    }
+}
+
+/// Endpoint-injectable through fake process fixtures rather than a network
+/// origin: the local language-server port is inherently dynamic.
+pub fn antigravity_registry(env: HashMap<String, String>) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let state: SharedAntigravityState =
+        Arc::new(std::sync::Mutex::new(AntigravityState::default()));
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.as_ref().clone();
+        let state = state.clone();
+        Box::pin(async move { fetch_antigravity(&request, context, env, state).await })
+    });
+    registry_from_fetchers(vec![("antigravity", fetcher)])
 }
 
 #[cfg(test)]
