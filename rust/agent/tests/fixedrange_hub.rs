@@ -212,6 +212,13 @@ struct SpawnedHub {
     port: u16,
 }
 
+impl Drop for SpawnedHub {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 fn spawn_hub(root: &Path) -> SpawnedHub {
     let data_file = root.join("hub").join("devices.json");
     std::fs::create_dir_all(data_file.parent().unwrap()).unwrap();
@@ -410,7 +417,16 @@ fn start_proxy(hub_port: u16) -> Proxy {
 // agent process
 // ---------------------------------------------------------------------------
 
-fn spawn_agent(root: &Path, binary: &Path, proxy_port: u16) -> Child {
+struct AgentProcess(Child);
+
+impl Drop for AgentProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn_agent(root: &Path, binary: &Path, proxy_port: u16) -> AgentProcess {
     let home = root.join("home");
     let shared = root.join("shared");
     std::fs::create_dir_all(&home).unwrap();
@@ -418,7 +434,7 @@ fn spawn_agent(root: &Path, binary: &Path, proxy_port: u16) -> Child {
     let stdout_log = std::fs::File::create(root.join("agent.stdout.log")).unwrap();
     let stderr_log = std::fs::File::create(root.join("agent.stderr.log")).unwrap();
     let path = std::env::var("PATH").unwrap_or_else(|_| String::from("/usr/bin:/bin"));
-    Command::new(binary)
+    let child = Command::new(binary)
         .current_dir(root)
         .env_clear()
         .env("PATH", path)
@@ -442,7 +458,8 @@ fn spawn_agent(root: &Path, binary: &Path, proxy_port: u16) -> Child {
         .stdout(Stdio::from(stdout_log))
         .stderr(Stdio::from(stderr_log))
         .spawn()
-        .expect("spawning the agent")
+        .expect("spawning the agent");
+    AgentProcess(child)
 }
 
 // ---------------------------------------------------------------------------
@@ -690,7 +707,7 @@ fn agent_publishes_full_then_delta_fixed_ranges_to_the_real_hub() {
     // The proxy commits a connection's exchanges when the connection closes;
     // ending the agent closes its keep-alive sessions. Give the proxy threads
     // a moment to finish the offline parse.
-    terminate(&mut agent);
+    terminate(&mut agent.0);
     std::thread::sleep(Duration::from_millis(1500));
 
     // ---- wire evidence from the passive proxy log -------------------------
