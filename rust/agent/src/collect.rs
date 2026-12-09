@@ -1878,6 +1878,57 @@ async fn collect_usage_once_with_command(
     } else {
         committed_anchor_partitions = Some(today_partitions);
     }
+    // Codex Dots local usage is a durable ledger contribution without a rollout
+    // file: merge it after the anchor capture so the exact native watch delta
+    // boundary stays clean, but before every consumer of the merged periods
+    // (history, native ranges, client status/health) — collector.js:1789.
+    // agent.js never sets codexLocalUsageEnabled/codexDotsVisible, so both
+    // default to enabled whenever codex is tracked.
+    let mut codex_local_session_keys: Vec<Value> = Vec::new();
+    let mut codex_dots_usage = false;
+    let mut codex_local_graph = Value::Null;
+    let mut codex_local_view_read = false;
+    if clients
+        .split(',')
+        .map(str::trim)
+        .any(|client| client == "codex")
+    {
+        codex_local_view_read = true;
+        let view = crate::codexlocalusage::read_local_usage_view(
+            data_dir,
+            command,
+            collected_ms,
+            &config.all_time_since,
+            Some(&all_time),
+            &tick_pricing_revision,
+            15_000,
+            config.projects_enabled,
+            &|cwd: &str| Value::Object(crate::sessionmeta::project_identity(cwd, data_dir)),
+        )
+        .await;
+        if let Some(keys) = view.get("sessionKeys").and_then(Value::as_array) {
+            codex_local_session_keys = keys.clone();
+        }
+        if !codex_local_session_keys.is_empty() {
+            today = usage_rs::port::merge_normalized_periods(Some(vec![
+                today.clone(),
+                view.get("today").cloned().unwrap_or(Value::Null),
+            ]))?;
+            month = usage_rs::port::merge_normalized_periods(Some(vec![
+                month.clone(),
+                view.get("month").cloned().unwrap_or(Value::Null),
+            ]))?;
+            all_time = usage_rs::port::merge_normalized_periods(Some(vec![
+                all_time.clone(),
+                view.get("allTime").cloned().unwrap_or(Value::Null),
+            ]))?;
+        }
+        codex_dots_usage = !codex_local_session_keys.is_empty()
+            && crate::watchdelta::period_has_usage(
+                &view.get("allTime").cloned().unwrap_or(Value::Null),
+            );
+        codex_local_graph = view.get("graph").cloned().unwrap_or(Value::Null);
+    }
     let history = if config.history_enabled && include_history {
         if active_cursor_snapshot
             .is_some_and(|snapshot| snapshot.revision == 0 || snapshot.graph_failed)
@@ -1982,6 +2033,32 @@ async fn collect_usage_once_with_command(
     } else {
         None
     };
+    // The request ledger is this source's archive: its graph joins the
+    // normalized history after archive retention, never inside it, so a native
+    // rollout taking precedence cannot resurrect the contribution
+    // (collector.js withLocalHistory).
+    let history = if config.history_enabled && include_history && !codex_local_graph.is_null() {
+        let local = history_rs::port::normalize_history(
+            history_rs::port::parse_graph_result(codex_local_graph.clone())?,
+            serde_json::json!({"capDays": 370, "todayKey": today_key}),
+        )?;
+        let mut inputs = Vec::new();
+        if let Some(base) = history {
+            inputs.push(base);
+        }
+        inputs.push(local);
+        let merged = history_rs::port::merge_histories(
+            Value::Array(inputs),
+            serde_json::json!({"capDays": 370, "todayKey": today_key}),
+        )?;
+        if history_has_days(&merged) {
+            Some(merged)
+        } else {
+            None
+        }
+    } else {
+        history
+    };
     let source_checks = crate::sources::client_source_checks(&clients, env, &home, platform)?;
     let client_status = collectorstatus_rs::port::derive_client_status(
         serde_json::json!(clients),
@@ -2018,7 +2095,7 @@ async fn collect_usage_once_with_command(
             &today,
             &config.all_time_since,
             &Value::Null,
-            false,
+            codex_dots_usage,
             &mut propagation_metadata,
         )?
     } else {
@@ -2127,6 +2204,14 @@ async fn collect_usage_once_with_command(
         {
             summary.insert(String::from("dailySessionPeriods"), daily_periods);
         }
+    }
+    // The request ledger is this source's archive. A second per-session archive
+    // would resurrect its contribution after a native rollout takes precedence.
+    if codex_local_view_read {
+        summary.insert(
+            String::from("codexLocalSessionKeys"),
+            Value::Array(codex_local_session_keys.clone()),
+        );
     }
     if clients.split(',').any(|client| client.trim() == "codex") {
         let before_activity = Value::Object(summary.clone());
@@ -2622,6 +2707,107 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn full_scan_merges_codex_local_usage_ledger() {
+        let root = std::env::temp_dir().join(format!(
+            "token-monitor-agent-codexlu-merge-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let collected_ms = collection_clock_ms();
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if 'pricing' in args:
+    print(json.dumps({'pricing': {'inputCostPerToken': 0.001, 'outputCostPerToken': 0.004}}))
+elif '--help' in args or '-h' in args:
+    print('Usage: tokscale [options]\n--client <clients> [possible values: codex]')
+elif '--window' in args:
+    windows = {}
+    for index, arg in enumerate(sys.argv):
+        if arg == '--window' and index + 1 < len(sys.argv):
+            name = sys.argv[index + 1].split(':', 1)[0]
+            windows[name] = {'entries': []}
+    print(json.dumps({'schemaVersion': 1, 'windows': windows}))
+else:
+    print(json.dumps({'entries': [], 'sessions': []}))
+"#;
+        let command = fake_tokscale(script, "codexlu-merge-test");
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let argv = vec![
+            String::from("--clients"),
+            String::from("codex"),
+            String::from("--projects"),
+            String::from("0"),
+            String::from("--history"),
+            String::from("0"),
+        ];
+        let config = crate::config::config_from(&argv, &env, "codexlu-merge-test");
+        // Seed the durable ledger the same way the observer would.
+        let mut store = crate::codexlocalusage::LocalUsageStore::new(
+            crate::codexlocalusage::database_path(&data_dir),
+        );
+        let observed = crate::runtime::iso_from_ms(collected_ms);
+        assert!(store.observe(
+            "acct",
+            "thread-ledger",
+            &serde_json::json!({"title": "Ledger session", "turnEnded": true, "contextTokens": 10, "contextWindow": 100}),
+            &serde_json::json!({"inputTokens": 100, "cachedInputTokens": 0, "outputTokens": 40, "reasoningOutputTokens": 15, "totalTokens": 140}),
+            &serde_json::json!({"inputTokens": 100, "cachedInputTokens": 0, "outputTokens": 40, "reasoningOutputTokens": 15, "totalTokens": 140}),
+            "turn-1",
+            "gpt-5",
+            "/repo",
+            false,
+            &observed,
+        ));
+        store.close();
+        let mut state = CollectionState::default();
+        let run = collect_usage_once_with_command(
+            &config,
+            &env,
+            &data_dir,
+            "codexlu-merge-host",
+            CollectionMode::Full {
+                force_history: false,
+            },
+            &mut state,
+            None,
+            &command,
+            collected_ms,
+            None,
+        )
+        .await
+        .unwrap();
+        let sessions = run.summary["allTime"]["sessions"].as_object().unwrap();
+        let row = &sessions["codex:thread-ledger"];
+        assert_eq!(row["usageSource"], serde_json::json!("codex-dots-local"));
+        assert_eq!(row["inputTokens"], serde_json::json!(100));
+        assert!(
+            (row["costUsd"].as_f64().unwrap() - 0.26).abs() < 1e-9,
+            "ledger cost must use the tokscale pricing lookup: {}",
+            row["costUsd"]
+        );
+        assert_eq!(
+            run.summary["codexLocalSessionKeys"],
+            serde_json::json!(["codex:thread-ledger"])
+        );
+        for period in ["today", "month"] {
+            assert!(
+                run.summary[period]["sessions"]
+                    .as_object()
+                    .unwrap()
+                    .contains_key("codex:thread-ledger"),
+                "{period} must merge the durable ledger contribution"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn pi_empty_scan_title_clears_only_pi_rows_across_watch_periods() {
         let command = fake_tokscale(

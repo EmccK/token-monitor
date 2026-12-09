@@ -356,7 +356,7 @@ pub fn build_local_usage_view(
     native_period: Option<&Value>,
     pricing_by_model: &std::collections::HashMap<String, Option<Value>>,
     projects_enabled: bool,
-    project_identity: &dyn Fn(&str) -> Value,
+    project_identity: &(dyn Fn(&str) -> Value + Send + Sync),
 ) -> Value {
     let (y, m, d) = local_ymd(now_ms);
     let today_start = local_midnight_ms(y, m, d);
@@ -755,7 +755,7 @@ pub async fn read_local_usage_view(
     revision: &str,
     pricing_timeout_ms: u64,
     projects_enabled: bool,
-    project_identity: &dyn Fn(&str) -> Value,
+    project_identity: &(dyn Fn(&str) -> Value + Send + Sync),
 ) -> Value {
     let mut store = LocalUsageStore::new(database_path(shared_dir));
     let rows = store.rows();
