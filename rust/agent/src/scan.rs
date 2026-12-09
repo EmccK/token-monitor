@@ -451,16 +451,35 @@ async fn capabilities_or_probe(
     command: &TokscaleCommand,
     cancel: Option<&crate::cancellation::CancellationToken>,
 ) -> Option<Vec<String>> {
+    let _ = cancel;
     if let Some(cached) = cached_capabilities(&command.identity) {
         return cached;
     }
-    match probe_capabilities(command, cancel).await {
+    // The probe is deliberately not bound to the caller's cancellation: an
+    // aborting collector must not poison the process-wide capability cache
+    // (collector.js `waitForSharedCapabilityProbe` — the caller stops waiting
+    // but the shared probe runs to completion).
+    match probe_capabilities(command, None).await {
         Ok(supported) => {
             remember_capabilities(&command.identity, Some(supported.clone()));
             Some(supported)
         }
-        Err(_) => {
+        Err(error) => {
             remember_capabilities(&command.identity, None);
+            // JS warns once per identity; the original tokscale error still
+            // surfaces to the caller either way.
+            static WARNED: std::sync::OnceLock<
+                std::sync::Mutex<std::collections::HashSet<String>>,
+            > = std::sync::OnceLock::new();
+            let warned = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+            if let Ok(mut seen) = warned.lock()
+                && seen.insert(command.identity.clone())
+            {
+                eprintln!(
+                    "[collector] tokscale capability probe failed for {}; the original tokscale error will surface instead: {}",
+                    command.identity, error
+                );
+            }
             None
         }
     }
