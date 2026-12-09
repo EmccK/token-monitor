@@ -36666,8 +36666,101 @@ fn status_is_success(status: u16) -> bool {
     (200..300).contains(&status)
 }
 
+/// typesafe Console sits behind a Cloudflare challenge that blocks Node,
+/// curl and reqwest at the TLS/JA3 layer; only Chromium-family fingerprints
+/// pass through (empirically verified: Node/curl get a 403 challenge page,
+/// Chrome emulation reaches the real API with 401/200). The emulation must
+/// match the Chromium UA and sec-ch-ua headers sent on every request.
+struct TypesafeHttp {
+    client: Result<wreq::Client, String>,
+}
+
+impl TypesafeHttp {
+    fn new() -> Self {
+        let client = wreq::Client::builder()
+            .emulation(wreq_util::Emulation::Chrome143)
+            .redirect(wreq::redirect::Policy::none())
+            .build()
+            .map_err(|error| error.to_string());
+        Self { client }
+    }
+
+    async fn send_get(
+        &self,
+        url: &str,
+        headers: &[(&str, String)],
+        context: &ProbeContext,
+    ) -> Result<wreq::Response, TypesafeFailure> {
+        if context.cancel.is_cancelled() {
+            return Err(TypesafeFailure::Unavailable);
+        }
+        let client = self
+            .client
+            .as_ref()
+            .map_err(|_| TypesafeFailure::Unavailable)?;
+        let mut request = client.get(url);
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let response = tokio::select! {
+            () = context.cancel.cancelled() => return Err(TypesafeFailure::Unavailable),
+            result = request.send() => result.map_err(|_| TypesafeFailure::Unavailable)?,
+        };
+        report_retry_after_wreq(&response, context);
+        Ok(response)
+    }
+
+    async fn send_post_json(
+        &self,
+        url: &str,
+        headers: &[(&str, String)],
+        body: String,
+        context: &ProbeContext,
+    ) -> Result<wreq::Response, TypesafeFailure> {
+        if context.cancel.is_cancelled() {
+            return Err(TypesafeFailure::Unavailable);
+        }
+        let client = self
+            .client
+            .as_ref()
+            .map_err(|_| TypesafeFailure::Unavailable)?;
+        let mut request = client.post(url).body(body);
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let response = tokio::select! {
+            () = context.cancel.cancelled() => return Err(TypesafeFailure::Unavailable),
+            result = request.send() => result.map_err(|_| TypesafeFailure::Unavailable)?,
+        };
+        report_retry_after_wreq(&response, context);
+        Ok(response)
+    }
+}
+
+fn report_retry_after_wreq(response: &wreq::Response, context: &ProbeContext) {
+    if response.status().as_u16() >= 400
+        && let Some(raw) = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+        && let Some(delay_ms) = parse_retry_after_header(raw, wall_now_ms())
+    {
+        (context.report_retry_after)(delay_ms);
+    }
+}
+
+async fn typesafe_read_text(
+    response: wreq::Response,
+    context: &ProbeContext,
+) -> Result<String, TypesafeFailure> {
+    tokio::select! {
+        () = context.cancel.cancelled() => Err(TypesafeFailure::Unavailable),
+        result = response.text() => result.map_err(|_| TypesafeFailure::Unavailable),
+    }
+}
+
 async fn typesafe_read_response(
-    response: reqwest::Response,
+    response: wreq::Response,
     json_body: bool,
     context: &ProbeContext,
 ) -> Result<Value, TypesafeFailure> {
@@ -36684,9 +36777,7 @@ async fn typesafe_read_response(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let body = ProbeHttp::read_text(response, context)
-        .await
-        .map_err(|_| TypesafeFailure::Unavailable)?;
+    let body = typesafe_read_text(response, context).await?;
     if !status_is_success(status) {
         return Err(typesafe_response_failure(
             status,
@@ -36712,37 +36803,28 @@ async fn typesafe_read_response(
 }
 
 async fn typesafe_send_get(
-    http: &ProbeHttp,
+    http: &TypesafeHttp,
     url: &str,
     cookie: &str,
     extra: &[(&str, String)],
     context: &ProbeContext,
-) -> Result<reqwest::Response, TypesafeFailure> {
+) -> Result<wreq::Response, TypesafeFailure> {
     let headers = typesafe_browser_headers(cookie, extra);
     let refs = headers
         .iter()
         .map(|(name, value)| (name.as_str(), value.clone()))
         .collect::<Vec<_>>();
-    http.send_get(url, &refs, context)
-        .await
-        .map_err(|error| match error {
-            HttpFailure::Status(status) => match status {
-                401 | 403 => TypesafeFailure::Unauthorized,
-                429 => TypesafeFailure::SourceRateLimited,
-                _ => TypesafeFailure::Unavailable,
-            },
-            HttpFailure::Transport => TypesafeFailure::Unavailable,
-        })
+    http.send_get(url, &refs, context).await
 }
 
 async fn typesafe_send_action_post(
-    http: &ProbeHttp,
+    http: &TypesafeHttp,
     url: &str,
     cookie: &str,
     origin: &str,
     action_id: &str,
     context: &ProbeContext,
-) -> Result<reqwest::Response, TypesafeFailure> {
+) -> Result<wreq::Response, TypesafeFailure> {
     let headers = typesafe_browser_headers(
         cookie,
         &[
@@ -36758,14 +36840,6 @@ async fn typesafe_send_action_post(
         .collect::<Vec<_>>();
     http.send_post_json(url, &refs, String::from("[]"), context)
         .await
-        .map_err(|error| match error {
-            HttpFailure::Status(status) => match status {
-                401 | 403 => TypesafeFailure::Unauthorized,
-                429 => TypesafeFailure::SourceRateLimited,
-                _ => TypesafeFailure::Unavailable,
-            },
-            HttpFailure::Transport => TypesafeFailure::Unavailable,
-        })
 }
 
 fn typesafe_extract_script_urls(html: &str, origin: &str) -> Vec<String> {
@@ -36844,7 +36918,7 @@ fn typesafe_cache_key(cookie: &str) -> String {
 }
 
 async fn typesafe_discover_billing(
-    http: &ProbeHttp,
+    http: &TypesafeHttp,
     origin: &str,
     cookie: &str,
     sessions: &TypesafeBillingSessions,
@@ -36873,9 +36947,7 @@ async fn typesafe_discover_billing(
         if !response.status().is_success() {
             continue;
         }
-        let chunk = ProbeHttp::read_text(response, context)
-            .await
-            .map_err(|_| TypesafeFailure::Unavailable)?;
+        let chunk = typesafe_read_text(response, context).await?;
         if action_id.is_empty()
             && let Some(capture) = action_pattern.captures(&chunk)
         {
@@ -36911,7 +36983,7 @@ async fn typesafe_discover_billing(
 }
 
 async fn typesafe_billing_action(
-    http: &ProbeHttp,
+    http: &TypesafeHttp,
     origin: &str,
     cookie: &str,
     sessions: &TypesafeBillingSessions,
@@ -37188,7 +37260,7 @@ fn typesafe_error_row(status: &str, updated_at: &str) -> Value {
 }
 
 async fn typesafe_probe_inner(
-    http: &ProbeHttp,
+    http: &TypesafeHttp,
     origin: &str,
     cookie: &str,
     sessions: &TypesafeBillingSessions,
@@ -37256,7 +37328,7 @@ async fn fetch_typesafe(
     request: DispatchRequest,
     context: ProbeContext,
     env: Arc<HashMap<String, String>>,
-    http: ProbeHttp,
+    http: Arc<TypesafeHttp>,
     origin: String,
     sessions: TypesafeBillingSessions,
     timeout_ms: u64,
@@ -37296,7 +37368,7 @@ pub fn typesafe_registry_with_timeout(
     timeout_ms: u64,
 ) -> LimitsFetcherRegistry {
     let env = Arc::new(env);
-    let http = ProbeHttp::direct_no_redirect();
+    let http = Arc::new(TypesafeHttp::new());
     let sessions: TypesafeBillingSessions =
         Arc::new(std::sync::Mutex::new(TypesafeBillingCache::default()));
     let fetcher: LimitsFetcher = Arc::new(move |request, context| {
