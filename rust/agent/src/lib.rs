@@ -71,6 +71,7 @@ pub mod claudeactivity;
 pub mod clienthealth;
 pub mod codexidentity;
 pub mod codexlocalexec;
+pub mod codexlocalsource;
 pub mod codexlocalusage;
 pub mod codextranscript;
 pub mod collect;

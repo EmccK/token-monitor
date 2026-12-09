@@ -46,6 +46,18 @@ pub fn executor_ids_from_processes(text: &str) -> BTreeSet<String> {
     ids
 }
 
+/// JS truthiness for loosely-typed JSON markers: missing/null/false/""/0 are
+/// falsy, everything else (including empty objects and arrays) is truthy.
+pub fn js_truthy(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => !s.is_empty(),
+        Some(serde_json::Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
+        Some(_) => true,
+    }
+}
+
 pub fn dots_originators() -> [&'static str; 2] {
     ["codex_work_cca", "codex_work_web"]
 }
@@ -76,16 +88,7 @@ pub fn local_thread_environment(
     {
         return None;
     }
-    // JS truthiness: `thread.path || thread.ephemeral` rejects on any truthy
-    // value — a missing/null/false/empty-string/0 marker still admits the thread.
-    let truthy = |key: &str| match thread.get(key) {
-        None | Some(serde_json::Value::Null) => false,
-        Some(serde_json::Value::Bool(b)) => *b,
-        Some(serde_json::Value::String(s)) => !s.is_empty(),
-        Some(serde_json::Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
-        Some(_) => true,
-    };
-    if truthy("path") || truthy("ephemeral") {
+    if js_truthy(thread.get("path")) || js_truthy(thread.get("ephemeral")) {
         return None;
     }
     let id = thread.get("id").and_then(serde_json::Value::as_str)?;
