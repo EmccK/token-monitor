@@ -473,6 +473,94 @@ struct ProbeRun {
     retry_after_ms: Option<f64>,
 }
 
+/// Static per-provider product lists, ported from the JS limits registry
+/// `sources[].products` flatten-unique (`limitProviderEntry`). Multi-product
+/// providers never receive the single-product window backfill.
+fn provider_products(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "claude" => &["claude"],
+        "codex" => &["codex"],
+        "opencode" => &["go", "zen"],
+        "cursor" => &["cursor"],
+        "antigravity" => &["antigravity"],
+        "cline" => &["cline"],
+        "factory" => &["factory"],
+        "kimi" => &["kimi"],
+        "grok" => &["grok"],
+        "copilot" => &["copilot"],
+        "zed" => &["zed"],
+        "commandcode" => &["commandcode"],
+        "mimo" => &["console", "membership"],
+        "muse" => &["code", "web"],
+        "zai" => &["zai"],
+        "zaiteam" => &["zaiteam"],
+        "kiro" => &["kiro"],
+        "workbuddy" => &["workbuddy"],
+        "qoder" => &["qoder"],
+        "deepseek" => &["deepseek"],
+        "devin" => &["devin"],
+        "minimax" => &["api", "mcode"],
+        "mistral" => &["mistral"],
+        "typesafe" => &["typesafe"],
+        "openrouter" => &["openrouter"],
+        "volcengine" => &["coding-plan", "ark", "agent-plan"],
+        "ollama" => &["ollama"],
+        "trae" => &["trae"],
+        "alibaba" => &["token-plan-team", "token-plan-personal"],
+        "stepfun" => &["stepfun"],
+        "notion" => &["notion"],
+        "manus" => &["manus"],
+        "hark" => &["hark"],
+        "opendesign" => &["opendesign"],
+        "thirdparty" => &["thirdparty"],
+        _ => &[],
+    }
+}
+
+fn js_truthy(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(flag) => *flag,
+        serde_json::Value::Number(number) => match number.as_f64() {
+            Some(n) => n != 0.0,
+            None => true,
+        },
+        serde_json::Value::String(text) => !text.is_empty(),
+        _ => true,
+    }
+}
+
+/// `probeLimitProvider` post-processing: when the provider registry entry
+/// resolves to exactly one product, every window without a truthy productId
+/// gains `productId` appended at the end of the window keys (JS object spread
+/// order). Windows of multi-product providers pass through untouched.
+fn backfill_single_product_ids(provider: &str, rows: &mut [serde_json::Value]) {
+    let products = provider_products(provider);
+    if products.len() != 1 {
+        return;
+    }
+    for row in rows.iter_mut() {
+        let Some(windows) = row
+            .get_mut("windows")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            continue;
+        };
+        for window in windows.iter_mut() {
+            let lacks = match window.get("productId") {
+                None => true,
+                Some(existing) => !js_truthy(existing),
+            };
+            if lacks && let Some(object) = window.as_object_mut() {
+                object.insert(
+                    String::from("productId"),
+                    serde_json::Value::String(String::from(products[0])),
+                );
+            }
+        }
+    }
+}
+
 /// Runs one probe under the physical deadline plus cleanup grace. The fetcher
 /// future is spawned as its own task so a panicking fetcher surfaces as a
 /// completion — the completion path is the single place executor capacity is
@@ -503,6 +591,7 @@ async fn run_probe(
         report_retry_after: reporter,
         cancel: cancel.clone(),
     };
+    let request_provider = request.provider.clone();
     let mut probe = tokio::spawn(async move {
         let future = match fetcher {
             Some(fetcher) => fetcher(request, context),
@@ -539,6 +628,13 @@ async fn run_probe(
         }
     };
     let retry_after_ms = *reported.lock().expect("reported");
+    let outcome = match outcome {
+        ProbeOutcome::Rows(mut rows) => {
+            backfill_single_product_ids(&request_provider, &mut rows);
+            ProbeOutcome::Rows(rows)
+        }
+        other => other,
+    };
     ProbeRun {
         outcome,
         retry_after_ms,

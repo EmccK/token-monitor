@@ -127,6 +127,26 @@ pub fn run_rust_agent(fixture: &Fixture, args: &[String]) -> AgentRun {
     run_command(bin, args, &env, &fixture.root)
 }
 
+pub fn run_js_agent_with_env(
+    fixture: &Fixture,
+    args: &[String],
+    env: BTreeMap<String, String>,
+) -> AgentRun {
+    let agent = repo_root().join("src/agent/agent.js");
+    let mut full_args = vec![agent.to_string_lossy().into_owned()];
+    full_args.extend(args.iter().cloned());
+    run_command("node", &full_args, &env, &fixture.root)
+}
+
+pub fn run_rust_agent_with_env(
+    fixture: &Fixture,
+    args: &[String],
+    env: BTreeMap<String, String>,
+) -> AgentRun {
+    let bin = env!("CARGO_BIN_EXE_token-monitor-agent");
+    run_command(bin, args, &env, &fixture.root)
+}
+
 /// Keys whose values are wall-clock instants or run-dependent measurements.
 /// Anything else must match byte-for-byte; a new dynamic key is added here
 /// only with a comment justifying why it cannot be deterministic.
