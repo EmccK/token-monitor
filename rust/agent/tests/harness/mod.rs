@@ -161,6 +161,19 @@ const DYNAMIC_KEYS: &[&str] = &[
     "scanDurationMs",
 ];
 
+fn is_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| matches!(index, 8 | 13 | 18 | 23) || byte.is_ascii_hexdigit())
+}
+
 fn is_iso_timestamp(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() >= 20
@@ -189,6 +202,18 @@ fn normalize_value(value: &mut Value, key: Option<&str>, run_start_ms: i64) {
             let dynamic_key = key.is_some_and(|k| DYNAMIC_KEYS.contains(&k));
             if dynamic_key && is_iso_timestamp(text) {
                 *text = String::from("<ts>");
+            } else if is_uuid(text) {
+                // crypto.randomUUID() values (title-sync journal claim ids,
+                // admission ids) are fresh per launch on both sides.
+                *text = String::from("<uuid>");
+            } else if text.contains("127.0.0.1:") {
+                // Each side talks to its own fake hub on an ephemeral port;
+                // the journal legitimately persists that destination.
+                static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+                let re = RE.get_or_init(|| {
+                    regex::Regex::new(r"127\.0\.0\.1:\d+").expect("loopback regex")
+                });
+                *text = re.replace_all(text, "127.0.0.1:<port>").into_owned();
             }
         }
         Value::Number(number) => {
@@ -658,6 +683,8 @@ impl HubRecorder {
                 if stream.read_exact(&mut body).is_err() {
                     break;
                 }
+                let captured_path = path.clone();
+                let captured_method = method.clone();
                 captured_thread
                     .lock()
                     .expect("captured mutex")
@@ -667,8 +694,23 @@ impl HubRecorder {
                         headers,
                         body: String::from_utf8_lossy(&body).into_owned(),
                     });
+                let body_text = String::from_utf8_lossy(&body).into_owned();
                 let payload = if response_status == 200 {
-                    "{\"ok\":true}".to_string()
+                    if captured_path.starts_with("/api/sync/content") && captured_method == "GET" {
+                        // The capability advertisement the title-sync
+                        // negotiator requires before any policy PUT.
+                        "{\"ok\":true,\"version\":1,\"sharedSettings\":true,\"sessionTitles\":{\"enabled\":true}}".to_string()
+                    } else if captured_path.starts_with("/api/sync/titles/") {
+                        // The title-sync admission contract: echo the requested
+                        // state with a positive-safe-integer generation. One
+                        // fixed generation is enough — both agents face the
+                        // same answers, and the negotiation sequences are
+                        // compared positionally.
+                        let enabled = body_text.contains("\"enabled\":true");
+                        format!("{{\"ok\":true,\"enabled\":{},\"generation\":1}}", enabled)
+                    } else {
+                        "{\"ok\":true}".to_string()
+                    }
                 } else {
                     "{\"error\":\"rejected\"}".to_string()
                 };

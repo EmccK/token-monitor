@@ -159,6 +159,7 @@ pub struct ClaudeTitleCache {
 
 #[derive(Clone, Debug, Default)]
 struct ClaudeTranscriptEvidence {
+    last_used_at: String,
     title: String,
     turn_ended: Option<bool>,
     latest_model: Option<Value>,
@@ -1748,6 +1749,10 @@ fn claude_evidence(index: &ClaudeTranscriptIndex) -> ClaudeTranscriptEvidence {
         Some(index.stop_reason != "tool_use" && !index.user_since_stop)
     };
     ClaudeTranscriptEvidence {
+        // Filled by the caller from the file tail scan: the evidence index
+        // itself is line-content state, while the activity timestamp is a
+        // property of the file as a whole.
+        last_used_at: String::new(),
         title,
         turn_ended,
         latest_model: index.latest_model.clone(),
@@ -1838,6 +1843,37 @@ fn scan_claude_transcript_title(path: &Path) -> String {
     scan_claude_transcript_evidence(path, &mut ClaudeTitleCache::default()).title
 }
 
+/// JS `lastJsonlTimestamp` (sessionMetadata.js): the last 64 KiB of the
+/// transcript are scanned backwards line by line; the first line parsing as
+/// JSON with a valid timestamp/updatedAt/updated_at/createdAt/created_at
+/// field wins, and a file with no parseable timestamp falls back to its mtime.
+fn claude_last_jsonl_timestamp(path: &Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(stat) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    let mut value = String::new();
+    if let Ok(mut file) = std::fs::File::open(path) {
+        let start = stat.len().saturating_sub(64 * 1024);
+        if file.seek(SeekFrom::Start(start)).is_ok() {
+            let mut bytes = Vec::new();
+            if file.read_to_end(&mut bytes).is_ok() {
+                let text = String::from_utf8_lossy(&bytes);
+                for line in text.split('\n').rev() {
+                    value = jsonl_activity_timestamp_from_json_line(line);
+                    if !value.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if value.is_empty() {
+        value = stat.modified().map(system_time_iso).unwrap_or_default();
+    }
+    value
+}
+
 fn claude_transcript_evidence_by_session(
     home: &Path,
     env: &HashMap<String, String>,
@@ -1862,7 +1898,8 @@ fn claude_transcript_evidence_by_session(
     }
     let mut out = HashMap::new();
     for (id, path) in files {
-        let evidence = scan_claude_transcript_evidence(&path, cache);
+        let mut evidence = scan_claude_transcript_evidence(&path, cache);
+        evidence.last_used_at = claude_last_jsonl_timestamp(&path);
         cache
             .evidence_by_session
             .insert(id.clone(), evidence.clone());
@@ -2686,6 +2723,9 @@ fn finish_claude_answer(
         answer.prompt_cache = transcript.prompt_cache.clone();
         if transcript.context_observed {
             answer.context = Some((transcript.context_tokens, transcript.context_window));
+        }
+        if !transcript.last_used_at.is_empty() {
+            answer.last_used_at = Some(transcript.last_used_at.clone());
         }
     }
     answer
@@ -7764,7 +7804,14 @@ fn insert_transcript_evidence_into_row(
     }
     if let Some((tokens, window)) = answer.context
         && (client == "catpaw"
-            || should_read_claude_context(claude_row_last_used_ms(row), metadata_now_ms))
+            || should_read_claude_context(
+                answer
+                    .last_used_at
+                    .as_deref()
+                    .and_then(jssemantics::parse_lenient_date_ms)
+                    .or_else(|| claude_row_last_used_ms(row)),
+                metadata_now_ms,
+            ))
     {
         let valid = tokens > 0.0 && window > 0.0;
         row.insert(
@@ -8848,13 +8895,27 @@ mod tests {
         assert_eq!(row["contextTokens"], 0);
         assert_eq!(row["contextWindow"], 0);
 
+        // The age gate reads the transcript-derived meta timestamp, not the
+        // row's: a historical session is one whose transcript activity itself
+        // is old. Give the stale session its own transcript whose lines carry
+        // timestamps outside the 30 minute window.
+        let stale_iso = crate::runtime::iso_from_ms(now - 31 * 60 * 1000);
+        write_claude_transcript(
+            &root,
+            "stale-s",
+            format!(
+                "{{\"type\":\"assistant\",\"timestamp\":\"{}\",\"message\":{{\"model\":\"claude-opus-5\",\"usage\":{{\"input_tokens\":40,\"cache_creation_input_tokens\":30}}}}}}\n",
+                stale_iso
+            )
+            .as_bytes(),
+        );
         let stale = serde_json::json!({
             "totalTokens": 1,
             "lastUsedAt": crate::runtime::iso_from_ms(now - 31 * 60 * 1000),
             "contextTokens": 7,
             "contextWindow": 100
         });
-        let row = apply_claude_row(&root, &mut state, "s", stale);
+        let row = apply_claude_row(&root, &mut state, "stale-s", stale);
         assert_eq!(
             row["contextTokens"], 7,
             "the live-context age gate leaves historical rows untouched"
