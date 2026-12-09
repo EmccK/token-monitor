@@ -14693,6 +14693,8 @@ async fn spawn_kiro_usage_cli(
         Err(_) => return Err(KiroFailure::Unavailable),
     };
     let child_pid = child.id().unwrap_or(0);
+    #[cfg(not(unix))]
+    let _ = child_pid;
     let mut stdout_pipe = child.stdout.take().expect("piped stdout");
     let mut stderr_pipe = child.stderr.take().expect("piped stderr");
     let stdout_task = tokio::spawn(async move {
@@ -35415,7 +35417,6 @@ async fn run_minimax_mcode_cli(
     let mut builder = tokio::process::Command::new(executable);
     #[cfg(windows)]
     if windows_shim {
-        use std::os::windows::process::CommandExt;
         builder.raw_arg(
             "/d /s /v:off /c \"\"%TOKEN_MONITOR_MCODE_COMMAND_PATH%\" provider list --json\"",
         );
@@ -40931,8 +40932,8 @@ fn kill_codex_rpc_process(child: &mut tokio::process::Child, _env: &HashMap<Stri
                 return;
             }
         }
+        let _ = child.start_kill();
     }
-    let _ = child.start_kill();
 }
 
 #[allow(clippy::explicit_auto_deref)]

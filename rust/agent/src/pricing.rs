@@ -36,6 +36,7 @@ fn custom_pricing_path(env: &[(String, String)]) -> Result<String, String> {
     .ok_or_else(|| String::from("customPricingPath did not return a string"))
 }
 
+#[cfg(unix)]
 fn millis(seconds: i64, nanoseconds: i64) -> f64 {
     seconds as f64 * 1000.0 + nanoseconds as f64 / 1_000_000.0
 }

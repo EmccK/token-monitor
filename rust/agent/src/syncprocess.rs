@@ -10,6 +10,8 @@ fn signal_pid(pid: u32, signal: i32) {
 }
 
 pub(crate) async fn terminate_child(child: &mut tokio::process::Child, pid: u32) -> bool {
+    #[cfg(not(unix))]
+    let _ = pid;
     #[cfg(unix)]
     {
         signal_pid(pid, libc::SIGTERM);

@@ -49,6 +49,8 @@ impl std::fmt::Display for WatchFailure {
 }
 
 fn descriptor_code_for_io(error: &std::io::Error) -> Option<&'static str> {
+    #[cfg(not(unix))]
+    let _ = error;
     #[cfg(unix)]
     match error.raw_os_error() {
         // POSIX descriptor/watch budget failures shared by Linux and macOS.

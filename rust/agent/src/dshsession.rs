@@ -642,6 +642,7 @@ fn file_identity(_path: &Path, metadata: &std::fs::Metadata) -> String {
     }
     #[cfg(windows)]
     {
+        let _ = metadata;
         let (volume, index) = crate::fileidentity::volume_file_index(_path).unwrap_or((0, 0));
         format!("{}:{}", volume, index)
     }
