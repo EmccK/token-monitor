@@ -1557,6 +1557,9 @@ impl ProbeHttp {
             .as_ref()
             .map_err(|error| HttpFailure::transport(error.as_str()))?
             .clone();
+        if context.cancel.is_cancelled() {
+            return Err(HttpFailure::transport("cancelled"));
+        }
         let mut request = client.get(url);
         for (name, value) in headers {
             request = request.header(*name, value);
@@ -1589,6 +1592,9 @@ impl ProbeHttp {
             .as_ref()
             .map_err(|error| HttpFailure::transport(error.as_str()))?
             .clone();
+        if context.cancel.is_cancelled() {
+            return Err(HttpFailure::transport("cancelled"));
+        }
         let mut request = client.get(url);
         for (name, value) in headers {
             let value = reqwest::header::HeaderValue::from_bytes(value)
@@ -1642,6 +1648,9 @@ impl ProbeHttp {
             .as_ref()
             .map_err(|error| HttpFailure::transport(error.as_str()))?
             .clone();
+        if context.cancel.is_cancelled() {
+            return Err(HttpFailure::transport("cancelled"));
+        }
         let mut request = client.post(url).body(body);
         for (name, value) in headers {
             request = request.header(*name, value);
@@ -1675,6 +1684,9 @@ impl ProbeHttp {
             .as_ref()
             .map_err(|error| HttpFailure::transport(error.as_str()))?
             .clone();
+        if context.cancel.is_cancelled() {
+            return Err(HttpFailure::transport("cancelled"));
+        }
         let mut request = client.post(url).body(body);
         for (name, value) in headers {
             let value = reqwest::header::HeaderValue::from_bytes(value)
@@ -40942,6 +40954,9 @@ async fn read_codex_rpc_with_command(
     env: &HashMap<String, String>,
     context: &ProbeContext,
 ) -> Result<Value, CodexFailure> {
+    if context.cancel.is_cancelled() {
+        return Err(CodexFailure::transport());
+    }
     let (spawn_command, spawn_args) = codex_spawn_spec(command);
     let mut process = tokio::process::Command::new(spawn_command);
     process
