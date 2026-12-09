@@ -1191,7 +1191,7 @@ async fn http_deadline_is_transport_unavailable() {
 fn production_registry_dispatches_minimax_and_remaining_candidates_stay_missing() {
     let registry = production_registry();
     assert!(registry("minimax").is_some());
-    for provider in ["typesafe", "claude", "codex", "antigravity"] {
+    for provider in ["claude", "codex", "antigravity"] {
         assert!(registry(provider).is_none(), "{provider}");
     }
 }

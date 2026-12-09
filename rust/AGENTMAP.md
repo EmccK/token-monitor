@@ -6,7 +6,7 @@
 
 - `src/agent/agent.js` 本地 require 闭包:**267 文件 / 65245 行**（含 `package.json` 元数据）。下表逐个模块列出 Rust 对应位置与状态。
 - 状态含义：`done` 表示该文件的 headless 可达合约已按现有证据移植；`partial` 表示仍有明确缺口；`missing` 表示尚无对应实现；`非 headless 可达` 只对能由 JS 入口证明 headless agent 不会执行的面使用。
-- 最大剩余面积不再是 collector 主体或上传 wire：它们已经成体系；剩余集中在四个 limits provider（Claude、Codex、Antigravity、Typesafe）、account-slot 通用边界、Claude session activity、Codex local usage、WSL/Windows 进程面与端到端对照 harness。
+- 最大剩余面积不再是 collector 主体或上传 wire：它们已经成体系；剩余集中在三个 limits provider（Claude、Codex、Antigravity）、account-slot 通用边界、Claude session activity、Codex local usage、WSL/Windows 进程面与端到端对照 harness。
 - `tokscale` 扫描器本身已是 Rust 二进制;agent 移植的边界是编排、归一化、状态、持久化、上传与 OS 集成,不重写 tokscale 扫描器。
 
 ## 非 headless 可达证据
@@ -30,7 +30,7 @@
 | A5 | 持久化与归档 | session/daily archive、anchor、cold start、strict failure | done（headless 可达面） |
 | A6 | watch 与常驻进程 | watcherHost/fileWatcher/watchPolicy、3-5s 更新契约、interval fallback | done（headless 可达面；平台边缘并入 A9） |
 | A7 | syncPayload 与 titleSync | 上传分页/delta/content、title 协商/撤销/清理 journal | done |
-| A8 | limits runtime 与 providers | 调度/并发/退避/凭据；catalog 全 provider production fetcher | partial（31 个已接；claude/codex/antigravity/typesafe missing，account-slot 边界 partial） |
+| A8 | limits runtime 与 providers | 调度/并发/退避/凭据；catalog 全 provider production fetcher | partial（32 个已接；claude/codex/antigravity missing，account-slot 边界 partial） |
 | A9 | OS/WSL/跨平台 | macOS/Linux/Windows、WSL、进程优先级、路径、SQLite/文件系统边缘 | partial（Unix 主体可用；WSL usage/status、Windows registry/process/start/priority/path 未闭环） |
 
 ## 逐模块差距清单
@@ -90,8 +90,8 @@
 | `src/shared/limits/products.js` | 13 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/limits/providerHelpers.js` | 268 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/limits/providerPolicies.js` | 28 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/limits/providers.js` | 151 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | catalog 内 claude/codex/antigravity/typesafe 仍缺 production fetcher。 |
-| `src/shared/limits/registry.js` | 143 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | registry/endpoint injection/分派已具备；四个 provider 未注册，不能标 done。 |
+| `src/shared/limits/providers.js` | 151 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | catalog 内 claude/codex/antigravity 仍缺 production fetcher。 |
+| `src/shared/limits/registry.js` | 143 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | registry/endpoint injection/分派已具备；三个 provider 未注册，不能标 done。 |
 | `src/shared/limits/resetBoundary.js` | 79 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/limits/retryPolicy.js` | 66 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/limits/runtime.js` | 1301 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
@@ -262,8 +262,8 @@
 | `src/shared/providers/thirdparty/limits.js` | 1113 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/trae/account.js` | 96 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/trae/limits.js` | 265 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/providers/typesafe/account.js` | 49 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
-| `src/shared/providers/typesafe/limits.js` | 306 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/typesafe/account.js` | 49 | `limitsproviders.rs TypeSafe 单账号 lane；generic account-slot runtime 未闭合` | partial | accountSlots wrapper/runtime-state 仍是跨 provider 缺口。 |
+| `src/shared/providers/typesafe/limits.js` | 306 | `limitsproviders.rs TypeSafe section` | done | 单账号 fetch 合约、cache、bundle discovery、usage/credits wire 已移植；生产 TLS 指纹差异在 HANDOFF 待决策。 |
 | `src/shared/providers/volcengine/account.js` | 101 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/volcengine/arkcli.js` | 279 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/volcengine/limits.js` | 806 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
@@ -327,7 +327,7 @@
 
 ## 当前执行优先级
 
-1. 第三十二竖切起接入四个剩余 limits provider：Claude、Codex、Antigravity、Typesafe。每个 provider 独立提交，先凭据/transport/请求形状/错误/取消/cache，再 CLI/PTYS/RPC/进程发现。
+1. 第三十二竖切已接入 TypeSafe；继续接入三个剩余 limits provider：Claude、Codex、Antigravity。每个 provider 独立提交，先凭据/transport/请求形状/错误/取消/cache，再 CLI/PTYS/RPC/进程发现。
 2. 关闭 generic account-slot/runtime-state/alias retirement/onAccountSlotResolved 与 Alibaba previousLimits、Windows `.mjs` 引导边界；审计中确认的其他 provider bug 用独立 `fix(<id>):` 提交。
 3. 接入 Claude session activity adapter、T3 activity batching/process-start 共享语义、Codex local usage lane；确认 Reasonix/sessionDetail 非 headless 证据保持有效。
 4. 关闭 WSL usage/status、Windows process starts/priority/known folders/registry/os metadata 等 A9 边缘。

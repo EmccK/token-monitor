@@ -1685,6 +1685,7 @@ dependencies = [
  "notify",
  "reasonixpaths-rs",
  "reasonixsessionguard-rs",
+ "regex",
  "reqwest",
  "ring",
  "rusqlite",

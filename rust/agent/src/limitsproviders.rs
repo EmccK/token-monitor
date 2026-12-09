@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
+use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -92,6 +93,10 @@ const GROK_WEB_FETCH_TIMEOUT_MS: u64 = 12_000;
 const GROK_RPC_TIMEOUT_MS: u64 = 5_000;
 const WORKBUDDY_PERSONAL_RANGE_MS: i64 = 101 * 365 * 24 * 60 * 60 * 1000;
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
+const TYPESAFE_ORIGIN: &str = "https://console.typesafe.ai";
+const TYPESAFE_INPUT_USD_PER_TOKEN: f64 = 0.042 / 1_000_000.0;
+const TYPESAFE_ACTION_TTL_MS: f64 = 12.0 * 60.0 * 60_000.0;
+const TYPESAFE_FETCH_TIMEOUT_MS: u64 = 15_000;
 
 pub fn production_registry() -> LimitsFetcherRegistry {
     registry_from_env(std::env::vars().collect())
@@ -179,6 +184,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
     let alibaba = alibaba_registry(env.clone(), AlibabaEndpoints::production());
     let mimo = mimo_registry(env.clone(), MimoEndpoints::production());
     let minimax = minimax_registry(env.clone(), MinimaxEndpoints::production());
+    let typesafe = typesafe_registry(env.clone(), String::from(TYPESAFE_ORIGIN));
     let cline = cline_registry(env, String::from(CLINE_API_BASE));
     Arc::new(move |provider| {
         openrouter(provider)
@@ -212,6 +218,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| alibaba(provider))
             .or_else(|| mimo(provider))
             .or_else(|| minimax(provider))
+            .or_else(|| typesafe(provider))
     })
 }
 
@@ -35620,6 +35627,851 @@ async fn fetch_minimax(
         rows.into_iter().take(1).collect()
     };
     ProbeOutcome::Rows(result)
+}
+
+// ---------- TypeSafe ----------
+
+const TYPESAFE_MAX_CHUNKS: usize = 60;
+const TYPESAFE_MAX_CACHED_SESSIONS: usize = 21;
+
+#[derive(Default)]
+struct TypesafeBillingCache {
+    entries: Vec<(String, TypesafeBillingSession)>,
+}
+
+impl TypesafeBillingCache {
+    fn get(&self, key: &str) -> Option<&TypesafeBillingSession> {
+        self.entries
+            .iter()
+            .find(|(existing, _)| existing == key)
+            .map(|(_, session)| session)
+    }
+
+    fn insert(&mut self, key: String, session: TypesafeBillingSession) {
+        self.entries.retain(|(existing, _)| existing != &key);
+        self.entries.push((key, session));
+        while self.entries.len() > TYPESAFE_MAX_CACHED_SESSIONS {
+            self.entries.remove(0);
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.entries.retain(|(existing, _)| existing != key);
+    }
+}
+
+type TypesafeBillingSessions = Arc<std::sync::Mutex<TypesafeBillingCache>>;
+
+#[derive(Clone)]
+struct TypesafeBillingSession {
+    action_id: String,
+    input_rate: Option<f64>,
+    output_rate: Option<f64>,
+    expires_at: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TypesafeFailure {
+    Unauthorized,
+    SourceRateLimited,
+    Unavailable,
+}
+
+impl TypesafeFailure {
+    fn status(self) -> &'static str {
+        match self {
+            Self::Unauthorized => "unauthorized",
+            Self::SourceRateLimited => "sourceRateLimited",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+fn typesafe_browser_headers(cookie: &str, extra: &[(&str, String)]) -> Vec<(String, String)> {
+    let mut headers = vec![
+        (String::from("cookie"), String::from(cookie)),
+        (String::from("user-agent"), String::from(BROWSER_USER_AGENT)),
+        (
+            String::from("sec-ch-ua"),
+            String::from("\"Chromium\";v=\"143\", \"Not_A Brand\";v=\"24\""),
+        ),
+        (String::from("sec-ch-ua-mobile"), String::from("?0")),
+        (
+            String::from("sec-ch-ua-platform"),
+            String::from("\"macOS\""),
+        ),
+        (
+            String::from("accept-language"),
+            String::from("en-US,en;q=0.9"),
+        ),
+    ];
+    for (name, value) in extra {
+        let lowercase = name.to_ascii_lowercase();
+        headers.retain(|(existing, _)| existing != &lowercase);
+        headers.push((lowercase, value.clone()));
+    }
+    headers
+}
+
+fn typesafe_cookie_value(raw: &str) -> String {
+    let trimmed = trim_js(raw);
+    let value = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("cookie:") {
+        trim_js(&trimmed[7..])
+    } else {
+        trimmed
+    };
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|char| char <= '\u{1f}' || char == '\u{7f}')
+    {
+        return String::new();
+    }
+    let mut pairs = Vec::new();
+    for part in value.split(';').filter(|part| !trim_js(part).is_empty()) {
+        let Some(separator) = part.find('=') else {
+            return String::new();
+        };
+        if separator == 0 {
+            return String::new();
+        }
+        let name = trim_js(&part[..separator]);
+        let cookie_value = trim_js(&part[separator + 1..]);
+        if name.is_empty()
+            || !name.chars().all(|char| {
+                char.is_ascii_alphanumeric()
+                    || matches!(
+                        char,
+                        '!' | '#'
+                            | '$'
+                            | '%'
+                            | '&'
+                            | '\''
+                            | '*'
+                            | '+'
+                            | '-'
+                            | '.'
+                            | '^'
+                            | '_'
+                            | '`'
+                            | '|'
+                            | '~'
+                    )
+            })
+        {
+            return String::new();
+        }
+        pairs.push(format!("{name}={cookie_value}"));
+    }
+    if pairs.is_empty() {
+        String::new()
+    } else {
+        pairs.join("; ")
+    }
+}
+
+fn typesafe_cookie(env: &HashMap<String, String>, explicit: Option<&Value>) -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Some(value) = explicit.filter(|value| jssemantics::truthy(value)) {
+        candidates.push(jssemantics::string_convert(value));
+    } else {
+        for key in ["TOKEN_MONITOR_TYPESAFE_COOKIE", "TYPESAFE_COOKIE"] {
+            if let Some(value) = env
+                .get(key)
+                .filter(|value| jssemantics::truthy(&Value::String((*value).clone())))
+            {
+                candidates.push(value.clone());
+                break;
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .map(|candidate| typesafe_cookie_value(&candidate))
+        .find(|candidate| !candidate.is_empty())
+}
+
+fn typesafe_cloudflare(status: u16, server: &str, cf_mitigated: &str, body: &str) -> bool {
+    if status != 403 {
+        return false;
+    }
+    if cf_mitigated.eq_ignore_ascii_case("challenge") {
+        return true;
+    }
+    let sample: String = body.chars().take(8_000).collect();
+    let sample = sample.to_lowercase();
+    server.to_ascii_lowercase().contains("cloudflare")
+        && (sample.contains("just a moment")
+            || sample.contains("attention required")
+            || sample.contains("challenge-platform")
+            || sample.contains("cf-chl"))
+}
+
+fn typesafe_response_failure(
+    status: u16,
+    server: &str,
+    cf_mitigated: &str,
+    body: &str,
+) -> TypesafeFailure {
+    if typesafe_cloudflare(status, server, cf_mitigated, body) {
+        return TypesafeFailure::Unavailable;
+    }
+    if (300..400).contains(&status) || status == 401 || status == 403 {
+        return TypesafeFailure::Unauthorized;
+    }
+    if status == 429 {
+        return TypesafeFailure::SourceRateLimited;
+    }
+    TypesafeFailure::Unavailable
+}
+
+fn status_is_success(status: u16) -> bool {
+    (200..300).contains(&status)
+}
+
+async fn typesafe_read_response(
+    response: reqwest::Response,
+    json_body: bool,
+    context: &ProbeContext,
+) -> Result<Value, TypesafeFailure> {
+    let status = response.status().as_u16();
+    let server = response
+        .headers()
+        .get("server")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let cf_mitigated = response
+        .headers()
+        .get("cf-mitigated")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let body = ProbeHttp::read_text(response, context)
+        .await
+        .map_err(|_| TypesafeFailure::Unavailable)?;
+    if !status_is_success(status) {
+        return Err(typesafe_response_failure(
+            status,
+            &server,
+            &cf_mitigated,
+            &body,
+        ));
+    }
+    let first_500: String = body.chars().take(500).collect();
+    let first_5000: String = body.chars().take(5_000).collect();
+    let sign_in = Regex::new(r"(?i)\b(?:sign in|log in)\b").expect("typesafe login regex");
+    let html = Regex::new(r"(?i)<html").expect("typesafe html regex");
+    let escaped_auth = Regex::new(r#"\\?\"\(auth\)\\?\",\{\\?\"children\\?\":\[\\?\"login\\?\""#)
+        .expect("typesafe auth regex");
+    if (sign_in.is_match(&first_5000) && html.is_match(&first_500)) || escaped_auth.is_match(&body)
+    {
+        return Err(TypesafeFailure::Unauthorized);
+    }
+    if json_body {
+        return serde_json::from_str(&body).map_err(|_| TypesafeFailure::Unavailable);
+    }
+    Ok(Value::String(body))
+}
+
+async fn typesafe_send_get(
+    http: &ProbeHttp,
+    url: &str,
+    cookie: &str,
+    extra: &[(&str, String)],
+    context: &ProbeContext,
+) -> Result<reqwest::Response, TypesafeFailure> {
+    let headers = typesafe_browser_headers(cookie, extra);
+    let refs = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.clone()))
+        .collect::<Vec<_>>();
+    http.send_get(url, &refs, context)
+        .await
+        .map_err(|error| match error {
+            HttpFailure::Status(status) => match status {
+                401 | 403 => TypesafeFailure::Unauthorized,
+                429 => TypesafeFailure::SourceRateLimited,
+                _ => TypesafeFailure::Unavailable,
+            },
+            HttpFailure::Transport => TypesafeFailure::Unavailable,
+        })
+}
+
+async fn typesafe_send_action_post(
+    http: &ProbeHttp,
+    url: &str,
+    cookie: &str,
+    origin: &str,
+    action_id: &str,
+    context: &ProbeContext,
+) -> Result<reqwest::Response, TypesafeFailure> {
+    let headers = typesafe_browser_headers(
+        cookie,
+        &[
+            ("Origin", String::from(origin)),
+            ("Next-Action", String::from(action_id)),
+            ("Accept", String::from("text/x-component")),
+            ("Content-Type", String::from("application/json")),
+        ],
+    );
+    let refs = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.clone()))
+        .collect::<Vec<_>>();
+    http.send_post_json(url, &refs, String::from("[]"), context)
+        .await
+        .map_err(|error| match error {
+            HttpFailure::Status(status) => match status {
+                401 | 403 => TypesafeFailure::Unauthorized,
+                429 => TypesafeFailure::SourceRateLimited,
+                _ => TypesafeFailure::Unavailable,
+            },
+            HttpFailure::Transport => TypesafeFailure::Unavailable,
+        })
+}
+
+fn typesafe_extract_script_urls(html: &str, origin: &str) -> Vec<String> {
+    let script = Regex::new(r#"(?i)<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>"#)
+        .expect("typesafe script regex");
+    let mut urls = Vec::new();
+    let js_href = Regex::new(r"(?i)\.js(?:$|\?)").expect("typesafe js url regex");
+    for capture in script.captures_iter(html) {
+        let Some(raw) = capture.get(1).map(|item| item.as_str()) else {
+            continue;
+        };
+        let Some(base) = reqwest::Url::parse(origin).ok() else {
+            continue;
+        };
+        let Some(url) = base.join(raw).ok() else {
+            continue;
+        };
+        let text = url.as_str().to_string();
+        if text.starts_with(&format!("{origin}/"))
+            && js_href.is_match(&text)
+            && !urls.contains(&text)
+        {
+            urls.push(text);
+        }
+    }
+    urls
+}
+
+fn typesafe_plausible_rate(rate: f64) -> bool {
+    rate.is_finite() && (0.0..1e-3).contains(&rate)
+}
+
+fn typesafe_extract_rate(chunk: &str, name: &str) -> Option<f64> {
+    let entry_pattern = format!(
+        r#""{}"\s*,\s*[\w$.eE+-]+\s*,\s*([\w$.eE+-]+)"#,
+        regex::escape(name)
+    );
+    let entry = Regex::new(&entry_pattern).ok()?.captures(chunk)?;
+    let raw = entry.get(1)?.as_str();
+    if Regex::new(r#"^(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$"#)
+        .ok()?
+        .is_match(raw)
+    {
+        return raw
+            .parse::<f64>()
+            .ok()
+            .filter(|rate| typesafe_plausible_rate(*rate));
+    }
+    if !Regex::new(r#"^[\w$]+$"#).ok()?.is_match(raw) {
+        return None;
+    }
+    let assignments = Regex::new(&format!(
+        r#"(?:^|[^\w$]){}\s*=\s*([\d.eE+-]+(?:\s*/\s*[\d.eE+-]+)?)"#,
+        regex::escape(raw)
+    ))
+    .ok()?;
+    let prefix = &chunk[..entry.get(0)?.start()];
+    let latest = assignments.captures_iter(prefix).last()?;
+    let expression = latest.get(1)?.as_str();
+    let mut parts = expression.split('/');
+    let numerator = parts.next()?.trim().parse::<f64>().ok()?;
+    let value = if let Some(denominator) = parts.next() {
+        let denominator = denominator.trim().parse::<f64>().ok()?;
+        if !denominator.is_finite() || denominator == 0.0 {
+            return None;
+        }
+        numerator / denominator
+    } else {
+        numerator
+    };
+    typesafe_plausible_rate(value).then_some(value)
+}
+
+fn typesafe_cache_key(cookie: &str) -> String {
+    hash_key(&["typesafe", cookie])
+}
+
+async fn typesafe_discover_billing(
+    http: &ProbeHttp,
+    origin: &str,
+    cookie: &str,
+    sessions: &TypesafeBillingSessions,
+    context: &ProbeContext,
+) -> Result<TypesafeBillingSession, TypesafeFailure> {
+    let billing_url = format!("{origin}/settings/billing");
+    let html_response = typesafe_send_get(
+        http,
+        &billing_url,
+        cookie,
+        &[("Accept", String::from("text/html"))],
+        context,
+    )
+    .await?;
+    let html_value = typesafe_read_response(html_response, false, context).await?;
+    let html = html_value.as_str().unwrap_or_default();
+    let script_urls = typesafe_extract_script_urls(html, origin);
+    let action_pattern =
+        Regex::new(r#"(?i)"([0-9a-f]{40,})"[^)]{0,150}"getBillingOverviewResult""#)
+            .expect("typesafe action regex");
+    let mut action_id = String::new();
+    let mut input_rate = None;
+    let mut output_rate = None;
+    for url in script_urls.into_iter().take(TYPESAFE_MAX_CHUNKS) {
+        let response = typesafe_send_get(http, &url, cookie, &[], context).await?;
+        if !response.status().is_success() {
+            continue;
+        }
+        let chunk = ProbeHttp::read_text(response, context)
+            .await
+            .map_err(|_| TypesafeFailure::Unavailable)?;
+        if action_id.is_empty()
+            && let Some(capture) = action_pattern.captures(&chunk)
+        {
+            action_id = capture
+                .get(1)
+                .map(|value| value.as_str().to_string())
+                .unwrap_or_default();
+        }
+        if input_rate.is_none() {
+            input_rate = typesafe_extract_rate(&chunk, "INPUT_TOKEN_COST_USD");
+        }
+        if output_rate.is_none() {
+            output_rate = typesafe_extract_rate(&chunk, "OUTPUT_TOKEN_COST_USD");
+        }
+        if !action_id.is_empty() && input_rate.is_some() && output_rate.is_some() {
+            break;
+        }
+    }
+    if action_id.is_empty() {
+        return Err(TypesafeFailure::Unavailable);
+    }
+    let session = TypesafeBillingSession {
+        action_id,
+        input_rate,
+        output_rate,
+        expires_at: wall_now_ms() + TYPESAFE_ACTION_TTL_MS,
+    };
+    let key = typesafe_cache_key(cookie);
+    if let Ok(mut cache) = sessions.lock() {
+        cache.insert(key, session.clone());
+    }
+    Ok(session)
+}
+
+async fn typesafe_billing_action(
+    http: &ProbeHttp,
+    origin: &str,
+    cookie: &str,
+    sessions: &TypesafeBillingSessions,
+    context: &ProbeContext,
+) -> Result<(Value, f64, f64), TypesafeFailure> {
+    let key = typesafe_cache_key(cookie);
+    let cached = sessions
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&key).cloned())
+        .filter(|session| wall_now_ms() < session.expires_at);
+    let mut session = if let Some(session) = cached {
+        session
+    } else {
+        typesafe_discover_billing(http, origin, cookie, sessions, context).await?
+    };
+    let billing_url = format!("{origin}/settings/billing");
+    let mut response = typesafe_send_action_post(
+        http,
+        &billing_url,
+        cookie,
+        origin,
+        &session.action_id,
+        context,
+    )
+    .await?;
+    if response.status().as_u16() == 404
+        && response
+            .headers()
+            .get("x-nextjs-action-not-found")
+            .and_then(|value| value.to_str().ok())
+            == Some("1")
+    {
+        if let Ok(mut cache) = sessions.lock() {
+            cache.remove(&key);
+        }
+        session = typesafe_discover_billing(http, origin, cookie, sessions, context).await?;
+        response = typesafe_send_action_post(
+            http,
+            &billing_url,
+            cookie,
+            origin,
+            &session.action_id,
+            context,
+        )
+        .await?;
+    }
+    let body_value = typesafe_read_response(response, false, context).await?;
+    let body = body_value.as_str().unwrap_or_default();
+    for line in body.lines() {
+        let Some(separator) = line.find(':') else {
+            continue;
+        };
+        if separator == 0 {
+            continue;
+        }
+        let Ok(result) = serde_json::from_str::<Value>(&line[separator + 1..]) else {
+            continue;
+        };
+        let Some(object) = result.as_object() else {
+            continue;
+        };
+        if !object.contains_key("ok") {
+            continue;
+        }
+        if object.get("ok") != Some(&Value::Bool(true)) {
+            return Err(TypesafeFailure::Unavailable);
+        }
+        let billing = object
+            .get("data")
+            .and_then(|data| data.get("billing"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let balance_valid = billing
+            .get("balance")
+            .is_some_and(|value| value.is_number() && jssemantics::to_number(value).is_finite());
+        if !billing.is_object() || !balance_valid {
+            return Err(TypesafeFailure::Unavailable);
+        }
+        return Ok((
+            billing,
+            session.input_rate.unwrap_or(TYPESAFE_INPUT_USD_PER_TOKEN),
+            session.output_rate.unwrap_or(0.0),
+        ));
+    }
+    Err(TypesafeFailure::Unavailable)
+}
+
+fn typesafe_local_day_key(ms: f64) -> String {
+    let zoned = jiff::Timestamp::from_millisecond(ms as i64)
+        .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+        .to_zoned(jiff::tz::TimeZone::system());
+    let date = zoned.date();
+    format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
+}
+
+fn typesafe_date_minus_days(ms: f64, days: i64) -> Option<String> {
+    let zoned = jiff::Timestamp::from_millisecond(ms as i64)
+        .ok()?
+        .to_zoned(jiff::tz::TimeZone::system());
+    let date = zoned
+        .date()
+        .checked_sub(jiff::Span::new().days(days))
+        .ok()?;
+    Some(format!(
+        "{:04}-{:02}-{:02}",
+        date.year(),
+        date.month(),
+        date.day()
+    ))
+}
+
+#[derive(Default)]
+struct TypesafeUsageTotals {
+    today: f64,
+    week: f64,
+    month: f64,
+    month_input: f64,
+    month_output: f64,
+    month_requests: f64,
+    month_cost: f64,
+}
+
+fn typesafe_safe_integer(value: Option<&Value>) -> Option<f64> {
+    let number = match value {
+        Some(Value::Number(_)) => jssemantics::to_number(value?),
+        _ => return None,
+    };
+    if number.fract() == 0.0 && number.abs() <= 9_007_199_254_740_991.0 && number >= 0.0 {
+        Some(number)
+    } else {
+        None
+    }
+}
+
+fn typesafe_parse_usage(
+    body: &Value,
+    now: f64,
+    input_rate: f64,
+    output_rate: f64,
+) -> Result<TypesafeUsageTotals, TypesafeFailure> {
+    let Some(buckets) = body.get("buckets").and_then(Value::as_array) else {
+        return Err(TypesafeFailure::Unavailable);
+    };
+    let today = typesafe_local_day_key(now);
+    let week_start = typesafe_date_minus_days(now, 6).ok_or(TypesafeFailure::Unavailable)?;
+    let zoned = jiff::Timestamp::from_millisecond(now as i64)
+        .map_err(|_| TypesafeFailure::Unavailable)?
+        .to_zoned(jiff::tz::TimeZone::system());
+    let month_start = format!("{:04}-{:02}-01", zoned.date().year(), zoned.date().month());
+    let mut totals = TypesafeUsageTotals::default();
+    for bucket in buckets {
+        let timestamp = bucket
+            .get("day")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let day = if timestamp.len() >= 11
+            && timestamp.as_bytes().get(4) == Some(&b'-')
+            && timestamp.as_bytes().get(7) == Some(&b'-')
+            && timestamp.as_bytes().get(10) == Some(&b'T')
+        {
+            jssemantics::parse_lenient_date_ms(timestamp)
+                .map(|ms| typesafe_local_day_key(ms as f64))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let input = typesafe_safe_integer(bucket.get("inputTokens"));
+        let output = typesafe_safe_integer(bucket.get("outputTokens"));
+        let requests = typesafe_safe_integer(bucket.get("requests"));
+        let (Some(input), Some(output), Some(requests)) = (input, output, requests) else {
+            return Err(TypesafeFailure::Unavailable);
+        };
+        if day.is_empty() {
+            return Err(TypesafeFailure::Unavailable);
+        }
+        let spend = input * input_rate + output * output_rate;
+        if day == today {
+            totals.today += input + output;
+        }
+        if day >= week_start && day <= today {
+            totals.week += input + output;
+        }
+        if day >= month_start && day <= today {
+            totals.month += input + output;
+            totals.month_input += input;
+            totals.month_output += output;
+            totals.month_requests += requests;
+            totals.month_cost += spend;
+        }
+    }
+    Ok(totals)
+}
+
+fn typesafe_active_credit_grants(credits: Option<&Value>, now: f64) -> Vec<Value> {
+    let mut grants = Vec::new();
+    for credit in credits.and_then(Value::as_array).into_iter().flatten() {
+        let amount = match credit.get("remaining") {
+            Some(Value::Number(_)) => {
+                Some(jssemantics::to_number(credit.get("remaining").unwrap()))
+            }
+            _ => None,
+        };
+        let expires_text = credit
+            .get("expiresAt")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let expires = jssemantics::parse_lenient_date_ms(expires_text);
+        if let (Some(amount), Some(expires)) = (amount, expires)
+            && amount > 0.0
+            && expires as f64 > now
+        {
+            grants.push((expires, amount));
+        }
+    }
+    grants.sort_by_key(|(expires, _)| *expires);
+    grants
+        .into_iter()
+        .take(24)
+        .map(|(expires, amount)| {
+            json!({"amount": number_json(amount), "currency": "USD", "expiresAt": crate::runtime::iso_from_ms(expires)})
+        })
+        .collect()
+}
+
+fn typesafe_plan_label(plan: Option<&Value>) -> String {
+    let raw = trim_js(plan.and_then(Value::as_str).unwrap_or_default());
+    let suffix = Regex::new(r"(?i)_plan$").expect("typesafe plan suffix regex");
+    let without_suffix = suffix.replace(raw, "");
+    let replaced = without_suffix.replace('_', " ");
+    let cleaned = trim_js(&replaced);
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let mut output = String::new();
+    let mut boundary = true;
+    for char in cleaned.chars() {
+        if boundary && char.is_ascii_alphanumeric() {
+            output.extend(char.to_uppercase());
+        } else {
+            output.push(char);
+        }
+        boundary = !char.is_ascii_alphanumeric() && char != '_';
+    }
+    output
+}
+
+fn normalized_typesafe_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed typesafe row must normalize")
+}
+
+fn finish_typesafe_row(mut row: Value) -> Value {
+    if let Some(windows) = row.get_mut("windows").and_then(Value::as_array_mut) {
+        for window in windows {
+            if let Some(object) = window.as_object_mut()
+                && !object.contains_key("productId")
+            {
+                object.insert(String::from("productId"), json!("typesafe"));
+            }
+        }
+    }
+    row
+}
+
+fn typesafe_error_row(status: &str, updated_at: &str) -> Value {
+    finish_typesafe_row(normalized_typesafe_row(json!({
+        "provider": "typesafe",
+        "source": "web",
+        "status": status,
+        "updatedAt": updated_at,
+        "windows": []
+    })))
+}
+
+async fn typesafe_probe_inner(
+    http: &ProbeHttp,
+    origin: &str,
+    cookie: &str,
+    sessions: &TypesafeBillingSessions,
+    context: &ProbeContext,
+    now_ms: f64,
+    updated_at: &str,
+) -> Result<Value, TypesafeFailure> {
+    let (billing, input_rate, output_rate) =
+        typesafe_billing_action(http, origin, cookie, sessions, context).await?;
+    let usage_url = format!("{origin}/api/usage?granularity=hour");
+    let response = typesafe_send_get(
+        http,
+        &usage_url,
+        cookie,
+        &[("Accept", String::from("application/json"))],
+        context,
+    )
+    .await?;
+    let usage_body = typesafe_read_response(response, true, context).await?;
+    let usage = typesafe_parse_usage(&usage_body, now_ms, input_rate, output_rate)?;
+    let tranches = typesafe_active_credit_grants(billing.get("credits"), now_ms);
+    let balance = jssemantics::to_number(billing.get("balance").unwrap_or(&Value::Null));
+    let mut window = Map::new();
+    window.insert(String::from("kind"), json!("billing"));
+    window.insert(String::from("metric"), json!("credits"));
+    window.insert(String::from("label"), json!("Balance"));
+    window.insert(String::from("remaining"), number_json(balance));
+    window.insert(String::from("currency"), json!("USD"));
+    if let Some(first) = tranches.first() {
+        window.insert(
+            String::from("resetsAt"),
+            first.get("expiresAt").cloned().unwrap_or(Value::Null),
+        );
+        window.insert(String::from("boundaryKind"), json!("expiry"));
+    }
+    let row = json!({
+        "provider": "typesafe",
+        "accountKey": typesafe_cache_key(cookie),
+        "accountLabel": typesafe_plan_label(billing.get("plan")),
+        "source": "web",
+        "status": "ok",
+        "updatedAt": updated_at,
+        "windows": [Value::Object(window)],
+        "balance": {
+            "amount": number_json(balance),
+            "currency": "USD",
+            "monthSpend": number_json(usage.month_cost),
+            "tranches": tranches
+        },
+        "usageSummary": {
+            "period": "month",
+            "todayTokens": number_json(usage.today),
+            "weekTokens": number_json(usage.week),
+            "inputTokens": number_json(usage.month_input),
+            "outputTokens": number_json(usage.month_output),
+            "totalTokens": number_json(usage.month),
+            "requests": number_json(usage.month_requests),
+            "standardCost": number_json(usage.month_cost)
+        }
+    });
+    Ok(finish_typesafe_row(normalized_typesafe_row(row)))
+}
+
+async fn fetch_typesafe(
+    request: DispatchRequest,
+    context: ProbeContext,
+    env: Arc<HashMap<String, String>>,
+    http: ProbeHttp,
+    origin: String,
+    sessions: TypesafeBillingSessions,
+    timeout_ms: u64,
+) -> ProbeOutcome {
+    let now_ms = wall_now_ms();
+    let updated_at = crate::runtime::iso_from_ms(now_ms as i64);
+    let Some(cookie) = typesafe_cookie(&env, request.config.get("typesafeCookie")) else {
+        return ProbeOutcome::Rows(vec![typesafe_error_row("notConfigured", &updated_at)]);
+    };
+    let inner = typesafe_probe_inner(
+        &http,
+        &origin,
+        &cookie,
+        &sessions,
+        &context,
+        now_ms,
+        &updated_at,
+    );
+    let result = tokio::time::timeout(tokio::time::Duration::from_millis(timeout_ms), inner).await;
+    let row = match result {
+        Ok(Ok(row)) if !context.cancel.is_cancelled() => row,
+        Ok(Err(error)) => typesafe_error_row(error.status(), &updated_at),
+        _ => typesafe_error_row("unavailable", &updated_at),
+    };
+    ProbeOutcome::Rows(vec![row])
+}
+
+/// Endpoint-injectable construction used by local fixture tests. Production
+/// uses the fixed Console origin; this is not a user-facing override.
+pub fn typesafe_registry(env: HashMap<String, String>, origin: String) -> LimitsFetcherRegistry {
+    typesafe_registry_with_timeout(env, origin, TYPESAFE_FETCH_TIMEOUT_MS)
+}
+
+pub fn typesafe_registry_with_timeout(
+    env: HashMap<String, String>,
+    origin: String,
+    timeout_ms: u64,
+) -> LimitsFetcherRegistry {
+    let env = Arc::new(env);
+    let http = ProbeHttp::direct_no_redirect();
+    let sessions: TypesafeBillingSessions =
+        Arc::new(std::sync::Mutex::new(TypesafeBillingCache::default()));
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        let http = http.clone();
+        let origin = origin.clone();
+        let sessions = sessions.clone();
+        Box::pin(async move {
+            fetch_typesafe(request, context, env, http, origin, sessions, timeout_ms).await
+        })
+    });
+    registry_from_fetchers(vec![("typesafe", fetcher)])
 }
 
 #[cfg(test)]
