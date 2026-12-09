@@ -471,7 +471,8 @@ async fn capabilities_or_probe(
             static WARNED: std::sync::OnceLock<
                 std::sync::Mutex<std::collections::HashSet<String>>,
             > = std::sync::OnceLock::new();
-            let warned = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+            let warned =
+                WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
             if let Ok(mut seen) = warned.lock()
                 && seen.insert(command.identity.clone())
             {

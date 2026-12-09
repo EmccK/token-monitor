@@ -185,17 +185,14 @@ fn linux_os_info() -> (String, String) {
     )
 }
 
-const WINDOWS_CURRENT_VERSION_KEY: &str =
-    "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+const WINDOWS_CURRENT_VERSION_KEY: &str = "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
 
 fn registry_values(output: &str) -> std::collections::HashMap<String, String> {
     let mut values = std::collections::HashMap::new();
     for line in output.lines() {
         // `Name    REG_SZ    value` — whitespace separated, type tag in the middle.
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 3
-            && parts[1].to_ascii_uppercase().starts_with("REG_")
-        {
+        if parts.len() >= 3 && parts[1].to_ascii_uppercase().starts_with("REG_") {
             let value = parts[2..].join(" ").trim().to_string();
             values.insert(parts[0].to_ascii_lowercase(), value);
         }
@@ -209,8 +206,10 @@ fn windows_product_name(product_name: &str, build: i64) -> String {
     static DESKTOP: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static WIN10: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let prefix = MICROSOFT_PREFIX.get_or_init(|| regex::Regex::new(r"(?i)^Microsoft\s+").unwrap());
-    let server_re = SERVER.get_or_init(|| regex::Regex::new(r"(?i)Windows Server\s+\d{4}").unwrap());
-    let desktop_re = DESKTOP.get_or_init(|| regex::Regex::new(r"(?i)Windows\s+\d+(?:\.\d+)?").unwrap());
+    let server_re =
+        SERVER.get_or_init(|| regex::Regex::new(r"(?i)Windows Server\s+\d{4}").unwrap());
+    let desktop_re =
+        DESKTOP.get_or_init(|| regex::Regex::new(r"(?i)Windows\s+\d+(?:\.\d+)?").unwrap());
     let win10_re = WIN10.get_or_init(|| regex::Regex::new(r"(?i)^Windows 10$").unwrap());
     let normalized = normalize_os_name(product_name);
     let raw = prefix.replace(&normalized, "").to_string();
@@ -237,9 +236,7 @@ fn parse_build(value: &str) -> Option<i64> {
 }
 
 fn windows_os_info_with(registry_output: Option<&str>, release: &str) -> (String, String) {
-    let values = registry_output
-        .map(registry_values)
-        .unwrap_or_default();
+    let values = registry_output.map(registry_values).unwrap_or_default();
     let release = normalize_os_version(release);
     let release_build = release.split('.').nth(2).unwrap_or("");
     let build = values
@@ -265,10 +262,7 @@ fn windows_os_info_with(registry_output: Option<&str>, release: &str) -> (String
     } else {
         release
     };
-    (
-        normalize_os_name(&name),
-        normalize_os_version(&version),
-    )
+    (normalize_os_name(&name), normalize_os_version(&version))
 }
 
 fn detect_os_info(platform: &str) -> (String, String) {
@@ -322,7 +316,10 @@ mod windows_os_tests {
     #[test]
     fn server_and_build_fallback_shapes() {
         let server = SAMPLE_REGISTRY
-            .replace("Microsoft Windows 10 Pro", "Microsoft Windows Server 2022 Datacenter")
+            .replace(
+                "Microsoft Windows 10 Pro",
+                "Microsoft Windows Server 2022 Datacenter",
+            )
             .replace("DisplayVersion    REG_SZ    22H2", "");
         let (name, version) = windows_os_info_with(Some(&server), "");
         assert_eq!(name, "Windows Server 2022");
