@@ -108,7 +108,12 @@ fn env_json(env: &HashMap<String, String>) -> Value {
 }
 
 fn path_options(env: &HashMap<String, String>, home: &str, platform: &str) -> Value {
-    json!({"env": env_json(env), "homeDir": home, "platform": platform})
+    json!({
+        "env": env_json(env),
+        "homeDir": home,
+        "platform": platform,
+        "windowsFolders": windows_folders_json(),
+    })
 }
 
 fn string_port(value: Value) -> Result<String, String> {
@@ -894,6 +899,14 @@ pub(crate) struct CatpawWindowsFolders {
 
 #[cfg(target_os = "windows")]
 fn native_windows_folders() -> CatpawWindowsFolders {
+    // JS `nativeWindowsFolders` memoizes the FFI read process-wide; the known
+    // folder set cannot change within a process.
+    static CACHE: std::sync::OnceLock<CatpawWindowsFolders> = std::sync::OnceLock::new();
+    CACHE.get_or_init(read_native_windows_folders).clone()
+}
+
+#[cfg(target_os = "windows")]
+fn read_native_windows_folders() -> CatpawWindowsFolders {
     type VoidPtr = *mut core::ffi::c_void;
 
     #[link(name = "shell32")]
@@ -959,6 +972,21 @@ fn native_windows_folders() -> CatpawWindowsFolders {
 #[cfg(not(target_os = "windows"))]
 fn native_windows_folders() -> CatpawWindowsFolders {
     CatpawWindowsFolders::default()
+}
+
+/// `windowsFolders` option value for the tokscaleconfig-rs port: on win32 the
+/// native known-folder read, everywhere else the empty object JS
+/// `nativeWindowsFolders` returns for a non-win32 `process.platform`.
+pub(crate) fn windows_folders_json() -> Value {
+    let folders = native_windows_folders();
+    let mut object = Map::new();
+    if let Some(profile) = folders.profile.filter(|value| !value.is_empty()) {
+        object.insert(String::from("profile"), Value::String(profile));
+    }
+    if let Some(roaming) = folders.roaming.filter(|value| !value.is_empty()) {
+        object.insert(String::from("roaming"), Value::String(roaming));
+    }
+    Value::Object(object)
 }
 
 fn process_home_dir(platform: &str) -> String {

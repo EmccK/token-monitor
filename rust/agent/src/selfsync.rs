@@ -218,7 +218,8 @@ fn sync_lock_path(
     let config = tokscaleconfig_rs::port::tokscale_config_dir(json!({
         "env": Value::Object(object),
         "homeDir": home,
-        "platform": platform
+        "platform": platform,
+        "windowsFolders": crate::sources::windows_folders_json(),
     }))?
     .as_str()
     .ok_or_else(|| String::from("tokscaleConfigDir did not return a string"))?

@@ -19,17 +19,21 @@ fn env_object(env: &[(String, String)]) -> Value {
 }
 
 fn config_dir(env: &[(String, String)]) -> Result<String, String> {
-    tokscaleconfig_rs::port::tokscale_config_dir(json!({ "env": env_object(env) }))?
-        .as_str()
-        .map(str::to_string)
-        .ok_or_else(|| String::from("tokscaleConfigDir did not return a string"))
+    tokscaleconfig_rs::port::tokscale_config_dir(
+        json!({ "env": env_object(env), "windowsFolders": crate::sources::windows_folders_json() }),
+    )?
+    .as_str()
+    .map(str::to_string)
+    .ok_or_else(|| String::from("tokscaleConfigDir did not return a string"))
 }
 
 fn custom_pricing_path(env: &[(String, String)]) -> Result<String, String> {
-    tokscaleconfig_rs::port::custom_pricing_path(json!({ "env": env_object(env) }))?
-        .as_str()
-        .map(str::to_string)
-        .ok_or_else(|| String::from("customPricingPath did not return a string"))
+    tokscaleconfig_rs::port::custom_pricing_path(
+        json!({ "env": env_object(env), "windowsFolders": crate::sources::windows_folders_json() }),
+    )?
+    .as_str()
+    .map(str::to_string)
+    .ok_or_else(|| String::from("customPricingPath did not return a string"))
 }
 
 fn millis(seconds: i64, nanoseconds: i64) -> f64 {

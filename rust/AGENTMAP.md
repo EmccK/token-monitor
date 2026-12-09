@@ -320,7 +320,7 @@
 | `src/shared/usage/usageRuntime.js` | 12 | `runtime.rs/continuous.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/watchPolicy.js` | 1068 | `watchpolicy.rs` | partial | watcher host、policy、stability、debounce、targeted exact delta 已接；少量 openWatch/event predicate 导出与平台边缘待最终对照。 |
 | `src/shared/watcherHost.js` | 360 | `watchhost.rs` | partial | 进程隔离宿主已接；Windows/process edge 与取消关闭矩阵需平台验证。 |
-| `src/shared/windowsKnownFolders.js` | 37 | `缺失` | missing | 尚未移植。 |
+| `src/shared/windowsKnownFolders.js` | 37 | `sources.rs` | done | shell32/ole32 FFI（SHGetKnownFolderPath/CoTaskMemFree/CoInitializeEx）已具备并进程级 memo 化（对齐 JS 缓存语义）；tokscaleConfigDir 全部 headless 调用点（sources path_options、pricing config_dir/custom_pricing_path、selfsync sync.lock）已注入 windowsFolders。Windows 运行时行为未经实机验证，仅编译级交叉验证。 |
 | `src/shared/windowsProcessStarts.js` | 47 | `缺失` | missing | 尚未移植。 |
 | `src/shared/wslUsage.js` | 289 | `缺失` | missing | 尚未移植。 |
 
