@@ -16,7 +16,10 @@ use crate::tokscale::tokscale_command;
 // uses the collector capability gate rather than a new CLI/env surface; see
 // rust/DECISIONS.md ADR-014 for why the Rust port keeps it enabled.
 const NATIVE_RANGES_ENABLED: bool = true;
-const DAILY_SESSION_SYNC_ENABLED: bool = true;
+// `dailySessionSyncEnabled` is a widget-only setting: electron/main.js:940 is
+// its only producer and headless agent.js never sets it, so the option is
+// `undefined !== true` on every headless tick.
+const DAILY_SESSION_SYNC_ENABLED: bool = false;
 
 fn object() -> Map<String, Value> {
     Map::new()
@@ -4199,7 +4202,7 @@ else:
         let native_days = run.summary["nativeRangeDays"]
             .as_object()
             .unwrap_or_else(|| panic!("full scan must retain archive day input: {}", run.summary));
-        assert_eq!(native_days.len(), 30);
+        assert_eq!(native_days.len(), 29);
         for day in native_days.values() {
             assert_eq!(
                 day.as_object().unwrap().keys().collect::<Vec<_>>(),
@@ -4217,42 +4220,20 @@ else:
         assert_eq!(
             native_days.keys().next_back().map(String::as_str),
             Some(
-                crate::scan::day_key_add_days(&today_key, -30)
+                crate::scan::day_key_add_days(&today_key, -29)
                     .unwrap()
                     .as_str()
             )
         );
-        let daily = run.summary["dailySessionPeriods"]
-            .as_object()
-            .unwrap_or_else(|| panic!("full scan must publish exact daily pages: {}", run.summary));
-        assert_eq!(daily.len(), 31);
-        assert_eq!(
-            daily.keys().next().map(String::as_str),
-            Some(
-                crate::scan::day_key_add_days(&today_key, -1)
-                    .unwrap()
-                    .as_str()
-            )
-        );
-        assert_eq!(
-            daily.keys().nth(29).map(String::as_str),
-            Some(
-                crate::scan::day_key_add_days(&today_key, -30)
-                    .unwrap()
-                    .as_str()
-            )
-        );
-        assert_eq!(
-            daily.keys().next_back().map(String::as_str),
-            Some(today_key.as_str())
-        );
-        assert_eq!(
+        // dailySessionSyncEnabled is widget-only: headless never publishes
+        // dailySessionPeriods nor persists daily rows in the anchor.
+        assert!(run.summary.get("dailySessionPeriods").is_none());
+        assert!(
             state
                 .usage_anchor
                 .as_ref()
                 .and_then(|anchor| anchor.daily_session_past_days.as_ref())
-                .map(serde_json::Map::len),
-            Some(30)
+                .is_none()
         );
         assert!(state.last_rollover_history_detected);
         assert!(state.last_include_history);
@@ -4306,26 +4287,7 @@ else:
             Value::Bool(false)
         );
         assert!(watch.summary.get("nativeRangeDays").is_none());
-        let watch_daily = watch.summary["dailySessionPeriods"]
-            .as_object()
-            .unwrap_or_else(|| {
-                panic!(
-                    "warm scan must reuse persisted daily rows: {}",
-                    watch.summary
-                )
-            });
-        assert_eq!(watch_daily.len(), 31);
-        let yesterday = crate::scan::day_key_add_days(&today_key, -1).unwrap();
-        assert_eq!(
-            watch_daily[&yesterday]["sessions"]["claude:rollover-session"]["lastUsedAt"],
-            Value::String(format!("{yesterday}T01:00:00.000Z")),
-            "closed days must come from the persisted full-scan rows: {watch_daily:?}"
-        );
-        assert_eq!(
-            watch_daily[&today_key]["sessions"]["claude:rollover-session"]["lastUsedAt"],
-            Value::String(format!("{today_key}T01:00:00.000Z")),
-            "Today must still come from the live watch scan: {watch_daily:?}"
-        );
+        assert!(watch.summary.get("dailySessionPeriods").is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -4691,12 +4653,9 @@ else:
         let saved_anchor: Value = serde_json::from_str(&saved_anchor_text).unwrap();
         assert_eq!(saved_anchor["t3Titles"]["claude:native"], "Late T3 title");
         assert!(saved_anchor["catalogProjects"].get("today").is_some());
-        let yesterday_key = crate::scan::day_key_add_days(&today_key, -1).unwrap();
-        assert_eq!(
-            watch.summary["dailySessionPeriods"][&yesterday_key]["sessions"]["claude:native"]["title"],
-            "Late T3 title",
-            "closed daily rows receive the title identity without rewriting their usage"
-        );
+        // dailySessionSyncEnabled is widget-only: no daily rows exist in
+        // headless, so there is nothing for the t3 identity to propagate into.
+        assert!(watch.summary.get("dailySessionPeriods").is_none());
 
         let hidden = t3_dir.join("statev2.sqlite.hidden");
         std::fs::rename(&t3_file, &hidden).unwrap();
@@ -4723,10 +4682,7 @@ else:
                 "Late T3 title"
             );
         }
-        assert_eq!(
-            missed.summary["dailySessionPeriods"][&yesterday_key]["sessions"]["claude:native"]["title"],
-            "Late T3 title"
-        );
+        assert!(missed.summary.get("dailySessionPeriods").is_none());
 
         std::fs::rename(&hidden, &t3_file).unwrap();
         let db = rusqlite::Connection::open(&t3_file).unwrap();
@@ -4759,11 +4715,7 @@ else:
                 initial.summary[period]["totalTokens"]
             );
         }
-        assert_eq!(
-            invalidated.summary["dailySessionPeriods"][&yesterday_key]["sessions"]["claude:native"]
-                ["title"],
-            "Scan label"
-        );
+        assert!(invalidated.summary.get("dailySessionPeriods").is_none());
         assert_eq!(
             invalidated.summary["today"]["sessions"]["claude:native"].get("t3Title"),
             None
