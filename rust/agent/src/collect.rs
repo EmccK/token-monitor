@@ -1901,7 +1901,10 @@ async fn collect_usage_once_with_command(
             &config.all_time_since,
             Some(&all_time),
             &tick_pricing_revision,
-            15_000,
+            // refreshModelPricing: `options.commandTimeoutMs || 1500` — the
+            // collector forwards pricingTimeoutMs, which nothing in the
+            // headless agent sets, so the effective deadline is 1500ms.
+            1_500,
             config.projects_enabled,
             &|cwd: &str| Value::Object(crate::sessionmeta::project_identity(cwd, data_dir)),
         )
@@ -2766,6 +2769,22 @@ else:
             &observed,
         ));
         store.close();
+        // The production pricing deadline is 1500ms; a python fixture under
+        // full-suite load cannot reliably start inside it, so seed the cache
+        // entry the way a successful earlier lookup would have. The revision
+        // is the same deterministic fingerprint the tick computes.
+        let revision = crate::pricing::pricing_fingerprint(
+            env.clone().into_iter().collect(),
+            crate::pricing::host_platform(),
+            crate::pricing::host_arch(),
+        )
+        .unwrap();
+        crate::codexlocalusage::seed_pricing_cache_for_test(
+            &revision,
+            "gpt-5",
+            serde_json::json!({"inputCostPerToken": 0.001, "outputCostPerToken": 0.004}),
+            crate::runtime::now_ms() + 300_000,
+        );
         let mut state = CollectionState::default();
         let run = collect_usage_once_with_command(
             &config,

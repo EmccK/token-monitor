@@ -777,6 +777,19 @@ pub async fn read_local_usage_view(
     view
 }
 
+/// Test-only seed: the cache is process-global like the JS module Map, so
+/// collector integration tests pre-seed it instead of depending on subprocess
+/// startup finishing inside the production 1500ms pricing deadline.
+#[cfg(test)]
+pub(crate) fn seed_pricing_cache_for_test(
+    revision: &str,
+    model: &str,
+    pricing: Value,
+    until_ms: i64,
+) {
+    pricing_cache_set(&pricing_cache_key(revision, model), Some(pricing), until_ms);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
