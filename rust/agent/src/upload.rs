@@ -69,7 +69,7 @@ fn strip_token_components(value: &Value) -> Value {
         "unclassifiedTokens",
         "tokenComponentsAvailable",
     ] {
-        out.remove(key);
+        out.shift_remove(key);
     }
     Value::Object(out)
 }
@@ -181,7 +181,7 @@ fn history_for_upload(summary: &Value, strip_components: bool) -> Value {
         .is_some()
         && let Some(object) = history.as_object_mut()
     {
-        object.remove("dailyTotalsOmitted");
+        object.shift_remove("dailyTotalsOmitted");
         if summary
             .get("dailySessionPeriods")
             .is_some_and(jssemantics::truthy)
@@ -206,7 +206,7 @@ fn sessions_without_project_metadata(sessions: &Value) -> Value {
         if let Some(object) = session.as_object() {
             let mut copy = object.clone();
             for field in ["projectId", "project_id", "projectLabel", "project_label"] {
-                copy.remove(field);
+                copy.shift_remove(field);
             }
             out.insert(key.clone(), Value::Object(copy));
         } else {
@@ -238,7 +238,7 @@ fn omit_history_daily_totals(payload: &mut Value) -> bool {
         summary.insert(String::from("activeDaysComplete"), Value::Bool(false));
         history.insert(String::from("summary"), Value::Object(summary));
         history.insert(String::from("dailyTotalsOmitted"), Value::from(count));
-        history.remove("dailyTotals");
+        history.shift_remove("dailyTotals");
         return true;
     }
     false
@@ -263,13 +263,13 @@ fn set_session_omission(payload: &mut Value, period_name: &str, omitted: usize) 
     if omitted > 0 {
         next.insert(period_name.to_string(), Value::from(omitted));
     } else {
-        next.remove(period_name);
+        next.shift_remove(period_name);
     }
     if next.is_empty() {
         payload
             .as_object_mut()
             .unwrap()
-            .remove("sessionDetailsOmitted");
+            .shift_remove("sessionDetailsOmitted");
     } else {
         payload
             .as_object_mut()
@@ -287,13 +287,13 @@ fn set_period_project_omission(payload: &mut Value, period_name: &str, omitted: 
     if omitted > 0 {
         next.insert(period_name.to_string(), Value::from(omitted));
     } else {
-        next.remove(period_name);
+        next.shift_remove(period_name);
     }
     if next.is_empty() {
         payload
             .as_object_mut()
             .unwrap()
-            .remove("periodProjectsOmitted");
+            .shift_remove("periodProjectsOmitted");
     } else {
         payload
             .as_object_mut()
@@ -415,7 +415,7 @@ fn fit_period_sessions(payload: &mut Value, summary: &Value, period_name: &str, 
     {
         let omitted = project_entries(payload.get(period_name).unwrap_or(&Value::Null));
         if let Some(period) = payload.get_mut(period_name).and_then(Value::as_object_mut) {
-            period.remove("projects");
+            period.shift_remove("projects");
         }
         set_period_project_omission(payload, period_name, omitted);
         fit_recent_session_entries(payload, period_name, &entries, max_bytes);
@@ -441,7 +441,7 @@ fn build_sync_payload(summary: &Value, options: BuildOptions) -> Result<Value, S
         source.insert(String::from("periods"), Value::Object(periods_object));
     }
     if options.omit_history {
-        source.remove("history");
+        source.shift_remove("history");
     }
     let title_generation = valid_title_generation(options.title_options);
     let stripped = strip_session_text(
@@ -452,7 +452,7 @@ fn build_sync_payload(summary: &Value, options: BuildOptions) -> Result<Value, S
         .as_object()
         .cloned()
         .ok_or_else(|| String::from("stripSessionText did not return an object"))?;
-    payload.remove("sessionTitleSyncGeneration");
+    payload.shift_remove("sessionTitleSyncGeneration");
     if let Some(generation) = title_generation {
         payload.insert(
             String::from("sessionTitleSyncGeneration"),
@@ -478,7 +478,7 @@ fn build_sync_payload(summary: &Value, options: BuildOptions) -> Result<Value, S
         "periodProjectsOmitted",
         "codexLocalSessionKeys",
     ] {
-        payload.remove(key);
+        payload.shift_remove(key);
     }
     let projects_enabled = summary.get("projectsEnabled").and_then(Value::as_bool) != Some(false);
     for period_name in ["today", "month"] {
@@ -486,7 +486,7 @@ fn build_sync_payload(summary: &Value, options: BuildOptions) -> Result<Value, S
             continue;
         };
         let mut next = period;
-        next.remove("projects");
+        next.shift_remove("projects");
         if let Some(sessions) = next.get("sessions").cloned() {
             let sessions = sessions_without_reasonix(&sessions)?;
             if !projects_enabled {
@@ -503,7 +503,7 @@ fn build_sync_payload(summary: &Value, options: BuildOptions) -> Result<Value, S
     if let Some(all_time) = payload.get("allTime").and_then(Value::as_object).cloned() {
         let mut next = all_time;
         if !projects_enabled || (options.omit_all_time_projects && next.contains_key("projects")) {
-            next.remove("projects");
+            next.shift_remove("projects");
             if options.omit_all_time_projects {
                 payload.insert(String::from("allTimeProjectsOmitted"), Value::Bool(true));
             }
@@ -513,7 +513,7 @@ fn build_sync_payload(summary: &Value, options: BuildOptions) -> Result<Value, S
     if options.omit_model_throughput {
         for period_name in ["today", "month", "allTime"] {
             if let Some(period) = payload.get_mut(period_name).and_then(Value::as_object_mut) {
-                period.remove("modelThroughput");
+                period.shift_remove("modelThroughput");
             }
         }
     }
@@ -753,7 +753,7 @@ fn fixed_range_delta_pages(previous: &[Value], next: &[Value]) -> Result<Vec<Val
             }
         }
         let mut fields = page.as_object().cloned().unwrap_or_default();
-        fields.remove("rows");
+        fields.shift_remove("rows");
         fields.insert(
             String::from("delta"),
             serde_json::json!({
@@ -788,7 +788,7 @@ fn fixed_range_index_delta(pages: &[Value], previous: &[Value]) -> Result<Vec<Va
         ranges.clone(),
     )?;
     let mut fields = first.as_object().cloned().unwrap_or_default();
-    fields.remove("ranges");
+    fields.shift_remove("ranges");
     fields.insert(String::from("indexDelta"), serde_json::json!({"baseRevision": base.get("revision").cloned().unwrap_or(Value::Null),"patch": patch}));
     let candidate = Value::Object(fields);
     let result = if patch.as_array().map_or(0, Vec::len) <= 20000
@@ -868,10 +868,10 @@ fn daily_range_batches(pages: &[Value]) -> Vec<String> {
     for page in pages {
         let page_number = page.get("page").and_then(Value::as_u64).unwrap_or(0);
         let mut entry = page.as_object().cloned().unwrap_or_default();
-        entry.remove("page");
-        entry.remove("revision");
-        entry.remove("observedAt");
-        entry.remove("sessionTitleSyncGeneration");
+        entry.shift_remove("page");
+        entry.shift_remove("revision");
+        entry.shift_remove("observedAt");
+        entry.shift_remove("sessionTitleSyncGeneration");
         let unchanged = !entry.contains_key("ranges")
             && !entry.contains_key("indexDelta")
             && entry
@@ -1165,7 +1165,7 @@ async fn post_compact_ingest(
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        period.remove("sessions");
+        period.shift_remove("sessions");
         compact.insert(String::from(period_name), Value::Object(period));
     }
     let mut history = payload
@@ -1173,7 +1173,7 @@ async fn post_compact_ingest(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    history.remove("dailyTotalsOmitted");
+    history.shift_remove("dailyTotalsOmitted");
     history.insert(
         String::from("dailyTotals"),
         original_object
@@ -1544,7 +1544,7 @@ impl SyncUploader {
         }
         let mut record = summary.clone();
         if !daily && let Value::Object(object) = &mut record {
-            object.remove("dailySessionPeriods");
+            object.shift_remove("dailySessionPeriods");
         }
         let previous = if json_one(ack.and_then(|ack| ack.get("fixedRangeDelta"))) {
             self.fixed_range_baseline.clone().unwrap_or_default()
@@ -1588,7 +1588,7 @@ impl SyncUploader {
             ready = false;
             let mut legacy = summary.clone();
             if let Value::Object(object) = &mut legacy {
-                object.remove("dailySessionPeriods");
+                object.shift_remove("dailySessionPeriods");
             }
             committed = upload_fixed_range_version(
                 &client,
@@ -2973,7 +2973,7 @@ mod tests {
         without_daily_sync
             .as_object_mut()
             .unwrap()
-            .remove("dailySessionPeriods");
+            .shift_remove("dailySessionPeriods");
         assert!(
             history_for_upload(&without_daily_sync, false)
                 .get("dailyTotalsRevision")
@@ -3614,7 +3614,7 @@ mod tests {
         missing[0]
             .as_object_mut()
             .unwrap()
-            .remove("sessionTitleSyncGeneration");
+            .shift_remove("sessionTitleSyncGeneration");
         let missing_delta = fixed_range_delta_pages(&zero, &missing).unwrap();
         assert!(missing_delta[0].get("delta").is_none());
     }

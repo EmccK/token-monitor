@@ -1,3 +1,7 @@
+// Each integration test target compiles this module independently; items a
+// given target does not use are dead code there, not unused infrastructure.
+#![allow(dead_code)]
+
 //! Node-vs-Rust comparison harness infrastructure (AGENTMAP 验证策略).
 //!
 //! Both agents run as subprocesses against one shared fixture: same HOME,
@@ -62,6 +66,10 @@ impl Fixture {
         env.insert(
             String::from("TOKEN_MONITOR_DEVICE_ID"),
             String::from("harness-device"),
+        );
+        env.insert(
+            String::from("TOKEN_MONITOR_SECRET"),
+            String::from("harness-secret"),
         );
         env
     }
@@ -293,4 +301,164 @@ pub fn parse_dry_run_summary(run: &AgentRun) -> Value {
             run.stdout.chars().take(400).collect::<String>()
         )
     })
+}
+
+// ---------- fake hub sink ----------
+
+pub struct CapturedRequest {
+    pub method: String,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+pub struct HubRecorder {
+    pub url: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<Vec<CapturedRequest>>>,
+}
+
+impl HubRecorder {
+    /// Binds an ephemeral loopback port. Every connection is read as one HTTP
+    /// request and answered with the minimal ingest acknowledgement.
+    pub fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = std::sync::Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            listener.set_nonblocking(true).unwrap();
+            let mut captured = Vec::new();
+            loop {
+                if stop_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let accept = listener.accept();
+                let (mut stream, _) = match accept {
+                    Ok(pair) => pair,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.windows(4).any(|tail| tail == b"\r\n\r\n") {
+                    if stream.read_exact(&mut byte).is_err() {
+                        break;
+                    }
+                    head.push(byte[0]);
+                }
+                let head_text = String::from_utf8_lossy(&head).into_owned();
+                let mut lines = head_text.lines();
+                let mut request_line = lines.next().unwrap_or("").split_whitespace();
+                let method = request_line.next().unwrap_or("").to_string();
+                let path = request_line.next().unwrap_or("").to_string();
+                let mut headers = Vec::new();
+                let mut length = 0usize;
+                for line in lines {
+                    let Some((name, value)) = line.split_once(':') else {
+                        continue;
+                    };
+                    let name = name.trim().to_ascii_lowercase();
+                    let value = value.trim().to_string();
+                    if name == "content-length" {
+                        length = value.parse().unwrap_or(0);
+                    }
+                    headers.push((name, value));
+                }
+                let mut body = vec![0u8; length];
+                if stream.read_exact(&mut body).is_err() {
+                    break;
+                }
+                captured.push(CapturedRequest {
+                    method,
+                    path,
+                    headers,
+                    body: String::from_utf8_lossy(&body).into_owned(),
+                });
+                let payload = "{\"ok\":true}";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+            captured
+        });
+        Self {
+            url: format!("http://127.0.0.1:{}", address.port()),
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn finish(mut self) -> Vec<CapturedRequest> {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Unblock the accept loop with a dummy connection.
+        if let Ok(stream) = std::net::TcpStream::connect(self.url.trim_start_matches("http://")) {
+            drop(stream);
+        }
+        self.handle
+            .take()
+            .expect("finish once")
+            .join()
+            .expect("recorder thread")
+    }
+}
+
+/// Headers compared as part of the wire contract. Everything else — date,
+/// user-agent, content-length framing — is transport noise or a known
+/// implementation divergence recorded in HANDOFF.
+const COMPARED_HEADERS: &[&str] = &["authorization", "content-type", "x-token-monitor-response"];
+
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+pub fn diff_request_sequences(
+    js: &[CapturedRequest],
+    rs: &[CapturedRequest],
+    run_start_ms: i64,
+) -> DiffReport {
+    let mut diffs = Vec::new();
+    if js.len() != rs.len() {
+        diffs.push(format!("request count: js={} rust={}", js.len(), rs.len()));
+    }
+    for (index, (a, b)) in js.iter().zip(rs.iter()).enumerate() {
+        if a.method != b.method || a.path != b.path {
+            diffs.push(format!(
+                "request[{index}]: js={} {} rust={} {}",
+                a.method, a.path, b.method, b.path
+            ));
+            continue;
+        }
+        for header in COMPARED_HEADERS {
+            let av = header_value(&a.headers, header);
+            let bv = header_value(&b.headers, header);
+            if av != bv {
+                diffs.push(format!("request[{index}] {header}: js={av:?} rust={bv:?}"));
+            }
+        }
+        let mut av: Value = serde_json::from_str(&a.body).unwrap_or(Value::Null);
+        let mut bv: Value = serde_json::from_str(&b.body).unwrap_or(Value::Null);
+        normalize(&mut av, run_start_ms);
+        normalize(&mut bv, run_start_ms);
+        let report = diff_json(&av, &bv);
+        for line in report.diffs {
+            diffs.push(format!("request[{index}] {} {}", a.path, line));
+        }
+    }
+    DiffReport { diffs }
 }
