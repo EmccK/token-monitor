@@ -1705,6 +1705,8 @@ mod tests {
                 pricing_revision: String::from("test-pricing"),
                 source_revision: String::from("test-source"),
                 captured_at_ms: now,
+                wsl_bundle: None,
+                wsl_status: None,
             }),
             cursor_integration: integration.clone(),
             ..CollectionState::default()

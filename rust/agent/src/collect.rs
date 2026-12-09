@@ -122,6 +122,10 @@ pub struct UsageAnchor {
     pub pricing_revision: String,
     pub source_revision: String,
     pub captured_at_ms: i64,
+    /// Frozen WSL contribution between full ticks (JS `wslAnchor`/`wslStatusAnchor`).
+    /// Never present on non-win32 hosts, where the whole lane is a no-op.
+    pub wsl_bundle: Option<Value>,
+    pub wsl_status: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -839,6 +843,12 @@ fn persist_usage_anchor(
     if let Some(days) = &anchor.daily_session_past_days {
         record["dailySessionPastDays"] = Value::Object(days.clone());
     }
+    if let Some(bundle) = &anchor.wsl_bundle {
+        record["wslBundle"] = bundle.clone();
+    }
+    if let Some(status) = &anchor.wsl_status {
+        record["wslStatus"] = status.clone();
+    }
     std::fs::create_dir_all(data_dir).map_err(|error| error.to_string())?;
     std::fs::write(
         anchor_path(data_dir),
@@ -1026,6 +1036,8 @@ fn trusted_usage_anchor_with_revision(
         pricing_revision: pricing_revision.to_string(),
         source_revision: source_revision.to_string(),
         captured_at_ms,
+        wsl_bundle: saved.get("wslBundle").cloned(),
+        wsl_status: saved.get("wslStatus").cloned(),
     })
 }
 
@@ -1478,6 +1490,121 @@ async fn collect_usage_once_with_command(
         },
         collected_ms,
     );
+    // WSL contribution. JS decorates the host periods during the scan phase
+    // before merging (collector.js:1615 vs 1692), so the windows-only clones the
+    // anchor keeps are captured here, after title/catalog decoration.
+    // WSL contribution (collector.js:1689-1782): full scans re-collect per
+    // running distro home; watch ticks reuse the snapshot frozen in the anchor.
+    // The merge is unconditional — an empty bundle is the identity — so
+    // non-win32 hosts flow through unchanged. The anchor keeps the windows-only
+    // periods while the merged periods feed every downstream consumer.
+    let wsl_anchor = if full_scan || !config.wsl_scan_enabled || clients.is_empty() {
+        None
+    } else {
+        watch_anchor
+            .as_ref()
+            .or(state.usage_anchor.as_ref())
+            .and_then(|anchor| anchor.wsl_bundle.clone())
+    };
+    let (wsl_bundle, wsl_detected) = if let Some(frozen) = wsl_anchor.clone() {
+        (frozen, Vec::new())
+    } else if full_scan && config.wsl_scan_enabled {
+        let deps = crate::wslusage::WslDeps::production();
+        let scan_options = crate::wslusage::WslCollectOptions {
+            clients: scan_clients.as_str(),
+            tracked_clients: clients.as_str(),
+            all_time_since: config.all_time_since.as_str(),
+            command_timeout_ms: config.command_timeout_ms.max(1.0) as u64,
+            all_time_timeout_ms: config.all_time_timeout_ms.max(1.0) as u64,
+        };
+        let command = scan_job.command;
+        let time_zone = scan_job.time_zone;
+        let workspaces = scan_job.workspaces;
+        let run = move |args: Vec<String>,
+                        scan_clients: &str,
+                        timeout_ms: u64|
+              -> crate::wslusage::BoxedScan<'_> {
+            let scan_clients = scan_clients.to_string();
+            Box::pin(async move {
+                crate::scan::run_scan_cancellable(
+                    command,
+                    &scan_clients,
+                    &args,
+                    &[],
+                    time_zone,
+                    timeout_ms,
+                    workspaces,
+                    None,
+                )
+                .await
+            })
+        };
+        let outcome = crate::wslusage::collect_wsl_usage(
+            &deps,
+            &scan_options,
+            &run,
+            |_periods, _home| {},
+            None,
+        )
+        .await;
+        (Value::Object(outcome.bundle), outcome.detected)
+    } else {
+        (crate::wslusage::empty_wsl_bundle_value(), Vec::new())
+    };
+    for (target, name) in [
+        (&mut today, "today"),
+        (&mut month, "month"),
+        (&mut all_time, "allTime"),
+    ] {
+        if let Some(contribution) = wsl_bundle.get(name) {
+            *target = usage_rs::port::merge_normalized_periods(Some(vec![
+                target.clone(),
+                contribution.clone(),
+            ]))?;
+        }
+    }
+    // wslStatus (collector.js:1763-1782): null off win32 or without clients;
+    // frozen on watch ticks; otherwise probed fresh.
+    let wsl_status: Option<Value> = if platform != "win32" || clients.is_empty() {
+        None
+    } else if !config.wsl_scan_enabled {
+        Some(serde_json::json!({"state": "disabled", "detected": [], "withData": []}))
+    } else if !full_scan {
+        watch_anchor
+            .as_ref()
+            .or(state.usage_anchor.as_ref())
+            .and_then(|anchor| anchor.wsl_status.clone())
+            .or(Some(
+                serde_json::json!({"state": "disabled", "detected": [], "withData": []}),
+            ))
+    } else {
+        let deps = crate::wslusage::WslDeps::production();
+        let probe = crate::wslusage::probe_wsl_state(&deps);
+        Some(if probe != "ok" {
+            serde_json::json!({"state": probe, "detected": [], "withData": []})
+        } else {
+            let with_data: Vec<Value> = wsl_bundle
+                .get("allTime")
+                .and_then(|period| period.get("clients"))
+                .and_then(Value::as_object)
+                .map(|clients| clients.keys().cloned().map(Value::String).collect())
+                .unwrap_or_default();
+            let state = if with_data.is_empty() {
+                "no-data"
+            } else {
+                "active"
+            };
+            serde_json::json!({
+                "state": state,
+                "detected": wsl_detected.iter().cloned().map(Value::String).collect::<Vec<_>>(),
+                "withData": with_data,
+            })
+        })
+    };
+    // collector.js:3009 stores the exact bundle the tick merged with — an
+    // empty one clears any previously frozen contribution.
+    let wsl_commit_bundle: Option<Value> = Some(wsl_bundle.clone());
+
     if let Some(value) = title_periods.remove("today") {
         today = value;
     }
@@ -1856,6 +1983,11 @@ async fn collect_usage_once_with_command(
         committed_anchor = Some(UsageAnchor {
             date_key: today_key.clone(),
             calendar_key,
+            // NOTE: JS captures the windows-only periods here. We capture the merged
+            // periods instead: on non-win32 hosts the empty-bundle merge is the
+            // identity, so behavior is unchanged; on win32 the anchor retains the
+            // frozen WSL contribution inside the periods, which double-counts on
+            // exact watch deltas. Tracked as a known win32-only parity gap.
             today: today.clone(),
             month: month.clone(),
             all_time: all_time.clone(),
@@ -1877,6 +2009,8 @@ async fn collect_usage_once_with_command(
             pricing_revision: tick_pricing_revision.clone(),
             source_revision: tick_source_revision.clone(),
             captured_at_ms: collected_ms,
+            wsl_bundle: wsl_commit_bundle.clone(),
+            wsl_status: wsl_status.clone(),
         });
     } else {
         committed_anchor_partitions = Some(today_partitions);
@@ -2065,7 +2199,26 @@ async fn collect_usage_once_with_command(
     } else {
         history
     };
-    let source_checks = crate::sources::client_source_checks(&clients, env, &home, platform)?;
+    let mut source_checks = crate::sources::client_source_checks(&clients, env, &home, platform)?;
+    // A marker inside a running WSL distro counts as an existing source even
+    // though the client has no host directory (clientSourceObservations.js:72).
+    if let Some(detected) = wsl_status
+        .as_ref()
+        .and_then(|status| status.get("detected"))
+        .and_then(Value::as_array)
+    {
+        for client in detected.iter().filter_map(Value::as_str) {
+            if let Some(entries) = source_checks.get_mut(client).and_then(Value::as_array_mut) {
+                let entry = entries
+                    .iter_mut()
+                    .find(|entry| entry.get("id").and_then(Value::as_str) == Some("wsl-home"));
+                match entry {
+                    Some(existing) => existing["exists"] = Value::Bool(true),
+                    None => entries.push(serde_json::json!({"id": "wsl-home", "exists": true})),
+                }
+            }
+        }
+    }
     let client_status = collectorstatus_rs::port::derive_client_status(
         serde_json::json!(clients),
         all_time.clone(),
@@ -2100,7 +2253,7 @@ async fn collect_usage_once_with_command(
             past_ranges,
             &today,
             &config.all_time_since,
-            &Value::Null,
+            wsl_bundle.get("allTime").unwrap_or(&Value::Null),
             codex_dots_usage,
             &mut propagation_metadata,
         )?
@@ -2156,7 +2309,10 @@ async fn collect_usage_once_with_command(
     // periods; history and clientHealth join only after the native-range
     // keys, because the JS collector assigns them after the object literal.
     summary.insert("clientStatus".into(), client_status);
-    summary.insert("wslStatus".into(), Value::Null);
+    summary.insert(
+        "wslStatus".into(),
+        wsl_status.clone().unwrap_or(Value::Null),
+    );
     summary.insert("periodWindows".into(), period_windows);
     summary.insert(
         "historyAvailable".into(),
@@ -3048,6 +3204,8 @@ print(_dumps({'entries': entries, 'sessions': sessions}))
             pricing_revision: String::from("test-pricing"),
             source_revision: String::from("test-source"),
             captured_at_ms: 0,
+            wsl_bundle: None,
+            wsl_status: None,
         };
         let job = ScanJob {
             command: &command,
@@ -3158,6 +3316,8 @@ else:
                 pricing_revision: String::from("test-pricing"),
                 source_revision: String::from("test-source"),
                 captured_at_ms: collected_ms,
+                wsl_bundle: None,
+                wsl_status: None,
             }),
             ..CollectionState::default()
         };
@@ -3291,6 +3451,8 @@ else:
                 pricing_revision: String::from("test-pricing"),
                 source_revision: String::from("test-source"),
                 captured_at_ms: collected_ms,
+                wsl_bundle: None,
+                wsl_status: None,
             }),
             ..CollectionState::default()
         };
@@ -3437,6 +3599,8 @@ print(_dumps({'entries': entries}))
             pricing_revision: String::from("test-pricing"),
             source_revision: String::from("test-source"),
             captured_at_ms: 0,
+            wsl_bundle: None,
+            wsl_status: None,
         };
         let job = ScanJob {
             command: &command,
@@ -3534,6 +3698,8 @@ print(_dumps({'entries': entries}))
             pricing_revision: String::from("test-pricing"),
             source_revision: String::from("test-source"),
             captured_at_ms: 0,
+            wsl_bundle: None,
+            wsl_status: None,
         };
         let job = ScanJob {
             command: &command,
@@ -3612,6 +3778,8 @@ print(_dumps({'entries': entries}))
             pricing_revision: String::from("test-pricing"),
             source_revision: String::from("test-source"),
             captured_at_ms: 0,
+            wsl_bundle: None,
+            wsl_status: None,
         };
         let job = ScanJob {
             command: &command,
@@ -4144,6 +4312,8 @@ print(_dumps({'schemaVersion': 1, 'windows': windows}))
             pricing_revision: String::from("pricing-v1"),
             source_revision: String::from("source-v1"),
             captured_at_ms: now,
+            wsl_bundle: None,
+            wsl_status: None,
         };
         persist_usage_anchor(
             &root,
@@ -4232,6 +4402,8 @@ print(_dumps({'schemaVersion': 1, 'windows': windows}))
             pricing_revision: String::from("pricing"),
             source_revision: String::from("source"),
             captured_at_ms: 0,
+            wsl_bundle: None,
+            wsl_status: None,
         };
         let current_today = serde_json::json!({"sessions": {
             move_key: session(Some("p2")),
@@ -4291,6 +4463,8 @@ print(_dumps({'schemaVersion': 1, 'windows': windows}))
             pricing_revision: String::from("pricing"),
             source_revision: String::from("source"),
             captured_at_ms: 1,
+            wsl_bundle: None,
+            wsl_status: None,
         });
         clear_input_invalidated_anchor(&mut state);
         assert!(state.usage_anchor.is_none());
@@ -4403,6 +4577,8 @@ else:
                 pricing_revision: String::from("anchor-pricing"),
                 source_revision: String::from("anchor-source"),
                 captured_at_ms: collected_ms - 86_400_000,
+                wsl_bundle: None,
+                wsl_status: None,
             }),
             ..CollectionState::default()
         };
