@@ -528,6 +528,71 @@ pub fn parse_iso_ms(text: &str) -> Option<i64> {
             if *sign == b'+' { -total } else { total }
         }
         _ => {
+            // V8's legacy fallback recognizes a trailing timezone token after
+            // the civil time: UTC/GMT/UT (case-insensitive) and the North
+            // American names, each optionally followed by a numeric offset,
+            // and bare `+HHMM`/`+HH:MM` suffixes. Anything else — or nothing —
+            // is local time per the ES date-time rule. Empirical V8 evidence:
+            // `… UTC`/`utc`/`GMT`/`UT`/`GMT+0800`/`EST`/`PST` all apply their
+            // offset; `CET`/`IST`/`GMT+X` are NaN upstream but parse as local
+            // here only when no tz token matches — CET/IST must therefore be
+            // rejected like V8 rather than read as local.
+            let rest = text[index..].trim();
+            if !rest.is_empty() {
+                let upper = rest.to_ascii_uppercase();
+                let named: Option<i64> = match upper.as_str() {
+                    "UTC" | "GMT" | "UT" => Some(0),
+                    "EST" => Some(5),
+                    "EDT" => Some(4),
+                    "CST" => Some(6),
+                    "CDT" => Some(5),
+                    "MST" => Some(7),
+                    "MDT" => Some(6),
+                    "PST" => Some(8),
+                    "PDT" => Some(7),
+                    _ => None,
+                };
+                if let Some(hours) = named {
+                    return days_from_civil(year, month as u32, day as u32)
+                        .checked_mul(86_400_000)
+                        .map(|base| base + (hour * 3600 + minute * 60 + second) * 1000 + millis + hours * 3_600_000);
+                }
+                let offset_text = if upper.starts_with('+') || upper.starts_with('-') {
+                    Some(upper.as_str())
+                } else {
+                    ["UTC", "GMT", "UT"]
+                        .iter()
+                        .filter_map(|n| upper.strip_prefix(n))
+                        .find(|tail| tail.starts_with(['+', '-']))
+                };
+                if let Some(tz) = offset_text {
+                    let sign = if tz.starts_with('-') { 1i64 } else { -1i64 };
+                    let digits = &tz[1..];
+                    let (oh, om) = if let Some((h, m)) = digits.split_once(':') {
+                        (h.parse::<i64>().ok(), m.parse::<i64>().ok())
+                    } else if digits.len() == 4 {
+                        (digits[..2].parse::<i64>().ok(), digits[2..].parse::<i64>().ok())
+                    } else {
+                        (digits.parse::<i64>().ok(), Some(0))
+                    };
+                    if let (Some(oh), Some(om)) = (oh, om) {
+                        let total = sign * (oh * 60 + om) * 60_000;
+                        return Some(
+                            days_from_civil(year, month as u32, day as u32) * 86_400_000
+                                + (hour * 3600 + minute * 60 + second) * 1000
+                                + millis
+                                + total,
+                        );
+                    }
+                }
+                // A trailing word V8 does not know (CET/IST/…) is garbage, not
+                // local time — but only letters trigger NaN in V8 here; keep
+                // the local-time fallback for anything else to avoid shrinking
+                // the accepted surface below what shipped before this fix.
+                if rest.chars().all(|c| c.is_ascii_alphabetic()) {
+                    return None;
+                }
+            }
             // No offset: datetime forms are interpreted as local time.
             return local_midnight_ms(year, month as u32, day as u32)
                 .map(|base| base + hour * 3_600_000 + minute * 60_000 + second * 1_000 + millis);
@@ -790,5 +855,32 @@ pub fn date_constructor_ms(value: &Value) -> Option<i64> {
             }
             parse_lenient_date_ms(&text)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_iso_ms;
+
+    #[test]
+    fn iso_datetime_trailing_timezone_tokens() {
+        // V8 empirical matrix on machine-independent instants:
+        // 2026-12-09 08:52:46 UTC == ...Z == 1796806366000
+        assert_eq!(parse_iso_ms("2026-12-09 08:52:46 UTC"), Some(1_796_806_366_000));
+        assert_eq!(parse_iso_ms("2026-12-09 08:52:46 gmt"), Some(1_796_806_366_000));
+        assert_eq!(parse_iso_ms("2026-12-09 08:52:46 UT"), Some(1_796_806_366_000));
+        assert_eq!(parse_iso_ms("2026-12-09 08:52:46 UTC "), Some(1_796_806_366_000));
+        // named North American zones: EST is UTC-5 -> civil + 5h
+        assert_eq!(parse_iso_ms("2026-12-09 08:52:46 EST"), Some(1_796_806_366_000 + 5 * 3_600_000));
+        assert_eq!(parse_iso_ms("2026-12-09 08:52:46 PST"), Some(1_796_806_366_000 + 8 * 3_600_000));
+        assert_eq!(parse_iso_ms("2026-12-09 08:52:46 EDT"), Some(1_796_806_366_000 + 4 * 3_600_000));
+        // numeric offsets after a space: +0500 means civil minus 5h
+        assert_eq!(parse_iso_ms("2026-12-09 08:52:46 +0500"), Some(1_796_806_366_000 - 5 * 3_600_000));
+        assert_eq!(parse_iso_ms("2026-12-09 08:52:46 -0500"), Some(1_796_806_366_000 + 5 * 3_600_000));
+        assert_eq!(parse_iso_ms("2026-12-09 08:52:46 GMT+0800"), Some(1_796_806_366_000 - 8 * 3_600_000));
+        assert_eq!(parse_iso_ms("2026-12-09 08:52:46 GMT+08:00"), Some(1_796_806_366_000 - 8 * 3_600_000));
+        // unknown trailing alphabetic tokens are NaN in V8
+        assert_eq!(parse_iso_ms("2026-12-09 08:52:46 CET"), None);
+        assert_eq!(parse_iso_ms("2026-12-09 08:52:46 IST"), None);
     }
 }
