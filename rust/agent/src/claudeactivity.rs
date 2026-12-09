@@ -359,10 +359,15 @@ pub(crate) fn read_claude_session_activity(
         } else {
             match proc_start {
                 Some(value) => {
-                    let parsed = jssemantics::parse_lenient_date_ms(&format!("{value} UTC"));
+                    // JS `Date.parse(`${procStart} UTC`)`: the lenient parser
+                    // drops the timezone token and misreads the fields as local
+                    // time; parse the fixed UTC civil shape directly.
+                    let parsed = crate::processstarts::parse_utc_civil_ms(value);
                     match parsed {
                         Some(ms) => (None, Some(ms)),
-                        None => continue,
+                        None => {
+                            continue;
+                        }
                     }
                 }
                 None => continue,
@@ -878,7 +883,7 @@ mod tests {
     #[test]
     fn registry_reading_validates_process_identity_and_maps_states() {
         let root = temp_root("registry");
-        let start_ms = jssemantics::parse_lenient_date_ms("2027-01-11 09:00:00 UTC").unwrap();
+        let start_ms = crate::processstarts::parse_utc_civil_ms("2027-01-11 09:00:00").unwrap();
         write_registry(
             &root,
             4001,
@@ -942,7 +947,7 @@ mod tests {
         );
         let batch = std::cell::RefCell::new(crate::processstarts::ProcessStartBatch::default());
         let mut starts = HashMap::new();
-        let start_ms = jssemantics::parse_lenient_date_ms("2027-01-11 09:00:00 UTC").unwrap();
+        let start_ms = crate::processstarts::parse_utc_civil_ms("2027-01-11 09:00:00").unwrap();
         // Two seconds of drift exceeds the one-second pid-reuse tolerance.
         starts.insert(4100, start_ms + 2000);
         let options = test_options(&batch, &starts);
@@ -955,7 +960,7 @@ mod tests {
     #[test]
     fn newest_record_wins_per_session() {
         let root = temp_root("newest");
-        let start_ms = jssemantics::parse_lenient_date_ms("2027-01-11 09:00:00 UTC").unwrap();
+        let start_ms = crate::processstarts::parse_utc_civil_ms("2027-01-11 09:00:00").unwrap();
         write_registry(
             &root,
             4201,
@@ -1051,7 +1056,7 @@ mod tests {
     #[test]
     fn pre_token_rows_are_written_for_unknown_running_sessions() {
         let root = temp_root("pretoken");
-        let start_ms = jssemantics::parse_lenient_date_ms("2027-01-11 09:00:00 UTC").unwrap();
+        let start_ms = crate::processstarts::parse_utc_civil_ms("2027-01-11 09:00:00").unwrap();
         write_registry(
             &root,
             4301,
@@ -1107,5 +1112,48 @@ mod tests {
         options.scoped_home = true;
         let readings = read_claude_session_activity(None, &root, &HashMap::new(), NOW, &options);
         assert!(readings.is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn e2e_real_process_validates_through_real_ps_lane() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i64;
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let starts = crate::processstarts::process_starts_for_platform(
+            &[pid],
+            crate::processstarts::host_platform(),
+        );
+        let start_ms = starts.get(&pid).copied().unwrap_or(0);
+        // format as UTC the way claude writes procStart
+        let proc_start = {
+            let iso = crate::runtime::iso_from_ms(start_ms);
+            format!("{} {}", &iso[..10], &iso[11..19])
+        };
+        let root = temp_root("e2e-real");
+        let record = format!(
+            "{{\"pid\":{pid},\"sessionId\":\"realsess\",\"pidDomain\":\"darwin\",\"procStart\":\"{proc_start}\",\"cwd\":\"/tmp/x\",\"tempo\":\"active\"}}"
+        );
+        write_registry(&root, pid, &record);
+        let batch = std::cell::RefCell::new(crate::processstarts::ProcessStartBatch::default());
+        // NO injection — exercise the real ps lane through the batch
+        let options = ClaudeActivityOptions {
+            platform: crate::processstarts::host_platform(),
+            scoped_home: false,
+            linux_proc_root: "/proc",
+            linux_machine_id_file: "/etc/machine-id",
+            batch: &batch,
+            injected_starts: None,
+        };
+        let readings = read_claude_session_activity(None, &root, &HashMap::new(), NOW, &options);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            readings.contains_key("realsess"),
+            "real process must validate through the real ps lane"
+        );
     }
 }

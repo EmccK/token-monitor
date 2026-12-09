@@ -66,6 +66,54 @@ fn parse_lstart_utc(text: &str) -> Option<i64> {
     Some(days * 86_400_000 + (hour * 3600 + minute * 60 + second) * 1000)
 }
 
+/// Claude registry `procStart` shape: claude writes a UTC civil datetime
+/// `YYYY-MM-DD HH:MM:SS` (optionally fractional seconds) and JS validates it
+/// through `Date.parse(`${procStart} UTC`)`. The lenient V8-subset parser
+/// drops the trailing timezone token and reads the fields as local time, so
+/// this lane parses the fixed shape as UTC directly — the same reason the
+/// lstart lane cannot reuse the lenient parser.
+pub(crate) fn parse_utc_civil_ms(text: &str) -> Option<i64> {
+    let fields = text.split_whitespace().collect::<Vec<_>>();
+    if fields.len() != 2 {
+        return None;
+    }
+    let date = fields[0].split('-').collect::<Vec<_>>();
+    if date.len() != 3 {
+        return None;
+    }
+    let year: i64 = date[0].parse().ok()?;
+    let month: i64 = date[1].parse().ok()?;
+    let day: i64 = date[2].parse().ok()?;
+    if date[0].len() != 4 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let time = fields[1].split([':', '.']).collect::<Vec<_>>();
+    if time.len() < 3 {
+        return None;
+    }
+    let hour: i64 = time[0].parse().ok()?;
+    let minute: i64 = time[1].parse().ok()?;
+    let second: i64 = time[2].parse().ok()?;
+    if hour > 23 || minute > 59 || second > 61 {
+        return None;
+    }
+    let millis = if time.len() == 4 {
+        let fraction = time[3];
+        if fraction.is_empty()
+            || fraction.len() > 3
+            || !fraction.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let scale = 10_i64.pow(3 - fraction.len() as u32);
+        fraction.parse::<i64>().ok()? * scale
+    } else {
+        0
+    };
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400_000 + (hour * 3600 + minute * 60 + second) * 1000 + millis)
+}
+
 /// JS `processStarts` unix lane (`processStarts.js`): `ps` with blank-suffixed
 /// columns, C locale and UTC timezone so `lstart` parses identically
 /// everywhere. Lines whose state is zombie/dead are not identity evidence;
@@ -381,5 +429,21 @@ mod tests {
         let start = starts.get(&pid).copied().unwrap_or(0);
         let now = crate::runtime::now_ms();
         assert!(start > 0 && start <= now, "current process start in range");
+    }
+
+    #[test]
+    fn utc_civil_parser_reads_registry_proc_start_shape() {
+        // 2026-12-09 08:48:48 UTC — the exact instant the ps lstart lane reports
+        // for the same process, so validation differences are pure clock drift.
+        assert_eq!(
+            parse_utc_civil_ms("2026-12-09 08:48:48"),
+            Some(1_796_806_128_000)
+        );
+        assert_eq!(
+            parse_utc_civil_ms("2026-12-09 08:48:48.250"),
+            Some(1_796_806_128_250)
+        );
+        assert_eq!(parse_utc_civil_ms("not a date"), None);
+        assert_eq!(parse_utc_civil_ms("2026-12-09"), None);
     }
 }

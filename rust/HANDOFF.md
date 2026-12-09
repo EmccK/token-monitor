@@ -37,7 +37,9 @@
 - `collect.rs`：claude→codex 链式 read/project，T3 delegation links（pre-token native 行的 parent enrichment），materialize 与 updatedAt 还原各一次。
 - E2 复查确认：sessionActivityPolling 在 headless runtime 显式 false——polling lane、activityPatch、watch sources 不属于 headless 产品面，未移植。
 
-**验证。** claudeactivity 6 个单元测试（registry 身份验证/回收容差/newest-wins/projection 清除/pre-token 行/scoped-home 短路）；fmt/clippy 净；cargo test 与 --tests 均 1069/0。负载敏感 flake 记录：`limits_codex::pre_cancelled_probe_is_unavailable_without_network` 在全量并行下失败一次（fixture 断言 pre-cancelled probe 零网络请求，取消传播竞态），隔离 3/3 通过，与本切片无因果，待独立调查。**Windows x86_64-gnu 交叉 check 通过**（ADR-012 docker 流程，2026-12-11 对本切片代码实证）：processstarts.rs 的 CreateToolhelp32Snapshot FFI 一次编译成功，warnings 仍为既有 8 个 cfg(windows)-only 项（dshsession/limitsproviders/watchruntime/pricing），本切片零新增。
+**端到端实证（2026-12-11）**：真实 sleep 进程 + 真实 ps lane 的 registry fixture 下，JS 与 Rust agent `--once --dry-run` 输出的 nativeSessions pre-token 行结构/键序/state 完全一致（today/month/allTime 均出现，observedAt 差异仅为两次运行的时钟间隔）。此实证抓到决定性生产 bug：`parse_lenient_date_ms` 把 `"YYYY-MM-DD HH:MM:SS UTC"` 的 UTC 后缀丢弃、按本地时间解析——非 UTC 时区机器上 procStart 验证漂移恰好一个时区偏移（实测 UTC+8 漂移 28,800,000ms），整个 registry adapter 会完全失效。已用专用 `parse_utc_civil_ms` 修复（与 lstart lane 同一模式：lenient parser 的 timezone token 处理是已记录的 V8-subset 缺口，影响面应在后续审计其他 lenient 消费点）。注入式单元测试此前通过是因为两侧同错抵消，已改用正确参考值并补真实 ps 链路的持久回归测试。
+
+**验证。** claudeactivity 7 个单元测试（registry 身份验证/回收容差/newest-wins/projection 清除/pre-token 行/scoped-home 短路/真实 ps 端到端）；fmt/clippy 净；cargo test 与 --tests 均 1069/0。负载敏感 flake 记录：`limits_codex::pre_cancelled_probe_is_unavailable_without_network` 在全量并行下失败一次（fixture 断言 pre-cancelled probe 零网络请求，取消传播竞态），隔离 3/3 通过，与本切片无因果，待独立调查。**Windows x86_64-gnu 交叉 check 通过**（ADR-012 docker 流程，2026-12-11 对本切片代码实证）：processstarts.rs 的 CreateToolhelp32Snapshot FFI 一次编译成功，warnings 仍为既有 8 个 cfg(windows)-only 项（dshsession/limitsproviders/watchruntime/pricing），本切片零新增。
 
 ## Z.ai account-slot 修复
 
