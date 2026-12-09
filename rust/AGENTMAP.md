@@ -98,7 +98,7 @@
 | `src/shared/limits/windowLabels.js` | 126 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/namedProfile.js` | 31 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/orderedSink.js` | 99 | `ordered_sink.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/osVersion.js` | 163 | `hostmeta.rs` | partial | macOS/Linux 分支已具备；Windows registry DisplayVersion/build 分支未完整。 |
+| `src/shared/osVersion.js` | 163 | `hostmeta.rs` | done | macOS/Linux/Windows 三分支已具备；win32 registry probe（`79555e22`）含 DisplayVersion/build/Server 阶梯，编译级交叉验证、win32 实机未验证。 |
 | `src/shared/outboundFetch.js` | 125 | `limitsproviders.rs/syncprocess.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/pricingCatalog.js` | 105 | `pricing.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/probeDeadline.js` | 71 | `limitsruntime.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
@@ -322,7 +322,7 @@
 | `src/shared/watcherHost.js` | 360 | `watchhost.rs` | partial | 进程隔离宿主已接；Windows/process edge 与取消关闭矩阵需平台验证。 |
 | `src/shared/windowsKnownFolders.js` | 37 | `sources.rs` | done | shell32/ole32 FFI（SHGetKnownFolderPath/CoTaskMemFree/CoInitializeEx）已具备并进程级 memo 化（对齐 JS 缓存语义）；tokscaleConfigDir 全部 headless 调用点（sources path_options、pricing config_dir/custom_pricing_path、selfsync sync.lock）已注入 windowsFolders。Windows 运行时行为未经实机验证，仅编译级交叉验证。 |
 | `src/shared/windowsProcessStarts.js` | 47 | `processstarts.rs` | done | CreateToolhelp32Snapshot lane 已实现并随 batch 接入；待 win32 运行时验证。 |
-| `src/shared/wslUsage.js` | 289 | `缺失` | missing | 尚未移植。 |
+| `src/shared/wslUsage.js` | 289 | `wslusage.rs + collect.rs` | partial | 采集/merge/status/anchor/persist/来源接线已落地（`09bdd792`）；win32-only 差异三项见 HANDOFF（anchor windows-only capture、scopedHome 装饰、refreshWsl 对应）；`detectWslClientsAsync` 仅 Electron 消费（clientSourceIpc.js/main.js），非 headless 可达不移植。 |
 
 
 ## 当前执行优先级
