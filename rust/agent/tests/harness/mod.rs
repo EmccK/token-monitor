@@ -574,12 +574,20 @@ impl HubRecorder {
     /// Binds an ephemeral loopback port. Every connection is read as one HTTP
     /// request and answered with the minimal ingest acknowledgement.
     pub fn start() -> Self {
+        Self::start_with_status(200)
+    }
+
+    /// Error-path entries drive the agents against a rejecting hub; the wire
+    /// contract includes how many attempts each side makes and what state it
+    /// persists despite failure.
+    pub fn start_with_status(status: u16) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_thread = std::sync::Arc::clone(&stop);
         let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let captured_thread = std::sync::Arc::clone(&captured);
+        let response_status = status;
         let handle = std::thread::spawn(move || {
             use std::io::{Read, Write};
             listener.set_nonblocking(true).unwrap();
@@ -639,9 +647,14 @@ impl HubRecorder {
                         headers,
                         body: String::from_utf8_lossy(&body).into_owned(),
                     });
-                let payload = "{\"ok\":true}";
+                let payload = if response_status == 200 {
+                    "{\"ok\":true}".to_string()
+                } else {
+                    "{\"error\":\"rejected\"}".to_string()
+                };
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {} REJECT\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    response_status,
                     payload.len(),
                     payload
                 );
