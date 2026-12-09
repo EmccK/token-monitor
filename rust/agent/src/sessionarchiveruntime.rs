@@ -336,7 +336,7 @@ impl SessionUsageArchiveRuntime {
                     index.read().cloned()
                 };
                 let mut options = SessionArchiveUpdateOptions {
-                    canonical_summary: false,
+                    canonical_summary: true,
                     home_dir: Some(self.home_dir.as_str()),
                     cursor_usage_events: Some(&mut cursor_bridge),
                 };
