@@ -33,10 +33,11 @@ async fn collect_and_post(
         config.limits_refresh_ms,
     );
     let sink = token_monitor_agent::delivery::spawn_ordered_sink(config, Some(title_sync), None);
-    let runtime = token_monitor_agent::deviceruntime::DeviceRuntime::start(
+    let runtime = token_monitor_agent::deviceruntime::DeviceRuntime::start_with_env(
         token_monitor_agent::deviceruntime::headless_envelope(config),
         limits_config,
         Some(sink),
+        env.clone(),
     );
     let startup_limits = runtime.queue_startup_once_refresh();
     let publisher = runtime.publisher();
@@ -162,10 +163,11 @@ async fn main() {
                 &config.limits_refresh_mode,
                 config.limits_refresh_ms,
             );
-            let runtime = token_monitor_agent::deviceruntime::DeviceRuntime::start(
+            let runtime = token_monitor_agent::deviceruntime::DeviceRuntime::start_with_env(
                 token_monitor_agent::deviceruntime::headless_envelope(&config),
                 limits_config,
                 None,
+                env.clone(),
             );
             let startup_limits = runtime.queue_startup_once_refresh();
             let publisher = runtime.publisher();

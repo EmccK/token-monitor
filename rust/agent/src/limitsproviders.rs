@@ -29452,6 +29452,91 @@ fn describe_zai_account(
     }
 }
 
+/// JS `configuredMultiAccountProviders` dedupes discoveries against the
+/// environment lane by values fingerprint: a combined credential is one logical
+/// account even though two serial lanes run. zai is exact; the other discovery
+/// providers fall back to lane count because their combined-overlap shape has
+/// not been needed headless (documented in HANDOFF).
+pub fn headless_multi_account_count(
+    provider: &str,
+    config: &Value,
+    env: &HashMap<String, String>,
+) -> usize {
+    if provider == "zai" {
+        let state = std::sync::Mutex::new(HashMap::new());
+        let discovery = discover_zcode(env);
+        let available = discovery.credential.is_some() || discovery.billing.is_some();
+        let failed = !available
+            && matches!(
+                discovery.reason.as_str(),
+                "billing_jwt_unavailable" | "coding_plan_key_missing"
+            );
+        let (accounts, _) =
+            zai_accounts(config, env, available.then_some(discovery), failed, &state);
+        let mut fingerprints: HashSet<String> = HashSet::new();
+        let default_fp = zai_values_fingerprint(&zai_default_pairs(config, env));
+        for account in &accounts {
+            let fp = match &account.values {
+                Some(values) => zai_values_fingerprint(&zai_value_pairs(values)),
+                None => default_fp.clone(),
+            };
+            fingerprints.insert(fp);
+        }
+        return fingerprints
+            .len()
+            .max(if accounts.is_empty() { 0 } else { 1 });
+    }
+    headless_account_slot_jobs(provider, config, env)
+}
+
+/// Mirrors JS `accountSlotJobs`/`configuredMultiAccountProviders` for headless:
+/// the number of serial account lanes a provider probe fans out to. Saved slots
+/// are GUI-only input, so only the five discovery providers can exceed one job
+/// in the headless agent; everything else always runs a single job.
+pub fn headless_account_slot_jobs(
+    provider: &str,
+    config: &Value,
+    env: &HashMap<String, String>,
+) -> usize {
+    match provider {
+        "zai" => {
+            let state = std::sync::Mutex::new(HashMap::new());
+            let discovery = discover_zcode(env);
+            let available = discovery.credential.is_some() || discovery.billing.is_some();
+            let failed = !available
+                && matches!(
+                    discovery.reason.as_str(),
+                    "billing_jwt_unavailable" | "coding_plan_key_missing"
+                );
+            zai_accounts(config, env, available.then_some(discovery), failed, &state)
+                .0
+                .len()
+                .max(1)
+        }
+        "factory" => {
+            let state = std::sync::Mutex::new(HashMap::new());
+            let home = factory_home_dir(config, env);
+            factory_accounts(config, env, &home, &state).0.len().max(1)
+        }
+        "hark" => {
+            let state = std::sync::Mutex::new(HashMap::new());
+            let home = hark_home_dir(config, env);
+            hark_accounts(config, env, &home, &state).0.len().max(1)
+        }
+        "manus" => {
+            let state = std::sync::Mutex::new(HashMap::new());
+            let home = manus_home_dir(config, env);
+            manus_accounts(config, env, &home, &state).0.len().max(1)
+        }
+        "cline" => {
+            let state = std::sync::Mutex::new(HashMap::new());
+            let home = cline_home_dir(config, env);
+            cline_accounts(config, env, &home, &state).0.len().max(1)
+        }
+        _ => 1,
+    }
+}
+
 fn zai_accounts(
     config: &Value,
     env: &HashMap<String, String>,

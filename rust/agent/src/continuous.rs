@@ -1067,10 +1067,11 @@ pub async fn run_continuous(
         config.limits_refresh_ms,
     );
     let post_sink = crate::delivery::spawn_ordered_sink(config, Some(title_sync.clone()), None);
-    let device_runtime = crate::deviceruntime::DeviceRuntime::start(
+    let device_runtime = crate::deviceruntime::DeviceRuntime::start_with_env(
         crate::deviceruntime::headless_envelope(config),
         limits_config,
         Some(post_sink),
+        env.clone(),
     );
     let ctx = RuntimeContext {
         config,

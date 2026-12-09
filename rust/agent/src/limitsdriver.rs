@@ -302,7 +302,18 @@ pub fn spawn_limits_runtime_with_observer(
     fetchers: Option<LimitsFetcherRegistry>,
     on_update: Option<LimitsUpdateObserver>,
 ) -> LimitsRuntimeHandle {
-    spawn_limits_runtime_inner(config, fetchers, on_update, None)
+    spawn_limits_runtime_inner(config, fetchers, on_update, None, HashMap::new())
+}
+
+/// JS passes `deps.env` into the limits runtime; production uses this so
+/// account-slot job counts and the multiAccountProviders wire key are real.
+pub fn spawn_limits_runtime_with_env(
+    config: LimitsRuntimeConfig,
+    fetchers: Option<LimitsFetcherRegistry>,
+    on_update: Option<LimitsUpdateObserver>,
+    env: HashMap<String, String>,
+) -> LimitsRuntimeHandle {
+    spawn_limits_runtime_inner(config, fetchers, on_update, None, env)
 }
 
 /// `probe_bounds` mirrors the JS `providerPhysicalBoundMs`/`cleanupGraceMs`
@@ -313,10 +324,11 @@ fn spawn_limits_runtime_inner(
     fetchers: Option<LimitsFetcherRegistry>,
     on_update: Option<LimitsUpdateObserver>,
     probe_bounds: Option<(f64, f64)>,
+    env: HashMap<String, String>,
 ) -> LimitsRuntimeHandle {
     let now: Arc<dyn Fn() -> f64 + Send + Sync> = Arc::new(wall_now_ms);
     let random: Arc<dyn Fn() -> f64 + Send + Sync> = Arc::new(js_random_unit);
-    let mut core = LimitsRuntimeCore::new(config, now, random);
+    let mut core = LimitsRuntimeCore::new(config, now, random).with_env(env);
     if let Some((physical_ms, cleanup_grace_ms)) = probe_bounds {
         core = core.with_probe_bounds(physical_ms, cleanup_grace_ms);
     }
@@ -954,8 +966,13 @@ mod tests {
         };
         // physical 50ms + grace 20ms: the hard deadline fires at 70ms.
         let config = config_from_agent(true, "claude", "fixed", 300_000.0).expect("config");
-        let handle =
-            spawn_limits_runtime_inner(config, registry(fetcher), None, Some((50.0, 20.0)));
+        let handle = spawn_limits_runtime_inner(
+            config,
+            registry(fetcher),
+            None,
+            Some((50.0, 20.0)),
+            HashMap::new(),
+        );
         wait_until(
             || handle.current_snapshot()["providers"][0]["status"] == json!("error"),
             "timeout publishes as error",

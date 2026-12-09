@@ -114,6 +114,33 @@ impl DeviceRuntime {
         Self::start_with_fetcher_registry(envelope, limits_config, sink, fetchers)
     }
 
+    /// Production entry: threads the process env into the limits runtime like
+    /// JS `deps.env`, so account-slot job counts and multiAccountProviders work.
+    pub fn start_with_env(
+        envelope: Map<String, Value>,
+        limits_config: Option<LimitsRuntimeConfig>,
+        sink: Option<OrderedSink>,
+        env: std::collections::HashMap<String, String>,
+    ) -> Self {
+        let fetchers = limits_config
+            .as_ref()
+            .map(|_| crate::limitsproviders::production_registry());
+        let publisher = DevicePublisher::new(1, envelope, sink);
+        let limits = limits_config.map(|config| {
+            let observed = publisher.clone();
+            let observer: LimitsUpdateObserver = Arc::new(move |snapshot| {
+                observed.update_limits(snapshot, "limits");
+            });
+            limitsdriver::spawn_limits_runtime_with_env(
+                config,
+                fetchers.clone(),
+                Some(observer),
+                env,
+            )
+        });
+        Self { publisher, limits }
+    }
+
     pub fn start_with_fetcher_registry(
         envelope: Map<String, Value>,
         limits_config: Option<LimitsRuntimeConfig>,

@@ -405,6 +405,7 @@ pub struct LimitsRuntimeCore {
     auto_retry: bool,
     cleanup_grace_ms: f64,
     physical_bound_ms: f64,
+    env: HashMap<String, String>,
     pending_reset: Option<PendingReset>,
     pending_urgency: Option<PendingUrgency>,
     urgency_in_flight_intents: HashMap<u64, String>,
@@ -456,6 +457,7 @@ impl LimitsRuntimeCore {
             auto_retry: true,
             cleanup_grace_ms: PROVIDER_CLEANUP_GRACE_MS,
             physical_bound_ms: DEFAULT_PROVIDER_PHYSICAL_BOUND_MS,
+            env: HashMap::new(),
             pending_reset: None,
             pending_urgency: None,
             urgency_in_flight_intents: HashMap::new(),
@@ -481,6 +483,13 @@ impl LimitsRuntimeCore {
     pub fn with_probe_bounds(mut self, physical_ms: f64, cleanup_grace_ms: f64) -> Self {
         self.physical_bound_ms = physical_ms;
         self.cleanup_grace_ms = cleanup_grace_ms.max(0.0);
+        self
+    }
+
+    /// JS passes `deps.env` into the runtime; account-slot job counts and the
+    /// multiAccountProviders wire key both derive from it.
+    pub fn with_env(mut self, env: HashMap<String, String>) -> Self {
+        self.env = env;
         self
     }
 
@@ -577,6 +586,29 @@ impl LimitsRuntimeCore {
             }
         }
         let mut summary_input = Map::new();
+        // JS configuredMultiAccountProviders: registry order, only configured
+        // providers whose account lanes exceed one. Saved slots are GUI-only,
+        // so headless this reduces to the discovery providers.
+        if self.enabled && !self.stopped {
+            let multi: Vec<String> = limitproviders_rs::port::catalog_ids()
+                .iter()
+                .filter(|id| self.configured_providers.iter().any(|p| p.as_str() == **id))
+                .filter(|id| {
+                    crate::limitsproviders::headless_multi_account_count(
+                        id,
+                        &self.config,
+                        &self.env,
+                    ) > 1
+                })
+                .map(|id| (*id).to_string())
+                .collect();
+            if !multi.is_empty() {
+                summary_input.insert(
+                    String::from("multiAccountProviders"),
+                    Value::Array(multi.into_iter().map(Value::String).collect()),
+                );
+            }
+        }
         summary_input.insert(String::from("updatedAt"), json!(iso_now(self.now())));
         summary_input.insert(String::from("refreshMs"), json!(self.refresh_ms));
         summary_input.insert(String::from("providers"), Value::Array(providers));
@@ -1206,7 +1238,12 @@ impl LimitsRuntimeCore {
             String::from("previousLimits"),
             json!({ "providers": self.provider_rows(provider) }),
         );
-        let deadline_ms = self.physical_bound_ms + self.cleanup_grace_ms;
+        // JS providerPhysicalBoundMs multiplies the base by accountSlotJobs:
+        // a provider fanning out to serial account lanes gets the base per lane.
+        let jobs =
+            crate::limitsproviders::headless_account_slot_jobs(provider, &self.config, &self.env)
+                as f64;
+        let deadline_ms = self.physical_bound_ms * jobs + self.cleanup_grace_ms;
         {
             let lane = self.lanes.get_mut(provider).expect("lane exists");
             lane.active_dispatch = Some(dispatch_id);

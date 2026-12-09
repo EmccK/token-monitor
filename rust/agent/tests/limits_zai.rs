@@ -10,9 +10,11 @@ use sha2::{Digest, Sha256};
 use token_monitor_agent::cancellation::CancellationToken;
 use token_monitor_agent::limitsdriver::{
     LimitsFetcherRegistry, ProbeContext, config_from_agent, spawn_limits_runtime,
+    spawn_limits_runtime_with_env,
 };
 use token_monitor_agent::limitsproviders::{
-    ZaiEndpoints, production_registry, zai_registry, zai_registry_with_timeout,
+    ZaiEndpoints, headless_account_slot_jobs, production_registry, zai_registry,
+    zai_registry_with_timeout,
 };
 use token_monitor_agent::limitsruntime::{DispatchRequest, ProbeOutcome};
 
@@ -875,4 +877,79 @@ async fn zai_discovery_credential_failure_preserves_previous_app_rows() {
         |row| row["accountKey"] == json!("sha256:manual-held") && row["removed"] == json!(true)
     ));
     assert_eq!(fixture.requests.lock().unwrap().len(), 0);
+}
+
+#[test]
+fn zai_account_slot_job_count_matches_discovery_overlap() {
+    let home = temp_dir();
+    write_zcode_coding_install(&home);
+    let distinct = env_with_key(&home, "console-key");
+    assert_eq!(
+        headless_account_slot_jobs("zai", &json!({}), &distinct),
+        2,
+        "distinct environment key and ZCode discovery are two serial lanes"
+    );
+    let combined = env_with_key(&home, "coding-mirror");
+    assert_eq!(
+        headless_account_slot_jobs("zai", &json!({}), &combined),
+        2,
+        "JS slotAccounts counts both serial lanes even when credentials match"
+    );
+    let bare = env_with_key(&home, "");
+    assert_eq!(headless_account_slot_jobs("zai", &json!({}), &bare), 1);
+    assert_eq!(
+        headless_account_slot_jobs("claude", &json!({}), &distinct),
+        1,
+        "providers without discovery always run one headless job"
+    );
+}
+
+#[tokio::test]
+async fn zai_runtime_publishes_multi_account_providers_key_when_lanes_overlap_free() {
+    let home = temp_dir();
+    write_zcode_coding_install(&home);
+    let fixture = start_fixture(success_route);
+    let env = env_with_key(&home, "console-key");
+    let registry = zai_registry(env.clone(), endpoints(&fixture));
+    let config = config_from_agent(true, "zai", "fixed", 300_000.0).unwrap();
+    let handle = spawn_limits_runtime_with_env(config, Some(registry), None, env);
+    handle.refresh(json!({}), "startup-once").await;
+    let snapshot = handle.current_snapshot();
+    assert_eq!(
+        snapshot["multiAccountProviders"],
+        json!(["zai"]),
+        "distinct environment + discovery lanes publish the multi-account key"
+    );
+    let keys: Vec<&String> = snapshot.as_object().unwrap().keys().collect();
+    assert_eq!(
+        keys,
+        vec![
+            "multiAccountProviders",
+            "updatedAt",
+            "refreshMs",
+            "providers"
+        ],
+        "wire key order matches JS normalizeLimitsSummary"
+    );
+    handle.stop();
+}
+
+#[tokio::test]
+async fn zai_runtime_omits_multi_account_key_for_single_lane() {
+    let home = temp_dir();
+    write_zcode_coding_install(&home);
+    let fixture = start_fixture(success_route);
+    let env = env_with_key(&home, "coding-mirror");
+    let registry = zai_registry(env.clone(), endpoints(&fixture));
+    let config = config_from_agent(true, "zai", "fixed", 300_000.0).unwrap();
+    let handle = spawn_limits_runtime_with_env(config, Some(registry), None, env);
+    handle.refresh(json!({}), "startup-once").await;
+    assert!(
+        handle
+            .current_snapshot()
+            .get("multiAccountProviders")
+            .is_none(),
+        "combined single lane keeps the wire key absent"
+    );
+    handle.stop();
 }
