@@ -2,9 +2,9 @@
 
 ## 全量迁移进度（2026-12-09 审计基线）
 
-- **基线**：HEAD `d3d8f6d3 test(agent): 统一 production registry catalog 断言`，与 `origin/rust-port` 同步。每个切片提交前仍按四条 cargo 命令复核；已知全量并行 scan fake-tokscale timeout 单独重跑确认。
+- **基线**：HEAD `f5733d8c feat(limits): 接通 multiAccountProviders 与 accountSlotJobs 物理上限`，与 `origin/rust-port` 同步。未知 client `--help` capability probe 已在 `scan.rs`+`tokscalecapabilities-rs` 落地（help stanza 解析、per-binary 缓存、fork-only acceptance probe、retry filter 测试），先前清单过时已更正。每个切片提交前仍按四条 cargo 命令复核；已知全量并行 scan fake-tokscale timeout 单独重跑确认。
 - **已完成**：usage scan/collect 主体、watch/runtime 编排、session/daily archive、usage anchor/cold start、native ranges/daily pages、fixed-range/compact/history/titleSync wire、provider/T3/catalog title 与 project provenance、Codex session activity/pre-token T3 enrichment、Antigravity self-sync、Cursor lane、35 个 limits provider（OpenRouter 到 Claude）。
-- **剩余实现**：generic account-slot seam 的跨 provider 抽象；Claude session activity adapter 与 process-start 共享语义；Codex local usage lane；未知 client `--help` capability probe；WSL usage/status、Windows process starts/priority/known folders/registry metadata 等 A9 边缘；Node-vs-Rust 对照 harness。
+- **剩余实现**：generic account-slot seam 的跨 provider 抽象；Claude session activity adapter 与 process-start 共享语义；Codex local usage lane；WSL usage/status、Windows process starts/priority/known folders/registry metadata 等 A9 边缘；Node-vs-Rust 对照 harness。
 - **非 headless 可达已写证据**：manual refresh/reconfigure/diagnostics 控制面、sessionActivity scheduler/watch polling lane、用户 customScanPaths 配置面、visibleDiagnosticRoots runtime caller、Reasonix native/sessionDetail 全量 replay。权威逐模块清单在 `rust/AGENTMAP.md`。
 - **待决策**：Typesafe 生产 Console 的 Node TLS 与 Rust/reqwest+rustls 在 Cloudflare 上仍不一致（2026-12-09 复测：Node 对 billing 得到 307 `/login`、usage 得到 401 JSON；Rust/reqwest 同 headers 两者均为 403 Cloudflare HTML）。合约与 fixture 已完整实现；是否引入 TLS 指纹更贴近 Node/Chrome 的新依赖仍待决策。`regex` 已在 Cargo.lock 中锁定，本切片仅提升为直接依赖，用于严格复刻 bundle/登录页正则，不算新包。
 
