@@ -585,9 +585,343 @@ pub fn build_local_usage_view(
     })
 }
 
+// ---- model pricing resolution (localUsage.js pricingCache) ----
+
+const MAX_PRICING_LOOKUPS_PER_TICK: usize = 4;
+const PRICING_CACHE_MAX: usize = 256;
+
+struct PricingCacheEntry {
+    pricing: Option<Value>,
+    until_ms: i64,
+    inserted: u64,
+}
+
+static PRICING_CACHE: std::sync::LazyLock<std::sync::Mutex<Vec<(String, PricingCacheEntry)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+static PRICING_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PRICING_INSERT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn pricing_cache_key(revision: &str, model: &str) -> String {
+    format!("{revision}:{model}")
+}
+
+fn pricing_cache_get(key: &str) -> Option<(Option<Value>, i64)> {
+    let cache = PRICING_CACHE.lock().expect("pricing cache poisoned");
+    cache
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, entry)| (entry.pricing.clone(), entry.until_ms))
+}
+
+fn pricing_cache_set(key: &str, pricing: Option<Value>, until_ms: i64) {
+    let mut cache = PRICING_CACHE.lock().expect("pricing cache poisoned");
+    if let Some(existing) = cache.iter_mut().find(|(k, _)| k == key) {
+        existing.1 = PricingCacheEntry {
+            pricing,
+            until_ms,
+            inserted: existing.1.inserted,
+        };
+    } else {
+        let inserted = PRICING_INSERT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        cache.push((
+            String::from(key),
+            PricingCacheEntry {
+                pricing,
+                until_ms,
+                inserted,
+            },
+        ));
+    }
+    // JS Map eviction removes the oldest inserted entry once size exceeds 256.
+    while cache.len() > PRICING_CACHE_MAX {
+        let oldest = cache
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, entry))| entry.inserted)
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        cache.remove(oldest);
+    }
+}
+
+/// JS `lookupModelPricing`: `tokscale --offline pricing <id> --json --no-spinner`.
+pub async fn lookup_model_pricing(
+    command: &crate::tokscale::TokscaleCommand,
+    model: &str,
+    timeout_ms: u64,
+) -> Result<Value, String> {
+    let id = model.trim();
+    if id.is_empty() {
+        return Err(String::from("lookupModelPricing: modelId is required"));
+    }
+    let args = vec![
+        String::from("--offline"),
+        String::from("pricing"),
+        String::from(id),
+        String::from("--json"),
+        String::from("--no-spinner"),
+    ];
+    crate::tokscale::run_json(command, &args, timeout_ms).await
+}
+
+/// JS `refreshModelPricing`: failure retries in 30s and keeps any cached rate;
+/// success retries in 300s. A transport error never erases a known price.
+pub async fn refresh_model_pricing(
+    command: &crate::tokscale::TokscaleCommand,
+    model: &str,
+    revision: &str,
+    timeout_ms: u64,
+    now_ms: i64,
+) -> Option<Value> {
+    let key = pricing_cache_key(revision, model);
+    let mut retry_ms = 30_000;
+    let lookup = lookup_model_pricing(command, model, timeout_ms).await;
+    let pricing = match lookup {
+        Ok(output) => {
+            let pricing = output
+                .get("pricing")
+                .cloned()
+                .filter(|value| !value.is_null());
+            if pricing.is_some() {
+                retry_ms = 300_000;
+            }
+            pricing
+        }
+        Err(_) => pricing_cache_get(&key).and_then(|(cached, _)| cached),
+    };
+    pricing_cache_set(&key, pricing.clone(), now_ms + retry_ms);
+    pricing
+}
+
+/// JS `resolveLocalUsagePricing`: bounded serial catalog lookups rotating
+/// through pending models so failures cannot starve later models.
+pub async fn resolve_local_usage_pricing(
+    rows: &[Value],
+    command: &crate::tokscale::TokscaleCommand,
+    revision: &str,
+    timeout_ms: u64,
+    now_ms: i64,
+) -> std::collections::HashMap<String, Option<Value>> {
+    let mut result: std::collections::HashMap<String, Option<Value>> =
+        std::collections::HashMap::new();
+    let mut models: Vec<String> = Vec::new();
+    for row in rows {
+        let model = row
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        if !models.contains(&model) {
+            models.push(model);
+        }
+    }
+    let mut pending: Vec<usize> = Vec::new();
+    for (index, model) in models.iter().enumerate() {
+        if model == "unknown" {
+            result.insert(model.clone(), None);
+            continue;
+        }
+        let key = pricing_cache_key(revision, model);
+        match pricing_cache_get(&key) {
+            Some((pricing, until)) if until > now_ms => {
+                result.insert(model.clone(), pricing);
+            }
+            cached => {
+                result.insert(model.clone(), cached.and_then(|(pricing, _)| pricing));
+                pending.push(index);
+            }
+        }
+    }
+    // Rotate: sort pending by distance from the cursor in model order.
+    let start = PRICING_CURSOR.load(std::sync::atomic::Ordering::Relaxed) % models.len().max(1);
+    pending.sort_by_key(|index| (index + models.len() - start) % models.len().max(1));
+    for index in pending.iter().take(MAX_PRICING_LOOKUPS_PER_TICK) {
+        PRICING_CURSOR.store(index + 1, std::sync::atomic::Ordering::Relaxed);
+        let pricing =
+            refresh_model_pricing(command, &models[*index], revision, timeout_ms, now_ms).await;
+        result.insert(models[*index].clone(), pricing);
+    }
+    result
+}
+
+/// JS `readLocalUsageView`: open the ledger, resolve pricing, build the view.
+#[allow(clippy::too_many_arguments)]
+pub async fn read_local_usage_view(
+    shared_dir: &Path,
+    command: &crate::tokscale::TokscaleCommand,
+    now_ms: i64,
+    all_time_since: &str,
+    native_period: Option<&Value>,
+    revision: &str,
+    pricing_timeout_ms: u64,
+    projects_enabled: bool,
+    project_identity: &dyn Fn(&str) -> Value,
+) -> Value {
+    let mut store = LocalUsageStore::new(database_path(shared_dir));
+    let rows = store.rows();
+    let pricing_by_model = if rows.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        resolve_local_usage_pricing(&rows, command, revision, pricing_timeout_ms, now_ms).await
+    };
+    let view = build_local_usage_view(
+        &rows,
+        now_ms,
+        all_time_since,
+        native_period,
+        &pricing_by_model,
+        projects_enabled,
+        project_identity,
+    );
+    store.close();
+    view
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pricing_tokscale(identity: &str, log: &std::path::Path) -> crate::tokscale::TokscaleCommand {
+        use std::os::unix::fs::PermissionsExt;
+        let script = format!(
+            r#"#!/bin/sh
+echo "$@" >> {}
+for arg in "$@"; do model=$arg; done
+case "$*" in
+  *pricing*gpt-5*) printf '{{"pricing":{{"inputCostPerToken":0.001,"outputCostPerToken":0.004}}}}' ;;
+  *pricing*failmodel*) echo 'catalog offline' >&2; exit 1 ;;
+  *pricing*) printf '{{"pricing":{{"inputCostPerToken":0.002,"outputCostPerToken":0.008}}}}' ;;
+esac
+"#,
+            log.display()
+        );
+        let path = std::env::temp_dir().join(format!(
+            "token-monitor-agent-pricing-test-{identity}-{}",
+            std::process::id()
+        ));
+        std::fs::write(&path, script).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        crate::tokscale::TokscaleCommand {
+            bin: path,
+            prefix_args: vec![],
+            env: vec![],
+            identity: identity.into(),
+        }
+    }
+
+    fn pricing_row(model: &str) -> Value {
+        json!({"model": model, "usage": {"input": 1, "output": 1, "total": 2}})
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pricing_resolution_bounds_lookups_and_skips_unknown() {
+        let log = std::env::temp_dir().join(format!("tm-pricing-log-{}", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        let command = pricing_tokscale("bound", &log);
+        let rows: Vec<Value> = (0..6)
+            .map(|index| pricing_row(&format!("model{index}")))
+            .chain(std::iter::once(pricing_row("unknown")))
+            .collect();
+        let revision = format!("rev-{}", std::process::id());
+        let now = crate::runtime::now_ms();
+        let result = resolve_local_usage_pricing(&rows, &command, &revision, 5_000, now).await;
+        assert_eq!(result["unknown"], None);
+        let spawns = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(
+            spawns.matches("pricing").count(),
+            4,
+            "at most MAX_PRICING_LOOKUPS_PER_TICK catalog spawns per tick"
+        );
+        // a second tick handles the remaining pending models through rotation
+        let result2 = resolve_local_usage_pricing(&rows, &command, &revision, 5_000, now).await;
+        let spawns2 = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(spawns2.matches("pricing").count(), 6);
+        let priced: Vec<&String> = result2
+            .keys()
+            .filter(|key| key.as_str() != "unknown")
+            .collect();
+        assert_eq!(priced.len(), 6);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pricing_failure_keeps_cache_and_retries_in_30s() {
+        let log = std::env::temp_dir().join(format!("tm-pricing-fail-log-{}", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        let command = pricing_tokscale("fail", &log);
+        let revision = format!("revfail-{}", std::process::id());
+        let now = crate::runtime::now_ms();
+        let rows = vec![pricing_row("failmodel")];
+        let result = resolve_local_usage_pricing(&rows, &command, &revision, 5_000, now).await;
+        assert_eq!(result["failmodel"], None, "failed lookup yields no rate");
+        // within the 30s failure TTL, no new spawn happens
+        let before = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .matches("pricing")
+            .count();
+        let _ = resolve_local_usage_pricing(&rows, &command, &revision, 5_000, now + 10_000).await;
+        let after = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .matches("pricing")
+            .count();
+        assert_eq!(before, after, "failure TTL suppresses immediate respawn");
+        // after the TTL the lookup retries
+        let _ = resolve_local_usage_pricing(&rows, &command, &revision, 5_000, now + 31_000).await;
+        let retried = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .matches("pricing")
+            .count();
+        assert!(retried > after, "expired failure TTL retries the lookup");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_view_end_to_end_merges_pricing_into_sessions() {
+        let root = std::env::temp_dir().join(format!("tm-codexlu-e2e-{}", std::process::id()));
+        let mut store = LocalUsageStore::new(database_path(&root));
+        let (row_ms, now) = same_day_local_times();
+        assert!(store.observe(
+            "acct",
+            "thread-1",
+            &json!({"title": "t", "turnEnded": true, "contextTokens": 10, "contextWindow": 100}),
+            &json!({"inputTokens": 100, "cachedInputTokens": 0, "outputTokens": 40, "reasoningOutputTokens": 15, "totalTokens": 140}),
+            &json!({"inputTokens": 100, "cachedInputTokens": 0, "outputTokens": 40, "reasoningOutputTokens": 15, "totalTokens": 140}),
+            "turn-1",
+            "gpt-5",
+            "/repo",
+            false,
+            &crate::runtime::iso_from_ms(row_ms),
+        ));
+        store.close();
+        let log = std::env::temp_dir().join(format!("tm-pricing-e2e-log-{}", std::process::id()));
+        let command = pricing_tokscale("e2e", &log);
+        let revision = format!("reve2e-{}", std::process::id());
+        let view = read_local_usage_view(
+            &root,
+            &command,
+            now,
+            "2020-01-01T00:00:00.000Z",
+            None,
+            &revision,
+            5_000,
+            true,
+            &|_cwd| json!({"projectId": "p1"}),
+        )
+        .await;
+        let session = view["allTime"]["sessions"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        assert!((session["costUsd"].as_f64().unwrap() - 0.26).abs() < 1e-9);
+        assert_eq!(session["usageSource"], json!("codex-dots-local"));
+        assert_eq!(view["sessionKeys"], json!(["codex:thread-1"]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn usage_counters_validation_matches_js() {
