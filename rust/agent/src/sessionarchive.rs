@@ -185,8 +185,8 @@ fn has_session_usage(session: Option<&Value>) -> bool {
 
 fn strip_live_fields(session: &mut Value) {
     if let Value::Object(object) = session {
-        object.remove("liveActivity");
-        object.remove("waitingForInput");
+        object.shift_remove("liveActivity");
+        object.shift_remove("waitingForInput");
     }
 }
 
@@ -650,7 +650,7 @@ fn prune_expired_session_usage_periods(archive: &mut Value, capture_ms: i64) -> 
                 if days.is_empty()
                     && let Value::Object(entry_object) = entry
                 {
-                    entry_object.remove("days");
+                    entry_object.shift_remove("days");
                 }
             }
             ensure_object(entry, "periodWindows");
@@ -724,10 +724,10 @@ fn prune_expired_session_usage_periods(archive: &mut Value, capture_ms: i64) -> 
                     }
                 }
                 if let Some(Value::Object(periods)) = entry.get_mut("periods") {
-                    periods.remove("today");
+                    periods.shift_remove("today");
                 }
                 if let Some(Value::Object(windows)) = entry.get_mut("periodWindows") {
-                    windows.remove("today");
+                    windows.shift_remove("today");
                 }
                 changed = true;
             }
@@ -753,10 +753,10 @@ fn prune_expired_session_usage_periods(archive: &mut Value, capture_ms: i64) -> 
                     || jssemantics::utf16_cmp(&retained_month, &month) == std::cmp::Ordering::Less)
             {
                 if let Some(Value::Object(periods)) = entry.get_mut("periods") {
-                    periods.remove("month");
+                    periods.shift_remove("month");
                 }
                 if let Some(Value::Object(windows)) = entry.get_mut("periodWindows") {
-                    windows.remove("month");
+                    windows.shift_remove("month");
                 }
                 changed = true;
             }
@@ -967,7 +967,7 @@ fn capture_session_days(
                 .is_some_and(Map::is_empty)
                 && let Value::Object(entry_object) = entry
             {
-                entry_object.remove("days");
+                entry_object.shift_remove("days");
             }
             if changed {
                 push_changed(changed_keys, changed_set, key);
@@ -1282,7 +1282,7 @@ pub fn update_session_usage_archive(
                         .and_then(Value::as_str)
                         .is_some_and(|superseded| superseded.starts_with("omp:"))
                     {
-                        entry.remove("supersededBy");
+                        entry.shift_remove("supersededBy");
                     }
                 }
                 push_changed(&mut changed_keys, &mut changed_set, &archive_key);
@@ -2537,7 +2537,7 @@ mod tests {
             vec![session("opencode", "o1", 100)],
             second_at + 1000,
         );
-        incomplete.as_object_mut().unwrap().remove("month");
+        incomplete.as_object_mut().unwrap().shift_remove("month");
         update_session_usage_archive(
             &mut archive,
             Some(&incomplete),
@@ -3028,7 +3028,7 @@ mod tests {
         post_split["sessions"]["pi:fork"]
             .as_object_mut()
             .unwrap()
-            .remove("supersededBy");
+            .shift_remove("supersededBy");
         update_session_usage_archive(&mut post_split, Some(&device), at + 2000, &mut options)
             .unwrap();
         assert!(

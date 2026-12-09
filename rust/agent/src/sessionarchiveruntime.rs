@@ -218,7 +218,7 @@ fn project_daily_session_periods(
     };
     if !daily_sessions_cover_summary(&restored, visible) {
         if let Value::Object(object) = visible {
-            object.remove("dailySessionPeriods");
+            object.shift_remove("dailySessionPeriods");
         }
         return Ok(());
     }
@@ -301,7 +301,7 @@ impl SessionUsageArchiveRuntime {
             let source_summary = summary.clone();
             let mut visible = summary;
             if let Value::Object(object) = &mut visible {
-                object.remove("sessionUsageArchiveFullScan");
+                object.shift_remove("sessionUsageArchiveFullScan");
             }
             project_daily_session_periods(
                 &mut visible,
@@ -384,7 +384,7 @@ impl SessionUsageArchiveRuntime {
             },
         )?;
         if let Value::Object(object) = &mut visible {
-            object.remove("sessionUsageArchiveFullScan");
+            object.shift_remove("sessionUsageArchiveFullScan");
         }
         project_daily_session_periods(
             &mut visible,

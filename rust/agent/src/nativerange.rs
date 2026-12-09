@@ -50,7 +50,7 @@ pub fn native_past_ranges_from_days_with_identity(
         let mut closed = Map::new();
         closed.insert(String::from("yesterday"), yesterday);
         propagate_identity(all_time, &mut closed, metadata);
-        if let Some(yesterday) = closed.remove("yesterday") {
+        if let Some(yesterday) = closed.shift_remove("yesterday") {
             periods.insert(String::from("yesterday"), yesterday);
         }
     }
@@ -129,7 +129,7 @@ pub fn compose_native_ranges(
         let mut closed = Map::new();
         closed.insert(String::from("yesterday"), yesterday);
         propagate_identity(today, &mut closed, metadata);
-        if let Some(yesterday) = closed.remove("yesterday") {
+        if let Some(yesterday) = closed.shift_remove("yesterday") {
             native_ranges.insert(String::from("yesterday"), yesterday);
         }
     }

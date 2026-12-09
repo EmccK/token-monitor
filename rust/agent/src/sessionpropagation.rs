@@ -212,8 +212,8 @@ pub fn propagate_today_projects(
                 || (owned && catalog_project_resolved)
             {
                 if session_project_id.is_empty() {
-                    target.remove("projectId");
-                    target.remove("projectLabel");
+                    target.shift_remove("projectId");
+                    target.shift_remove("projectLabel");
                 } else {
                     target.insert(
                         String::from("projectId"),
@@ -252,7 +252,7 @@ pub fn propagate_today_projects(
                     })
                 })
             {
-                target.remove("title");
+                target.shift_remove("title");
             }
 
             if truthy(session.get("sessionKind")) && !truthy(target.get("sessionKind")) {
@@ -310,12 +310,12 @@ pub fn propagate_today_projects(
                     if session_t3_parent {
                         target.insert(String::from("t3ParentLink"), Value::Bool(true));
                     } else {
-                        target.remove("t3ParentLink");
+                        target.shift_remove("t3ParentLink");
                     }
                     if parent_client != truthy_string(target.get("client")) {
                         target.insert(String::from("parentClient"), Value::String(parent_client));
                     } else {
-                        target.remove("parentClient");
+                        target.shift_remove("parentClient");
                     }
                 }
             }
@@ -364,7 +364,7 @@ pub fn propagate_today_projects(
                     target.insert(String::from("turnEnded"), Value::Bool(*ended));
                 }
                 _ => {
-                    target.remove("turnEnded");
+                    target.shift_remove("turnEnded");
                 }
             }
             if client == "codex"
@@ -489,12 +489,12 @@ pub fn revoke_t3_session_links(days: &mut Map<String, Value>, metadata: &Propaga
             else {
                 continue;
             };
-            row.remove("title");
-            row.remove("parentSessionId");
-            row.remove("t3ParentLink");
-            row.remove("parentClient");
+            row.shift_remove("title");
+            row.shift_remove("parentSessionId");
+            row.shift_remove("t3ParentLink");
+            row.shift_remove("parentClient");
             if !truthy(row.get("t3ThreadId")) {
-                row.remove("t3ThreadId");
+                row.shift_remove("t3ThreadId");
             }
         }
     }

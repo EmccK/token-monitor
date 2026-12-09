@@ -26,11 +26,6 @@ fn once_dry_run_args() -> Vec<String> {
     ]
 }
 
-// Ignored while the remaining parity gaps it exposed are being fixed; run
-// explicitly with `cargo test --test harness_once_dryrun -- --ignored`.
-// Currently open: nativeRangeDays emission, limits wire key, summary key
-// insertion order, session row key order.
-#[ignore]
 #[test]
 fn once_dry_run_summary_matches_node() {
     let fixture = Fixture::new("once-dryrun");

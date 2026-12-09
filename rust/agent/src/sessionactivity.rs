@@ -1620,7 +1620,7 @@ pub(crate) fn materialize_activity(summary: &Value) -> Value {
             }
         }
         next_period.insert(String::from("sessions"), Value::Object(sessions));
-        next_period.remove("sessionActivity");
+        next_period.shift_remove("sessionActivity");
         updates.push((
             name.to_string(),
             Value::Object(next_period),

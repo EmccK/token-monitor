@@ -7867,7 +7867,7 @@ fn apply_catalog_project_to_row(
                 Value::String(project_label.clone()),
             );
         } else {
-            row.remove("projectLabel");
+            row.shift_remove("projectLabel");
         }
         state
             .catalog_project_owned_keys
@@ -7877,8 +7877,8 @@ fn apply_catalog_project_to_row(
         return;
     }
     if owned && answer.catalog_project_resolved {
-        row.remove("projectId");
-        row.remove("projectLabel");
+        row.shift_remove("projectId");
+        row.shift_remove("projectLabel");
         catalog_project_entries_mut(&mut state.catalog_projects, period_name).remove(key);
         return;
     }
@@ -7910,7 +7910,7 @@ fn apply_catalog_project_to_row(
         if let Some(label) = label {
             row.insert(String::from("projectLabel"), Value::String(label));
         } else {
-            row.remove("projectLabel");
+            row.shift_remove("projectLabel");
         }
         state
             .catalog_project_owned_keys
@@ -8378,7 +8378,7 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
                 if let Some(ended) = answer.turn_ended {
                     row.insert(String::from("turnEnded"), Value::Bool(ended));
                 } else {
-                    row.remove("turnEnded");
+                    row.shift_remove("turnEnded");
                 }
             } else if let Some(ended) = answer.turn_ended {
                 row.entry(String::from("turnEnded"))
@@ -8401,7 +8401,7 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
                         Value::String(canonical_title(native)),
                     );
                 } else {
-                    row.remove("title");
+                    row.shift_remove("title");
                 }
                 continue;
             }
@@ -13410,7 +13410,7 @@ mod tests {
             true,
             &mut cache,
         );
-        let today = periods.remove("today").unwrap();
+        let today = periods.shift_remove("today").unwrap();
         assert_eq!(today["sessions"]["cursor:s1"]["title"], "Watch title");
         let (titles, sources) = state.ledger_values();
         assert!(
@@ -14716,7 +14716,7 @@ mod tests {
                 windows_file_urls: false,
             },
         );
-        periods.remove("today").unwrap()
+        periods.shift_remove("today").unwrap()
     }
 
     #[test]
@@ -15271,7 +15271,7 @@ mod tests {
             cache,
             devin_project_context(root, resolve_projects),
         );
-        periods.remove("today").unwrap()
+        periods.shift_remove("today").unwrap()
     }
 
     #[test]
@@ -15970,7 +15970,7 @@ mod tests {
             cache,
             zcode_project_context(root),
         );
-        periods.remove("today").unwrap()
+        periods.shift_remove("today").unwrap()
     }
 
     fn apply_zcode_rows(
@@ -17413,7 +17413,7 @@ mod tests {
             &mut SessionTitleCache::default(),
             grok_test_project_context(root, true),
         );
-        periods.remove("today").unwrap()
+        periods.shift_remove("today").unwrap()
     }
 
     #[test]
@@ -18229,7 +18229,7 @@ mod tests {
                 windows_file_urls: false,
             },
         );
-        periods.remove("today").unwrap()
+        periods.shift_remove("today").unwrap()
     }
 
     #[test]

@@ -296,17 +296,17 @@ fn apply_catalog_projects_to_anchor(
                 {
                     target_object.insert(String::from("projectId"), project_id.clone());
                 } else {
-                    target_object.remove("projectId");
+                    target_object.shift_remove("projectId");
                 }
                 if let Some(label) = current_session.and_then(|session| session.get("projectLabel"))
                 {
                     target_object.insert(String::from("projectLabel"), label.clone());
                 } else {
-                    target_object.remove("projectLabel");
+                    target_object.shift_remove("projectLabel");
                 }
             } else if !json_truthy(catalog_project_value(catalog_projects, period_name, &key)) {
-                target_object.remove("projectId");
-                target_object.remove("projectLabel");
+                target_object.shift_remove("projectId");
+                target_object.shift_remove("projectLabel");
             }
         }
     }
@@ -898,7 +898,7 @@ fn apply_title_ledger_to_anchor(
             if let Some(title) = fallback {
                 row.insert(String::from("title"), Value::String(title));
             } else {
-                row.remove("title");
+                row.shift_remove("title");
             }
         }
     }
@@ -4402,10 +4402,10 @@ else:
                     .and_then(|sessions| sessions.get_mut("claude:child-native"))
                     .and_then(Value::as_object_mut)
                 {
-                    row.remove("t3ThreadId");
-                    row.remove("parentSessionId");
-                    row.remove("parentClient");
-                    row.remove("t3ParentLink");
+                    row.shift_remove("t3ThreadId");
+                    row.shift_remove("parentSessionId");
+                    row.shift_remove("parentClient");
+                    row.shift_remove("t3ParentLink");
                 }
             }
         }

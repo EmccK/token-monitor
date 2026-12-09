@@ -12,12 +12,11 @@
 ### Node-vs-Rust 对照 harness 现状
 
 - harness 基础设施在 `rust/agent/tests/harness_once_dryrun.rs` + `tests/harness/mod.rs`：同一夹具 HOME 跑 `node src/agent/agent.js --once --dry-run` 与 Rust binary，归一化墙钟/observedAt/updatedAt 等动态字段后按 `$` 路径报告 diff。使用真实 tokscale 二进制，不伪造扫描结果。
-- 首个矩阵项 `once_dry_run_summary_matches_node` 当前 `#[ignore]`（差距驱动工具），用 `cargo test --test harness_once_dryrun -- --ignored` 显式跑。
+- 首个矩阵项 `once_dry_run_summary_matches_node` 已转绿并纳入常驻测试。
 - 已关闭差距：`dailySessionPeriods` 误发布（`dailySessionSyncEnabled` 常量翻转；widget-only 证据：仅 `src/electron/main.js:940` 与 `runtimeConfig.js:48/130` 设置，agent.js usageOptions 不含此项，collector.js:1867 门控 `=== true`）。
 - 已关闭差距（第二批）：`nativeRangeDays` 缺失（根因：transform 层错误剥离——JS 只有 syncPayload 在 wire 边界剥离，usageTransform.js:134 是 widget 路径；修复为 transform 保留、upload.rs 维持 wire 剥离）；`limits` 缺失（根因：config_from_agent 在 disabled 时返回 None——JS 构造函数末尾无条件 rebuildSnapshot() 发布 stamped 空形状 `{updatedAt, refreshMs, providers: []}`，实证 node 实验确认；修复为 enabled=false 也建 runtime）。
-- 仍开放的差距：
-  1. 顶层 key 顺序残留：collect.rs 组装顺序已按 JS collector.js 对象字面量重排（clientStatus/wslStatus 前移、history/clientHealth 移到 nativeRangeDays 之后），但 harness 显示 clientHealth 仍出现在 today 之前——根因怀疑在 transform 链（materialize_activity/apply_session_day_archive/apply_project_rollups 之一重建顶层对象改变了 key 位置），尚未定位。**JS 权威顺序**（dry-run 实证）：deviceId, hostname, platform, deviceKind, osName, osVersion, updatedAt, agentVersion, agentRuntime, projectsEnabled, trackedClients, clientStatus, wslStatus, periodWindows, historyAvailable, today, month, allTime, nativeRanges, nativeRangeWindows, nativeRangeDays, history, clientHealth, limits。JS 证据：collector.js 字面量 clientStatus→wslStatus→periodWindows→historyAvailable→(sessionUsageArchiveFullScan)→today/month/allTime→snapshot 展开→nativeRangeDays；history 在 collector.js:1955/1983 后赋值、clientHealth 在 :1998 后赋值；transform 链 applySessionUsageArchive 只 clone 不重排；limits 由 deviceState recordFrom 最后追加。
-  2. session 行 key 顺序：JS title/sessionKind/models/modelCosts 先于 modelTokenComponents/providers；Rust 相反（usage-rs 或 scan normalization 的解码器输出顺序，未审计）。
+- 已关闭差距（第三批）：顶层 key 顺序残留与 session 行 key 顺序——**共同根因是 serde_json `Map::remove` 的 swap_remove 语义**（preserve_order 下 remove 把末尾键换进被删位置，已用最小 crate 实证）；JS `delete` 永不重排。两类证据链：(1) transform 链删除 `sessionUsageArchiveFullScan`（位置 15）把末尾的 clientHealth 换进 15；(2) native range 组合剥离行内 projectId/projectLabel 时把行尾的 modelTokenComponents/providers 换进 16/17，数值推演与观测完全一致。修复为 wire 路径全部改用 `shift_remove`（保序）：sessionarchiveruntime/devicestate/sessionactivity/collect/sessionpropagation/sessiontitles/sessionarchive/nativerange 共 60 处。`once_dry_run_summary_matches_node` 已转绿并解除 ignore，成为常驻回归闸门。collect.rs 中剩余 `.remove` 均为临时 map 解构（derived/title_periods/fresh_partitions），与 key 序无关，已审计；其余模块（limits*、codexlocalusage、watchruntime 等）的 `.remove` 多为内部状态 HashMap，全面审计仍开放但优先级低。
+- 仍开放的差距：无（--once --dry-run 矩阵项字节级一致，动态字段按白名单归一化）。
 - 覆盖矩阵待扩展：`--once --hub`（假 hub sink）、continuous+watch、limits fixture、archive/history、title sync、错误路径。
 
 ## Z.ai account-slot 修复

@@ -100,7 +100,7 @@ fn merge_period_windows(next: &mut Map<String, Value>, previous: &Map<String, Va
 fn merge_usage_part(previous: Option<&Value>, incoming: Value) -> Result<Value, String> {
     let mut next = sanitize_usage_periods(incoming)?;
     if let Some(object) = next.as_object_mut() {
-        object.remove("limits");
+        object.shift_remove("limits");
     }
     let Some(previous) = previous else {
         return Ok(next);
@@ -148,7 +148,7 @@ fn record_from_parts(
         record.insert(key.clone(), value.clone());
     }
     if let Some(limits) = limits {
-        record.remove("limits");
+        record.shift_remove("limits");
         record.insert(String::from("limits"), limits.clone());
     }
     Value::Object(record)
