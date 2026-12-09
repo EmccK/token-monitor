@@ -634,7 +634,7 @@ fn directory_stat_fingerprint(dir: &Path) -> String {
     }
 }
 
-fn file_identity(metadata: &std::fs::Metadata) -> String {
+fn file_identity(_path: &Path, metadata: &std::fs::Metadata) -> String {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -642,12 +642,8 @@ fn file_identity(metadata: &std::fs::Metadata) -> String {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        format!(
-            "{}:{}",
-            metadata.volume_serial_number().unwrap_or_default(),
-            metadata.file_index().unwrap_or_default()
-        )
+        let (volume, index) = crate::fileidentity::volume_file_index(_path).unwrap_or((0, 0));
+        format!("{}:{}", volume, index)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -718,7 +714,7 @@ fn read_dsh_session_state_inner(
     let metadata = std::fs::metadata(file_path).ok()?;
     let size = metadata.len();
     let mtime_ms = metadata.modified().map(system_time_ms).unwrap_or(0.0);
-    let identity = file_identity(&metadata);
+    let identity = file_identity(file_path, &metadata);
     if let Some(previous) = previous
         && size == previous.size
         && mtime_ms == previous.mtime_ms

@@ -542,6 +542,13 @@ js.rs 的 `number_to_string` 也是完整 ECMAScript Number::toString 实现（k
 - **jssemantics 修复（影响面注意）**：local_midnight_ms 对 lenient 解析产生的越界年份（`year as i16` 截断后）和非法 month/day 直接 jiff panic——已加前置校验返回 None。panic/环绕年份输出不可能存在于任何通过的语料（否则 diff 早就失败），故对依赖单元零回归（limitscore 765/765 复验）。lenient 玄学分歧（bare "0"→year2000、ISO 无时区 len-19、year-first 斜杠式、日溢出翻滚）仍在——fuzz-dates 探针 160/1492 分歧全在语料外，按既定 rabbit-hole 边界不深挖。
 - 数组 record 的变异：JS 数组接受字符串键但 JSON.stringify 只序列化索引——wire 上变异不可见，port 直接 no-op。
 
+## 对照 harness 第三轮发现(2026-12-09)
+
+- **anchor 持久化门控**:`--once`/`--dry-run` 时 JS `anchorPersistenceEnabled=false`,collector 不读也不写 `collector-anchor.json`。Rust 读取侧本已正确门控(continuous.rs),写入侧漏门控已修(collect.rs persist 调用点)。harness 持久化状态树对比(--once --hub 矩阵项新增)立即暴露此差距。
+- **持久化状态树对比已接入**:harness `diff_state_trees` 对比两 agent 私有 shared dir——文件列表、sqlite 逻辑转储(schema 空白归一+行值)、json 语义。sqlite TEXT 列内嵌 JSON 会解析后归一化以触及内嵌时间戳。
+- **已知开放 parity 微差距**:sqlite 归档 entry payload 内部 `promptCache`/`latestModel` 键序——JS 输出 promptCache 在前,Rust 相反。机制指向 usage-rs 解码器/merge 层构造顺序,未根修;该顺序不跨越 wire(wire 对比全严格且绿),故 sqlite 转储对比用 lenient 模式(值/结构严格、键序豁免),wire 层保持全严格。后续修复后应切回严格模式。
+- **Windows 交叉编译环境陷阱**:宿主 PATH 中 Homebrew rust 抢占 rustup shim,`rustup run` 不前置 toolchain bin——必须显式 `PATH=<toolchain>/bin:$PATH`。`metadata.volume_serial_number()`/`file_index()` 系 nightly-only(`windows_by_handle`),已用 windows-sys `GetFileInformationByHandle` 稳定实现替代(fileidentity.rs),调用方签名统一加 path 参数。
+
 ## 跨平台构建(ADR-012,2026-11-27 实证命令序列)
 
 宿主 macOS arm64 + docker。debian 容器 `wangkai9799/rustify-ci:rust1-bookworm-node22`(任意带 rustup 的 debian 镜像均可)。源码副本必须排除 target;若复制整个 rust 目录,fixedrangesync-rs/fixedrangeuploads-rs 的压缩语料约 12MB 属正常(仅构建 app 时可排除 `*-rs/cases.jsonl*` 与 `*-rs/inputs.jsonl*`)。**容器是临时的,构建与取证必须在同一容器会话内完成**(产物拷出到挂载目录)。

@@ -20,7 +20,7 @@ fn native_identity_cache() -> &'static std::sync::Mutex<HashMap<PathBuf, NativeI
 }
 
 #[cfg(unix)]
-fn native_identity_fingerprint(metadata: &std::fs::Metadata) -> String {
+fn native_identity_fingerprint(_path: &Path, metadata: &std::fs::Metadata) -> String {
     use std::os::unix::fs::MetadataExt;
     format!(
         "{}:{}:{}:{}:{}:{}:{}",
@@ -35,25 +35,19 @@ fn native_identity_fingerprint(metadata: &std::fs::Metadata) -> String {
 }
 
 #[cfg(windows)]
-fn native_identity_fingerprint(metadata: &std::fs::Metadata) -> String {
-    use std::os::windows::fs::MetadataExt;
+fn native_identity_fingerprint(path: &Path, metadata: &std::fs::Metadata) -> String {
     let modified = metadata
         .modified()
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    format!(
-        "{}:{}:{}:{}",
-        metadata.volume_serial_number().unwrap_or(0),
-        metadata.file_index().unwrap_or(0),
-        metadata.len(),
-        modified
-    )
+    let (volume, index) = crate::fileidentity::volume_file_index(path).unwrap_or((0, 0));
+    format!("{}:{}:{}:{}", volume, index, metadata.len(), modified)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn native_identity_fingerprint(metadata: &std::fs::Metadata) -> String {
+fn native_identity_fingerprint(_path: &Path, metadata: &std::fs::Metadata) -> String {
     let modified = metadata
         .modified()
         .ok()
@@ -281,7 +275,7 @@ pub fn native_id_for_file(path: &Path) -> String {
     let Some(metadata) = metadata.filter(|metadata| metadata.is_file()) else {
         return String::new();
     };
-    let fingerprint = native_identity_fingerprint(&metadata);
+    let fingerprint = native_identity_fingerprint(path, &metadata);
     if let Some(cached) = native_identity_cache()
         .lock()
         .expect("native identity cache mutex poisoned")

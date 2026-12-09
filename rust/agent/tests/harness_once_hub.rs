@@ -52,5 +52,11 @@ fn once_hub_request_sequence_matches_node() {
         fixture.cleanup();
         panic!("request sequence diff:\n{diffs}");
     }
+    let state_report = diff_state_trees(&fixture.shared_js, &fixture.shared_rs, run_start_ms);
+    if !state_report.is_clean() {
+        let diffs = state_report.render();
+        fixture.cleanup();
+        panic!("persistent state tree diff:\n{diffs}");
+    }
     fixture.cleanup();
 }

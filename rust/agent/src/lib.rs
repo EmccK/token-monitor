@@ -89,6 +89,7 @@ pub mod deviceruntime;
 pub mod devicestate;
 pub mod dotenv;
 pub mod dshsession;
+pub mod fileidentity;
 pub mod hostmeta;
 pub mod limitsburn;
 pub mod limitsdriver;

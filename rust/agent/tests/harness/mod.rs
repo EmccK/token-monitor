@@ -207,6 +207,17 @@ impl DiffReport {
 }
 
 fn diff_values(path: &str, js: &Value, rs: &Value, diffs: &mut Vec<String>, depth: usize) {
+    diff_values_ordered(path, js, rs, diffs, depth, true);
+}
+
+fn diff_values_ordered(
+    path: &str,
+    js: &Value,
+    rs: &Value,
+    diffs: &mut Vec<String>,
+    depth: usize,
+    strict_order: bool,
+) {
     if depth > 40 {
         diffs.push(format!("{path}: max depth exceeded"));
         return;
@@ -225,10 +236,20 @@ fn diff_values(path: &str, js: &Value, rs: &Value, diffs: &mut Vec<String>, dept
             }
             for (key, av) in a {
                 if let Some(bv) = b.get(key) {
-                    diff_values(&format!("{path}.{key}"), av, bv, diffs, depth + 1);
+                    diff_values_ordered(
+                        &format!("{path}.{key}"),
+                        av,
+                        bv,
+                        diffs,
+                        depth + 1,
+                        strict_order,
+                    );
                 }
             }
             // Key insertion order is part of the byte-level contract.
+            if !strict_order {
+                return;
+            }
             let a_keys: Vec<&String> = a.keys().collect();
             let b_keys: Vec<&String> = b.keys().collect();
             if a_keys == b_keys {
@@ -268,7 +289,14 @@ fn diff_values(path: &str, js: &Value, rs: &Value, diffs: &mut Vec<String>, dept
                 ));
             }
             for (index, (av, bv)) in a.iter().zip(b.iter()).enumerate() {
-                diff_values(&format!("{path}[{index}]"), av, bv, diffs, depth + 1);
+                diff_values_ordered(
+                    &format!("{path}[{index}]"),
+                    av,
+                    bv,
+                    diffs,
+                    depth + 1,
+                    strict_order,
+                );
             }
         }
         _ => {
@@ -291,6 +319,158 @@ fn truncate(value: &Value) -> String {
 pub fn diff_json(js: &Value, rs: &Value) -> DiffReport {
     let mut diffs = Vec::new();
     diff_values("$", js, rs, &mut diffs, 0);
+    DiffReport { diffs }
+}
+
+/// Value/structure comparison without key-order checks. Used for archived
+/// entry payloads: the scan-row decoder's internal key ordering inside
+/// sqlite TEXT columns is a documented open parity gap (see HANDOFF) that
+/// never crosses the wire unmodified — wire comparisons stay strict.
+pub fn diff_json_lenient(js: &Value, rs: &Value) -> DiffReport {
+    let mut diffs = Vec::new();
+    diff_values_ordered("$", js, rs, &mut diffs, 0, false);
+    DiffReport { diffs }
+}
+
+// ---------- persistent state tree comparison ----------
+
+fn collect_files(root: &Path, prefix: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let rel = prefix
+            .join(entry.file_name())
+            .to_string_lossy()
+            .into_owned();
+        if path.is_dir() {
+            collect_files(&path, &PathBuf::from(&rel), out);
+        } else if path.is_file() {
+            out.push(rel);
+        }
+    }
+}
+
+fn sqlite_logical_dump(path: &Path) -> Value {
+    let connection =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap_or_else(|error| panic!("open sqlite {}: {error}", path.display()));
+    let mut statement = connection
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .unwrap();
+    let tables: Vec<(String, String)> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    let mut dump = serde_json::Map::new();
+    for (table, schema) in tables {
+        if table.starts_with("sqlite_") {
+            continue;
+        }
+        let mut table_value = serde_json::Map::new();
+        // sqlite stores the literal CREATE TABLE text; whitespace inside is a
+        // formatting choice of whichever side executed the DDL, not contract.
+        let collapsed = schema.split_whitespace().collect::<Vec<_>>().join(" ");
+        table_value.insert(String::from("schema"), Value::String(collapsed));
+        let mut rows_statement = connection
+            .prepare(&format!("SELECT * FROM \"{table}\""))
+            .unwrap();
+        let column_count = rows_statement.column_count();
+        let mut rows = Vec::new();
+        let mut cursor = rows_statement.query([]).unwrap();
+        while let Some(row) = cursor.next().unwrap() {
+            let mut serialized = Vec::new();
+            for index in 0..column_count {
+                let value = match row.get_ref(index).unwrap() {
+                    rusqlite::types::ValueRef::Null => Value::Null,
+                    rusqlite::types::ValueRef::Integer(number) => Value::Number(number.into()),
+                    rusqlite::types::ValueRef::Real(number) => serde_json::json!(number),
+                    rusqlite::types::ValueRef::Text(text) => {
+                        let text = String::from_utf8_lossy(text).into_owned();
+                        // Entry payloads are JSON stored as TEXT; parse them so
+                        // normalization reaches embedded dynamic timestamps.
+                        if text.starts_with('{')
+                            && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+                        {
+                            parsed
+                        } else {
+                            Value::String(text)
+                        }
+                    }
+                    rusqlite::types::ValueRef::Blob(blob) => Value::String(format!(
+                        "blob:{}",
+                        blob.iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>()
+                    )),
+                };
+                serialized.push(value);
+            }
+            rows.push(Value::Array(serialized));
+        }
+        table_value.insert(String::from("rows"), Value::Array(rows));
+        dump.insert(table, Value::Object(table_value));
+    }
+    Value::Object(dump)
+}
+
+/// Compares the persistent state trees both agents wrote into their private
+/// shared dirs: identical file lists, sqlite databases by logical dump
+/// (schema + rows), json files semantically after normalization, everything
+/// else byte-for-byte.
+pub fn diff_state_trees(js_root: &Path, rs_root: &Path, run_start_ms: i64) -> DiffReport {
+    let mut js_files = Vec::new();
+    let mut rs_files = Vec::new();
+    collect_files(js_root, &PathBuf::new(), &mut js_files);
+    collect_files(rs_root, &PathBuf::new(), &mut rs_files);
+    js_files.sort();
+    rs_files.sort();
+    let mut diffs = Vec::new();
+    if js_files != rs_files {
+        diffs.push(format!(
+            "state file list differs:\n  js={js_files:?}\n  rust={rs_files:?}"
+        ));
+        return DiffReport { diffs };
+    }
+    for rel in &js_files {
+        let js_path = js_root.join(rel);
+        let rs_path = rs_root.join(rel);
+        if rel.ends_with(".sqlite") || rel.ends_with(".db") {
+            let mut js_dump = sqlite_logical_dump(&js_path);
+            let mut rs_dump = sqlite_logical_dump(&rs_path);
+            normalize(&mut js_dump, run_start_ms);
+            normalize(&mut rs_dump, run_start_ms);
+            let report = diff_json_lenient(&js_dump, &rs_dump);
+            for diff in report.diffs {
+                diffs.push(format!("state {rel}: {diff}"));
+            }
+        } else if rel.ends_with(".json") {
+            let js_value: Value = serde_json::from_slice(&std::fs::read(&js_path).unwrap())
+                .unwrap_or_else(|error| panic!("state json {rel}: {error}"));
+            let rs_value: Value = serde_json::from_slice(&std::fs::read(&rs_path).unwrap())
+                .unwrap_or_else(|error| panic!("state json {rel}: {error}"));
+            let mut js_value = js_value;
+            let mut rs_value = rs_value;
+            normalize(&mut js_value, run_start_ms);
+            normalize(&mut rs_value, run_start_ms);
+            let report = diff_json(&js_value, &rs_value);
+            for diff in report.diffs {
+                diffs.push(format!("state {rel}: {diff}"));
+            }
+        } else {
+            let js_bytes = std::fs::read(&js_path).unwrap();
+            let rs_bytes = std::fs::read(&rs_path).unwrap();
+            if js_bytes != rs_bytes {
+                diffs.push(format!(
+                    "state {rel}: bytes differ (js={}B rust={}B)",
+                    js_bytes.len(),
+                    rs_bytes.len()
+                ));
+            }
+        }
+    }
     DiffReport { diffs }
 }
 

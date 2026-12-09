@@ -2263,14 +2263,19 @@ async fn collect_usage_once_with_command(
     let finalized = Value::Object(summary);
     if let Some(mut anchor) = committed_anchor {
         anchor.catalog_projects = propagation_metadata.catalog_projects.clone();
-        if let Err(error) = persist_usage_anchor(
-            data_dir,
-            &anchor,
-            &clients,
-            &config.all_time_since,
-            config.projects_enabled,
-            &tick_pricing_revision,
-        ) {
+        // agent.js anchorPersistenceEnabled: !once && !dryRun — collector.js
+        // persistAnchor returns early when persistence is disabled.
+        if !config.once
+            && !config.dry_run
+            && let Err(error) = persist_usage_anchor(
+                data_dir,
+                &anchor,
+                &clients,
+                &config.all_time_since,
+                config.projects_enabled,
+                &tick_pricing_revision,
+            )
+        {
             eprintln!("collector anchor write failed: {error}");
         }
         state
