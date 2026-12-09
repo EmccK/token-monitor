@@ -78,10 +78,10 @@
 | `src/shared/hubDelta.js` | 119 | `upload.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/hubProtocol.js` | 277 | `hub-protocol-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/limits/accountScope.js` | 78 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless scope/previous/removal 语义已覆盖；generic account-slot fetcher 自身仍单独列为 partial。 |
-| `src/shared/limits/accountSlotFetcher.js` | 356 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | account-slot fetch seam 存在；runtime-state/alias retirement/onAccountSlotResolved 全量语义未完整。 |
-| `src/shared/limits/accountSlots.js` | 124 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | 声明解析已覆盖已接 provider；通用 slot runtime-state/alias retirement 未完整。 |
+| `src/shared/limits/accountSlotFetcher.js` | 356 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | zai/factory/hark/manus/cline 的 headless discovery fan-out、runtime-state 与 retirement 已落地；跨 provider 抽象、owner slots 与 multiAccountProviders 边缘未完整。 |
+| `src/shared/limits/accountSlots.js` | 124 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | 声明解析已覆盖已接 provider；configured slots/ambient metadata 非 headless 输入，跨 provider 抽象与 multiAccountProviders 边缘未完整。 |
 | `src/shared/limits/accounts.js` | 302 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | credential 声明/优先级在已接 provider 中落地；统一 catalog 完成前仍 partial。 |
-| `src/shared/limits/ambientAccounts.js` | 53 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | ambient discovery 已覆盖已接 provider；通用 account discovery seam 未完全抽象。 |
+| `src/shared/limits/ambientAccounts.js` | 53 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | ambient discovery 已覆盖已接 provider；通用 discovery 抽象与 multiAccountProviders 边缘未完整。 |
 | `src/shared/limits/burnRate.js` | 253 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/limits/collector.js` | 382 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/limits/core.js` | 807 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
@@ -273,9 +273,9 @@
 | `src/shared/providers/workbuddy/limits.js` | 631 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/workbuddy/sessionContext.js` | 106 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/workbuddy/sessionMetadata.js` | 50 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/providers/zai/account.js` | 101 | `limitsproviders.rs` | partial | 主 lane 已接；通用 account-slot runtime-state/alias retirement/onAccountSlotResolved 面未完全关闭。 |
-| `src/shared/providers/zai/limits.js` | 872 | `limitsproviders.rs` | partial | 主 lane 已接；通用 account-slot runtime-state/alias retirement/onAccountSlotResolved 面未完全关闭。 |
-| `src/shared/providers/zai/zcodeDiscovery.js` | 358 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | partial | 主 lane 已接；通用 account-slot runtime-state/alias retirement/onAccountSlotResolved 面未完全关闭。 |
+| `src/shared/providers/zai/account.js` | 101 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/zai/limits.js` | 872 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/zai/zcodeDiscovery.js` | 358 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/zaiteam/account.js` | 89 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/zaiteam/limits.js` | 127 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/zcode/sessionMetadata.js` | 154 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |

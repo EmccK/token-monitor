@@ -190,6 +190,15 @@ async fn fetch_rows(
     (rows, reports)
 }
 
+fn rows_key_for_test(secret: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update("zai".as_bytes());
+    digest.update([0]);
+    digest.update(secret.as_bytes());
+    digest.update([0]);
+    format!("sha256:{:x}", digest.finalize())
+}
+
 fn quota_body() -> &'static str {
     r#"{"code":200,"data":{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"usage":1000,"currentValue":120,"remaining":850,"percentage":12.5,"nextResetTime":"2026-07-07T18:00:00Z"},{"type":"TOKENS_LIMIT","unit":6,"number":1,"usage":2000,"currentValue":250,"remaining":1500,"percentage":25,"nextResetTime":1786668792998},{"type":"TIME_LIMIT","unit":5,"number":1,"usage":4000,"currentValue":2,"remaining":3998,"percentage":1}],"planName":"glm_coding"},"success":true}"#
 }
@@ -400,7 +409,7 @@ async fn zai_cancelled_probe_does_not_network_and_reports_unavailable() {
     let ProbeOutcome::Rows(rows) = outcome else {
         panic!("rows")
     };
-    assert_eq!(rows[0]["status"], json!("unavailable"));
+    assert!(rows.is_empty());
     assert_eq!(fixture.requests.lock().unwrap().len(), 0);
 }
 
@@ -692,4 +701,178 @@ async fn zai_runtime_publishes_row_and_never_leaks_secret() {
     let wire = snapshot.to_string();
     assert!(!wire.contains("zai-secret"));
     handle.stop();
+}
+
+#[tokio::test]
+async fn zai_complete_pass_retires_previous_rows_and_scoped_pass_does_not() {
+    let home = temp_dir();
+    let fixture = start_fixture(success_route);
+    let registry = zai_registry(env_with_key(&home, "zai-secret"), endpoints(&fixture));
+    let key = rows_key_for_test("zai-secret");
+    let previous = json!({"previousLimits":{"providers":[
+        {"provider":"zai","accountKey":key,"status":"ok","windows":[{"kind":"session"}]},
+        {"provider":"zai","accountKey":"sha256:gone","status":"ok","windows":[{"kind":"session"}]}
+    ]}});
+    let (rows, _) = fetch_rows(&registry, previous).await;
+    assert!(
+        rows.iter()
+            .any(|row| row["accountKey"] == json!(key) && row.get("removed") != Some(&json!(true)))
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["accountKey"] == json!("sha256:gone") && row["removed"] == json!(true))
+    );
+
+    let scoped = json!({"limitRefreshScope":{"provider":"zai","accountKey":key},"previousLimits":{"providers":[
+        {"provider":"zai","accountKey":key,"status":"ok","windows":[{"kind":"session"}]},
+        {"provider":"zai","accountKey":"sha256:gone","status":"ok","windows":[{"kind":"session"}]}
+    ]}});
+    let (scoped_rows, _) = fetch_rows(&registry, scoped).await;
+    assert!(
+        !scoped_rows
+            .iter()
+            .any(|row| row.get("removed") == Some(&json!(true)))
+    );
+}
+
+#[tokio::test]
+async fn zai_distinct_environment_and_discovery_answer_as_serial_account_lanes() {
+    let home = temp_dir();
+    write_zcode_coding_install(&home);
+    let fixture = start_fixture(|path| {
+        if path == "/api/monitor/usage/quota/limit" {
+            (200, r#"{"code":200,"data":{"planName":"GLM Coding Pro","limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":10}]}}"#.into(), None)
+        } else if path == "/api/biz/subscription/list" {
+            (200, r#"{"code":200,"data":[]}"#.into(), None)
+        } else if path == "/api/biz/account/query-customer-account-report" {
+            (
+                200,
+                r#"{"code":200,"data":{"availableBalance":"2","totalSpendAmount":"2"}}"#.into(),
+                None,
+            )
+        } else {
+            (404, "{}".into(), None)
+        }
+    });
+    let registry = zai_registry(env_with_key(&home, "console-key"), endpoints(&fixture));
+    let (rows, _) = fetch_rows(&registry, json!({})).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["sourceDetail"], json!("app"));
+    assert_eq!(rows[0]["source"], json!("oauth"));
+    assert_eq!(rows[0]["windows"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        rows[0]["accountKey"],
+        json!(rows_key_for_test("coding-mirror"))
+    );
+    assert_eq!(rows[1]["sourceDetail"], json!(""));
+    assert_eq!(rows[1]["source"], json!("api"));
+    assert_eq!(rows[1]["windows"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        rows[1]["accountKey"],
+        json!(rows_key_for_test("console-key"))
+    );
+    assert!(rows.iter().all(|row| row["status"] == json!("ok")));
+    let requests = fixture.requests.lock().unwrap();
+    let mirror_quota = requests
+        .iter()
+        .filter(|request| {
+            request.path == "/api/monitor/usage/quota/limit"
+                && request.headers.get("authorization")
+                    == Some(&String::from("Bearer coding-mirror"))
+        })
+        .count();
+    let console_quota = requests
+        .iter()
+        .filter(|request| {
+            request.path == "/api/monitor/usage/quota/limit"
+                && request.headers.get("authorization") == Some(&String::from("Bearer console-key"))
+        })
+        .count();
+    assert_eq!(
+        mirror_quota, 1,
+        "accountSlotSaved keeps the ZCode plan lane out of the environment row"
+    );
+    assert_eq!(console_quota, 1);
+}
+
+#[tokio::test]
+async fn zai_matching_environment_credential_combines_into_one_app_row() {
+    let home = temp_dir();
+    write_zcode_coding_install(&home);
+    let fixture = start_fixture(|path| {
+        if path == "/api/monitor/usage/quota/limit" {
+            (200, r#"{"code":200,"data":{"planName":"GLM Coding Pro","limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":10}]}}"#.into(), None)
+        } else if path == "/api/biz/subscription/list" {
+            (200, r#"{"code":200,"data":[]}"#.into(), None)
+        } else if path == "/api/biz/account/query-customer-account-report" {
+            (
+                200,
+                r#"{"code":200,"data":{"availableBalance":"2","totalSpendAmount":"2"}}"#.into(),
+                None,
+            )
+        } else {
+            (404, "{}".into(), None)
+        }
+    });
+    let registry = zai_registry(env_with_key(&home, "coding-mirror"), endpoints(&fixture));
+    let (rows, _) = fetch_rows(&registry, json!({})).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["sourceDetail"], json!("app"));
+    assert_eq!(rows[0]["source"], json!("api"));
+    assert_eq!(rows[0]["windows"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        rows[0]["accountKey"],
+        json!(rows_key_for_test("coding-mirror"))
+    );
+    assert_eq!(rows[0]["status"], json!("ok"));
+    let requests = fixture.requests.lock().unwrap();
+    let quota = requests
+        .iter()
+        .filter(|request| request.path == "/api/monitor/usage/quota/limit")
+        .count();
+    assert_eq!(
+        quota, 1,
+        "the duplicate environment owner reuses the combined successful answer"
+    );
+}
+
+#[tokio::test]
+async fn zai_discovery_credential_failure_preserves_previous_app_rows() {
+    let home = temp_dir();
+    write_zcode_coding_install(&home);
+    let secret = "fixture-zcode-secret";
+    std::fs::write(
+        home.join(".zcode/v2/credentials.json"),
+        json!({"oauth:zai:user_info": zcode_encrypted(secret, r#"{"user_id":"user-1"}"#)})
+            .to_string(),
+    )
+    .unwrap();
+    let fixture = start_fixture(success_route);
+    let mut env = HashMap::from([
+        (String::from("HOME"), home.to_string_lossy().into_owned()),
+        (
+            String::from("TOKEN_MONITOR_SHARED_DIR"),
+            home.join("shared").to_string_lossy().into_owned(),
+        ),
+        (
+            String::from("ZCODE_CREDENTIAL_SECRET"),
+            String::from(secret),
+        ),
+    ]);
+    env.insert(String::from("ZAI_API_KEY"), String::new());
+    let registry = zai_registry(env, endpoints(&fixture));
+    let previous = json!({"previousLimits":{"providers":[
+        {"provider":"zai","accountKey":"sha256:app-held","sourceDetail":"app","status":"ok","windows":[{"kind":"daily"}]},
+        {"provider":"zai","accountKey":"sha256:manual-held","status":"ok","windows":[{"kind":"session"}]}
+    ]}});
+    let (rows, _) = fetch_rows(&registry, previous).await;
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row["accountKey"] == json!("sha256:app-held"))
+    );
+    assert!(rows.iter().any(
+        |row| row["accountKey"] == json!("sha256:manual-held") && row["removed"] == json!(true)
+    ));
+    assert_eq!(fixture.requests.lock().unwrap().len(), 0);
 }

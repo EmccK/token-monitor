@@ -27736,12 +27736,23 @@ pub fn zai_registry_with_timeout(
     // headless global fetch contract. That lane does not read proxy env and
     // follows redirects; createProbeFetch still observes Retry-After.
     let http = ProbeHttp::direct_follow_redirect();
+    let state = Arc::new(std::sync::Mutex::new(HashMap::<String, ZaiIdentity>::new()));
     let fetcher: LimitsFetcher = Arc::new(move |request, context| {
         let env = env.clone();
         let http = http.clone();
         let endpoints = endpoints.clone();
+        let state = state.clone();
         Box::pin(async move {
-            fetch_zai(request, context, env, http, endpoints, fetch_timeout_ms).await
+            fetch_zai(
+                request,
+                context,
+                env,
+                http,
+                endpoints,
+                fetch_timeout_ms,
+                state,
+            )
+            .await
         })
     });
     registry_from_fetchers(vec![("zai", fetcher)])
@@ -27765,10 +27776,31 @@ fn zai_region(config: &Value, env: &HashMap<String, String>) -> &'static str {
         .get("zaiApiRegion")
         .filter(|value| jssemantics::truthy(value))
         .map(jssemantics::string_convert)
-        .or_else(|| env.get("TOKEN_MONITOR_ZAI_API_REGION").cloned())
-        .or_else(|| env.get("ZAI_API_REGION").cloned())
-        .or_else(|| env.get("Z_AI_API_HOST").cloned())
-        .or_else(|| env.get("ZAI_API_HOST").cloned())
+        .or_else(|| {
+            env.get("TOKEN_MONITOR_ZAI_API_REGION")
+                .filter(|value| !value.is_empty())
+                .cloned()
+        })
+        .or_else(|| {
+            env.get("ZAI_API_REGION")
+                .filter(|value| !value.is_empty())
+                .cloned()
+        })
+        .or_else(|| {
+            env.get("Z_AI_API_REGION")
+                .filter(|value| !value.is_empty())
+                .cloned()
+        })
+        .or_else(|| {
+            env.get("Z_AI_API_HOST")
+                .filter(|value| !value.is_empty())
+                .cloned()
+        })
+        .or_else(|| {
+            env.get("ZAI_API_HOST")
+                .filter(|value| !value.is_empty())
+                .cloned()
+        })
         .unwrap_or_default()
         .trim()
         .to_lowercase();
@@ -27815,6 +27847,18 @@ fn zcode_data_base(env: &HashMap<String, String>) -> std::path::PathBuf {
         })
         .or_else(|| {
             env.get("USERPROFILE")
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())
         })
@@ -29300,6 +29344,345 @@ async fn fetch_zai_core(
     )
 }
 
+#[derive(Clone, Default)]
+struct ZaiIdentity {
+    account_key: String,
+    aliases: Vec<String>,
+}
+
+#[derive(Clone)]
+struct ZaiAccount {
+    id: String,
+    values: Option<HashMap<String, String>>,
+    provisional: String,
+    account_key: String,
+    aliases: Vec<String>,
+    known: bool,
+    discovered: bool,
+    fingerprint: String,
+    discovery: Option<ZaiDiscovery>,
+}
+
+fn zai_values_fingerprint(values: &[(String, String)]) -> String {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|left, right| left.0.cmp(&right.0));
+    let serialized = serde_json::to_string(&sorted).unwrap_or_else(|_| String::from("[]"));
+    hash_key(&[&serialized])
+}
+
+fn zai_state_key(namespace: &str, fingerprint: &str) -> String {
+    format!("account-slot:zai:{namespace}:{fingerprint}")
+}
+
+fn zai_value_pairs(values: &HashMap<String, String>) -> Vec<(String, String)> {
+    values
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+fn zai_default_region_value(config: &Value) -> String {
+    config
+        .get("zaiApiRegion")
+        .filter(|value| jssemantics::truthy(value))
+        .map(jssemantics::string_convert)
+        .unwrap_or_else(|| String::from("global"))
+}
+
+fn zai_default_pairs(config: &Value, env: &HashMap<String, String>) -> Vec<(String, String)> {
+    let explicit_key = config.get("zaiApiKey");
+    let key = if explicit_key.is_some_and(jssemantics::truthy) {
+        explicit_key
+            .map(jssemantics::string_convert)
+            .unwrap_or_default()
+    } else {
+        zai_token(env, None).unwrap_or_default()
+    };
+    vec![
+        (String::from("zaiApiKey"), key),
+        (
+            String::from("zaiApiRegion"),
+            zai_default_region_value(config),
+        ),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn describe_zai_account(
+    id: String,
+    values: Option<HashMap<String, String>>,
+    stored_key: String,
+    fingerprint_values: Vec<(String, String)>,
+    state: &std::sync::Mutex<HashMap<String, ZaiIdentity>>,
+    previous_keys: &HashSet<String>,
+    discovered: bool,
+    discovery: Option<ZaiDiscovery>,
+) -> ZaiAccount {
+    let namespace = if values.is_some() {
+        format!("slot:{id}")
+    } else {
+        String::from("default")
+    };
+    let provisional = hash_key(&["zai", "account-slot", &namespace]);
+    let fingerprint = zai_values_fingerprint(&fingerprint_values);
+    let remembered = state
+        .lock()
+        .unwrap()
+        .get(&zai_state_key(&namespace, &fingerprint))
+        .cloned();
+    let (account_key, aliases, known) = if let Some(identity) = remembered {
+        (identity.account_key, identity.aliases, true)
+    } else if !stored_key.is_empty() {
+        (stored_key, Vec::new(), true)
+    } else if previous_keys.contains(&provisional) {
+        (provisional.clone(), Vec::new(), true)
+    } else {
+        (provisional.clone(), Vec::new(), false)
+    };
+    ZaiAccount {
+        id,
+        values,
+        provisional,
+        account_key,
+        aliases,
+        known,
+        discovered,
+        fingerprint,
+        discovery,
+    }
+}
+
+fn zai_accounts(
+    config: &Value,
+    env: &HashMap<String, String>,
+    discovery: Option<ZaiDiscovery>,
+    discovery_failed: bool,
+    state: &std::sync::Mutex<HashMap<String, ZaiIdentity>>,
+) -> (Vec<ZaiAccount>, bool) {
+    let previous_keys: HashSet<String> = config
+        .get("previousLimits")
+        .and_then(|limits| limits.get("providers"))
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| row.get("provider").and_then(Value::as_str) == Some("zai"))
+                .filter_map(|row| row.get("accountKey").and_then(Value::as_str))
+                .filter(|key| !key.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut accounts = Vec::new();
+    if let Some(discovery) = discovery {
+        let token = discovery
+            .credential
+            .as_ref()
+            .map(|credential| credential.token.clone())
+            .or_else(|| {
+                discovery
+                    .billing
+                    .as_ref()
+                    .map(|billing| billing.token.clone())
+            })
+            .unwrap_or_default();
+        if !token.is_empty() {
+            let region = if discovery.family == "bigmodel" {
+                "bigmodel-cn"
+            } else {
+                "global"
+            };
+            let values = HashMap::from([
+                (String::from("zaiApiKey"), token.clone()),
+                (String::from("zaiApiRegion"), String::from(region)),
+            ]);
+            let pairs = zai_value_pairs(&values);
+            let fingerprint = zai_values_fingerprint(&pairs);
+            accounts.push(describe_zai_account(
+                format!("discovered-{fingerprint}"),
+                Some(values),
+                hash_key(&["zai", &token]),
+                pairs,
+                state,
+                &previous_keys,
+                true,
+                Some(discovery),
+            ));
+        }
+    }
+    let default_pairs = zai_default_pairs(config, env);
+    if default_pairs
+        .iter()
+        .any(|(key, value)| key == "zaiApiKey" && !value.is_empty())
+    {
+        accounts.push(describe_zai_account(
+            String::from("environment"),
+            None,
+            String::new(),
+            default_pairs,
+            state,
+            &previous_keys,
+            false,
+            None,
+        ));
+    }
+    (accounts, discovery_failed)
+}
+
+fn zai_reports_key(row: &Value, key: &str) -> bool {
+    row.get("accountKey").and_then(Value::as_str) == Some(key)
+        || row
+            .get("accountKeyAliases")
+            .and_then(Value::as_array)
+            .is_some_and(|aliases| aliases.iter().any(|alias| alias.as_str() == Some(key)))
+}
+
+fn zai_scope_check(config: &Value, scope_key: &str) -> bool {
+    config
+        .get("previousLimits")
+        .and_then(|limits| limits.get("providers"))
+        .and_then(Value::as_array)
+        .is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row.get("provider").and_then(Value::as_str) == Some("zai")
+                    && zai_reports_key(row, scope_key)
+            })
+        })
+}
+
+fn zai_scoped_accounts(
+    accounts: Vec<ZaiAccount>,
+    scope_key: &str,
+    keyless: bool,
+) -> (Vec<ZaiAccount>, bool, bool) {
+    if let Some(index) = accounts
+        .iter()
+        .position(|account| account.provisional == scope_key)
+    {
+        return (vec![accounts[index].clone()], keyless, keyless);
+    }
+    if let Some(index) = accounts
+        .iter()
+        .position(|account| account.account_key == scope_key)
+    {
+        return (vec![accounts[index].clone()], keyless, false);
+    }
+    if let Some(index) = accounts
+        .iter()
+        .position(|account| account.aliases.iter().any(|alias| alias == scope_key))
+    {
+        return (vec![accounts[index].clone()], false, false);
+    }
+    (
+        accounts
+            .into_iter()
+            .filter(|account| account.values.is_none() && !account.known)
+            .collect(),
+        keyless,
+        false,
+    )
+}
+
+fn zai_slot_env(env: &HashMap<String, String>) -> HashMap<String, String> {
+    // HOME/USERPROFILE are not credential inputs here; they stand in for the
+    // os.homedir() fallback JS still uses after slot-env filtering.
+    [
+        "TOKEN_MONITOR_SHARED_DIR",
+        "APPDATA",
+        "XDG_CONFIG_HOME",
+        "HOME",
+        "USERPROFILE",
+    ]
+    .iter()
+    .filter_map(|key| {
+        env.get(*key)
+            .map(|value| (String::from(*key), value.clone()))
+    })
+    .collect()
+}
+
+fn zai_call_config(request_config: &Value, account: &ZaiAccount) -> Value {
+    let mut config = request_config.clone();
+    if let Some(values) = &account.values
+        && let Some(object) = config.as_object_mut()
+    {
+        for key in ["zaiApiKey", "zaiApiRegion"] {
+            object.insert(String::from(key), json!(""));
+        }
+        for (key, value) in values {
+            object.insert(key.clone(), json!(value));
+        }
+        object.remove("zaiAmbientAccounts");
+        object.remove("zaiAccountSlots");
+    }
+    config
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_zai_account(
+    account: &ZaiAccount,
+    request_config: &Value,
+    env: Arc<HashMap<String, String>>,
+    context: ProbeContext,
+    http: ProbeHttp,
+    endpoints: ZaiEndpoints,
+    timeout_ms: u64,
+) -> Value {
+    let call_config = zai_call_config(request_config, account);
+    if let Some(discovery) = account.discovery.clone() {
+        let default_pairs = zai_default_pairs(request_config, &env);
+        let account_pairs = account
+            .values
+            .as_ref()
+            .map(zai_value_pairs)
+            .unwrap_or_default();
+        let combined = discovery.kind == "coding-quota"
+            && zai_values_fingerprint(&account_pairs) == zai_values_fingerprint(&default_pairs);
+        let key = if combined {
+            account
+                .values
+                .as_ref()
+                .and_then(|values| values.get("zaiApiKey"))
+                .cloned()
+        } else {
+            None
+        };
+        return fetch_zai_core(
+            key,
+            Some(discovery),
+            false,
+            "app",
+            &call_config,
+            context,
+            Arc::new(zai_slot_env(&env)),
+            http,
+            endpoints,
+            timeout_ms,
+        )
+        .await;
+    }
+    let key = zai_token(
+        &env,
+        request_config.get("zaiApiKey").and_then(Value::as_str),
+    );
+    // The generic slot adapter marks every environment-account dispatch
+    // accountSlotSaved; zai uses that flag to keep the ZCode plan lane on the
+    // discovered account instead of duplicating it into the console-key row.
+    fetch_zai_core(
+        key,
+        None,
+        true,
+        "",
+        request_config,
+        context,
+        env,
+        http,
+        endpoints,
+        timeout_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn fetch_zai(
     request: DispatchRequest,
     context: ProbeContext,
@@ -29307,111 +29690,305 @@ async fn fetch_zai(
     http: ProbeHttp,
     endpoints: ZaiEndpoints,
     timeout_ms: u64,
+    state: Arc<std::sync::Mutex<HashMap<String, ZaiIdentity>>>,
 ) -> ProbeOutcome {
-    let explicit = request.config.get("zaiApiKey").and_then(Value::as_str);
-    let key = zai_token(&env, explicit);
+    let updated_at = crate::runtime::iso_from_ms(wall_now_ms() as i64);
     let discovery = discover_zcode(&env);
-    if discovery.credential.is_none() && discovery.billing.is_none() {
-        if key.is_none() {
-            // createAccountSlotFetcher publishes no row at all when zai has
-            // neither a default credential nor a discovered ZCode account.
-            return ProbeOutcome::Rows(Vec::new());
-        }
-        let row = fetch_zai_core(
-            key,
-            Some(discovery),
-            true,
-            "",
-            &request.config,
-            context,
-            env,
-            http,
-            endpoints,
-            timeout_ms,
-        )
-        .await;
-        return ProbeOutcome::Rows(vec![row]);
-    }
-    // ZCode's discovered account is a separate app-owned lane. When its coding
-    // key is exactly the console key on the same region, JS combines the lanes
-    // under that credential instead of querying quota twice.
-    let mirror_region = if discovery.family == "bigmodel" {
-        "bigmodel-cn"
+    let discovery_available = discovery.credential.is_some() || discovery.billing.is_some();
+    let discovery_failed = !discovery_available
+        && matches!(
+            discovery.reason.as_str(),
+            "billing_jwt_unavailable" | "coding_plan_key_missing"
+        );
+    let discovery = discovery_available.then_some(discovery);
+    let (accounts, discovery_failed) =
+        zai_accounts(&request.config, &env, discovery, discovery_failed, &state);
+    let scope = request.config.get("limitRefreshScope");
+    let requested_scope_key = scope
+        .filter(|scope| {
+            scope.get("provider").and_then(Value::as_str) == Some("zai")
+                && scope
+                    .get("accountKey")
+                    .and_then(Value::as_str)
+                    .is_some_and(|key| !key.is_empty())
+        })
+        .and_then(|scope| scope.get("accountKey"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let keyless =
+        !requested_scope_key.is_empty() && zai_scope_check(&request.config, &requested_scope_key);
+    let (accounts, scope_keyless, scope_filter_disabled) = if requested_scope_key.is_empty() {
+        (accounts, false, false)
     } else {
-        "global"
+        zai_scoped_accounts(accounts, &requested_scope_key, keyless)
     };
-    let configured_region = zai_region(&request.config, &env);
-    let discovered_token = discovery
-        .credential
-        .as_ref()
-        .map(|credential| credential.token.as_str())
-        .unwrap_or("");
-    let combined = discovery.kind == "coding-quota"
-        && key.as_deref() == Some(discovered_token)
-        && configured_region == mirror_region;
-    let discovered_key = if combined { key.clone() } else { None };
-    let discovered_future = fetch_zai_core(
-        discovered_key,
-        Some(discovery.clone()),
-        false,
-        "app",
-        &request.config,
-        clone_probe_context(&context),
-        env.clone(),
-        http.clone(),
-        endpoints.clone(),
-        timeout_ms,
-    );
-    if combined {
-        let row = discovered_future.await;
-        return ProbeOutcome::Rows(vec![row]);
-    }
-    if let Some(key) = key {
-        // accountSlotFetcher answers accounts serially. The environment lane
-        // also re-reads ZCode discovery for itself; only the discovered lane
-        // receives the already-resolved descriptor as an injected dependency.
-        let mut discovered_row = discovered_future.await;
-        let environment_row = fetch_zai_core(
-            Some(key),
-            None,
-            true,
-            "",
-            &request.config,
-            context,
-            env,
-            http,
-            endpoints,
-            timeout_ms,
-        )
-        .await;
-        let mut rows = Vec::new();
-        // Generic account dispatch keeps the first reading for one upstream
-        // key; equality is enough for the headless discovery/default pair.
-        if discovered_row.get("accountKey") == environment_row.get("accountKey")
-            && discovered_row
-                .get("accountKey")
-                .is_some_and(jssemantics::truthy)
-        {
-            if discovered_row.get("status") != Some(&json!("ok"))
-                && environment_row.get("status") == Some(&json!("ok"))
-            {
-                rows.push(environment_row);
-            } else {
-                rows.push(discovered_row);
-            }
-        } else {
-            if discovered_row
-                .get("accountKey")
-                .is_some_and(jssemantics::truthy)
-                || discovered_row.get("status") != Some(&json!("notConfigured"))
-            {
-                rows.push(std::mem::take(&mut discovered_row));
-            }
-            rows.push(environment_row);
+    let scope_key = if requested_scope_key.is_empty() {
+        String::new()
+    } else {
+        requested_scope_key.clone()
+    };
+
+    let mut answered: Vec<(ZaiAccount, Value, String, bool)> = Vec::new();
+    let mut successful: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut complete = true;
+    for account in &accounts {
+        if context.cancel.is_cancelled() {
+            complete = false;
+            break;
         }
-        return ProbeOutcome::Rows(rows);
+        let mut answers = if let Some(cached) = successful.get(&account.fingerprint) {
+            cached.clone()
+        } else {
+            vec![
+                fetch_zai_account(
+                    account,
+                    &request.config,
+                    env.clone(),
+                    clone_probe_context(&context),
+                    http.clone(),
+                    endpoints.clone(),
+                    timeout_ms,
+                )
+                .await,
+            ]
+        };
+        if !scope_key.is_empty() && !scope_filter_disabled {
+            answers.retain(|row| {
+                if row
+                    .get("accountKey")
+                    .and_then(Value::as_str)
+                    .is_some_and(|key| !key.is_empty())
+                {
+                    zai_reports_key(row, &scope_key)
+                } else {
+                    scope_keyless
+                }
+            });
+        }
+        if answers
+            .iter()
+            .any(|row| row.get("status").and_then(Value::as_str) == Some("ok"))
+        {
+            successful.insert(account.fingerprint.clone(), answers.clone());
+        }
+        if answers.is_empty() && !scope_key.is_empty() && !scope_keyless {
+            continue;
+        }
+        if answers.is_empty() {
+            answers.push(json!({
+                "provider":"zai",
+                "status":"unavailable",
+                "windows":[],
+                "updatedAt":updated_at
+            }));
+        }
+        for row in answers {
+            let account_key = if !scope_key.is_empty() {
+                scope_key.clone()
+            } else {
+                row.get("accountKey")
+                    .and_then(Value::as_str)
+                    .filter(|key| !key.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| account.account_key.clone())
+            };
+            let moved = account.known && account_key != account.account_key;
+            answered.push((account.clone(), row, account_key, moved));
+        }
     }
-    ProbeOutcome::Rows(vec![discovered_future.await])
+    if context.cancel.is_cancelled() {
+        complete = false;
+    }
+
+    let live: HashSet<String> = answered
+        .iter()
+        .map(|(_, _, account_key, _)| account_key.clone())
+        .collect();
+    let mut rows: Vec<Value> = Vec::new();
+    let mut emitted: HashMap<String, usize> = HashMap::new();
+    for (account, row, account_key, moved) in &answered {
+        let mut aliases = account.aliases.clone();
+        if *moved && !aliases.contains(&account.account_key) {
+            aliases.push(account.account_key.clone());
+        }
+        aliases = aliases
+            .into_iter()
+            .filter(|alias| !live.contains(alias))
+            .fold(Vec::new(), |mut out, alias| {
+                if !out.contains(&alias) {
+                    out.push(alias);
+                }
+                out
+            });
+        if aliases.len() > 8 {
+            aliases = aliases.split_off(aliases.len() - 8);
+        }
+        if scope_key.is_empty() && complete {
+            let namespace = if account.values.is_some() {
+                format!("slot:{}", account.id)
+            } else {
+                String::from("default")
+            };
+            let pairs = account
+                .values
+                .as_ref()
+                .map(zai_value_pairs)
+                .unwrap_or_else(|| zai_default_pairs(&request.config, &env));
+            state.lock().unwrap().insert(
+                zai_state_key(&namespace, &zai_values_fingerprint(&pairs)),
+                ZaiIdentity {
+                    account_key: account_key.clone(),
+                    aliases: aliases.clone(),
+                },
+            );
+        }
+        let mut emit = row.clone();
+        if let Some(object) = emit.as_object_mut() {
+            object.insert(String::from("accountKey"), json!(account_key));
+            object.remove("accountKeyAliases");
+            if !aliases.is_empty() {
+                object.insert(
+                    String::from("accountKeyAliases"),
+                    Value::Array(aliases.iter().map(|alias| json!(alias)).collect()),
+                );
+            }
+            if account.discovered {
+                object.insert(String::from("sourceDetail"), json!("app"));
+            }
+        }
+        emit = finish_zai_row(normalized_zai_row(emit));
+        if let Some(index) = emitted.get(account_key).copied().or_else(|| {
+            rows.iter().position(|existing| {
+                zai_reports_key(existing, account_key)
+                    || existing
+                        .get("accountKey")
+                        .and_then(Value::as_str)
+                        .is_some_and(|existing_key| zai_reports_key(&emit, existing_key))
+            })
+        }) {
+            let keep_new = rows[index].get("status").and_then(Value::as_str) != Some("ok")
+                && emit.get("status").and_then(Value::as_str) == Some("ok");
+            let (kept, dropped) = if keep_new {
+                (emit.clone(), rows[index].clone())
+            } else {
+                (rows[index].clone(), emit.clone())
+            };
+            let mut kept_aliases: Vec<String> = kept
+                .get("accountKeyAliases")
+                .and_then(Value::as_array)
+                .map(|aliases| {
+                    aliases
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(dropped_key) = dropped.get("accountKey").and_then(Value::as_str)
+                && dropped_key
+                    != kept
+                        .get("accountKey")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                && !kept_aliases.iter().any(|alias| alias == dropped_key)
+            {
+                kept_aliases.push(String::from(dropped_key));
+            }
+            if let Some(dropped_aliases) =
+                dropped.get("accountKeyAliases").and_then(Value::as_array)
+            {
+                for alias in dropped_aliases.iter().filter_map(Value::as_str) {
+                    if !kept_aliases.iter().any(|seen| seen == alias) {
+                        kept_aliases.push(String::from(alias));
+                    }
+                }
+            }
+            let kept_key = kept
+                .get("accountKey")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            kept_aliases.retain(|alias| alias != &kept_key);
+            if kept_aliases.len() > 8 {
+                kept_aliases = kept_aliases.split_off(kept_aliases.len() - 8);
+            }
+            let mut replacement = kept;
+            if let Some(object) = replacement.as_object_mut() {
+                object.remove("accountKeyAliases");
+                if !kept_aliases.is_empty() {
+                    object.insert(
+                        String::from("accountKeyAliases"),
+                        Value::Array(kept_aliases.iter().map(|alias| json!(alias)).collect()),
+                    );
+                }
+            }
+            rows[index] = finish_zai_row(normalized_zai_row(replacement));
+        } else {
+            emitted.insert(account_key.clone(), rows.len());
+            rows.push(emit);
+        }
+    }
+
+    if scope_key.is_empty() && complete {
+        let previous_rows: Vec<Value> = request
+            .config
+            .get("previousLimits")
+            .and_then(|limits| limits.get("providers"))
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter(|row| {
+                        row.get("provider").and_then(Value::as_str) == Some("zai")
+                            && row
+                                .get("accountKey")
+                                .and_then(Value::as_str)
+                                .is_some_and(|key| !key.is_empty())
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let emitted_keys: HashSet<String> = rows
+            .iter()
+            .filter_map(|row| row.get("accountKey").and_then(Value::as_str))
+            .map(String::from)
+            .collect();
+        let unresolved_discovery = answered.iter().any(|(account, row, account_key, _)| {
+            account.discovered
+                && row.get("status").and_then(Value::as_str) != Some("ok")
+                && !previous_rows.iter().any(|previous| {
+                    previous.get("accountKey").and_then(Value::as_str) == Some(account_key.as_str())
+                        && (previous.get("status").and_then(Value::as_str) == Some("ok")
+                            || previous
+                                .get("windows")
+                                .and_then(Value::as_array)
+                                .is_some_and(|windows| !windows.is_empty()))
+                })
+        });
+        for previous in previous_rows {
+            let Some(key) = previous.get("accountKey").and_then(Value::as_str) else {
+                continue;
+            };
+            let app_reading = previous.get("sourceDetail").and_then(Value::as_str) == Some("app");
+            if !emitted_keys.contains(key)
+                && !(app_reading && (discovery_failed || unresolved_discovery))
+            {
+                let mut removal = Map::new();
+                removal.insert(String::from("provider"), json!("zai"));
+                removal.insert(String::from("accountKey"), json!(key));
+                if let Some(region) = previous
+                    .get("region")
+                    .filter(|region| jssemantics::truthy(region))
+                {
+                    removal.insert(String::from("region"), region.clone());
+                }
+                removal.insert(String::from("removed"), json!(true));
+                rows.push(Value::Object(removal));
+            }
+        }
+    }
+    ProbeOutcome::Rows(rows)
 }
 
 // Headless port of src/shared/providers/alibaba/{limits,cli}.js.
