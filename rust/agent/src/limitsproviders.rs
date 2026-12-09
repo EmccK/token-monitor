@@ -11,6 +11,7 @@ use std::sync::Arc;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 use crate::limitsdriver::{
     LimitsFetcher, LimitsFetcherRegistry, ProbeContext, registry_from_fetchers, wall_now_ms,
@@ -186,6 +187,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
     let minimax = minimax_registry(env.clone(), MinimaxEndpoints::production());
     let typesafe = typesafe_registry(env.clone(), String::from(TYPESAFE_ORIGIN));
     let antigravity = antigravity_registry(env.clone());
+    let codex = codex_registry(env.clone());
     let cline = cline_registry(env, String::from(CLINE_API_BASE));
     Arc::new(move |provider| {
         openrouter(provider)
@@ -221,6 +223,7 @@ pub fn registry_from_env(env: HashMap<String, String>) -> LimitsFetcherRegistry 
             .or_else(|| minimax(provider))
             .or_else(|| typesafe(provider))
             .or_else(|| antigravity(provider))
+            .or_else(|| codex(provider))
     })
 }
 
@@ -38407,6 +38410,2061 @@ pub fn antigravity_registry(env: HashMap<String, String>) -> LimitsFetcherRegist
         Box::pin(async move { fetch_antigravity(&request, context, env, state).await })
     });
     registry_from_fetchers(vec![("antigravity", fetcher)])
+}
+
+const CODEX_CHATGPT_BASE_URL: &str = "https://chatgpt.com/backend-api";
+const CODEX_RPC_TIMEOUT_MS: u64 = 20_000;
+const CODEX_EMPTY_QUOTA_RETRY_DELAY_MS: u64 = 300;
+
+#[derive(Clone, Debug)]
+struct CodexFailure {
+    status: &'static str,
+    http_status: Option<u16>,
+    code: Option<&'static str>,
+    transport: bool,
+    try_next_command: bool,
+}
+
+impl CodexFailure {
+    fn new(status: &'static str) -> Self {
+        Self {
+            status,
+            http_status: None,
+            code: None,
+            transport: false,
+            try_next_command: false,
+        }
+    }
+
+    fn http(status: &'static str, http_status: u16) -> Self {
+        Self {
+            status,
+            http_status: Some(http_status),
+            code: None,
+            transport: false,
+            try_next_command: false,
+        }
+    }
+
+    fn transport() -> Self {
+        Self {
+            status: "unavailable",
+            http_status: None,
+            code: None,
+            transport: true,
+            try_next_command: true,
+        }
+    }
+}
+
+fn codex_home(env: &HashMap<String, String>) -> std::path::PathBuf {
+    if let Some(home) = env.get("CODEX_HOME").filter(|value| !value.is_empty()) {
+        return std::path::PathBuf::from(home);
+    }
+    if let Some(home) = env.get("HOME").filter(|value| !value.is_empty()) {
+        return std::path::Path::new(home).join(".codex");
+    }
+    std::path::PathBuf::from(".codex")
+}
+
+fn codex_auth_path(env: &HashMap<String, String>) -> std::path::PathBuf {
+    codex_home(env).join("auth.json")
+}
+
+fn codex_auth_tokens(auth: &Value) -> &Value {
+    match auth.get("tokens") {
+        Some(tokens) if jssemantics::truthy(tokens) => tokens,
+        _ => auth,
+    }
+}
+
+fn codex_truthy_string(values: &[Option<&Value>]) -> String {
+    values
+        .iter()
+        .flatten()
+        .find(|value| jssemantics::truthy(value))
+        .map(|value| jssemantics::string_convert(value))
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+fn codex_truthy_string_lower(values: &[Option<&Value>]) -> String {
+    codex_truthy_string(values).to_lowercase()
+}
+
+fn codex_access_token(auth: &Value) -> String {
+    let tokens = codex_auth_tokens(auth);
+    codex_truthy_string(&[
+        tokens.get("access_token"),
+        auth.get("access_token"),
+        tokens.get("accessToken"),
+        auth.get("accessToken"),
+    ])
+}
+
+fn codex_access_token_from_auth_file(auth: &Value) -> String {
+    let tokens = codex_auth_tokens(auth);
+    codex_truthy_string(&[tokens.get("access_token"), auth.get("access_token")])
+}
+
+fn codex_decode_jwt_payload(token: &str) -> Value {
+    let Some(part) = token.split('.').nth(1).filter(|part| !part.is_empty()) else {
+        return Value::Object(Map::new());
+    };
+    let unpadded = part.trim_end_matches('=');
+    let Some(bytes) = stepfun_base64url_decode(unpadded) else {
+        return Value::Object(Map::new());
+    };
+    serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| Value::Object(Map::new()))
+}
+
+fn codex_normalize_workspace(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase()
+}
+
+fn codex_auth_claims(auth: &Value) -> (Value, Value, String, Option<bool>) {
+    let tokens = codex_auth_tokens(auth);
+    let id_token = codex_truthy_string(&[
+        tokens.get("id_token"),
+        tokens.get("idToken"),
+        auth.get("id_token"),
+        auth.get("idToken"),
+    ]);
+    let payload = codex_decode_jwt_payload(&id_token);
+    let nested = payload
+        .get("https://api.openai.com/auth")
+        .or_else(|| payload.get("https://api.openai.com/profile"))
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let claimed_account = codex_normalize_workspace(payload.get("chatgpt_account_id"));
+    let claimed_account = if claimed_account.is_empty() {
+        codex_normalize_workspace(nested.get("chatgpt_account_id"))
+    } else {
+        claimed_account
+    };
+    let fedramp = nested
+        .get("chatgpt_account_is_fedramp")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            payload
+                .get("chatgpt_account_is_fedramp")
+                .and_then(Value::as_bool)
+        });
+    (tokens.clone(), payload, claimed_account, fedramp)
+}
+
+fn codex_stored_account_id(auth: Option<&Value>) -> String {
+    let Some(auth) = auth else {
+        return String::new();
+    };
+    let tokens = codex_auth_tokens(auth);
+    codex_truthy_string_lower(&[
+        tokens.get("account_id"),
+        tokens.get("accountId"),
+        auth.get("account_id"),
+        auth.get("accountId"),
+    ])
+}
+
+fn codex_hash_account_seed(seed: &str) -> String {
+    let raw = seed.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    if raw.starts_with("sha256:") {
+        return raw.to_string();
+    }
+    hash_key(&["codex", raw])
+}
+
+fn codex_account_key_from_seed(seed: &str) -> String {
+    let raw = seed.trim();
+    if raw.starts_with("sha256:") {
+        return raw.to_string();
+    }
+    hash_key(&["codex", if raw.is_empty() { "account" } else { raw }])
+}
+
+fn codex_account_key(email: &str, provider_account_id: &str) -> String {
+    let email = email.trim().to_lowercase();
+    let provider = provider_account_id.trim().to_lowercase();
+    if !email.is_empty() && !provider.is_empty() {
+        return codex_hash_account_seed(&format!("{email}\0{provider}"));
+    }
+    codex_hash_account_seed(if !provider.is_empty() {
+        &provider
+    } else {
+        &email
+    })
+}
+
+fn resolved_codex_account_key(
+    email: &str,
+    workspace_account_id: &str,
+    fallback_seed: &str,
+) -> String {
+    let email = email.trim().to_lowercase();
+    let workspace = workspace_account_id.trim().to_lowercase();
+    if !email.is_empty() && !workspace.is_empty() {
+        return codex_account_key(&email, &workspace);
+    }
+    let fallback = fallback_seed.trim();
+    let seed = if !fallback.is_empty() {
+        fallback.to_string()
+    } else if !email.is_empty() {
+        email
+    } else {
+        workspace
+    };
+    codex_account_key_from_seed(&seed)
+}
+
+fn codex_auth_identity(auth: &Value) -> (String, String, String, String) {
+    let (tokens, payload, _claimed_account, _) = codex_auth_claims(auth);
+    let nested = payload
+        .get("https://api.openai.com/auth")
+        .or_else(|| payload.get("https://api.openai.com/profile"))
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let email = codex_truthy_string_lower(&[
+        payload.get("email"),
+        nested.get("email"),
+        auth.get("account").and_then(|value| value.get("email")),
+        auth.get("email"),
+    ]);
+    let label = codex_truthy_string(&[
+        payload.get("chatgpt_plan_type"),
+        nested.get("chatgpt_plan_type"),
+        auth.get("account").and_then(|value| value.get("planType")),
+        auth.get("account").and_then(|value| value.get("plan_type")),
+    ]);
+    let provider = codex_truthy_string_lower(&[
+        tokens.get("account_id"),
+        tokens.get("accountId"),
+        auth.get("account_id"),
+        auth.get("accountId"),
+        payload.get("chatgpt_account_id"),
+        nested.get("chatgpt_account_id"),
+    ]);
+    let key = codex_account_key(&email, &provider);
+    (email, label, provider, key)
+}
+
+fn codex_oauth_headers_with_extra(auth: &Value, extra: &[(&str, &str)]) -> Vec<(String, String)> {
+    let (_, _, claimed_account, fedramp_claim) = codex_auth_claims(auth);
+    let account = codex_stored_account_id(Some(auth));
+    let account = if account.is_empty() {
+        claimed_account.clone()
+    } else {
+        account
+    };
+    let mut headers = vec![
+        (
+            String::from("authorization"),
+            format!("Bearer {}", codex_access_token(auth)),
+        ),
+        (String::from("accept"), String::from("application/json")),
+        (
+            String::from("user-agent"),
+            format!(
+                "token-monitor/{} (+https://github.com/Javis603/token-monitor)",
+                crate::hostmeta::app_version()
+            ),
+        ),
+    ];
+    for (name, value) in extra {
+        headers.push((String::from(*name), String::from(*value)));
+    }
+    if !account.is_empty() {
+        headers.push((String::from("chatgpt-account-id"), account.clone()));
+        if account == claimed_account && fedramp_claim == Some(true) {
+            headers.push((String::from("x-openai-fedramp"), String::from("true")));
+        }
+    }
+    headers
+}
+
+fn codex_oauth_headers(auth: &Value) -> Vec<(String, String)> {
+    codex_oauth_headers_with_extra(auth, &[])
+}
+
+fn read_codex_auth(env: &HashMap<String, String>) -> Result<Value, CodexFailure> {
+    let text = std::fs::read_to_string(codex_auth_path(env))
+        .map_err(|_| CodexFailure::new("notConfigured"))?;
+    let auth =
+        serde_json::from_str::<Value>(&text).map_err(|_| CodexFailure::new("notConfigured"))?;
+    if codex_access_token_from_auth_file(&auth).is_empty() {
+        return Err(CodexFailure::new("unauthorized"));
+    }
+    Ok(auth)
+}
+
+fn read_live_codex_auth(env: &HashMap<String, String>) -> Option<Value> {
+    std::fs::read_to_string(codex_auth_path(env))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+}
+
+fn parse_codex_chatgpt_base_url(config: &str) -> String {
+    for raw in config.lines() {
+        let line = raw.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("chatgpt_base_url") else {
+            continue;
+        };
+        let Some(value) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let mut text = value.trim().to_string();
+        if text.starts_with('"') || text.starts_with('\'') {
+            text.remove(0);
+        }
+        if text.ends_with('"') || text.ends_with('\'') {
+            text.pop();
+        }
+        return text.trim().to_string();
+    }
+    String::new()
+}
+
+fn normalize_codex_chatgpt_base_url(value: &str) -> String {
+    let mut normalized = if value.trim().is_empty() {
+        CODEX_CHATGPT_BASE_URL.to_string()
+    } else {
+        value.trim().to_string()
+    };
+    while normalized.ends_with('/') {
+        normalized.pop();
+    }
+    let lower = normalized.to_lowercase();
+    if lower == "https://chatgpt.openai.com"
+        || lower == "https://chat.openai.com"
+        || lower == "https://chatgpt.com"
+    {
+        normalized.push_str("/backend-api");
+    }
+    normalized
+}
+
+fn codex_base_url(env: &HashMap<String, String>) -> String {
+    let config = codex_home(env).join("config.toml");
+    if let Ok(text) = std::fs::read_to_string(config) {
+        let parsed = parse_codex_chatgpt_base_url(&text);
+        if !parsed.is_empty() {
+            return normalize_codex_chatgpt_base_url(&parsed);
+        }
+    }
+    CODEX_CHATGPT_BASE_URL.to_string()
+}
+
+fn codex_backend_paths(base: &str) -> (&'static str, &'static str) {
+    if base.contains("/backend-api") {
+        ("/wham/usage", "/wham/rate-limit-reset-credits")
+    } else {
+        ("/api/codex/usage", "/api/codex/rate-limit-reset-credits")
+    }
+}
+
+async fn codex_get_json(
+    http: &ProbeHttp,
+    url: &str,
+    headers: Vec<(String, String)>,
+    context: &ProbeContext,
+    timeout_ms: u64,
+) -> Result<Value, CodexFailure> {
+    let refs = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.clone()))
+        .collect::<Vec<_>>();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_millis(timeout_ms),
+        http.get_json(url, &refs, context),
+    )
+    .await;
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(HttpFailure::Status(status))) => {
+            let provider = if status == 401 || status == 403 {
+                "unauthorized"
+            } else {
+                status_for_http(status)
+            };
+            Err(CodexFailure::http(provider, status))
+        }
+        Ok(Err(HttpFailure::Transport)) | Err(_) => Err(CodexFailure::new("unavailable")),
+    }
+}
+
+fn codex_window_kind(name: &str, window: &Value) -> &'static str {
+    let first = window.get("windowDurationMins");
+    let second = window.get("window_duration_mins");
+    let selected = if first.is_some_and(jssemantics::truthy) {
+        first
+    } else if second.is_some_and(jssemantics::truthy) {
+        second
+    } else {
+        None
+    };
+    let minutes = selected
+        .and_then(|value| finite_number(Some(value)))
+        .unwrap_or(0.0);
+    if minutes == 30.0 * 24.0 * 60.0 {
+        return "billing";
+    }
+    if minutes >= 7.0 * 24.0 * 60.0 {
+        return "weekly";
+    }
+    if minutes >= 24.0 * 60.0 {
+        return "daily";
+    }
+    if minutes == 5.0 * 60.0 {
+        return "session";
+    }
+    if name.eq_ignore_ascii_case("secondary") {
+        return "weekly";
+    }
+    "session"
+}
+
+fn codex_nullish_value<'a>(value: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> {
+    match value.get(camel) {
+        Some(first) if !first.is_null() => Some(first),
+        _ => value.get(snake),
+    }
+}
+
+fn codex_nullish_keys<'a>(object: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter()
+        .find_map(|key| object.get(*key).filter(|value| !value.is_null()))
+}
+
+fn codex_truthy_value<'a>(value: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> {
+    match value.get(camel) {
+        Some(first) if jssemantics::truthy(first) => Some(first),
+        _ => value.get(snake),
+    }
+}
+
+fn normalize_codex_usage_window(window: &Value) -> Option<Value> {
+    if !window.is_object() {
+        return None;
+    }
+    let seconds = codex_nullish_value(window, "limitWindowSeconds", "limit_window_seconds")
+        .and_then(|value| finite_number(Some(value)));
+    let mut object = window.clone();
+    if let Some(value) = codex_nullish_value(window, "usedPercent", "used_percent") {
+        object["usedPercent"] = value.clone();
+    }
+    if let Some(value) = [
+        window.get("resetsAt"),
+        window.get("resetAt"),
+        window.get("reset_at"),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|value| !value.is_null())
+    {
+        object["resetsAt"] = value.clone();
+    }
+    if let Some(seconds) = seconds.filter(|value| value.is_finite()) {
+        object["windowDurationMins"] = json!(seconds / 60.0);
+    }
+    Some(object)
+}
+
+fn normalize_codex_rate_limit(
+    rate_limit: &Value,
+    limit_id: &str,
+    limit_name: &str,
+    plan: Option<&Value>,
+) -> Value {
+    let mut object = Map::new();
+    for (key, camel, snake) in [
+        ("primary", "primaryWindow", "primary_window"),
+        ("secondary", "secondaryWindow", "secondary_window"),
+    ] {
+        if let Some(window) =
+            codex_truthy_value(rate_limit, camel, snake).and_then(normalize_codex_usage_window)
+        {
+            object.insert(String::from(key), window);
+        }
+    }
+    if !limit_id.is_empty() {
+        object.insert(String::from("limitId"), json!(limit_id));
+    }
+    if !limit_name.is_empty() {
+        object.insert(String::from("limitName"), json!(limit_name));
+    }
+    if let Some(plan) = plan {
+        object.insert(String::from("planType"), plan.clone());
+    }
+    Value::Object(object)
+}
+
+fn codex_rate_limits_by_id(payload: &Value) -> Map<String, Value> {
+    payload
+        .get("rateLimitsByLimitId")
+        .filter(|value| jssemantics::truthy(value))
+        .or_else(|| payload.get("rate_limits_by_limit_id"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn normalize_codex_usage_payload(payload: &Value) -> Value {
+    if !payload.is_object() {
+        return payload.clone();
+    }
+    let has_shape = payload.get("rateLimit").is_some()
+        || payload.get("rate_limit").is_some()
+        || payload.get("additionalRateLimits").is_some()
+        || payload.get("additional_rate_limits").is_some();
+    if !has_shape {
+        return payload.clone();
+    }
+    let plan = payload
+        .get("planType")
+        .filter(|value| !value.is_null())
+        .or_else(|| payload.get("plan_type"));
+    let rate = payload
+        .get("rateLimit")
+        .filter(|value| !value.is_null())
+        .or_else(|| payload.get("rate_limit"));
+    let rate_limits = rate
+        .map(|value| normalize_codex_rate_limit(value, "codex", "", plan))
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let mut by_id = codex_rate_limits_by_id(payload);
+    by_id.insert(String::from("codex"), rate_limits.clone());
+    let additional = payload
+        .get("additionalRateLimits")
+        .filter(|value| !value.is_null())
+        .or_else(|| payload.get("additional_rate_limits"));
+    if let Some(additional) = additional.and_then(Value::as_array) {
+        for entry in additional {
+            if !entry.is_object() {
+                continue;
+            }
+            let id = codex_nullish_value(entry, "meteredFeature", "metered_feature")
+                .map(jssemantics::string_convert)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if id.is_empty() || id == "codex" {
+                continue;
+            }
+            let name = codex_nullish_value(entry, "limitName", "limit_name")
+                .map(jssemantics::string_convert)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let empty = Value::Object(Map::new());
+            let rate = entry
+                .get("rateLimit")
+                .filter(|value| !value.is_null())
+                .or_else(|| entry.get("rate_limit"))
+                .unwrap_or(&empty);
+            by_id.insert(
+                id.clone(),
+                normalize_codex_rate_limit(rate, &id, &name, plan),
+            );
+        }
+    }
+    let mut out = payload.clone();
+    out["rateLimits"] = rate_limits;
+    out["rateLimitsByLimitId"] = Value::Object(by_id);
+    out
+}
+
+fn codex_direct_rate_limits(payload: &Value) -> Value {
+    if let Some(direct) = payload
+        .get("rateLimits")
+        .filter(|value| jssemantics::truthy(value))
+        .or_else(|| payload.get("rate_limits"))
+        .filter(|value| value.is_object())
+    {
+        return direct.clone();
+    }
+    let Some(wham) = payload
+        .get("rateLimit")
+        .filter(|value| jssemantics::truthy(value))
+        .or_else(|| payload.get("rate_limit"))
+        .filter(|value| value.is_object())
+    else {
+        return Value::Object(Map::new());
+    };
+    normalize_codex_rate_limit(
+        wham,
+        "",
+        "",
+        payload
+            .get("planType")
+            .filter(|value| !value.is_null())
+            .or_else(|| payload.get("plan_type")),
+    )
+}
+
+fn codex_has_windows(snapshot: &Value) -> bool {
+    snapshot.is_object()
+        && (snapshot.get("primary").is_some_and(jssemantics::truthy)
+            || snapshot.get("secondary").is_some_and(jssemantics::truthy))
+}
+
+fn codex_window_signature_part(value: Option<&Value>, key: &str) -> Value {
+    let Some(window) = value.filter(|value| jssemantics::truthy(value)) else {
+        return Value::Null;
+    };
+    json!([
+        key,
+        codex_nullish_value(window, "usedPercent", "used_percent")
+            .cloned()
+            .unwrap_or(Value::Null),
+        codex_nullish_value(window, "resetsAt", "resets_at")
+            .cloned()
+            .unwrap_or(Value::Null),
+        codex_nullish_value(window, "windowDurationMins", "window_duration_mins")
+            .cloned()
+            .unwrap_or(Value::Null)
+    ])
+}
+
+fn codex_rate_limit_window_signature(snapshot: &Value) -> String {
+    json!([
+        codex_window_signature_part(snapshot.get("primary"), "primary"),
+        codex_window_signature_part(snapshot.get("secondary"), "secondary")
+    ])
+    .to_string()
+}
+
+fn codex_normalized_reset_credits(value: Option<&Value>) -> Value {
+    normalized_codex_row(json!({
+        "provider": "codex",
+        "resetCredits": value.cloned().unwrap_or(Value::Null)
+    }))
+    .get("resetCredits")
+    .cloned()
+    .unwrap_or(Value::Null)
+}
+
+fn unambiguous_alternate_codex_rate_limits(by_id: &Map<String, Value>) -> Option<Value> {
+    let mut candidates = by_id
+        .iter()
+        .filter(|(id, snapshot)| id.as_str() != "codex" && codex_has_windows(snapshot))
+        .collect::<Vec<_>>();
+    candidates.sort_by(|left, right| left.0.cmp(right.0));
+    if candidates.is_empty() {
+        return None;
+    }
+    let signatures = candidates
+        .iter()
+        .map(|(_, snapshot)| codex_rate_limit_window_signature(snapshot))
+        .collect::<std::collections::BTreeSet<_>>();
+    if signatures.len() != 1 {
+        return None;
+    }
+    let first = candidates[0].1;
+    let mut consensus = Map::new();
+    if let Some(primary) = first
+        .get("primary")
+        .filter(|value| jssemantics::truthy(value))
+    {
+        consensus.insert(String::from("primary"), primary.clone());
+    }
+    if let Some(secondary) = first
+        .get("secondary")
+        .filter(|value| jssemantics::truthy(value))
+    {
+        consensus.insert(String::from("secondary"), secondary.clone());
+    }
+    let plan_types = candidates
+        .iter()
+        .map(|(_, snapshot)| {
+            codex_nullish_value(snapshot, "planType", "plan_type")
+                .map(jssemantics::string_convert)
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    let normalized = plan_types
+        .iter()
+        .map(|value| value.to_lowercase())
+        .collect::<std::collections::BTreeSet<_>>();
+    if normalized.len() == 1 && !plan_types[0].is_empty() {
+        consensus.insert(String::from("planType"), json!(plan_types[0]));
+    }
+    let reset = candidates
+        .iter()
+        .map(|(_, snapshot)| {
+            codex_normalized_reset_credits(codex_nullish_value(
+                snapshot,
+                "rateLimitResetCredits",
+                "rate_limit_reset_credits",
+            ))
+        })
+        .collect::<Vec<_>>();
+    let reset_signatures = reset
+        .iter()
+        .map(Value::to_string)
+        .collect::<std::collections::BTreeSet<_>>();
+    if reset_signatures.len() == 1 && !reset[0].is_null() {
+        consensus.insert(String::from("rateLimitResetCredits"), reset[0].clone());
+    }
+    Some(Value::Object(consensus))
+}
+
+fn codex_rate_limit_snapshot(payload: &Value) -> Value {
+    let by_id = codex_rate_limits_by_id(payload);
+    if let Some(codex) = by_id.get("codex") {
+        return codex.clone();
+    }
+    let direct = codex_direct_rate_limits(payload);
+    if codex_has_windows(&direct) {
+        return direct;
+    }
+    if let Some(alternate) = unambiguous_alternate_codex_rate_limits(&by_id) {
+        return alternate;
+    }
+    direct
+}
+
+fn codex_reset_credits_snapshot(payload: &Value) -> Value {
+    let rate_limits = codex_rate_limit_snapshot(payload);
+    for value in [
+        payload.get("rateLimitResetCredits"),
+        payload.get("rate_limit_reset_credits"),
+        rate_limits.get("rateLimitResetCredits"),
+        rate_limits.get("rate_limit_reset_credits"),
+    ] {
+        if value.is_some_and(jssemantics::truthy) {
+            return value.cloned().unwrap_or(Value::Null);
+        }
+    }
+    Value::Null
+}
+
+fn codex_clean_plan_text(text: &str) -> String {
+    let mut clean = trim_js(text).to_string();
+    if clean.is_empty() || clean.contains('@') {
+        return String::new();
+    }
+    let re = Regex::new(r"(?i)^(?:codex|chatgpt|openai)[\s_-]+").expect("codex plan prefix regex");
+    while re.is_match(&clean) {
+        clean = re.replace(&clean, "").to_string();
+    }
+    let mut collapsed = String::new();
+    let mut pending = false;
+    for char in clean.chars() {
+        if js_whitespace(char) || char == '_' || char == '-' {
+            pending = !collapsed.is_empty();
+        } else {
+            if pending {
+                collapsed.push(' ');
+                pending = false;
+            }
+            collapsed.extend(char.to_lowercase());
+        }
+    }
+    trim_js(&collapsed).to_string()
+}
+
+fn codex_plan_label_from_parts(parts: &[Option<String>]) -> String {
+    let Some(text) = parts.iter().flatten().find(|part| !part.trim().is_empty()) else {
+        return String::new();
+    };
+    if text.contains('@') {
+        return String::new();
+    }
+    let raw = text.trim().to_lowercase();
+    let exact = match raw.as_str() {
+        "pro" => Some("Pro 200"),
+        "prolite" | "pro_lite" | "pro-lite" | "pro lite" => Some("Pro 100"),
+        "promax" | "pro_max" | "pro-max" | "pro max" => Some("Pro 500"),
+        _ => None,
+    };
+    if let Some(value) = exact {
+        return value.to_string();
+    }
+    let cleaned = codex_clean_plan_text(text);
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let exact = match cleaned.as_str() {
+        "pro" => Some("Pro 200"),
+        "prolite" | "pro_lite" | "pro-lite" | "pro lite" => Some("Pro 100"),
+        "promax" | "pro_max" | "pro-max" | "pro max" => Some("Pro 500"),
+        "free" => Some("Free"),
+        "plus" => Some("Plus"),
+        "max" => Some("Max"),
+        "team" | "teams" => Some("Team"),
+        "enterprise" | "enterprise cbp usage based" => Some("Enterprise"),
+        "self serve business usage based" => Some("Business"),
+        _ => None,
+    };
+    if let Some(value) = exact {
+        return value.to_string();
+    }
+    cleaned
+        .split(js_whitespace)
+        .filter(|word| !word.is_empty())
+        .map(display_plan_word)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn codex_plan_parts(payload: &Value) -> Vec<Option<String>> {
+    let snapshot = codex_rate_limit_snapshot(payload);
+    let direct = codex_direct_rate_limits(payload);
+    let by_id = codex_rate_limits_by_id(payload);
+    let codex = by_id
+        .get("codex")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let account = payload
+        .get("account")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let pick = |value: &Value, camel: &str, snake: &str| {
+        codex_nullish_value(value, camel, snake)
+            .filter(|item| jssemantics::truthy(item))
+            .map(jssemantics::string_convert)
+    };
+    vec![
+        pick(&snapshot, "planType", "plan_type"),
+        pick(&direct, "planType", "plan_type"),
+        pick(&codex, "planType", "plan_type"),
+        pick(&account, "planType", "plan_type"),
+        pick(&account, "loginMethod", "login_method"),
+        account
+            .get("plan")
+            .filter(|value| jssemantics::truthy(value))
+            .map(jssemantics::string_convert),
+        account
+            .get("subscription")
+            .and_then(|value| pick(value, "planType", "plan_type")),
+        account
+            .get("subscription")
+            .and_then(|value| value.get("plan"))
+            .filter(|value| jssemantics::truthy(value))
+            .map(jssemantics::string_convert),
+    ]
+}
+
+fn codex_account_label(payload: &Value) -> String {
+    codex_plan_label_from_parts(&codex_plan_parts(payload))
+}
+
+fn codex_plan_can_have_windows(payload: &Value) -> bool {
+    let raw = codex_plan_parts(payload)
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    !(raw.contains("usage_based") || raw.contains("usage based") || raw.contains("cbp"))
+}
+
+fn codex_should_retry_empty(payload: &Value) -> bool {
+    if codex_has_windows(&codex_rate_limit_snapshot(payload))
+        || !codex_plan_can_have_windows(payload)
+    {
+        return false;
+    }
+    let account = payload
+        .get("account")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    !codex_account_label(payload).is_empty()
+        || account.get("email").is_some_and(jssemantics::truthy)
+        || account.get("planType").is_some_and(jssemantics::truthy)
+        || account.get("plan_type").is_some_and(jssemantics::truthy)
+        || account.get("type").is_some_and(jssemantics::truthy)
+}
+
+fn codex_additional_windows(payload: &Value) -> Vec<Value> {
+    let by_id = codex_rate_limits_by_id(payload);
+    let direct = codex_direct_rate_limits(payload);
+    if !by_id.contains_key("codex") && !codex_has_windows(&direct) {
+        return Vec::new();
+    }
+    let mut windows = Vec::new();
+    for (limit_id, snapshot) in by_id {
+        if limit_id == "codex" || !snapshot.is_object() {
+            continue;
+        }
+        let name = codex_nullish_value(&snapshot, "limitName", "limit_name")
+            .map(jssemantics::string_convert)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let name = if name.is_empty() {
+            limit_id.trim().to_string()
+        } else {
+            name
+        };
+        if name.is_empty() {
+            continue;
+        }
+        for key in ["primary", "secondary"] {
+            let Some(window) = snapshot.get(key).filter(|value| jssemantics::truthy(value)) else {
+                continue;
+            };
+            windows.push(json!({
+                "kind": codex_window_kind(key, window),
+                "label": name,
+                "limitId": limit_id,
+                "additional": true,
+                "usedPercent": codex_nullish_value(window, "usedPercent", "used_percent").cloned().unwrap_or(Value::Null),
+                "resetsAt": codex_nullish_value(window, "resetsAt", "resets_at").cloned().unwrap_or(Value::Null),
+                "windowMinutes": codex_nullish_value(window, "windowDurationMins", "window_duration_mins").cloned().unwrap_or(Value::Null),
+            }));
+        }
+    }
+    windows
+}
+
+fn normalized_codex_row(input: Value) -> Value {
+    limitscore_rs::port::normalize_limit_provider(input)
+        .expect("internally constructed codex row must normalize")
+}
+
+fn map_codex_rate_limits_to_provider(
+    payload: &Value,
+    account_key: &str,
+    account_email: &str,
+    account_label: &str,
+    source: &str,
+    source_detail: &str,
+    updated_at: &str,
+) -> Value {
+    let rate_limits = codex_rate_limit_snapshot(payload);
+    let canonical_owned = codex_nullish_value(&rate_limits, "limitId", "limit_id")
+        .map(jssemantics::string_convert)
+        .unwrap_or_else(|| String::from("codex"));
+    let canonical = canonical_owned.trim();
+    let canonical = if canonical.is_empty() {
+        "codex"
+    } else {
+        canonical
+    };
+    let mut windows = Vec::new();
+    for key in ["primary", "secondary"] {
+        let Some(window) = rate_limits.get(key) else {
+            continue;
+        };
+        let kind = codex_window_kind(key, window);
+        let mut item = json!({
+            "kind": kind,
+            "limitId": canonical,
+            "usedPercent": codex_nullish_value(window, "usedPercent", "used_percent").cloned().unwrap_or(Value::Null),
+            "resetsAt": codex_nullish_value(window, "resetsAt", "resets_at").cloned().unwrap_or(Value::Null),
+            "windowMinutes": codex_nullish_value(window, "windowDurationMins", "window_duration_mins").cloned().unwrap_or(Value::Null),
+        });
+        if kind == "billing" {
+            item["label"] = json!("Monthly");
+        }
+        windows.push(item);
+    }
+    windows.extend(codex_additional_windows(payload));
+    normalized_codex_row(json!({
+        "provider": "codex",
+        "accountKey": account_key,
+        "accountLabel": if account_label.is_empty() { codex_account_label(payload) } else { account_label.to_string() },
+        "accountEmail": account_email,
+        "source": source,
+        "sourceDetail": source_detail,
+        "status": "ok",
+        "updatedAt": updated_at,
+        "windows": windows,
+        "resetCredits": codex_reset_credits_snapshot(payload),
+    }))
+}
+
+fn parse_codex_reset_credits(payload: &Value, now_ms: f64) -> Result<Value, CodexFailure> {
+    let available = payload
+        .get("available_count")
+        .filter(|value| !value.is_null())
+        .or_else(|| payload.get("availableCount"))
+        .and_then(|value| finite_number(Some(value)));
+    let Some(available) = available.filter(|value| *value >= 0.0) else {
+        return Err(CodexFailure::new("unavailable"));
+    };
+    let mut expirations = payload
+        .get("credits")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|credit| {
+            credit
+                .get("status")
+                .map(jssemantics::string_convert)
+                .unwrap_or_default()
+                .eq_ignore_ascii_case("available")
+        })
+        .filter_map(|credit| {
+            let raw = credit
+                .get("expires_at")
+                .filter(|value| !value.is_null())
+                .or_else(|| credit.get("expiresAt"))?;
+            let text = jssemantics::string_convert(raw);
+            let ms = jssemantics::parse_lenient_date_ms(&text).map(|value| value as f64)?;
+            (ms > now_ms).then(|| crate::runtime::iso_from_ms(ms as i64))
+        })
+        .collect::<Vec<_>>();
+    expirations.sort();
+    let mut object = Map::new();
+    object.insert(String::from("availableCount"), json!(available.floor()));
+    object.insert(
+        String::from("nextExpiresAt"),
+        expirations
+            .first()
+            .map_or(Value::Null, |value| json!(value)),
+    );
+    if !expirations.is_empty() {
+        object.insert(String::from("expirations"), json!(expirations));
+    }
+    Ok(Value::Object(object))
+}
+
+fn merge_codex_reset_credits(primary: Value, fallback: Value) -> Value {
+    let first = primary.is_object().then_some(&primary);
+    let second = fallback.is_object().then_some(&fallback);
+    let Some(first) = first else {
+        return fallback;
+    };
+    let Some(second) = second else {
+        return primary;
+    };
+    let expirations = [
+        codex_nullish_keys(
+            first,
+            &[
+                "expirations",
+                "expirationTimes",
+                "expiresAtList",
+                "expires_at_list",
+            ],
+        ),
+        codex_nullish_keys(
+            second,
+            &[
+                "expirations",
+                "expirationTimes",
+                "expiresAtList",
+                "expires_at_list",
+            ],
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+    .cloned();
+    let available = [
+        codex_nullish_keys(first, &["availableCount", "available_count"]),
+        codex_nullish_keys(second, &["availableCount", "available_count"]),
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+    .cloned()
+    .unwrap_or(Value::Null);
+    let next = [
+        codex_nullish_keys(
+            first,
+            &[
+                "nextExpiresAt",
+                "next_expires_at",
+                "expiresAt",
+                "expires_at",
+            ],
+        ),
+        codex_nullish_keys(
+            second,
+            &[
+                "nextExpiresAt",
+                "next_expires_at",
+                "expiresAt",
+                "expires_at",
+            ],
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+    .cloned()
+    .unwrap_or(Value::Null);
+    let mut object = Map::new();
+    object.insert(String::from("availableCount"), available);
+    object.insert(String::from("nextExpiresAt"), next);
+    if let Some(expirations) = expirations {
+        object.insert(String::from("expirations"), expirations);
+    }
+    Value::Object(object)
+}
+
+async fn fetch_codex_usage(
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+) -> Result<(Value, Value), CodexFailure> {
+    let auth = read_codex_auth(env)?;
+    let base = codex_base_url(env);
+    let (usage_path, _) = codex_backend_paths(&base);
+    let url = format!("{base}{usage_path}");
+    let http = ProbeHttp::direct_follow_redirect();
+    let headers = codex_oauth_headers(&auth);
+    let mut result = codex_get_json(&http, &url, headers, context, 30_000).await;
+    if let Err(error) = &mut result
+        && error.status == "unauthorized"
+        && error.http_status.is_some()
+    {
+        error.code = Some("CODEX_OAUTH_HTTP_UNAUTHORIZED");
+    }
+    result.map(|payload| (normalize_codex_usage_payload(&payload), auth))
+}
+
+async fn fetch_codex_reset_credits(
+    auth: &Value,
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+    now_ms: f64,
+) -> Result<Value, CodexFailure> {
+    if codex_access_token_from_auth_file(auth).is_empty() {
+        return Err(CodexFailure::new("unauthorized"));
+    }
+    let base = codex_base_url(env);
+    let (_, reset_path) = codex_backend_paths(&base);
+    let url = format!("{base}{reset_path}");
+    let headers = codex_oauth_headers_with_extra(
+        auth,
+        &[("openai-beta", "codex-1"), ("originator", "Codex Desktop")],
+    );
+    let http = ProbeHttp::direct_follow_redirect();
+    let payload = codex_get_json(&http, &url, headers, context, 4_000).await?;
+    parse_codex_reset_credits(&payload, now_ms)
+}
+
+async fn codex_with_reset_credits(
+    mut payload: Value,
+    auth: Option<&Value>,
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+    now_ms: f64,
+) -> Value {
+    let Some(auth) = auth else {
+        return payload;
+    };
+    if let Ok(reset) = fetch_codex_reset_credits(auth, env, context, now_ms).await {
+        let existing = codex_reset_credits_snapshot(&payload);
+        payload["rateLimitResetCredits"] = merge_codex_reset_credits(reset, existing);
+    }
+    payload
+}
+
+fn codex_with_path_hints(env: &HashMap<String, String>) -> Vec<(String, String)> {
+    let delimiter = if cfg!(windows) { ';' } else { ':' };
+    let path_key = env
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case("path"))
+        .cloned()
+        .unwrap_or_else(|| String::from("PATH"));
+    let mut hints = Vec::new();
+    if cfg!(windows) {
+        for key in ["APPDATA", "LOCALAPPDATA", "USERPROFILE"] {
+            if let Some(value) = codex_env_value(env, key).filter(|value| !value.is_empty()) {
+                match key {
+                    "APPDATA" => hints.push(
+                        std::path::Path::new(value)
+                            .join("npm")
+                            .to_string_lossy()
+                            .to_string(),
+                    ),
+                    "LOCALAPPDATA" => {
+                        hints.push(
+                            std::path::Path::new(value)
+                                .join("pnpm")
+                                .to_string_lossy()
+                                .to_string(),
+                        );
+                        hints.push(
+                            std::path::Path::new(value)
+                                .join("Microsoft")
+                                .join("WindowsApps")
+                                .to_string_lossy()
+                                .to_string(),
+                        );
+                    }
+                    _ => hints.push(
+                        std::path::Path::new(value)
+                            .join(".bun")
+                            .join("bin")
+                            .to_string_lossy()
+                            .to_string(),
+                    ),
+                }
+            }
+        }
+    } else {
+        hints.extend([
+            String::from("/opt/homebrew/bin"),
+            String::from("/usr/local/bin"),
+            String::from("/usr/bin"),
+            String::from("/bin"),
+        ]);
+        if let Some(home) = env.get("HOME").filter(|value| !value.is_empty()) {
+            for suffix in [".npm-global/bin", ".bun/bin", ".local/bin"] {
+                hints.push(
+                    std::path::Path::new(home)
+                        .join(suffix)
+                        .to_string_lossy()
+                        .to_string(),
+                );
+            }
+        }
+    }
+    let mut parts = hints;
+    if let Some(current) = env.get(&path_key) {
+        parts.extend(current.split(delimiter).map(str::to_string));
+    }
+    let mut seen = HashSet::new();
+    parts.retain(|part| seen.insert(part.clone()));
+    let joined = parts.join(&delimiter.to_string());
+    let mut out = env
+        .iter()
+        .filter(|(key, _)| **key != path_key)
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<Vec<_>>();
+    out.push((path_key, joined));
+    out
+}
+
+fn codex_env_value<'a>(env: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+    if let Some(value) = env.get(name) {
+        return Some(value);
+    }
+    env.iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+#[cfg(windows)]
+fn windows_codex_bin_candidates(bin_dir: &std::path::Path) -> Vec<String> {
+    let mut candidates = vec![bin_dir.join("codex.exe").to_string_lossy().to_string()];
+    let Ok(entries) = std::fs::read_dir(bin_dir) else {
+        return candidates;
+    };
+    let valid = Regex::new(r"^[A-Za-z0-9._-]+$").expect("codex bin entry regex");
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if entry.file_type().is_ok_and(|kind| !kind.is_dir()) {
+            continue;
+        }
+        if !valid.is_match(&name) {
+            continue;
+        }
+        candidates.push(
+            bin_dir
+                .join(name)
+                .join("codex.exe")
+                .to_string_lossy()
+                .to_string(),
+        );
+    }
+    candidates
+}
+
+#[cfg(windows)]
+fn windows_codex_package_version(name: &str) -> Vec<u64> {
+    let pattern = Regex::new(r"^OpenAI\.Codex_(\d+(?:\.\d+)*)_").expect("codex package regex");
+    let Some(captures) = pattern.captures(name) else {
+        return Vec::new();
+    };
+    captures[1]
+        .split('.')
+        .map(|part| part.parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
+#[cfg(windows)]
+fn compare_windows_codex_packages(left: &str, right: &str) -> std::cmp::Ordering {
+    let a = windows_codex_package_version(left);
+    let b = windows_codex_package_version(right);
+    let length = a.len().max(b.len());
+    for index in 0..length {
+        let diff = b
+            .get(index)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&a.get(index).copied().unwrap_or(0));
+        if diff != std::cmp::Ordering::Equal {
+            return diff;
+        }
+    }
+    left.cmp(right)
+}
+
+#[cfg(windows)]
+fn windows_codex_store_candidates(env: &HashMap<String, String>) -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Some(local_app_data) =
+        codex_env_value(env, "LOCALAPPDATA").filter(|value| !value.is_empty())
+    {
+        let local = std::path::Path::new(local_app_data);
+        candidates.extend(windows_codex_bin_candidates(
+            &local.join("OpenAI").join("Codex").join("bin"),
+        ));
+        let packages_dir = local.join("Packages");
+        if let Ok(entries) = std::fs::read_dir(&packages_dir) {
+            let mut names = entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| entry.file_name().to_string_lossy().to_string())
+                .filter(|name| {
+                    Regex::new("^OpenAI\\.Codex_[^\\\\/:*?\"<>|]+$")
+                        .expect("codex store regex")
+                        .is_match(name)
+                })
+                .collect::<Vec<_>>();
+            names.sort_by(|left, right| compare_windows_codex_packages(left, right));
+            for name in names {
+                candidates.extend(windows_codex_bin_candidates(
+                    &packages_dir
+                        .join(name)
+                        .join("LocalCache")
+                        .join("Local")
+                        .join("OpenAI")
+                        .join("Codex")
+                        .join("bin"),
+                ));
+            }
+        }
+        let alias = local.join("Microsoft").join("WindowsApps");
+        candidates.push(alias.join("codex.exe").to_string_lossy().to_string());
+        candidates.push(alias.join("Codex.exe").to_string_lossy().to_string());
+    }
+
+    let mut roots = Vec::new();
+    for key in ["PROGRAMFILES", "ProgramW6432"] {
+        if let Some(value) = codex_env_value(env, key).filter(|value| !value.is_empty()) {
+            if !roots.contains(&value) {
+                roots.push(value);
+            }
+        }
+    }
+    for root in roots {
+        let appx = std::path::Path::new(root).join("WindowsApps");
+        let Ok(entries) = std::fs::read_dir(&appx) else {
+            continue;
+        };
+        let mut names = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| {
+                Regex::new("^OpenAI\\.Codex_[^\\\\/:*?\"<>|]+$")
+                    .expect("codex appx regex")
+                    .is_match(name)
+            })
+            .collect::<Vec<_>>();
+        names.sort_by(|left, right| compare_windows_codex_packages(left, right));
+        for name in names {
+            let base = appx.join(name).join("app").join("resources");
+            candidates.push(base.join("codex.exe").to_string_lossy().to_string());
+            candidates.push(base.join("Codex.exe").to_string_lossy().to_string());
+        }
+    }
+    candidates
+}
+
+fn codex_command_candidates(env: &HashMap<String, String>) -> Vec<String> {
+    if let Some(command) = env
+        .get("TOKEN_MONITOR_CODEX_COMMAND")
+        .filter(|value| !value.is_empty())
+    {
+        return vec![command.clone()]
+            .into_iter()
+            .filter(|candidate| {
+                !std::path::Path::new(candidate).is_absolute()
+                    || std::path::Path::new(candidate).exists()
+            })
+            .collect();
+    }
+    let mut candidates = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        candidates.extend([
+            String::from("/Applications/Codex.app/Contents/Resources/codex"),
+            String::from("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"),
+            String::from("/Applications/ChatGPT.app/Contents/Resources/codex"),
+        ]);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) =
+            codex_env_value(env, "LOCALAPPDATA").filter(|value| !value.is_empty())
+        {
+            candidates.push(
+                std::path::Path::new(local_app_data)
+                    .join("Programs")
+                    .join("Codex")
+                    .join("resources")
+                    .join("codex.exe")
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        }
+        if let Some(program_files) =
+            codex_env_value(env, "PROGRAMFILES").filter(|value| !value.is_empty())
+        {
+            candidates.push(
+                std::path::Path::new(program_files)
+                    .join("Codex")
+                    .join("resources")
+                    .join("codex.exe")
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        }
+        if let Some(program_files_x86) =
+            codex_env_value(env, "PROGRAMFILES(X86)").filter(|value| !value.is_empty())
+        {
+            candidates.push(
+                std::path::Path::new(program_files_x86)
+                    .join("Codex")
+                    .join("resources")
+                    .join("codex.exe")
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        }
+        candidates.extend(windows_codex_store_candidates(env));
+        if let Some(app_data) = codex_env_value(env, "APPDATA").filter(|value| !value.is_empty()) {
+            candidates.push(
+                std::path::Path::new(app_data)
+                    .join("npm")
+                    .join("codex.cmd")
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        }
+        candidates.extend([String::from("codex.cmd"), String::from("codex.exe")]);
+        if let Some(local_app_data) =
+            codex_env_value(env, "LOCALAPPDATA").filter(|value| !value.is_empty())
+        {
+            candidates.push(
+                std::path::Path::new(local_app_data)
+                    .join("Programs")
+                    .join("Codex")
+                    .join("Codex.exe")
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        }
+    }
+    candidates.push(String::from("codex"));
+    candidates
+        .into_iter()
+        .filter(|candidate| {
+            !std::path::Path::new(candidate).is_absolute()
+                || std::path::Path::new(candidate).exists()
+        })
+        .fold(Vec::<String>::new(), |mut out, candidate| {
+            if !out.contains(&candidate) {
+                out.push(candidate);
+            }
+            out
+        })
+}
+
+fn quote_windows_cmd_arg(value: &str) -> String {
+    if Regex::new(r"^[A-Za-z0-9_./:=\\-]+$")
+        .expect("windows cmd safe arg regex")
+        .is_match(value)
+    {
+        return value.to_string();
+    }
+    let mut out = String::new();
+    let mut slashes = 0usize;
+    for char in value.chars() {
+        if char == '\\' {
+            slashes += 1;
+            continue;
+        }
+        if char == '"' {
+            out.push_str(&"\\".repeat(slashes * 2));
+            out.push_str("\\\"");
+            slashes = 0;
+            continue;
+        }
+        out.push_str(&"\\".repeat(slashes));
+        slashes = 0;
+        out.push(char);
+    }
+    out.push_str(&"\\".repeat(slashes * 2));
+    format!("\"{out}\"")
+}
+
+fn codex_spawn_spec(command: &str) -> (String, Vec<String>) {
+    let args = ["-s", "read-only", "-a", "never", "app-server"]
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>();
+    if !cfg!(windows)
+        || !command.to_ascii_lowercase().ends_with(".cmd")
+            && !command.to_ascii_lowercase().ends_with(".bat")
+    {
+        return (command.to_string(), args);
+    }
+    let joined = std::iter::once(command)
+        .chain(["-s", "read-only", "-a", "never", "app-server"])
+        .map(quote_windows_cmd_arg)
+        .collect::<Vec<_>>()
+        .join(" ");
+    (
+        String::from("cmd.exe"),
+        vec![
+            String::from("/d"),
+            String::from("/s"),
+            String::from("/c"),
+            joined,
+        ],
+    )
+}
+
+fn codex_command_source_detail(command: &str) -> &'static str {
+    let normalized = command.replace('\\', "/").to_lowercase();
+    if normalized.contains("/codex.app/") || normalized.contains("/chatgpt.app/") {
+        return "app";
+    }
+    if cfg!(windows) {
+        if normalized.contains("/programs/codex/")
+            || normalized.contains("/program files/codex/")
+            || normalized.contains("/program files (x86)/codex/")
+            || normalized.contains("/openai/codex/bin/")
+            || normalized.contains("/packages/openai.codex_")
+            || normalized.contains("/windowsapps/openai.codex_")
+            || normalized.contains("/microsoft/windowsapps/")
+        {
+            return "app";
+        }
+        if normalized == "codex"
+            || normalized == "codex.cmd"
+            || normalized == "codex.exe"
+            || normalized.contains("/npm/codex.cmd")
+            || normalized.contains("/node_modules/@openai/codex/")
+            || normalized.contains("/.bun/bin/codex.exe")
+        {
+            return "cli";
+        }
+    }
+    if normalized == "codex"
+        || normalized == "codex.cmd"
+        || normalized == "codex.exe"
+        || normalized.ends_with("/codex")
+        || normalized.ends_with("/codex.cmd")
+        || normalized.ends_with("/codex.exe")
+    {
+        "cli"
+    } else {
+        "unknown"
+    }
+}
+
+struct CodexRpcClient {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    next_id: u64,
+    timeout_ms: u64,
+}
+
+impl CodexRpcClient {
+    async fn write_line(&mut self, line: String) -> Result<(), CodexFailure> {
+        self.stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|_| CodexFailure::transport())?;
+        self.stdin
+            .write_all(b"\n")
+            .await
+            .map_err(|_| CodexFailure::transport())?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|_| CodexFailure::transport())
+    }
+
+    async fn send(&mut self, method: &str, params: Option<Value>) -> Result<Value, CodexFailure> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut message = Map::new();
+        message.insert(String::from("method"), json!(method));
+        message.insert(String::from("id"), json!(id));
+        if let Some(params) = params {
+            message.insert(String::from("params"), params);
+        }
+        self.write_line(Value::Object(message).to_string()).await?;
+        let read = async {
+            loop {
+                let line = self
+                    .stdout
+                    .next_line()
+                    .await
+                    .map_err(|_| CodexFailure::transport())?
+                    .ok_or_else(CodexFailure::transport)?;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if value.get("id").and_then(Value::as_u64) != Some(id) {
+                    continue;
+                }
+                if let Some(error) = value.get("error") {
+                    let _ = error;
+                    return Err(CodexFailure::new("unavailable"));
+                }
+                return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+            }
+        };
+        match tokio::time::timeout(std::time::Duration::from_millis(self.timeout_ms), read).await {
+            Ok(result) => result,
+            Err(_) => {
+                let mut failure = CodexFailure::new("unavailable");
+                failure.try_next_command = method == "initialize";
+                Err(failure)
+            }
+        }
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) -> Result<(), CodexFailure> {
+        let mut message = Map::new();
+        message.insert(String::from("method"), json!(method));
+        message.insert(String::from("params"), params);
+        self.write_line(Value::Object(message).to_string()).await
+    }
+}
+
+#[allow(clippy::redundant_closure)]
+fn codex_rpc_payload(rate_limit_result: &Value, account: Value, command: &str) -> Value {
+    let by_id = rate_limit_result
+        .get("rateLimitsByLimitId")
+        .filter(|value| jssemantics::truthy(value))
+        .or_else(|| rate_limit_result.get("rate_limits_by_limit_id"))
+        .filter(|value| jssemantics::truthy(value))
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let rate_limits = rate_limit_result
+        .get("rateLimits")
+        .filter(|value| jssemantics::truthy(value))
+        .or_else(|| rate_limit_result.get("rate_limits"))
+        .cloned()
+        .filter(|value| jssemantics::truthy(value))
+        .unwrap_or_else(|| {
+            by_id
+                .get("codex")
+                .cloned()
+                .unwrap_or_else(|| Value::Object(Map::new()))
+        });
+    json!({
+        "account": account,
+        "rateLimits": rate_limits,
+        "rateLimitsByLimitId": by_id,
+        "rateLimitResetCredits": rate_limit_result.get("rateLimitResetCredits").filter(|value| jssemantics::truthy(value)).or_else(|| rate_limit_result.get("rate_limit_reset_credits")).cloned().unwrap_or(Value::Null),
+        "sourceDetail": codex_command_source_detail(command),
+    })
+}
+
+fn kill_codex_rpc_process(child: &mut tokio::process::Child, _env: &HashMap<String, String>) {
+    #[cfg(windows)]
+    {
+        if let Some(pid) = child.id() {
+            let root = codex_env_value(_env, "SystemRoot")
+                .or_else(|| codex_env_value(_env, "SYSTEMROOT"))
+                .or_else(|| codex_env_value(_env, "windir"))
+                .unwrap_or("C:\\Windows");
+            let taskkill = std::path::Path::new(root)
+                .join("System32")
+                .join("taskkill.exe");
+            let _ = std::process::Command::new(taskkill)
+                .args(["/pid", &pid.to_string(), "/t", "/f"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+        let _ = child.start_kill();
+        return;
+    }
+    #[cfg(unix)]
+    {
+        if let Some(pid) = child.id() {
+            let result = unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+            if result == 0 {
+                return;
+            }
+        }
+    }
+    let _ = child.start_kill();
+}
+
+#[allow(clippy::explicit_auto_deref)]
+async fn read_codex_rpc_with_command(
+    command: &str,
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+) -> Result<Value, CodexFailure> {
+    let (spawn_command, spawn_args) = codex_spawn_spec(command);
+    let mut process = tokio::process::Command::new(spawn_command);
+    process
+        .args(spawn_args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .env_clear()
+        .kill_on_drop(true);
+    for (key, value) in codex_with_path_hints(env) {
+        process.env(key, value);
+    }
+    let mut child = process.spawn().map_err(|error| {
+        let mut failure = CodexFailure::transport();
+        if error.kind() == std::io::ErrorKind::NotFound {
+            failure.code = Some("ENOENT");
+        }
+        failure
+    })?;
+    let stdin = child.stdin.take().ok_or_else(CodexFailure::transport)?;
+    let stdout = child.stdout.take().ok_or_else(CodexFailure::transport)?;
+    let mut rpc = CodexRpcClient {
+        child,
+        stdin,
+        stdout: tokio::io::BufReader::new(stdout).lines(),
+        next_id: 1,
+        timeout_ms: CODEX_RPC_TIMEOUT_MS,
+    };
+    let inner = async {
+        rpc.send(
+            "initialize",
+            Some(json!({
+                "clientInfo": {
+                    "name": "token-monitor",
+                    "title": "Token Monitor",
+                    "version": crate::hostmeta::app_version(),
+                }
+            })),
+        )
+        .await?;
+        rpc.notify("initialized", json!({})).await?;
+        let rate_result = rpc.send("account/rateLimits/read", None).await?;
+        let account_result = rpc
+            .send("account/read", Some(json!({"refreshToken":false})))
+            .await;
+        let account = account_result
+            .as_ref()
+            .ok()
+            .and_then(|value| value.get("account"))
+            .filter(|value: &&Value| jssemantics::truthy(*value))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let mut payload = codex_rpc_payload(&rate_result, account.clone(), command);
+        if let Err(account_error) = &account_result
+            && account_error.transport
+            && !codex_has_windows(&codex_rate_limit_snapshot(&payload))
+        {
+            return Err(account_error.clone());
+        }
+        if codex_should_retry_empty(&payload) {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                CODEX_EMPTY_QUOTA_RETRY_DELAY_MS,
+            ))
+            .await;
+            match rpc.send("account/rateLimits/read", None).await {
+                Ok(retry) => {
+                    let retry_payload = codex_rpc_payload(&retry, account, command);
+                    if codex_has_windows(&codex_rate_limit_snapshot(&retry_payload)) {
+                        if retry_payload
+                            .get("rateLimitResetCredits")
+                            .is_none_or(Value::is_null)
+                        {
+                            let previous = payload
+                                .get("rateLimitResetCredits")
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                            let mut replacement = retry_payload;
+                            replacement["rateLimitResetCredits"] = previous;
+                            payload = replacement;
+                        } else {
+                            payload = retry_payload;
+                        }
+                    }
+                }
+                Err(error) if error.transport => return Err(error),
+                Err(_) => {}
+            }
+        }
+        if !payload.get("account").is_some_and(jssemantics::truthy)
+            && !codex_has_windows(&codex_rate_limit_snapshot(&payload))
+        {
+            return Err(CodexFailure::new("notConfigured"));
+        }
+        Ok(payload)
+    };
+    let result = tokio::select! {
+        () = context.cancel.cancelled() => Err(CodexFailure::new("unavailable")),
+        result = inner => result,
+    };
+    kill_codex_rpc_process(&mut rpc.child, env);
+    result
+}
+
+async fn read_codex_rpc(
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+) -> Result<Value, CodexFailure> {
+    let commands = codex_command_candidates(env);
+    if commands.is_empty() {
+        return Err(CodexFailure::new("notConfigured"));
+    }
+    let mut last = CodexFailure::new("notConfigured");
+    for command in commands {
+        match read_codex_rpc_with_command(&command, env, context).await {
+            Ok(payload) => return Ok(payload),
+            Err(error) => {
+                let retry =
+                    error.transport || error.try_next_command || error.code == Some("ENOENT");
+                last = error;
+                if env.contains_key("TOKEN_MONITOR_CODEX_COMMAND") || !retry {
+                    return Err(last);
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+fn codex_oauth_can_fallback(error: &CodexFailure) -> bool {
+    if let Some(status) = error.http_status {
+        return status == 408 || status >= 500;
+    }
+    !matches!(
+        error.status,
+        "notConfigured" | "unauthorized" | "sourceRateLimited"
+    )
+}
+
+struct CodexReadResult {
+    payload: Value,
+    auth: Option<Value>,
+    source: &'static str,
+    source_detail: String,
+}
+
+async fn read_codex_usage_or_rpc(
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+) -> Result<CodexReadResult, CodexFailure> {
+    let (oauth_error, oauth_auth) = match fetch_codex_usage(env, context).await {
+        Ok((payload, auth)) => {
+            return Ok(CodexReadResult {
+                payload,
+                auth: Some(auth),
+                source: "oauth",
+                source_detail: String::new(),
+            });
+        }
+        Err(error) => {
+            let auth = read_live_codex_auth(env);
+            let transient = codex_oauth_can_fallback(&error);
+            if !matches!(error.status, "notConfigured" | "unauthorized") && !transient {
+                return Err(error);
+            }
+            (Some((error, transient)), auth)
+        }
+    };
+
+    let rpc_result = match read_codex_rpc(env, context).await {
+        Ok(payload) => payload,
+        Err(error) => {
+            if let Some((oauth, true)) = oauth_error {
+                return Err(oauth);
+            }
+            return Err(error);
+        }
+    };
+    if oauth_error
+        .as_ref()
+        .is_some_and(|(error, _)| error.code == Some("CODEX_OAUTH_HTTP_UNAUTHORIZED"))
+        && let Ok((payload, auth)) = fetch_codex_usage(env, context).await
+    {
+        return Ok(CodexReadResult {
+            payload,
+            auth: Some(auth),
+            source: "oauth",
+            source_detail: String::new(),
+        });
+    }
+    Ok(CodexReadResult {
+        payload: rpc_result,
+        auth: oauth_auth,
+        source: "rpc",
+        source_detail: String::new(),
+    })
+}
+
+fn codex_failure_status(error: &CodexFailure) -> &'static str {
+    if error.code == Some("ENOENT") {
+        "notConfigured"
+    } else {
+        error.status
+    }
+}
+
+fn codex_error_row(status: &str, updated_at: &str) -> Value {
+    normalized_codex_row(json!({
+        "provider": "codex",
+        "status": status,
+        "updatedAt": updated_at,
+        "windows": []
+    }))
+}
+
+async fn fetch_live_codex_account(
+    env: &HashMap<String, String>,
+    context: &ProbeContext,
+    now_ms: f64,
+) -> Result<Value, CodexFailure> {
+    let result = read_codex_usage_or_rpc(env, context).await?;
+    let payload =
+        codex_with_reset_credits(result.payload, result.auth.as_ref(), env, context, now_ms).await;
+    let stored_auth = result.auth.or_else(|| read_live_codex_auth(env));
+    let (identity_email, _, provider_id, identity_key) = stored_auth
+        .as_ref()
+        .map(codex_auth_identity)
+        .unwrap_or_default();
+    let payload_email = payload
+        .get("account")
+        .and_then(|account| account.get("email"))
+        .filter(|value| jssemantics::truthy(value))
+        .map(jssemantics::string_convert)
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    let email = if identity_email.is_empty() {
+        payload_email.clone()
+    } else {
+        identity_email
+    };
+    let fallback_seed = if !payload_email.is_empty() {
+        payload_email.clone()
+    } else {
+        let account_type = payload
+            .get("account")
+            .and_then(|account| account.get("type"))
+            .filter(|value| jssemantics::truthy(value))
+            .map(jssemantics::string_convert)
+            .unwrap_or_else(|| String::from("account"));
+        let plan = payload
+            .get("account")
+            .and_then(|account| account.get("planType"))
+            .filter(|value| jssemantics::truthy(value))
+            .map(jssemantics::string_convert)
+            .unwrap_or_default();
+        format!(
+            "{account_type}:{plan}:{}",
+            codex_auth_path(env).to_string_lossy()
+        )
+    };
+    let seed = if identity_key.is_empty() {
+        fallback_seed.as_str()
+    } else {
+        identity_key.as_str()
+    };
+    let account_key = resolved_codex_account_key(&email, &provider_id, seed);
+    let source_detail = if result.source == "rpc" {
+        payload
+            .get("sourceDetail")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    } else {
+        result.source_detail
+    };
+    Ok(map_codex_rate_limits_to_provider(
+        &payload,
+        &account_key,
+        &email,
+        "",
+        result.source,
+        &source_detail,
+        &crate::runtime::iso_from_ms(now_ms as i64),
+    ))
+}
+
+async fn fetch_codex_probe(
+    env: HashMap<String, String>,
+    request: &DispatchRequest,
+    context: ProbeContext,
+) -> ProbeOutcome {
+    let now_ms = wall_now_ms();
+    let updated_at = crate::runtime::iso_from_ms(now_ms as i64);
+    let scope = request
+        .config
+        .get("limitRefreshScope")
+        .filter(|scope| scope.get("provider").and_then(Value::as_str) == Some("codex"))
+        .cloned();
+    let include_live = if let Some(scope) = &scope {
+        if scope
+            .get("sourceDetail")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty())
+        {
+            scope.get("sourceDetail").and_then(Value::as_str) != Some("managed")
+        } else if let Some(account_key) = scope
+            .get("accountKey")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            read_live_codex_auth(&env)
+                .map(|auth| codex_auth_identity(&auth).3 == account_key)
+                .unwrap_or(false)
+        } else {
+            true
+        }
+    } else {
+        true
+    };
+    if !include_live {
+        return ProbeOutcome::Rows(Vec::new());
+    }
+    let deadline = std::time::Duration::from_millis((request.deadline_ms - 250.0).max(1.0) as u64);
+    let probe = fetch_live_codex_account(&env, &context, now_ms);
+    let row = match tokio::time::timeout(deadline, probe).await {
+        Ok(Ok(row)) => row,
+        Ok(Err(error)) => codex_error_row(codex_failure_status(&error), &updated_at),
+        Err(_) => codex_error_row("unavailable", &updated_at),
+    };
+    if let Some(scope) = scope
+        && !crate::limitsscope::row_matches_scope(&row, &scope)
+    {
+        return ProbeOutcome::Rows(Vec::new());
+    }
+    ProbeOutcome::Rows(vec![row])
+}
+
+pub fn codex_registry(env: HashMap<String, String>) -> LimitsFetcherRegistry {
+    let fetcher: LimitsFetcher = Arc::new(move |request, context| {
+        let env = env.clone();
+        Box::pin(async move { fetch_codex_probe(env, &request, context).await })
+    });
+    registry_from_fetchers(vec![("codex", fetcher)])
 }
 
 #[cfg(test)]

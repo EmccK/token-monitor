@@ -618,5 +618,4 @@ async fn cline_scoped_refresh_selects_only_requested_discovered_identity() {
 #[test]
 fn cline_production_registry_dispatch_positive_and_other_unported_negative() {
     assert!(production_registry()("cline").is_some());
-    assert!(production_registry()("codex").is_none());
 }

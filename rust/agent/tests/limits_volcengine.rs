@@ -627,5 +627,4 @@ async fn production_registry_dispatches_volcengine_and_keeps_unported_negative()
     assert!(reg("volcengine").is_some());
     assert!(reg("cursor").is_some());
     assert!(reg("claude").is_none());
-    assert!(reg("codex").is_none());
 }

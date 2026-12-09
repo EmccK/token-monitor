@@ -6,7 +6,7 @@
 
 - `src/agent/agent.js` 本地 require 闭包:**267 文件 / 65245 行**（含 `package.json` 元数据）。下表逐个模块列出 Rust 对应位置与状态。
 - 状态含义：`done` 表示该文件的 headless 可达合约已按现有证据移植；`partial` 表示仍有明确缺口；`missing` 表示尚无对应实现；`非 headless 可达` 只对能由 JS 入口证明 headless agent 不会执行的面使用。
-- 最大剩余面积不再是 collector 主体或上传 wire：它们已经成体系；剩余集中在两个 limits provider（Claude、Codex）、account-slot 通用边界、Claude session activity、Codex local usage、WSL/Windows 进程面与端到端对照 harness。
+- 最大剩余面积不再是 collector 主体或上传 wire：它们已经成体系；剩余集中在 Claude 这一个 limits provider、account-slot 通用边界、Claude session activity、Codex local usage、WSL/Windows 进程面与端到端对照 harness。
 - `tokscale` 扫描器本身已是 Rust 二进制;agent 移植的边界是编排、归一化、状态、持久化、上传与 OS 集成,不重写 tokscale 扫描器。
 
 ## 非 headless 可达证据
@@ -30,7 +30,7 @@
 | A5 | 持久化与归档 | session/daily archive、anchor、cold start、strict failure | done（headless 可达面） |
 | A6 | watch 与常驻进程 | watcherHost/fileWatcher/watchPolicy、3-5s 更新契约、interval fallback | done（headless 可达面；平台边缘并入 A9） |
 | A7 | syncPayload 与 titleSync | 上传分页/delta/content、title 协商/撤销/清理 journal | done |
-| A8 | limits runtime 与 providers | 调度/并发/退避/凭据；catalog 全 provider production fetcher | partial（33 个已接；claude/codex missing，account-slot 边界 partial） |
+| A8 | limits runtime 与 providers | 调度/并发/退避/凭据；catalog 全 provider production fetcher | partial（34 个已接；claude missing，account-slot 边界 partial） |
 | A9 | OS/WSL/跨平台 | macOS/Linux/Windows、WSL、进程优先级、路径、SQLite/文件系统边缘 | partial（Unix 主体可用；WSL usage/status、Windows registry/process/start/priority/path 未闭环） |
 
 ## 逐模块差距清单
@@ -142,10 +142,10 @@
 | `src/shared/providers/codebuddy/sessionMetadata.js` | 250 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/codebuddy/subagents.js` | 123 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/codebuddy/transcript.js` | 183 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/providers/codex/account.js` | 26 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
-| `src/shared/providers/codex/auth.js` | 264 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
-| `src/shared/providers/codex/corePolicy.js` | 139 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | partial | 通用 policy 已复用；Codex local-usage/limits lane 的完整 policy 组合仍缺失。 |
-| `src/shared/providers/codex/limits.js` | 1464 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/codex/account.js` | 26 | `limitsproviders.rs` | done | headless live lane 的 source/identity/account metadata 已接入；managed account declaration 只服务 settings/Electron 输入，`agent.js` 不注入。 |
+| `src/shared/providers/codex/auth.js` | 264 | `limitsproviders.rs` | done | auth.json/JWT identity 已接入；headless limits probe 不触发 token refresh/写回。 |
+| `src/shared/providers/codex/corePolicy.js` | 139 | `limitscore-rs`/`limitsproviders.rs`/`sessiontitles.rs`/`sessionmeta.rs` | partial | windowRank/snapshotRank/transient retention 已在 limitscore 或 provider lane 落地；Codex local-usage lane 仍缺失。 |
+| `src/shared/providers/codex/limits.js` | 1464 | `limitsproviders.rs` | partial | headless live OAuth/RPC probe 已接入；`runCodexLogin` 与 managed-account orchestration 非 headless（`agent.js` 无对应 deps），Codex local usage lane 仍缺失。 |
 | `src/shared/providers/codex/localExecutor.js` | 87 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
 | `src/shared/providers/codex/localUsage.js` | 187 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
 | `src/shared/providers/codex/localUsageSource.js` | 391 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
@@ -327,7 +327,7 @@
 
 ## 当前执行优先级
 
-1. 第三十二竖切已接入 TypeSafe；继续接入三个剩余 limits provider：Claude、Codex、Antigravity。每个 provider 独立提交，先凭据/transport/请求形状/错误/取消/cache，再 CLI/PTYS/RPC/进程发现。
+1. 第三十四竖切已接入 Codex；继续接入最后一个剩余 limits provider：Claude。先凭据/transport/请求形状/错误/取消/cache，再 OAuth/session/local 状态与 CLI 边界。
 2. 关闭 generic account-slot/runtime-state/alias retirement/onAccountSlotResolved 与 Alibaba previousLimits、Windows `.mjs` 引导边界；审计中确认的其他 provider bug 用独立 `fix(<id>):` 提交。
 3. 接入 Claude session activity adapter、T3 activity batching/process-start 共享语义、Codex local usage lane；确认 Reasonix/sessionDetail 非 headless 证据保持有效。
 4. 关闭 WSL usage/status、Windows process starts/priority/known folders/registry/os metadata 等 A9 边缘。

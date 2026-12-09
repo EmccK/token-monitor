@@ -468,10 +468,8 @@ async fn production_registry_dispatches_thirdparty_and_unported_stay_missing() {
     let registry = production_registry();
     assert!(registry("thirdparty").is_some());
     assert!(registry("cline").is_some());
-    for provider in ["claude", "codex"] {
-        assert!(
-            registry(provider).is_none(),
-            "{provider} must stay missing-fetcher"
-        );
-    }
+    assert!(
+        registry("claude").is_none(),
+        "claude must stay missing-fetcher"
+    );
 }

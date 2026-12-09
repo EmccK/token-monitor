@@ -807,7 +807,5 @@ async fn copilot_dispatch_registry_regression_and_unported_ids_stay_not_configur
     ] {
         assert!(production(provider).is_some(), "{provider}");
     }
-    for provider in ["claude", "codex"] {
-        assert!(production(provider).is_none(), "{provider}");
-    }
+    assert!(production("claude").is_none(), "claude");
 }

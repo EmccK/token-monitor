@@ -396,7 +396,5 @@ async fn scoped_membership_returns_only_membership_and_unavailable_read_suppress
 fn production_registry_dispatches_mimo_and_remaining_candidates_stay_missing() {
     let registry = production_registry();
     assert!(registry("mimo").is_some());
-    for provider in ["claude", "codex"] {
-        assert!(registry(provider).is_none(), "{provider}");
-    }
+    assert!(registry("claude").is_none(), "claude");
 }

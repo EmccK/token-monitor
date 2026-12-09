@@ -658,10 +658,8 @@ async fn hark_deadline_cancellation_redirect_and_proxy_behavior_are_bounded() {
 fn production_registry_dispatches_hark_and_unported_stay_missing() {
     let registry = production_registry();
     assert!(registry("hark").is_some());
-    for provider in ["claude", "codex"] {
-        assert!(
-            registry(provider).is_none(),
-            "{provider} must stay missing-fetcher"
-        );
-    }
+    assert!(
+        registry("claude").is_none(),
+        "claude must stay missing-fetcher"
+    );
 }

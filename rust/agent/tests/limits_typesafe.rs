@@ -471,5 +471,4 @@ async fn production_registry_dispatches_typesafe_without_reordering_existing_tai
     assert!(registry("typesafe").is_some());
     assert!(registry("minimax").is_some());
     assert!(registry("claude").is_none());
-    assert!(registry("codex").is_none());
 }
