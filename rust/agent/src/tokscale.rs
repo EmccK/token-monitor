@@ -254,6 +254,10 @@ pub async fn run_output_cancellable(
         timed_out: false,
     })?;
     let child_pid = child.id().unwrap_or(0);
+    // collector.js:279 lowers every scan child right after spawn; off Windows
+    // this is a no-op and spawns no task.
+    let _restore_guard =
+        crate::subprocesspriority::lower_with_restore(crate::pricing::host_platform(), child_pid);
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
     let stdout_task = tokio::spawn(async move {

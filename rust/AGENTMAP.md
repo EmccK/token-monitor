@@ -90,8 +90,8 @@
 | `src/shared/limits/products.js` | 13 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/limits/providerHelpers.js` | 268 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/limits/providerPolicies.js` | 28 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/limits/providers.js` | 151 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | catalog 内 claude/codex/antigravity 仍缺 production fetcher。 |
-| `src/shared/limits/registry.js` | 143 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | registry/endpoint injection/分派已具备；三个 provider 未注册，不能标 done。 |
+| `src/shared/limits/providers.js` | 151 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | catalog 内每个 provider 均有 production fetcher（claude/codex/antigravity/typesafe 第三十二至三十五竖切已接）。 |
+| `src/shared/limits/registry.js` | 143 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | registry/endpoint injection/分派已具备；全部 provider 已注册。 |
 | `src/shared/limits/resetBoundary.js` | 79 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/limits/retryPolicy.js` | 66 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/limits/runtime.js` | 1301 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
@@ -146,10 +146,10 @@
 | `src/shared/providers/codex/auth.js` | 264 | `limitsproviders.rs` | done | auth.json/JWT identity 已接入；headless limits probe 不触发 token refresh/写回。 |
 | `src/shared/providers/codex/corePolicy.js` | 139 | `limitscore-rs`/`limitsproviders.rs`/`sessiontitles.rs`/`sessionmeta.rs` | partial | windowRank/snapshotRank/transient retention 已在 limitscore 或 provider lane 落地；Codex local-usage lane 仍缺失。 |
 | `src/shared/providers/codex/limits.js` | 1464 | `limitsproviders.rs` | partial | headless live OAuth/RPC probe 已接入；`runCodexLogin` 与 managed-account orchestration 非 headless（`agent.js` 无对应 deps），Codex local usage lane 仍缺失。 |
-| `src/shared/providers/codex/localExecutor.js` | 87 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
-| `src/shared/providers/codex/localUsage.js` | 187 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
-| `src/shared/providers/codex/localUsageSource.js` | 391 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
-| `src/shared/providers/codex/localUsageStore.js` | 200 | `缺失（待接入 limitsproviders.rs）` | missing | 尚未移植。 |
+| `src/shared/providers/codex/localExecutor.js` | 87 | `缺失` | missing | 仅被 localUsageSource.js 引用——同属 opt-in observer 闭包，随 WebSocket 决策一并处理。 |
+| `src/shared/providers/codex/localUsage.js` | 187 | `codexlocalusage.rs` | done | buildLocalUsageView/pricing 旋转缓存/read 编排已复刻；collector merge 已接。 |
+| `src/shared/providers/codex/localUsageSource.js` | 391 | `缺失` | missing | 写侧 observer；**opt-in**（collector.js:3800 要求 `codexDotsEnabled===true` 或 env `TOKEN_MONITOR_CODEX_LOCAL_USAGE=1`，headless 默认不启动）；阻塞于 WebSocket 依赖决策，见 HANDOFF 待决策。 |
+| `src/shared/providers/codex/localUsageStore.js` | 200 | `codexlocalusage.rs` | done | SQLite 账本 schema/权限/observe checkpoint 语义/rows join 已复刻。 |
 | `src/shared/providers/codex/sessionActivity.js` | 264 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/codex/sessionContext.js` | 203 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/codex/sessionIdentity.js` | 50 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
@@ -298,7 +298,7 @@
 | `src/shared/sessionMetadata.js` | 616 | `sessionmeta.rs/sessiontitles.rs/sessionpropagation.rs` | partial | resolver/provenance/T3 propagation 主体已具备；sessionDetail resolver 不属于 headless，剩余边角需最终 harness 验证。 |
 | `src/shared/sessionPromptCache.js` | 61 | `sessiontitles.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/sqliteReadOnly.js` | 23 | `rusqlite read-only helpers` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/subprocessPriority.js` | 55 | `缺失` | missing | 尚未移植。 |
+| `src/shared/subprocessPriority.js` | 55 | `subprocesspriority.rs` | done | Windows-only lowering/10s restore/exit 取消与 libuv 映射逐值复刻；两个 JS 接线点（scan funnel、antigravity sync）已接，cursor sync 按 JS 不 lower。 |
 | `src/shared/subprocessTermination.js` | 126 | `syncprocess.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/syncContent.js` | 200 | `sync-content-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/syncPayload.js` | 562 | `upload.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |

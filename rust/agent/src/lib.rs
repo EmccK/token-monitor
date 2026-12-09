@@ -116,6 +116,7 @@ pub mod sessionmeta;
 pub mod sessionpropagation;
 pub mod sessiontitles;
 pub mod sources;
+pub mod subprocesspriority;
 pub mod syncprocess;
 pub mod t3identity;
 pub mod t3parents;

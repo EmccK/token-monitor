@@ -123,6 +123,7 @@ pub async fn run_cursor_sync_cancellable(
                 timeout_ms,
                 STDERR_MAX_BYTES,
                 cancel,
+                false,
             )
             .await?;
             parse_cursor_sync_result(&capture.stdout)

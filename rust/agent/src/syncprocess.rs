@@ -62,6 +62,7 @@ pub async fn run_tokscale_process_capture(
     args: &[String],
     timeout_ms: u64,
     stderr_max_bytes: usize,
+    lower_priority: bool,
 ) -> Result<ProcessCapture, ProcessFailure> {
     run_tokscale_process_capture_cancellable(
         command,
@@ -70,6 +71,7 @@ pub async fn run_tokscale_process_capture(
         timeout_ms,
         stderr_max_bytes,
         None,
+        lower_priority,
     )
     .await
 }
@@ -81,6 +83,7 @@ pub async fn run_tokscale_process_capture_cancellable(
     timeout_ms: u64,
     stderr_max_bytes: usize,
     cancel: Option<&crate::cancellation::CancellationToken>,
+    lower_priority: bool,
 ) -> Result<ProcessCapture, ProcessFailure> {
     use tokio::io::AsyncReadExt;
 
@@ -109,6 +112,11 @@ pub async fn run_tokscale_process_capture_cancellable(
         started_at_ms,
     })?;
     let child_pid = child.id().unwrap_or(0);
+    // Only the antigravity self-sync spawn is priority-lowered in JS
+    // (selfSync.js:197); cursor self-sync deliberately is not.
+    let _restore_guard = lower_priority.then(|| {
+        crate::subprocesspriority::lower_with_restore(crate::pricing::host_platform(), child_pid)
+    });
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
     let stdout_task = tokio::spawn(async move {
@@ -247,6 +255,7 @@ mod tests {
                 30_000,
                 1024,
                 Some(&task_cancel),
+                false,
             )
             .await
         });

@@ -372,6 +372,7 @@ async fn run_antigravity_sync_process(
         &args,
         timeout_ms,
         STDERR_MAX_BYTES,
+        true,
     )
     .await;
     if let Err(failure) = &result
