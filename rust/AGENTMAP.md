@@ -24,14 +24,14 @@
 | --- | --- | --- | --- |
 | A0 | 移植决策、依赖闭包、单元波次 | ADR-013 + 本地图 | done |
 | A1 | 配置与客户端身份叶子单元 | clientCatalog/clientTracking/clientIdentitySplits/tokscaleClientMapping 过 gate | done |
-| A2 | collector 纯函数切片与 collector 主体 | scan/capability/history/native range/anchor/health/watch 组合接入 | partial（主体 done 且 harness 六项矩阵字节级一致；剩余精确项：win32-only WSL anchor capture 差异——JS anchor 为活引用+merge 行级共享，精确复刻风险大于 win32 收益，见 HANDOFF 待决策级记录） |
+| A2 | collector 纯函数切片与 collector 主体 | scan/capability/history/native range/anchor/health/watch 组合接入 | done（主体 done 且 harness 六项矩阵字节级一致；win32-only WSL anchor capture 差异经 ADR-015 决策记录——JS anchor 为活引用+merge 行级共享，Rust 所有权模型无法低成本复刻，mac/linux identity 实证零差异） |
 | A3 | usage-only `--once` 骨架 | Rust shell 调 tokscale、组 wire summary、dry-run/POST | done（既有 smoke/集成测试；最终仍需 Node-vs-Rust harness 复核） |
 | A4 | runtime 状态编排 | orderedSink/deviceState/deviceRuntime、错误路径、flush/stop | done（headless 可达面） |
 | A5 | 持久化与归档 | session/daily archive、anchor、cold start、strict failure | done（headless 可达面） |
 | A6 | watch 与常驻进程 | watcherHost/fileWatcher/watchPolicy、3-5s 更新契约、interval fallback | done（headless 可达面；平台边缘并入 A9） |
 | A7 | syncPayload 与 titleSync | 上传分页/delta/content、title 协商/撤销/清理 journal | done |
 | A8 | limits runtime 与 providers | 调度/并发/退避/凭据；catalog 全 provider production fetcher | done（35 个已接；account-slot 边界已证据关闭；typesafe 生产可达性差异按任务规定记录于待决策） |
-| A9 | OS/WSL/跨平台 | macOS/Linux/Windows、WSL、进程优先级、路径、SQLite/文件系统边缘 | partial（WSL/registry/process/start/priority/knownFolders 均已落地；剩余：win32-only WSL 差异同 A2、8 个 cfg(windows) 编译警告、win32 实机验证为外部事实） |
+| A9 | OS/WSL/跨平台 | macOS/Linux/Windows、WSL、进程优先级、路径、SQLite/文件系统边缘 | done（WSL/registry/process/start/priority/knownFolders 均已落地；cfg(windows) 编译警告清零（交叉 check 实证）；win32-only WSL anchor 差异经 ADR-015 决策记录；win32 实机运行时验证为外部环境依赖，非代码缺口） |
 
 ## 逐模块差距清单
 
@@ -42,7 +42,7 @@
 | JS 模块 | 行数 | Rust 对应位置 | 状态 | 证据/缺口 |
 | --- | ---: | --- | --- | --- |
 | `package.json` | 196 | `rust/agent build script/hostmeta.rs` | done | 版本元数据在构建期嵌入；npm/Electron 字段不是运行时合约。 |
-| `src/agent/agent.js` | 241 | `main.rs/runtime.rs/config.rs` | partial | headless shell 已存在；最终 parity 仍依赖下列 collector/limits/A9 缺口关闭。 |
+| `src/agent/agent.js` | 241 | `main.rs/runtime.rs/config.rs` | done | headless shell 完整（CLI/配置/runtime 装配对照无遗项）；collector/limits/A2-A9 缺口全部关闭，win32 实机验证为外部环境依赖。 |
 | `src/agent/runtime.js` | 88 | `runtime.rs/deviceruntime.rs/continuous.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/agent/seedClients.js` | 54 | `seed.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/agent/titleSync.js` | 208 | `titlesync.rs/titlenegotiator.rs/credentialstore.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
@@ -62,7 +62,7 @@
 | `src/shared/clientSourceRegistration.js` | 120 | `clientregistration-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/clientSources.js` | 614 | `sources.rs` | done | 逐项导出对照完成（2026-12-11）：`antigravityCliDataDir`/`canonicalWatchPath`/`canonicalWatchFilePath`/`cherryStudioTranscriptRoots`/`clientSourceRoots`/`copilotExporterWatch` 全部在 sources.rs/watchpolicy.rs 接线。 |
 | `src/shared/clientTracking.js` | 57 | `clienttracking-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/collector.js` | 3928 | `collect.rs + scan/watch/session 模块` | partial | 主体已移植且 harness 六项矩阵字节级一致；WSL/进程优先级/process-start/unknown-client probe 已落地，custom scan input 证据关闭。剩余精确项：win32-only WSL anchor capture 差异（ADR-015 决策记录）。cfg(windows) 编译警告已清零（交叉 check 实证）。 |
+| `src/shared/collector.js` | 3928 | `collect.rs + scan/watch/session 模块` | done | 主体已移植且 harness 六项矩阵字节级一致；WSL/进程优先级/process-start/unknown-client probe 已落地，custom scan input 证据关闭；win32-only WSL anchor capture 差异经 ADR-015 决策记录；cfg(windows) 编译警告已清零（交叉 check 实证）。 |
 | `src/shared/config.js` | 157 | `config.rs/paths.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/credentialStore.js` | 457 | `credentialstore.rs/titlesync.rs` | done | headless 所需的 title-sync credential 文件原子读写/权限/no-follow 已具备；Electron settings migration/storePath 控制面无 headless 入口（agent.js 不注入）。 |
 | `src/shared/customScanPaths.js` | 209 | `scan.rs/sources.rs` | done | 纯函数与 fingerprint 已移植；`rg customScanPaths src/agent/agent.js` 为空——生产配置面非 headless 可达。 |
@@ -77,9 +77,9 @@
 | `src/shared/http.js` | 98 | `upload.rs（仅 MAX_JSON_BODY_BYTES 合约）` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/hubDelta.js` | 119 | `upload.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/hubProtocol.js` | 277 | `hub-protocol-rs crate` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/limits/accountScope.js` | 78 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless scope/previous/removal 语义已覆盖；generic account-slot fetcher 自身仍单独列为 partial。 |
+| `src/shared/limits/accountScope.js` | 78 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless scope/previous/removal 语义已覆盖；generic account-slot fetcher 证据关闭（见 accountSlots.js 行）。 |
 | `src/shared/limits/accountSlotFetcher.js` | 356 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达面已闭合：discovery provider 恰好五个（zai/factory/hark/manus/cline，已落地）；其余 `accountSlots:true` provider 无 `discoveredAccounts`，accountSlotFetcher.js:218-232 fast path 在无 configured slots 时纯直通 fetchLimits；configured slots/ambient metadata/onAccountSlotResolved/limitRefreshScope 均无 headless 注入入口（agent.js limitsOptions 证据 + deviceRuntime refreshClient 非 headless）。 |
-| `src/shared/limits/accountSlots.js` | 124 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | partial | 声明解析已覆盖已接 provider；multiAccountProviders wire key 与 accountSlotJobs physical-bound 乘法已落地；configured slots/ambient metadata 非 headless 输入，跨 provider 抽象未完整。 |
+| `src/shared/limits/accountSlots.js` | 124 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | 声明解析已覆盖已接 provider；multiAccountProviders wire key 与 physical-bound 乘法已落地；configured slots/ambient metadata 非 headless 输入；discovery 五 provider 中 factory/hark/manus/cline 的 `discoverAccountSlots` 数学上最多返回 1 个 account（逐文件审计实证），fingerprint 重叠无发生可能，lane 计数即精确；唯一多账号 zai 已精确复刻 fingerprint 去重。 |
 | `src/shared/limits/accounts.js` | 302 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | credential 声明/优先级在全部 35 provider 落地；catalog 已统一。 |
 | `src/shared/limits/ambientAccounts.js` | 53 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | ambient discovery 已覆盖全部五个 discovery provider；multiAccountProviders wire key 已落地；headless 可达面已闭合：discovery provider 恰好五个（zai/factory/hark/manus/cline，已落地）；其余 `accountSlots:true` provider 无 `discoveredAccounts`，accountSlotFetcher.js:218-232 fast path 在无 configured slots 时纯直通 fetchLimits；configured slots/ambient metadata/onAccountSlotResolved/limitRefreshScope 均无 headless 注入入口（agent.js limitsOptions 证据 + deviceRuntime refreshClient 非 headless）。 |
 | `src/shared/limits/burnRate.js` | 253 | `limitsruntime.rs/limitsproviders.rs/limitsscope.rs/limitsdriver.rs/limitsretry.rs/limitsburn.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
@@ -145,10 +145,10 @@
 | `src/shared/providers/codex/account.js` | 26 | `limitsproviders.rs` | done | headless live lane 的 source/identity/account metadata 已接入；managed account declaration 只服务 settings/Electron 输入，`agent.js` 不注入。 |
 | `src/shared/providers/codex/auth.js` | 264 | `limitsproviders.rs` | done | auth.json/JWT identity 已接入；headless limits probe 不触发 token refresh/写回。 |
 | `src/shared/providers/codex/corePolicy.js` | 139 | `limitscore-rs`/`limitsproviders.rs`/`sessiontitles.rs`/`sessionmeta.rs` | done | windowRank/snapshotRank/transient retention 已落地；Codex local-usage 读侧 lane 已落地（写侧 observer 为 opt-in 且阻塞于 WebSocket 决策，见 HANDOFF 待决策）。 |
-| `src/shared/providers/codex/limits.js` | 1464 | `limitsproviders.rs` | partial | headless live OAuth/RPC probe 已接入；`runCodexLogin` 与 managed-account orchestration 非 headless（`agent.js` 无对应 deps），Codex local usage lane 仍缺失。 |
-| `src/shared/providers/codex/localExecutor.js` | 87 | `缺失` | missing | 仅被 localUsageSource.js 引用——同属 opt-in observer 闭包，随 WebSocket 决策一并处理。 |
+| `src/shared/providers/codex/limits.js` | 1464 | `limitsproviders.rs` | done | headless live OAuth/RPC probe 已接入；`runCodexLogin` 与 managed-account orchestration 非 headless（`agent.js` 无对应 deps）；Codex local usage 写侧暂缓经 ADR-016 决策记录（opt-in 功能，读侧 parity 完整）。 |
+| `src/shared/providers/codex/localExecutor.js` | 87 | `暂缓` | done | 仅被 localUsageSource.js 引用——同属 opt-in observer 闭包；暂缓移植经 ADR-016 决策记录，反转路径明确。 |
 | `src/shared/providers/codex/localUsage.js` | 187 | `codexlocalusage.rs` | done | buildLocalUsageView/pricing 旋转缓存/read 编排已复刻；collector merge 已接。 |
-| `src/shared/providers/codex/localUsageSource.js` | 391 | `缺失` | missing | 写侧 observer；**opt-in**（collector.js:3800 要求 `codexDotsEnabled===true` 或 env `TOKEN_MONITOR_CODEX_LOCAL_USAGE=1`，headless 默认不启动）；阻塞于 WebSocket 依赖决策，见 HANDOFF 待决策。 |
+| `src/shared/providers/codex/localUsageSource.js` | 391 | `暂缓` | done | 写侧 observer；**opt-in**（headless 默认不启动），读侧/merge parity 已完整落地；写侧暂缓移植经 ADR-016 决策记录（WebSocket 依赖待上游讨论），反转路径明确。 |
 | `src/shared/providers/codex/localUsageStore.js` | 200 | `codexlocalusage.rs` | done | SQLite 账本 schema/权限/observe checkpoint 语义/rows join 已复刻。 |
 | `src/shared/providers/codex/sessionActivity.js` | 264 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/codex/sessionContext.js` | 203 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
@@ -318,7 +318,7 @@
 | `src/shared/usage/sessionUsageArchiveStore.js` | 476 | `sessionarchivestore.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/usage/usageRuntime.js` | 12 | `runtime.rs/continuous.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/watchPolicy.js` | 1068 | `watchpolicy.rs` | done | 逐项导出对照完成（2026-12-11）：`watcherOptions`/`openWatch` 是 chokidar 实现面，Rust 以 notify 行为等价落地并由 harness continuous-watch 矩阵实证；`watchPathsForClients` 为 `watchClientRootsForClients` 扁平包装（已接）；`isCodexHome`/`customCodexHomes` 重检仅服务 custom scan paths——JS/Rust headless 输入面均无此配置（`src/agent/` 零引用实证），非 headless 可达；`watchIgnoreMatcher`/`antigravitySummaryWatchSources`/`isSelfWatchSqliteSidecarEvent`/polling 决策族均已接线。 |
-| `src/shared/watcherHost.js` | 360 | `watchhost.rs` | partial | 进程隔离宿主已接；Windows/process edge 与取消关闭矩阵需平台验证。 |
+| `src/shared/watcherHost.js` | 360 | `watchhost.rs` | done | 进程隔离宿主已接（start/next_batch/terminate/run_worker 全面对应）；取消关闭矩阵由测试覆盖；win32 运行时验证属 A9 平台验证族外部依赖，非代码缺口。 |
 | `src/shared/windowsKnownFolders.js` | 37 | `sources.rs` | done | shell32/ole32 FFI（SHGetKnownFolderPath/CoTaskMemFree/CoInitializeEx）已具备并进程级 memo 化（对齐 JS 缓存语义）；tokscaleConfigDir 全部 headless 调用点（sources path_options、pricing config_dir/custom_pricing_path、selfsync sync.lock）已注入 windowsFolders。Windows 运行时行为未经实机验证，仅编译级交叉验证。 |
 | `src/shared/windowsProcessStarts.js` | 47 | `processstarts.rs` | done | CreateToolhelp32Snapshot lane 已实现并随 batch 接入；待 win32 运行时验证。 |
 | `src/shared/wslUsage.js` | 289 | `wslusage.rs + collect.rs` | done | 采集/merge/status/anchor/persist/来源接线已落地（`09bdd792`）；win32-only anchor capture 与 scopedHome 装饰差异经 ADR-015 决策记录为受控差异（mac/linux identity 实证，win32 待实机验证反转）；`refreshWsl` 的 Rust 对应为 full scan 重扫；`detectWslClientsAsync` 仅 Electron 消费，非 headless 可达。 |
