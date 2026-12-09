@@ -8,6 +8,19 @@
 - **非 headless 可达已写证据**：manual refresh/reconfigure/diagnostics 控制面、sessionActivity scheduler/watch polling lane（`src/agent/runtime.js:20` 强制 `sessionActivityPolling:false`，collector.js:3501/3792 的 activity watch sources 与 polling lane 均被该 flag 关闭——含 Claude sessionActivity adapter）、用户 customScanPaths 配置面、visibleDiagnosticRoots runtime caller、Reasonix native/sessionDetail 全量 replay。权威逐模块清单在 `rust/AGENTMAP.md`。
 - **待决策**：(1) Codex local usage 写侧 observer 需要 WebSocket 客户端连 `wss://codex-cloud-backend.chatgpt.com/`。**紧迫性已降低**：写侧是 opt-in（`TOKEN_MONITOR_CODEX_LOCAL_USAGE=1` 环境变量），默认 headless 不启动 observer，读侧/merge parity 已闭合。选项：a) 批准 tokio-tungstenite 新依赖（生态惯例）；b) 手写最小 RFC6455 客户端 over rustls（无新包但自研帧/mask/ping-pong，interop 风险）；c) 砍掉写侧（opt-in 用户的 live capture 缺失，wire 偏低但默认路径不受影响）。(2) Typesafe 生产 Console 的 Node TLS 与 Rust/reqwest+rustls 在 Cloudflare 上仍不一致（2026-12-09 复测：Node 对 billing 得到 307 `/login`、usage 得到 401 JSON；Rust/reqwest 同 headers 两者均为 403 Cloudflare HTML）。合约与 fixture 已完整实现；是否引入 TLS 指纹更贴近 Node/Chrome 的新依赖仍待决策。`regex` 已在 Cargo.lock 中锁定，本切片仅提升为直接依赖，用于严格复刻 bundle/登录页正则，不算新包。
 
+
+### Node-vs-Rust 对照 harness 现状
+
+- harness 基础设施在 `rust/agent/tests/harness_once_dryrun.rs` + `tests/harness/mod.rs`：同一夹具 HOME 跑 `node src/agent/agent.js --once --dry-run` 与 Rust binary，归一化墙钟/observedAt/updatedAt 等动态字段后按 `$` 路径报告 diff。使用真实 tokscale 二进制，不伪造扫描结果。
+- 首个矩阵项 `once_dry_run_summary_matches_node` 当前 `#[ignore]`（差距驱动工具），用 `cargo test --test harness_once_dryrun -- --ignored` 显式跑。
+- 已关闭差距：`dailySessionPeriods` 误发布（`dailySessionSyncEnabled` 常量翻转；widget-only 证据：仅 `src/electron/main.js:940` 与 `runtimeConfig.js:48/130` 设置，agent.js usageOptions 不含此项，collector.js:1867 门控 `=== true`）。
+- 仍开放的差距（按 harness 报告顺序）：
+  1. `$.nativeRangeDays` 缺失：JS full scan 发布（collector.js:1863-65，条件 `nativeRangeSnapshot && nativeDays && !anchorUsed`，29 个过去日窗口 `{sessions}` 形状）；Rust 未发布。
+  2. `$.limits` 缺失：JS 即使 limits=off 也发布 `{"updatedAt","refreshMs":300000,"providers":[]}`。
+  3. session 行 key 顺序：JS title/sessionKind/models/modelCosts 先于 modelTokenComponents/providers；Rust 相反。
+  4. 顶层 summary key 顺序：JS 为 deviceId…clientStatus, wslStatus, periodWindows, historyAvailable, today…history, clientHealth, limits；Rust 顺序不同（collect.rs summary 组装约 2028-2128 行）。
+- 覆盖矩阵待扩展：`--once --hub`（假 hub sink）、continuous+watch、limits fixture、archive/history、title sync、错误路径。
+
 ## Z.ai account-slot 修复
 
 - 补齐 `zai` 在 generic account-slot wrapper 下的 headless 可达编排：ZCode discovered account 与 environment account 按指纹串行分派/成功复用，`accountSlotDiscovered` 与 `accountSlotSaved:false` 只作用于 discovered/combined lane，environment lane 继续抑制 ZCode plan lane；同 key+region 的 combined credential 只发一行，distinct credential 保持 app/api 两行。
