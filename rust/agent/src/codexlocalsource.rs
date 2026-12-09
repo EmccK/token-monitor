@@ -145,7 +145,64 @@ fn unique_owner_id() -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn now_ms_wall() -> i64 {
+/// Production `readAuth` (localUsageSource.js:18): read auth.json from the
+/// codex home and project the OAuth request context without a requested
+/// workspace override — accountId falls through stored then claimed.
+pub fn production_read_auth(
+    env: &std::collections::HashMap<String, String>,
+) -> Option<AuthContext> {
+    let home = crate::limitsproviders::codex_home(env);
+    let text = std::fs::read_to_string(home.join("auth.json")).ok()?;
+    let auth: Value = serde_json::from_str(&text).ok()?;
+    let (_tokens, _payload, claimed_account, fedramp) =
+        crate::limitsproviders::codex_auth_claims(&auth);
+    let access_token = crate::limitsproviders::codex_access_token(&auth);
+    let stored = crate::limitsproviders::codex_stored_account_id(Some(&auth));
+    let account_id = if !stored.is_empty() {
+        stored
+    } else {
+        claimed_account.clone()
+    };
+    let is_fedramp_account = !account_id.is_empty()
+        && !claimed_account.is_empty()
+        && account_id == claimed_account
+        && fedramp == Some(true);
+    Some(AuthContext {
+        access_token,
+        account_id,
+        is_fedramp_account,
+    })
+}
+
+/// Production pid-liveness for the observer lease, mirroring the JS default
+/// `process.kill(pid, 0)` contract: any error (ESRCH or EPERM) reads as dead.
+#[cfg(unix)]
+pub fn production_pid_alive(pid: i64) -> bool {
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+/// win32 uv_kill(sig=0) shape: the process must open and still be running —
+/// a reaped-but-openable handle does not count as alive.
+#[cfg(windows)]
+pub fn production_pid_alive(pid: i64) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE: u32 = 259;
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
+        if handle == 0 {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        ok != 0 && code == STILL_ACTIVE
+    }
+}
+
+pub fn now_ms_wall() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)

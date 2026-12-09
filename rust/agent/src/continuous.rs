@@ -1125,6 +1125,56 @@ pub async fn run_continuous(
         cursor_notify.clone(),
         cursor_integration.clone(),
     );
+    // collector.js:3800: opt-in write-side observer. Headless options never
+    // set codexDotsEnabled/codexLocalUsageEnabled, so the gate reduces to
+    // `clients has codex && TOKEN_MONITOR_CODEX_LOCAL_USAGE === '1'`.
+    let (codex_usage_notify, mut codex_usage_notify_rx) = tokio::sync::mpsc::unbounded_channel();
+    let codex_local_source = if worker_config
+        .clients
+        .split(',')
+        .any(|c| c.trim() == "codex")
+        && env
+            .get("TOKEN_MONITOR_CODEX_LOCAL_USAGE")
+            .map(String::as_str)
+            == Some("1")
+    {
+        let store = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::codexlocalusage::LocalUsageStore::new(crate::codexlocalusage::database_path(
+                data_dir,
+            )),
+        ));
+        let env_for_auth = env.clone();
+        let platform_for_probe = platform.to_string();
+        let app_version = crate::hostmeta::app_version().to_string();
+        let deps = crate::codexlocalsource::SourceDeps {
+            read_auth: Box::new(move || {
+                crate::codexlocalsource::production_read_auth(&env_for_auth)
+            }),
+            find_executors: Box::new(move || {
+                let platform = platform_for_probe.clone();
+                Box::pin(async move { crate::codexlocalexec::local_executor_ids(&platform).await })
+            }),
+            should_yield: Box::new(|| false),
+            pid_alive: Box::new(crate::codexlocalsource::production_pid_alive),
+            now_ms: Box::new(crate::codexlocalsource::now_ms_wall),
+            poll_ms: 5000,
+            idle_poll_ms: 30000,
+            request_timeout_ms: 15000,
+            connect_url: String::from(crate::codexlocalsource::APP_SERVER_URL),
+            app_version,
+        };
+        let notify = codex_usage_notify.clone();
+        Some(crate::codexlocalsource::start(
+            store,
+            true,
+            std::sync::Arc::new(move || {
+                let _ = notify.send(());
+            }),
+            deps,
+        ))
+    } else {
+        None
+    };
     state.session_archive = Some(
         crate::sessionarchiveruntime::SessionUsageArchiveRuntime::new(
             config,
@@ -1385,10 +1435,21 @@ pub async fn run_continuous(
                 request.cursor_snapshot_refresh = true;
                 submit_tick(&mut tick_scheduler, &worker, &mut source_queue, request);
             }
+            publication = codex_usage_notify_rx.recv() => {
+                if publication.is_none() { continue }
+                // collector.js:3809: scheduleTick('watch:codex-local-usage', ['codex'])
+                let mut request = TickRequest::new("watch:codex-local-usage");
+                request.today_only = true;
+                request.target_clients = vec![String::from("codex")];
+                submit_tick(&mut tick_scheduler, &worker, &mut source_queue, request);
+            }
             _ = shutdown_signal() => {
                 if let Some(source) = &cursor_source {
                     source.stop();
                     source.when_idle().await;
+                }
+                if let Some(source) = codex_local_source {
+                    source.stop().await;
                 }
                 worker.task.abort();
                 ctx.device_runtime.stop();

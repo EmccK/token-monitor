@@ -128,6 +128,77 @@ pub fn local_thread_environment(
     Some((environment_id.to_string(), cwd.to_string()))
 }
 
+/// localExecutorIds (localExecutor.js:25): probe executor processes through
+/// `ps -axo args=` or, on win32, a PowerShell CIM query. Returns None when the
+/// probe itself is inconclusive (spawn failure, nonzero exit, timeout) so the
+/// caller keeps its last observed owner set; stdout is capped at 4MiB and the
+/// command line text is never retained beyond the parse.
+pub async fn local_executor_ids(platform: &str) -> Option<BTreeSet<String>> {
+    let win32 = platform == "win32";
+    let (program, args): (&str, Vec<&str>) = if win32 {
+        (
+            "powershell.exe",
+            vec![
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-CimInstance Win32_Process -Filter \"Name = 'codex.exe'\" | ForEach-Object { $_.CommandLine }",
+            ],
+        )
+    } else {
+        ("ps", vec!["-axo", "args="])
+    };
+    let timeout = std::time::Duration::from_millis(if win32 { 15000 } else { 2000 });
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let read = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut text = Vec::new();
+        let mut buffer = [0u8; 8192];
+        let mut overflow = false;
+        loop {
+            match stdout.read(&mut buffer).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if text.len() + n > 4 * 1024 * 1024 {
+                        overflow = true;
+                        break;
+                    }
+                    text.extend_from_slice(&buffer[..n]);
+                }
+                Err(_) => break,
+            }
+        }
+        (text, overflow)
+    });
+    let outcome = tokio::time::timeout(timeout, child.wait()).await;
+    let (text, overflow) = read.await.unwrap_or_default();
+    match outcome {
+        Ok(Ok(status)) if status.success() && !overflow => {
+            Some(executor_ids_from_processes(&String::from_utf8_lossy(&text)))
+        }
+        Ok(Ok(_)) => None,
+        Ok(Err(_)) => None,
+        Err(_) => {
+            // Timeout: kill the probe so a wedged ps cannot leak.
+            let _ = child.kill().await;
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

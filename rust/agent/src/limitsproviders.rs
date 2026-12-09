@@ -39289,7 +39289,7 @@ impl CodexFailure {
     }
 }
 
-fn codex_home(env: &HashMap<String, String>) -> std::path::PathBuf {
+pub(crate) fn codex_home(env: &HashMap<String, String>) -> std::path::PathBuf {
     if let Some(home) = env.get("CODEX_HOME").filter(|value| !value.is_empty()) {
         return std::path::PathBuf::from(home);
     }
@@ -39303,14 +39303,14 @@ fn codex_auth_path(env: &HashMap<String, String>) -> std::path::PathBuf {
     codex_home(env).join("auth.json")
 }
 
-fn codex_auth_tokens(auth: &Value) -> &Value {
+pub(crate) fn codex_auth_tokens(auth: &Value) -> &Value {
     match auth.get("tokens") {
         Some(tokens) if jssemantics::truthy(tokens) => tokens,
         _ => auth,
     }
 }
 
-fn codex_truthy_string(values: &[Option<&Value>]) -> String {
+pub(crate) fn codex_truthy_string(values: &[Option<&Value>]) -> String {
     values
         .iter()
         .flatten()
@@ -39325,7 +39325,7 @@ fn codex_truthy_string_lower(values: &[Option<&Value>]) -> String {
     codex_truthy_string(values).to_lowercase()
 }
 
-fn codex_access_token(auth: &Value) -> String {
+pub(crate) fn codex_access_token(auth: &Value) -> String {
     let tokens = codex_auth_tokens(auth);
     codex_truthy_string(&[
         tokens.get("access_token"),
@@ -39351,7 +39351,7 @@ fn codex_decode_jwt_payload(token: &str) -> Value {
     serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| Value::Object(Map::new()))
 }
 
-fn codex_normalize_workspace(value: Option<&Value>) -> String {
+pub(crate) fn codex_normalize_workspace(value: Option<&Value>) -> String {
     value
         .and_then(Value::as_str)
         .unwrap_or_default()
@@ -39359,7 +39359,7 @@ fn codex_normalize_workspace(value: Option<&Value>) -> String {
         .to_lowercase()
 }
 
-fn codex_auth_claims(auth: &Value) -> (Value, Value, String, Option<bool>) {
+pub(crate) fn codex_auth_claims(auth: &Value) -> (Value, Value, String, Option<bool>) {
     let tokens = codex_auth_tokens(auth);
     let id_token = codex_truthy_string(&[
         tokens.get("id_token"),
@@ -39390,7 +39390,7 @@ fn codex_auth_claims(auth: &Value) -> (Value, Value, String, Option<bool>) {
     (tokens.clone(), payload, claimed_account, fedramp)
 }
 
-fn codex_stored_account_id(auth: Option<&Value>) -> String {
+pub(crate) fn codex_stored_account_id(auth: Option<&Value>) -> String {
     let Some(auth) = auth else {
         return String::new();
     };
