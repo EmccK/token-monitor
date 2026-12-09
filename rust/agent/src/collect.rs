@@ -2275,6 +2275,74 @@ async fn collect_usage_once_with_command(
                 working = projected;
             }
         }
+        // JS refreshSessionActivity tail: pre-token native rows also need T3
+        // delegation links. They are created after the scans, so the scan-time
+        // parent enrichment never saw them; this pass decorates the clones with
+        // the accounting periods as read-only evidence and commits only when a
+        // parent field actually changed.
+        if let Some(native) = working.get("nativeSessions").and_then(Value::as_object) {
+            let mut relation_periods = serde_json::Map::new();
+            let mut evidence_periods = serde_json::Map::new();
+            let mut originals: HashMap<(String, String), Value> = HashMap::new();
+            for (name, rows) in native {
+                if let Some(sessions) = rows.as_object() {
+                    for (key, row) in sessions {
+                        originals.insert((name.clone(), key.clone()), row.clone());
+                    }
+                }
+                let mut period = serde_json::Map::new();
+                period.insert(
+                    String::from("sessions"),
+                    Value::Object(rows.as_object().cloned().unwrap_or_default()),
+                );
+                relation_periods.insert(name.clone(), Value::Object(period));
+                if let Some(accounting) = working.get(name) {
+                    evidence_periods.insert(name.clone(), accounting.clone());
+                }
+            }
+            let mut state = crate::t3parents::T3ParentState::default();
+            crate::t3parents::apply_t3_session_parents_with_evidence(
+                &mut relation_periods,
+                Some(&evidence_periods),
+                Path::new(&home),
+                env,
+                &mut state,
+                None,
+            );
+            let parent_fields = [
+                "parentSessionId",
+                "parentClient",
+                "t3ParentLink",
+                "t3ThreadId",
+            ];
+            let changed = relation_periods.iter().any(|(name, period)| {
+                period
+                    .get("sessions")
+                    .and_then(Value::as_object)
+                    .is_some_and(|sessions| {
+                        sessions.iter().any(|(key, row)| {
+                            originals
+                                .get(&(name.clone(), key.clone()))
+                                .is_some_and(|original| {
+                                    parent_fields
+                                        .iter()
+                                        .any(|field| row.get(field) != original.get(field))
+                                })
+                        })
+                    })
+            });
+            if changed {
+                let mut rewritten = serde_json::Map::new();
+                for (name, period) in &relation_periods {
+                    if let Some(sessions) = period.get("sessions").and_then(Value::as_object) {
+                        rewritten.insert(name.clone(), Value::Object(sessions.clone()));
+                    }
+                }
+                if let Some(object) = working.as_object_mut() {
+                    object.insert(String::from("nativeSessions"), Value::Object(rewritten));
+                }
+            }
+        }
         let mut refreshed = crate::sessionactivity::materialize_activity(&working);
         // Activity is observed after the scans; it must not re-date their
         // accounting snapshot (collector.js restores the original stamp).
