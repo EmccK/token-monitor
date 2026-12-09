@@ -102,7 +102,7 @@
 | `src/shared/outboundFetch.js` | 125 | `limitsproviders.rs/syncprocess.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/pricingCatalog.js` | 105 | `pricing.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/probeDeadline.js` | 71 | `limitsruntime.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/processStarts.js` | 67 | `sessionactivity.rs（局部）` | partial | Unix ps 语义已在 Codex activity 内使用；跨 provider createProcessStartBatch 批量合流与 Windows lane 未完整。 |
+| `src/shared/processStarts.js` | 67 | `processstarts.rs` | done | 跨 provider createProcessStartBatch per-collect memo 已落地并被 registry/T3 共享；windows FFI lane 已实现，待 win32 运行时验证。 |
 | `src/shared/projectKey.js` | 22 | `sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/projectRoot.js` | 82 | `sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 
@@ -129,10 +129,10 @@
 | `src/shared/providers/claude/account.js` | 93 | `limitsproviders/claude.rs` | done | headless 可达的 automatic OAuth/CLI account lane 已移植；settings-owned Web/managed lane 非 headless 可达（`agent.js` 固定空 cookie 且不注入 slots/hooks）。 |
 | `src/shared/providers/claude/desktopSessionTitles.js` | 118 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/claude/limits.js` | 2326 | `limitsproviders/claude.rs` | done | headless 可达 OAuth/CLI lane 已移植；Web/managed lane 非 headless 可达。 |
-| `src/shared/providers/claude/linuxProcessIdentity.js` | 37 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | partial | Linux pid-domain/start 证据尚未随 Claude activity adapter 接入。 |
+| `src/shared/providers/claude/linuxProcessIdentity.js` | 37 | `processstarts.rs` | done | proc ticks 恒等式与 machine-id boot 种子已随 Claude activity adapter 接入；待 linux 运行时验证。 |
 | `src/shared/providers/claude/paths.js` | 27 | `sources.rs/watchpolicy.rs/paths.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/claude/probe.js` | 107 | `limitsproviders/claude.rs` | done | probe dir、受限 args、PTY/printed usage 安全边界已移植。 |
-| `src/shared/providers/claude/sessionActivity.js` | 225 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | partial | Claude registry/T3/native pre-token activity adapter 未接；Codex adapter 已接。 |
+| `src/shared/providers/claude/sessionActivity.js` | 225 | `claudeactivity.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/claude/sessionMetadata.js` | 805 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/claude/webAccounts.js` | 43 | `limitsproviders/claude.rs` | 非 headless 可达 | settings-owned Web/managed accounts；`agent.js` 不注入 accounts/slots/renewal hooks。 |
 | `src/shared/providers/cline/account.js` | 57 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
@@ -287,9 +287,9 @@
 | JS 模块 | 行数 | Rust 对应位置 | 状态 | 证据/缺口 |
 | --- | ---: | --- | --- | --- |
 | `src/shared/selfSyncThrottle.js` | 406 | `selfsync.rs` | partial | source queue/floor/failure restore 已接；manual force/refreshClient 是 Electron 控制面。 |
-| `src/shared/sessionActivityProjection.js` | 289 | `sessionactivity.rs` | partial | headless 每次 collect 的 materialize/projection Codex 路径已具备；长轮询 cache/activityPatch/applyActivityPatch 是 polling lane。 |
+| `src/shared/sessionActivityProjection.js` | 289 | `sessionactivity.rs/claudeactivity.rs` | done | headless 每次 collect 的 materialize/projection 两 provider 路径已具备；长轮询 cache/activityPatch/applyActivityPatch 是 polling lane（E2 非 headless）。 |
 | `src/shared/sessionActivityProviders.js` | 18 | `sessionactivity.rs/collect.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/sessionActivityRegistry.js` | 71 | `sessionactivity.rs/collect.rs` | partial | registry/refresh/pre-token T3 enrichment 已具备；Claude adapter 未接。 |
+| `src/shared/sessionActivityRegistry.js` | 71 | `sessionactivity.rs/claudeactivity.rs/collect.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/sessionActivityScheduler.js` | 56 | `未接（widget lane）` | 非 headless 可达 | E2 |
 | `src/shared/sessionActivityWatch.js` | 101 | `未接（widget lane）` | 非 headless 可达 | E2 |
 | `src/shared/sessionContext.js` | 66 | `sessionmeta.rs/catpawcontext.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
@@ -321,7 +321,7 @@
 | `src/shared/watchPolicy.js` | 1068 | `watchpolicy.rs` | partial | watcher host、policy、stability、debounce、targeted exact delta 已接；少量 openWatch/event predicate 导出与平台边缘待最终对照。 |
 | `src/shared/watcherHost.js` | 360 | `watchhost.rs` | partial | 进程隔离宿主已接；Windows/process edge 与取消关闭矩阵需平台验证。 |
 | `src/shared/windowsKnownFolders.js` | 37 | `sources.rs` | done | shell32/ole32 FFI（SHGetKnownFolderPath/CoTaskMemFree/CoInitializeEx）已具备并进程级 memo 化（对齐 JS 缓存语义）；tokscaleConfigDir 全部 headless 调用点（sources path_options、pricing config_dir/custom_pricing_path、selfsync sync.lock）已注入 windowsFolders。Windows 运行时行为未经实机验证，仅编译级交叉验证。 |
-| `src/shared/windowsProcessStarts.js` | 47 | `缺失` | missing | 尚未移植。 |
+| `src/shared/windowsProcessStarts.js` | 47 | `processstarts.rs` | done | CreateToolhelp32Snapshot lane 已实现并随 batch 接入；待 win32 运行时验证。 |
 | `src/shared/wslUsage.js` | 289 | `缺失` | missing | 尚未移植。 |
 
 
