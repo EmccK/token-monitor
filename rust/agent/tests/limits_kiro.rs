@@ -207,9 +207,8 @@ async fn no_binary_stays_not_configured_and_production_registry_dispatch_is_boun
     assert!(out[0]["windows"].as_array().unwrap().is_empty());
 
     let reg = registry_from_env(HashMap::new());
-    assert!(reg("kiro").is_some());
-    assert!(reg("muse").is_some());
-    assert!(reg("factory").is_some());
-    assert!(reg("volcengine").is_some());
-    assert!(reg("claude").is_none());
+    for id in limitproviders_rs::port::catalog_ids() {
+        assert!(reg(id).is_some(), "{id} must have a production fetcher");
+    }
+    assert!(reg("definitely-unknown-provider").is_none());
 }

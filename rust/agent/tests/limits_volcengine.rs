@@ -624,7 +624,8 @@ exit 0
 #[tokio::test]
 async fn production_registry_dispatches_volcengine_and_keeps_unported_negative() {
     let reg = registry_from_env(HashMap::new());
-    assert!(reg("volcengine").is_some());
-    assert!(reg("cursor").is_some());
-    assert!(reg("claude").is_none());
+    for id in limitproviders_rs::port::catalog_ids() {
+        assert!(reg(id).is_some(), "{id} must have a production fetcher");
+    }
+    assert!(reg("definitely-unknown-provider").is_none());
 }
