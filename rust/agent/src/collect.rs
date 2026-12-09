@@ -2151,19 +2151,17 @@ async fn collect_usage_once_with_command(
                 .collect(),
         ),
     );
+    // Key insertion order mirrors the JS collector summary literal exactly:
+    // clientStatus, wslStatus, periodWindows, historyAvailable, then the
+    // periods; history and clientHealth join only after the native-range
+    // keys, because the JS collector assigns them after the object literal.
+    summary.insert("clientStatus".into(), client_status);
+    summary.insert("wslStatus".into(), Value::Null);
     summary.insert("periodWindows".into(), period_windows);
     summary.insert(
         "historyAvailable".into(),
         Value::Bool(config.history_enabled),
     );
-    if let Some(history) = history {
-        summary.insert("history".into(), history);
-    } else if !config.history_enabled {
-        summary.insert("history".into(), Value::Null);
-    }
-    summary.insert("wslStatus".into(), Value::Null);
-    summary.insert("clientStatus".into(), client_status);
-    summary.insert("clientHealth".into(), client_health);
     summary.insert("sessionUsageArchiveFullScan".into(), Value::Bool(full_scan));
     summary.insert("today".into(), today.clone());
     summary.insert("month".into(), month.clone());
@@ -2254,6 +2252,14 @@ async fn collect_usage_once_with_command(
         &mut propagation_metadata.catalog_projects,
         &[("today", &today), ("month", &month), ("allTime", &all_time)],
     );
+    // collector.js assigns history (1955-1983) and clientHealth (1998) after
+    // the summary literal, so they land after every native-range key.
+    if let Some(history) = history {
+        summary.insert("history".into(), history);
+    } else if !config.history_enabled {
+        summary.insert("history".into(), Value::Null);
+    }
+    summary.insert("clientHealth".into(), client_health);
     let finalized = Value::Object(summary);
     if let Some(mut anchor) = committed_anchor {
         anchor.catalog_projects = propagation_metadata.catalog_projects.clone();

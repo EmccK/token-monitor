@@ -21,9 +21,9 @@ struct ArchiveRuntimeState {
 }
 
 /// The headless agent's `transformUsage` half of the archive store. The
-/// collector summary is capture input first; `nativeRangeDays` is then removed
-/// from the published projection, with the sync payload builder retaining the
-/// same wire-level strip as a second boundary.
+/// collector summary is capture input first; `nativeRangeDays` stays on the
+/// published projection exactly like the JS agent path (only `syncPayload`
+/// strips it, at the wire boundary — see upload.rs).
 #[derive(Clone)]
 pub struct SessionUsageArchiveRuntime {
     state: Arc<Mutex<ArchiveRuntimeState>>,
@@ -43,13 +43,6 @@ fn lock_state(
     state
         .lock()
         .map_err(|_| String::from("session archive runtime lock poisoned"))
-}
-
-fn without_native_range_days(mut summary: Value) -> Value {
-    if let Value::Object(object) = &mut summary {
-        object.remove("nativeRangeDays");
-    }
-    summary
 }
 
 fn costs_match(left: f64, right: f64) -> bool {
@@ -306,7 +299,7 @@ impl SessionUsageArchiveRuntime {
         let archive_date = session_usage_archive_date(Some(&summary), fallback_now_ms);
         if !self.enabled {
             let source_summary = summary.clone();
-            let mut visible = without_native_range_days(summary);
+            let mut visible = summary;
             if let Value::Object(object) = &mut visible {
                 object.remove("sessionUsageArchiveFullScan");
             }
@@ -369,7 +362,7 @@ impl SessionUsageArchiveRuntime {
             result.archive
         };
         let source_summary = summary.clone();
-        let projection = without_native_range_days(summary);
+        let projection = summary;
         let mut visible = apply_session_usage_archive(
             &projection,
             &archive,
@@ -522,12 +515,16 @@ mod tests {
         let visible = archive.transform_summary(input, 1).unwrap();
 
         assert!(visible.get("sessionUsageArchiveFullScan").is_none());
-        assert!(visible.get("nativeRangeDays").is_none());
+        assert_eq!(
+            visible["nativeRangeDays"]["2026-01-09"]["sessions"]["claude:s"]["totalTokens"],
+            json!(40),
+            "nativeRangeDays stays on the projection like the JS agent path; only syncPayload strips it"
+        );
         assert_eq!(
             archive.archive_for_test().unwrap()["sessions"]["claude:s"]["days"]["2026-01-09"]["session"]
                 ["totalTokens"],
             json!(40),
-            "nativeRangeDays remains capture input even though it leaves the projection"
+            "nativeRangeDays is capture input as well as projection output"
         );
         assert_eq!(visible["month"]["projects"]["repo"]["tokens"], json!(100));
         assert_eq!(
@@ -555,7 +552,10 @@ mod tests {
         });
         let first = archive.transform_summary(first_input, 1).unwrap();
         assert_eq!(first["month"]["projects"]["repo"]["tokens"], json!(100));
-        assert!(first.get("nativeRangeDays").is_none());
+        assert_eq!(
+            first["nativeRangeDays"]["2026-01-09"]["sessions"]["claude:s"]["totalTokens"],
+            json!(40)
+        );
         assert!(session_usage_archive_database_path(&root).exists());
         let persisted = crate::sessionarchivestore::read_session_usage_archive_snapshot(
             &session_usage_archive_database_path(&root),
@@ -661,7 +661,11 @@ mod tests {
         );
         assert_eq!(daily["2026-01-09"]["projects"]["repo"]["tokens"], json!(40));
         assert_eq!(daily["2026-01-10"]["projects"]["repo"]["tokens"], json!(60));
-        assert!(visible.get("nativeRangeDays").is_none());
+        assert_eq!(
+            visible["nativeRangeDays"]["2026-01-09"]["sessions"]["claude:s"]["totalTokens"],
+            json!(40),
+            "nativeRangeDays stays on the projection like the JS agent path"
+        );
         assert!(visible.get("sessionUsageArchiveFullScan").is_none());
         archive.close().unwrap();
         let _ = std::fs::remove_dir_all(root);

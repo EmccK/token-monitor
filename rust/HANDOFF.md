@@ -14,11 +14,10 @@
 - harness 基础设施在 `rust/agent/tests/harness_once_dryrun.rs` + `tests/harness/mod.rs`：同一夹具 HOME 跑 `node src/agent/agent.js --once --dry-run` 与 Rust binary，归一化墙钟/observedAt/updatedAt 等动态字段后按 `$` 路径报告 diff。使用真实 tokscale 二进制，不伪造扫描结果。
 - 首个矩阵项 `once_dry_run_summary_matches_node` 当前 `#[ignore]`（差距驱动工具），用 `cargo test --test harness_once_dryrun -- --ignored` 显式跑。
 - 已关闭差距：`dailySessionPeriods` 误发布（`dailySessionSyncEnabled` 常量翻转；widget-only 证据：仅 `src/electron/main.js:940` 与 `runtimeConfig.js:48/130` 设置，agent.js usageOptions 不含此项，collector.js:1867 门控 `=== true`）。
-- 仍开放的差距（按 harness 报告顺序）：
-  1. `$.nativeRangeDays` 缺失：JS full scan 发布（collector.js:1863-65，条件 `nativeRangeSnapshot && nativeDays && !anchorUsed`，29 个过去日窗口 `{sessions}` 形状）；Rust 未发布。
-  2. `$.limits` 缺失：JS 即使 limits=off 也发布 `{"updatedAt","refreshMs":300000,"providers":[]}`。
-  3. session 行 key 顺序：JS title/sessionKind/models/modelCosts 先于 modelTokenComponents/providers；Rust 相反。
-  4. 顶层 summary key 顺序：JS 为 deviceId…clientStatus, wslStatus, periodWindows, historyAvailable, today…history, clientHealth, limits；Rust 顺序不同（collect.rs summary 组装约 2028-2128 行）。
+- 已关闭差距（第二批）：`nativeRangeDays` 缺失（根因：transform 层错误剥离——JS 只有 syncPayload 在 wire 边界剥离，usageTransform.js:134 是 widget 路径；修复为 transform 保留、upload.rs 维持 wire 剥离）；`limits` 缺失（根因：config_from_agent 在 disabled 时返回 None——JS 构造函数末尾无条件 rebuildSnapshot() 发布 stamped 空形状 `{updatedAt, refreshMs, providers: []}`，实证 node 实验确认；修复为 enabled=false 也建 runtime）。
+- 仍开放的差距：
+  1. 顶层 key 顺序残留：collect.rs 组装顺序已按 JS collector.js 对象字面量重排（clientStatus/wslStatus 前移、history/clientHealth 移到 nativeRangeDays 之后），但 harness 显示 clientHealth 仍出现在 today 之前——根因怀疑在 transform 链（materialize_activity/apply_session_day_archive/apply_project_rollups 之一重建顶层对象改变了 key 位置），尚未定位。**JS 权威顺序**（dry-run 实证）：deviceId, hostname, platform, deviceKind, osName, osVersion, updatedAt, agentVersion, agentRuntime, projectsEnabled, trackedClients, clientStatus, wslStatus, periodWindows, historyAvailable, today, month, allTime, nativeRanges, nativeRangeWindows, nativeRangeDays, history, clientHealth, limits。JS 证据：collector.js 字面量 clientStatus→wslStatus→periodWindows→historyAvailable→(sessionUsageArchiveFullScan)→today/month/allTime→snapshot 展开→nativeRangeDays；history 在 collector.js:1955/1983 后赋值、clientHealth 在 :1998 后赋值；transform 链 applySessionUsageArchive 只 clone 不重排；limits 由 deviceState recordFrom 最后追加。
+  2. session 行 key 顺序：JS title/sessionKind/models/modelCosts 先于 modelTokenComponents/providers；Rust 相反（usage-rs 或 scan normalization 的解码器输出顺序，未审计）。
 - 覆盖矩阵待扩展：`--once --hub`（假 hub sink）、continuous+watch、limits fixture、archive/history、title sync、错误路径。
 
 ## Z.ai account-slot 修复

@@ -577,18 +577,19 @@ pub fn config_from_agent(
     refresh_mode: &str,
     refresh_ms: f64,
 ) -> Option<LimitsRuntimeConfig> {
-    if !enabled {
-        return None;
-    }
+    // JS creates the limits runtime even when disabled: the constructor's
+    // unconditional rebuildSnapshot() publishes the stamped empty shape
+    // `{updatedAt, refreshMs, providers: []}` either way, so the device record
+    // always carries a `limits` key. Returning None here dropped it.
     let providers = parse_limit_providers(providers_csv);
     Some(LimitsRuntimeConfig {
         options: json!({
-            "limitsEnabled": true,
+            "limitsEnabled": enabled,
             "limitProviders": providers,
             "limitsRefreshMode": refresh_mode,
             "limitsRefreshMs": refresh_ms
         }),
-        enabled: true,
+        enabled,
         adaptive: refresh_mode == "adaptive",
         refresh_ms,
         providers,
