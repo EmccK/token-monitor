@@ -3440,6 +3440,7 @@ fn resolve_buddy_titles(
     cache: &mut BuddyTitleCache,
     periods: &Map<String, Value>,
     project_context: CatalogProjectContext<'_>,
+    metadata_now_ms: i64,
 ) -> HashMap<String, TitleAnswer> {
     let files = find_buddy_session_files(&buddy_projects_roots(client, home), session_ids);
     let attributed = sessions_with_project(periods, client);
@@ -3512,6 +3513,32 @@ fn resolve_buddy_titles(
             || answer.last_used_at.is_some()
         {
             out.insert(session_id.clone(), answer);
+        }
+    }
+    if client == "workbuddy" {
+        // collector's workbuddy resolver: occupancy comes from workbuddy.db, only
+        // for sessions recent enough to be resumed, and is merged into whatever
+        // the transcript answered (or stands alone when it answered nothing).
+        let live_ids = session_ids
+            .iter()
+            .filter(|id| {
+                let meta_time = out.get(*id).and_then(|answer| {
+                    answer
+                        .last_used_at
+                        .as_deref()
+                        .filter(|text| !text.is_empty())
+                        .or(answer.started_at.as_deref())
+                });
+                crate::workbuddycontext::session_is_live(id, meta_time, periods, metadata_now_ms)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if !live_ids.is_empty() {
+            for (id, context) in
+                crate::workbuddycontext::read_workbuddy_session_contexts(&live_ids, home)
+            {
+                out.entry(id).or_default().context = Some(context);
+            }
         }
     }
     out
@@ -8402,6 +8429,7 @@ fn apply_session_title_metadata_scoped(
         &mut title_cache.buddy,
         periods,
         project_context,
+        metadata_now_ms,
     ) {
         answers.insert(format!("codebuddy:{key}"), answer);
     }
@@ -8412,6 +8440,7 @@ fn apply_session_title_metadata_scoped(
         &mut title_cache.buddy,
         periods,
         project_context,
+        metadata_now_ms,
     ) {
         answers.insert(format!("workbuddy:{key}"), answer);
     }
@@ -19447,6 +19476,83 @@ mod tests {
         let mut periods = rows().as_object().unwrap().clone();
         decorate_scoped_home_periods(&mut periods, &home, true, &root, now);
         assert_eq!(summarize(&periods), scoped, "decorate_scoped_home_periods");
+    }
+
+    /// Expectations come from the real JS `applySessionMetadata` on the same
+    /// `workbuddy.db`: occupancy is read from the database only for sessions
+    /// used inside the last half hour, a valid row replaces the row's reading,
+    /// and anything else leaves the existing reading alone.
+    #[test]
+    fn workbuddy_context_is_read_for_live_sessions_and_never_clears_a_reading() {
+        let root = temp_root("workbuddy-context");
+        let db_path = root.join(".workbuddy-ai/workbuddy.db");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE session_usage (session_id TEXT, used, size);
+             INSERT INTO session_usage VALUES ('hit', 5000, 10000);
+             INSERT INTO session_usage VALUES ('invalid', 0, 10000);",
+        )
+        .unwrap();
+        drop(db);
+        let now = crate::scan::collection_clock_ms();
+        let recent = crate::runtime::iso_from_ms(now - 5 * 60 * 1000);
+        let stale = crate::runtime::iso_from_ms(now - 90 * 60 * 1000);
+        let run = |id: &str, last_used_at: &str, prior: Option<(i64, i64)>| {
+            let mut row = serde_json::json!({
+                "client":"workbuddy","sessionId":id,"totalTokens":1,"lastUsedAt":last_used_at
+            });
+            if let Some((tokens, window)) = prior {
+                row["contextTokens"] = tokens.into();
+                row["contextWindow"] = window.into();
+            }
+            let mut periods =
+                serde_json::json!({"today":{"sessions":{format!("workbuddy:{id}"): row}}})
+                    .as_object()
+                    .unwrap()
+                    .clone();
+            apply_session_title_metadata_with_cache_projects_and_now(
+                &mut periods,
+                &root,
+                &HashMap::new(),
+                &mut SessionTitleState::default(),
+                false,
+                &mut SessionTitleCache::default(),
+                opencode_project_context(&root, false),
+                now,
+            );
+            let row = &periods["today"]["sessions"][format!("workbuddy:{id}")];
+            (
+                row.get("contextTokens").and_then(Value::as_i64),
+                row.get("contextWindow").and_then(Value::as_i64),
+            )
+        };
+        assert_eq!(
+            run("hit", &recent, None),
+            (Some(5000), Some(10000)),
+            "live, row"
+        );
+        assert_eq!(
+            run("hit", &recent, Some((1, 2))),
+            (Some(5000), Some(10000)),
+            "live, row replaces"
+        );
+        assert_eq!(
+            run("none", &recent, Some((7, 8))),
+            (Some(7), Some(8)),
+            "live, no row keeps"
+        );
+        assert_eq!(
+            run("invalid", &recent, Some((7, 8))),
+            (Some(7), Some(8)),
+            "live, invalid row keeps"
+        );
+        assert_eq!(
+            run("hit", &stale, Some((7, 8))),
+            (Some(7), Some(8)),
+            "stale keeps"
+        );
+        assert_eq!(run("hit", &stale, None), (None, None), "stale, no reading");
     }
 
     /// A session idle for hours is not read for context (its row keeps what it

@@ -138,5 +138,6 @@ pub mod watchpolicy;
 pub mod watchruntime;
 pub mod watchschedule;
 pub mod watchsetup;
+pub mod workbuddycontext;
 pub mod writestability;
 pub mod wslusage;

@@ -1248,6 +1248,32 @@ fn compute_period_windows_in_zone(ms: i64, zone: &str) -> Result<Value, String> 
     }))
 }
 
+/// JS keeps `windowsPeriods` by reference and the WSL merge copies only the
+/// rows it combines, so every in-place edit made to a merged row afterwards
+/// (identities, T3 links, ...) also lands in the anchor unless that row has a
+/// WSL counterpart. Rust captures a clone before the merge; this hands each
+/// such row's finished state back to it. Rows added or removed after the
+/// capture stay out, as they do in JS where the merged `sessions` map is new.
+fn share_host_row_updates(captured: &Value, finished: &Value, wsl_period: &Value) -> Value {
+    let mut anchor = captured.clone();
+    let (Some(rows), Some(done)) = (
+        anchor.get_mut("sessions").and_then(Value::as_object_mut),
+        finished.get("sessions").and_then(Value::as_object),
+    ) else {
+        return anchor;
+    };
+    let wsl_rows = wsl_period.get("sessions").and_then(Value::as_object);
+    for (key, row) in rows.iter_mut() {
+        if wsl_rows.is_some_and(|rows| rows.contains_key(key)) {
+            continue;
+        }
+        if let Some(finished_row) = done.get(key) {
+            *row = finished_row.clone();
+        }
+    }
+    anchor
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn collect_usage_once_with_command(
     config: &AgentConfig,
@@ -2008,9 +2034,9 @@ async fn collect_usage_once_with_command(
         committed_anchor = Some(UsageAnchor {
             date_key: today_key.clone(),
             calendar_key,
-            today: windows_only.0.clone(),
-            month: windows_only.1.clone(),
-            all_time: windows_only.2.clone(),
+            today: share_host_row_updates(&windows_only.0, &today, &wsl_bundle["today"]),
+            month: share_host_row_updates(&windows_only.1, &month, &wsl_bundle["month"]),
+            all_time: share_host_row_updates(&windows_only.2, &all_time, &wsl_bundle["allTime"]),
             t3_titles,
             catalog_title_sources,
             catalog_projects: propagation_metadata.catalog_projects.clone(),
@@ -3367,6 +3393,165 @@ else:
                 assert_eq!(sessions["pi:clear"]["title"].as_str().unwrap_or(""), "");
                 assert_eq!(sessions["pi:keep"]["title"], "Keep title");
             }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn host_row_updates_reach_the_anchor_but_wsl_shared_rows_stay_windows_only() {
+        let captured = serde_json::json!({
+            "totalTokens": 30,
+            "sessions": {
+                "codex:host": {"totalTokens": 10},
+                "codex:both": {"totalTokens": 20}
+            }
+        });
+        let finished = serde_json::json!({
+            "totalTokens": 70,
+            "sessions": {
+                "codex:host": {"totalTokens": 10, "nativeSessionId": "n"},
+                "codex:both": {"totalTokens": 50, "nativeSessionId": "m"},
+                "codex:wsl-only": {"totalTokens": 20}
+            }
+        });
+        let wsl = serde_json::json!({"sessions": {
+            "codex:both": {"totalTokens": 30},
+            "codex:wsl-only": {"totalTokens": 20}
+        }});
+        let anchor = share_host_row_updates(&captured, &finished, &wsl);
+        assert_eq!(anchor["totalTokens"], 30, "period totals stay windows-only");
+        assert_eq!(anchor["sessions"]["codex:host"]["nativeSessionId"], "n");
+        assert_eq!(
+            anchor["sessions"]["codex:both"],
+            serde_json::json!({"totalTokens": 20}),
+            "a row WSL also contributed to must not carry WSL usage into the anchor"
+        );
+        assert!(
+            anchor["sessions"].get("codex:wsl-only").is_none(),
+            "rows that only exist after the merge stay out"
+        );
+    }
+
+    /// The anchor a full scan commits must already carry every identity field
+    /// the tick published: a watch tick rebuilds month/allTime from it, and a
+    /// field missing there makes every idle row look changed (observed against
+    /// a live hub: 14 idle codex rows lost `nativeSessionId` on the first
+    /// delta). Drives the real Full -> Watch hand-off through `CollectionState`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn full_scan_anchor_keeps_identity_for_the_next_watch_tick() {
+        let root = std::env::temp_dir().join(format!(
+            "tm-watch-identity-{}-{}",
+            std::process::id(),
+            collection_clock_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let collected_ms = collection_clock_ms();
+        let native_id = "123e4567-e89b-42d3-a456-426614174000";
+        let idle_id = "rollout-2026-01-02T03-04-05-123e4567-e89b-42d3-a456-426614174000";
+        let script = r#"#!/usr/bin/env python3
+import sys
+def _dumps(obj):
+    if obj is None: return 'null'
+    if obj is True: return 'true'
+    if obj is False: return 'false'
+    if isinstance(obj, (int, float)): return repr(obj)
+    if isinstance(obj, str): return '"' + obj.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(obj, (list, tuple)): return '[' + ','.join(_dumps(x) for x in obj) + ']'
+    return chr(123) + ','.join(_dumps(str(k)) + ':' + _dumps(v) for k, v in obj.items()) + chr(125)
+args = sys.argv[1:]
+idle = {
+    'client': 'codex', 'sessionId': '__IDLE__', 'totalTokens': 10,
+    'inputTokens': 6, 'outputTokens': 4, 'cacheReadTokens': 0, 'cacheCreationTokens': 0,
+    'costUsd': 0.5, 'messageCount': 1, 'model': 'scan-model', 'date': '2026-01-02'
+}
+if '--help' in args or '-h' in args:
+    print('Usage: tokscale [options] [command]\n--client <clients> [possible values: codex]')
+elif '--window' in args:
+    windows = {}
+    index = 0
+    while index < len(args):
+        if args[index] == '--window' and index + 1 < len(args):
+            name = args[index + 1].split(':', 1)[0]
+            windows[name] = {'entries': [] if name == 'today' else [dict(idle)]}
+            index += 2
+        else:
+            index += 1
+    print(_dumps({'schemaVersion': 1, 'windows': windows}))
+elif '--today' in args:
+    print(_dumps({'entries': []}))
+else:
+    print(_dumps({'entries': [dict(idle)]}))
+"#
+        .replace("__IDLE__", idle_id);
+        let command = fake_tokscale(&script, "watch-identity-test");
+        let env = HashMap::from([(String::from("HOME"), home.to_string_lossy().into_owned())]);
+        let argv = vec![
+            String::from("--clients"),
+            String::from("codex"),
+            String::from("--projects"),
+            String::from("0"),
+            String::from("--history"),
+            String::from("0"),
+        ];
+        let config = crate::config::config_from(&argv, &env, "watch-identity-test");
+        let transcript = home.join(format!(".codex/sessions/2026/01/02/{idle_id}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript,
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{native_id}\",\"cwd\":\"/p\"}}}}\n"
+            ),
+        )
+        .unwrap();
+        let mut state = CollectionState::default();
+        let full = collect_usage_once_with_command(
+            &config,
+            &env,
+            &data_dir,
+            "watch-identity-host",
+            CollectionMode::Full {
+                force_history: false,
+            },
+            &mut state,
+            None,
+            &command,
+            collected_ms,
+            None,
+        )
+        .await
+        .unwrap();
+        let key = format!("codex:{idle_id}");
+        assert_eq!(
+            full.summary["month"]["sessions"][&key]["nativeSessionId"], native_id,
+            "full tick"
+        );
+        let watch = collect_usage_once_with_command(
+            &config,
+            &env,
+            &data_dir,
+            "watch-identity-host",
+            CollectionMode::Watch {
+                target_clients: &[],
+                force_history: false,
+            },
+            &mut state,
+            None,
+            &command,
+            collected_ms,
+            None,
+        )
+        .await
+        .unwrap();
+        for period in ["month", "allTime"] {
+            assert_eq!(
+                watch.summary[period]["sessions"][&key], full.summary[period]["sessions"][&key],
+                "{period}: an idle row must come out of a watch tick exactly as the full tick published it"
+            );
         }
         let _ = std::fs::remove_dir_all(root);
     }
