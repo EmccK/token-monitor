@@ -54,8 +54,22 @@ fn package_json_version(path: &Path) -> String {
         .unwrap_or_else(|| String::from("0.0.0"))
 }
 
+/// `node_modules` directories to look in. A host that ships the binary outside
+/// any `node_modules` ancestor of this executable (the desktop app unpacks it
+/// under `app.asar.unpacked`) names them in `TOKEN_MONITOR_TOKSCALE_ROOTS`,
+/// separated like `PATH`; they are tried before the ancestor search.
 fn repo_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
+    node_modules_roots(std::env::var_os("TOKEN_MONITOR_TOKSCALE_ROOTS").as_deref())
+}
+
+fn node_modules_roots(explicit: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = explicit
+        .map(|list| {
+            std::env::split_paths(list)
+                .filter(|root| root.is_dir())
+                .collect()
+        })
+        .unwrap_or_default();
     for start in [std::env::current_exe().ok(), std::env::current_dir().ok()]
         .into_iter()
         .flatten()
@@ -71,7 +85,15 @@ fn repo_roots() -> Vec<PathBuf> {
 }
 
 fn locate_bundled_binary(platform: &str, arch: &str) -> Option<ResolvedTokscaleBinary> {
-    for root in repo_roots() {
+    locate_bundled_binary_in(&repo_roots(), platform, arch)
+}
+
+fn locate_bundled_binary_in(
+    roots: &[PathBuf],
+    platform: &str,
+    arch: &str,
+) -> Option<ResolvedTokscaleBinary> {
+    for root in roots {
         for package in package_candidates(platform, arch) {
             let package_dir = root.join(package);
             let package_json = package_dir.join("package.json");
@@ -374,6 +396,31 @@ pub async fn run_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_roots_find_a_binary_that_has_no_node_modules_ancestor() {
+        let root = std::env::temp_dir().join(format!("tm-tokscale-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (platform, arch) = ("darwin", "arm64");
+        let package = package_candidates(platform, arch)[0];
+        let bin = root.join("unpacked/node_modules").join(package).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join(binary_name(platform)), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            root.join("unpacked/node_modules")
+                .join(package)
+                .join("package.json"),
+            r#"{"version":"9.9.9"}"#,
+        )
+        .unwrap();
+        let roots = node_modules_roots(Some(root.join("unpacked/node_modules").as_os_str()));
+        assert_eq!(roots.first(), Some(&root.join("unpacked/node_modules")));
+        let found =
+            locate_bundled_binary_in(&roots, platform, arch).expect("explicit root is searched");
+        assert_eq!(found.version.as_deref(), Some("9.9.9"));
+        assert!(locate_bundled_binary_in(&[], platform, arch).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn parses_json_after_noise_prefix() {

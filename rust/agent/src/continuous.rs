@@ -54,6 +54,16 @@ async fn shutdown_signal() {
         .expect("installing Ctrl-C handler");
 }
 
+/// Process signal or the host's own request, whichever comes first. The token
+/// is only awaited here, never cancelled, so an embedding host that handles
+/// signals itself can cancel it while a standalone agent never does.
+async fn stop_requested(stop: &crate::cancellation::CancellationToken) {
+    tokio::select! {
+        _ = shutdown_signal() => {}
+        _ = stop.cancelled() => {}
+    }
+}
+
 struct ActiveWatch {
     primitive: WatchHost,
     setup: Box<WatchSetup>,
@@ -1047,6 +1057,30 @@ pub async fn run_continuous(
     home: &str,
     platform: &str,
 ) -> Result<(), String> {
+    run_continuous_until(
+        config,
+        env,
+        data_dir,
+        hostname,
+        home,
+        platform,
+        &crate::cancellation::CancellationToken::default(),
+    )
+    .await
+}
+
+/// `run_continuous` for a host that owns process signals: besides SIGINT,
+/// SIGTERM and SIGHUP the loop also stops when `stop` is cancelled, so the host
+/// decides the order in which its parts wind down.
+pub async fn run_continuous_until(
+    config: &AgentConfig,
+    env: &HashMap<String, String>,
+    data_dir: &Path,
+    hostname: &str,
+    home: &str,
+    platform: &str,
+    stop: &crate::cancellation::CancellationToken,
+) -> Result<(), String> {
     let title_sync = Arc::new(AgentTitleSync::new(data_dir));
     if !config.dry_run {
         let authorization =
@@ -1443,7 +1477,7 @@ pub async fn run_continuous(
                 request.target_clients = vec![String::from("codex")];
                 submit_tick(&mut tick_scheduler, &worker, &mut source_queue, request);
             }
-            _ = shutdown_signal() => {
+            _ = stop_requested(stop) => {
                 if let Some(source) = &cursor_source {
                     source.stop();
                     source.when_idle().await;
