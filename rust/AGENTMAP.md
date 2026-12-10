@@ -271,7 +271,7 @@
 | `src/shared/providers/workbuddy/corePolicy.js` | 12 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/workbuddy/identity.js` | 24 | `limitsproviders.rs/sessiontitles.rs/sessionmeta.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/workbuddy/limits.js` | 631 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
-| `src/shared/providers/workbuddy/sessionContext.js` | 106 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
+| `src/shared/providers/workbuddy/sessionContext.js` | 106 | `workbuddycontext.rs + sessiontitles.rs` | done | 2026-12-10 才真正落地：此前该行标 done 但 Rust 没有对应读取器，常驻对照在真实数据上暴露（workbuddy 会话上下文恒为 0）；现读两个 `workbuddy.db` 的 `session_usage`，先到先得，仅 30 分钟窗口内的会话，以 JS 裁判 6 场景对照。 |
 | `src/shared/providers/workbuddy/sessionMetadata.js` | 50 | `sessiontitles.rs/sessionmeta.rs/sessionpropagation.rs/sessionactivity.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/zai/account.js` | 101 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
 | `src/shared/providers/zai/limits.js` | 872 | `limitsproviders.rs` | done | headless 可达合约已在对应 Rust 模块或专用 crate 落地；最终由对照 harness 回归。 |
