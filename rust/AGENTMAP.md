@@ -321,7 +321,7 @@
 | `src/shared/watcherHost.js` | 360 | `watchhost.rs` | done | 进程隔离宿主已接（start/next_batch/terminate/run_worker 全面对应）；取消关闭矩阵由测试覆盖；win32 运行时验证属 A9 平台验证族外部依赖，非代码缺口。 |
 | `src/shared/windowsKnownFolders.js` | 37 | `sources.rs` | done | shell32/ole32 FFI（SHGetKnownFolderPath/CoTaskMemFree/CoInitializeEx）已具备并进程级 memo 化（对齐 JS 缓存语义）；tokscaleConfigDir 全部 headless 调用点（sources path_options、pricing config_dir/custom_pricing_path、selfsync sync.lock）已注入 windowsFolders。Windows 运行时行为未经实机验证，仅编译级交叉验证。 |
 | `src/shared/windowsProcessStarts.js` | 47 | `processstarts.rs` | done | CreateToolhelp32Snapshot lane 已实现并随 batch 接入；待 win32 运行时验证。 |
-| `src/shared/wslUsage.js` | 289 | `wslusage.rs + collect.rs` | done | 采集/merge/status/anchor/persist/来源接线已落地（`09bdd792`）；win32-only anchor capture 与 scopedHome 装饰差异经 ADR-015 决策记录为受控差异（mac/linux identity 实证，win32 待实机验证反转）；`refreshWsl` 的 Rust 对应为 full scan 重扫；`detectWslClientsAsync` 仅 Electron 消费，非 headless 可达。 |
+| `src/shared/wslUsage.js` | 289 | `wslusage.rs + collect.rs` | done | 采集/merge/status/anchor/persist/来源接线已落地（`09bdd792`）；win32 anchor 存 windows-only clone、WSL 行 scopedHome 装饰（`decorate_scoped_home_periods`：各 resolver 只读 distro home 默认位置、不跟随宿主 env 根，项目路径按 Linux 处理，收尾补 T3 父子关系）均已对齐 JS，ADR-015 superseded（win32 实机运行时验证为外部环境依赖）；`refreshWsl` 的 Rust 对应为 full scan 重扫；`detectWslClientsAsync` 仅 Electron 消费，非 headless 可达。 |
 
 
 ## 当前执行优先级
