@@ -4054,6 +4054,7 @@ fn resolve_devin_titles_with_env_roots(
     resolve_devin_session_metadata_for_paths(session_ids, &paths, cache, project_context)
 }
 
+#[cfg(test)]
 fn resolve_devin_titles(
     session_ids: &[String],
     home: &Path,
@@ -4888,15 +4889,6 @@ fn resolve_opencode_titles_with_env_roots(
     resolve_opencode_titles_for_paths(session_ids, &paths, project_context)
 }
 
-fn resolve_opencode_titles(
-    session_ids: &[String],
-    home: &Path,
-    env: &HashMap<String, String>,
-    project_context: CatalogProjectContext<'_>,
-) -> HashMap<String, TitleAnswer> {
-    resolve_opencode_titles_with_env_roots(session_ids, home, env, project_context, true)
-}
-
 fn grok_sessions_root(home: &Path, env: &HashMap<String, String>) -> PathBuf {
     let explicit = env
         .get("GROK_HOME")
@@ -5330,6 +5322,7 @@ fn resolve_grok_titles_with_env_roots(
     answers
 }
 
+#[cfg(test)]
 fn resolve_grok_titles(
     session_ids: &[String],
     home: &Path,
@@ -5564,20 +5557,6 @@ fn resolve_kimi_titles_with_env_roots(
     answers
 }
 
-fn resolve_kimi_titles(
-    session_ids: &[String],
-    home: &Path,
-    env: &HashMap<String, String>,
-    project_context: CatalogProjectContext<'_>,
-) -> HashMap<String, TitleAnswer> {
-    let platform = match std::env::consts::OS {
-        "macos" => "darwin",
-        "windows" => "win32",
-        _ => "linux",
-    };
-    resolve_kimi_titles_with_env_roots(session_ids, home, env, project_context, true, platform)
-}
-
 fn resolve_dsh_titles(
     session_ids: &[String],
     home: &Path,
@@ -5585,6 +5564,7 @@ fn resolve_dsh_titles(
     dsh_cache: &mut crate::dshsession::DshSessionCache,
     project_context: CatalogProjectContext<'_>,
     metadata_now_ms: i64,
+    use_env_roots: bool,
 ) -> HashMap<String, TitleAnswer> {
     let platform = match std::env::consts::OS {
         "macos" => "darwin",
@@ -5596,7 +5576,7 @@ fn resolve_dsh_titles(
         home,
         env,
         dsh_cache,
-        true,
+        use_env_roots,
         platform,
     );
     let mut answers = HashMap::new();
@@ -8252,6 +8232,76 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
     project_context: CatalogProjectContext<'_>,
     metadata_now_ms: i64,
 ) {
+    apply_session_title_metadata_scoped(
+        periods,
+        home,
+        env,
+        state,
+        capture_scan_fallbacks,
+        title_cache,
+        project_context,
+        metadata_now_ms,
+        false,
+    );
+}
+
+/// JS `applySessionMetadata(periods, home, { scopedHome: true, resolveProjects })`
+/// for a WSL distro home: the host's env roots must not redirect any lookup away
+/// from the distro, so every resolver reads only the defaults under `home`.
+/// Project paths there are Linux paths, never Windows file URIs, and the T3
+/// parent links resolve against the same home afterwards.
+pub fn decorate_scoped_home_periods(
+    periods: &mut Map<String, Value>,
+    home: &Path,
+    resolve_projects: bool,
+    data_dir: &Path,
+    metadata_now_ms: i64,
+) {
+    let no_env = HashMap::new();
+    apply_session_title_metadata_scoped(
+        periods,
+        home,
+        &no_env,
+        &mut SessionTitleState::default(),
+        false,
+        &mut SessionTitleCache::default(),
+        CatalogProjectContext {
+            resolve_projects,
+            data_dir,
+            windows_file_urls: false,
+        },
+        metadata_now_ms,
+        true,
+    );
+    crate::t3parents::apply_t3_session_parents(
+        periods,
+        home,
+        &no_env,
+        &mut crate::t3parents::T3ParentState::default(),
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_session_title_metadata_scoped(
+    periods: &mut Map<String, Value>,
+    home: &Path,
+    env: &HashMap<String, String>,
+    state: &mut SessionTitleState,
+    capture_scan_fallbacks: bool,
+    title_cache: &mut SessionTitleCache,
+    project_context: CatalogProjectContext<'_>,
+    metadata_now_ms: i64,
+    scoped_home: bool,
+) {
+    let no_env = HashMap::new();
+    let env = if scoped_home { &no_env } else { env };
+    let use_env_roots = !scoped_home;
+    let host_platform = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        _ => "linux",
+    };
     if capture_scan_fallbacks {
         state.capture_fallbacks(periods);
     }
@@ -8368,25 +8418,41 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
     for (key, answer) in resolve_droid_index_titles(&droid_ids, home, project_context) {
         answers.insert(format!("droid:{key}"), answer);
     }
-    for (key, answer) in resolve_devin_titles(
+    for (key, answer) in resolve_devin_titles_with_env_roots(
         &devin_ids,
         home,
         env,
         &mut title_cache.devin,
         project_context,
+        use_env_roots,
     ) {
         answers.insert(format!("devin:{key}"), answer);
     }
     for (key, answer) in resolve_zcode_titles(&zcode_ids, home, &mut title_cache.zcode) {
         answers.insert(format!("zcode:{key}"), answer);
     }
-    for (key, answer) in resolve_opencode_titles(&opencode_ids, home, env, project_context) {
+    for (key, answer) in resolve_opencode_titles_with_env_roots(
+        &opencode_ids,
+        home,
+        env,
+        project_context,
+        use_env_roots,
+    ) {
         answers.insert(format!("opencode:{key}"), answer);
     }
-    for (key, answer) in resolve_grok_titles(&grok_ids, home, env, project_context) {
+    for (key, answer) in
+        resolve_grok_titles_with_env_roots(&grok_ids, home, env, project_context, use_env_roots)
+    {
         answers.insert(format!("grok:{key}"), answer);
     }
-    for (key, answer) in resolve_kimi_titles(&kimi_ids, home, env, project_context) {
+    for (key, answer) in resolve_kimi_titles_with_env_roots(
+        &kimi_ids,
+        home,
+        env,
+        project_context,
+        use_env_roots,
+        host_platform,
+    ) {
         answers.insert(format!("kimi:{key}"), answer);
     }
     for (key, answer) in resolve_dsh_titles(
@@ -8396,6 +8462,7 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
         &mut title_cache.dsh,
         project_context,
         metadata_now_ms,
+        use_env_roots,
     ) {
         answers.insert(format!("dsh:{key}"), answer);
     }
@@ -19229,6 +19296,159 @@ mod tests {
         }
     }
 
+    /// Fixture and expectations come from running the real JS
+    /// `applySessionMetadata` with a decoy `CLAUDE_CONFIG_DIR`/`OPENCODE_DB`:
+    /// a scoped (WSL) home reads only its own defaults, a host home follows the
+    /// env roots.
+    #[test]
+    fn scoped_home_ignores_env_roots_while_host_home_follows_them() {
+        let root = temp_root("scoped-home");
+        let home = root.join("home");
+        let decoy = root.join("decoy");
+        let sid = "aaaaaaaa-0000-4000-8000-000000000001";
+        let claude_transcript = |cwd: &str, title: &str| {
+            format!(
+                "{}\n{}\n{}\n",
+                serde_json::json!({"type":"user","cwd":cwd,"sessionId":sid}),
+                serde_json::json!({"type":"custom-title","customTitle":title}),
+                serde_json::json!({"type":"assistant","message":{"stop_reason":"end_turn"},"timestamp":"2026-01-01T00:00:00.000Z"}),
+            )
+        };
+        for (dir, cwd, title) in [
+            (
+                home.join(".claude/projects/p"),
+                "/home-side/ProjHome",
+                "Home title",
+            ),
+            (
+                decoy.join("projects/p"),
+                "/decoy-side/ProjDecoy",
+                "Decoy title",
+            ),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(format!("{sid}.jsonl")),
+                claude_transcript(cwd, title),
+            )
+            .unwrap();
+        }
+        let opencode_db = |path: &Path, title: &str, directory: &str| {
+            write_opencode_db(
+                path,
+                true,
+                &[vec![
+                    Value::from("oc1"),
+                    Value::from(title),
+                    Value::from(directory),
+                    Value::from(1000),
+                    Value::from(1000),
+                ]],
+                &[vec![
+                    Value::from("m1"),
+                    Value::from("oc1"),
+                    Value::from("assistant"),
+                    Value::from(0),
+                    Value::from(2000),
+                    Value::from(2000),
+                    Value::from(r#"{"time":{"created":2000},"finish":"stop"}"#),
+                ]],
+            );
+        };
+        opencode_db(
+            &home.join(".local/share/opencode/opencode.db"),
+            "OC home",
+            "/home-side/OcHome",
+        );
+        let decoy_db = decoy.join("oc/opencode.db");
+        opencode_db(&decoy_db, "OC decoy", "/decoy-side/OcDecoy");
+        write_dsh_transcript(
+            &home,
+            "s2",
+            &dsh_transcript_bytes(
+                "s2",
+                1750000000000,
+                Some("/home-side/DshProj"),
+                &[
+                    serde_json::json!({"type":"turn/start"}),
+                    serde_json::json!({"type":"turn/end"}),
+                ],
+            ),
+            false,
+        );
+        let env = HashMap::from([
+            (
+                String::from("CLAUDE_CONFIG_DIR"),
+                decoy.to_string_lossy().into_owned(),
+            ),
+            (
+                String::from("OPENCODE_DB"),
+                decoy_db.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let rows = || {
+            serde_json::json!({"today":{"sessions":{
+                format!("claude:{sid}"): {"client":"claude","sessionId":sid,"totalTokens":1},
+                "opencode:oc1": {"client":"opencode","sessionId":"oc1","totalTokens":1},
+                "dsh:s2": {"client":"dsh","sessionId":"s2","totalTokens":1}
+            }}})
+        };
+        let summarize = |periods: &Map<String, Value>| {
+            let sessions = &periods["today"]["sessions"];
+            let pick = |key: &str| {
+                (
+                    sessions[key]["title"].as_str().map(str::to_string),
+                    sessions[key]["projectLabel"].as_str().map(str::to_string),
+                    sessions[key]["turnEnded"].as_bool(),
+                )
+            };
+            [
+                pick(&format!("claude:{sid}")),
+                pick("opencode:oc1"),
+                pick("dsh:s2"),
+            ]
+        };
+        let some = |value: &str| Some(value.to_string());
+        let context = CatalogProjectContext {
+            resolve_projects: true,
+            data_dir: &root,
+            windows_file_urls: false,
+        };
+        let now = crate::scan::collection_clock_ms();
+        let run = |scoped_home: bool| {
+            let mut periods = rows().as_object().unwrap().clone();
+            apply_session_title_metadata_scoped(
+                &mut periods,
+                &home,
+                &env,
+                &mut SessionTitleState::default(),
+                false,
+                &mut SessionTitleCache::default(),
+                context,
+                now,
+                scoped_home,
+            );
+            summarize(&periods)
+        };
+        let scoped = [
+            (some("Home title"), some("ProjHome"), Some(true)),
+            (some("OC home"), some("OcHome"), Some(true)),
+            (None, some("DshProj"), Some(true)),
+        ];
+        let host = [
+            (some("Decoy title"), some("ProjDecoy"), Some(true)),
+            (some("OC decoy"), some("OcDecoy"), Some(true)),
+            (None, some("DshProj"), Some(true)),
+        ];
+        assert_eq!(run(true), scoped, "scoped home");
+        assert_eq!(run(false), host, "host home");
+
+        // The public entry point is the scoped one: it never consults an env.
+        let mut periods = rows().as_object().unwrap().clone();
+        decorate_scoped_home_periods(&mut periods, &home, true, &root, now);
+        assert_eq!(summarize(&periods), scoped, "decorate_scoped_home_periods");
+    }
+
     /// A session idle for hours is not read for context (its row keeps what it
     /// had) but still reports its turn boundary, so a finished session stops
     /// reading as running. Expected values come from the real JS resolver.
@@ -19383,6 +19603,7 @@ mod tests {
                 windows_file_urls: false,
             },
             0,
+            true,
         );
         let expected = crate::sessionmeta::project_identity(repo.to_str().unwrap(), &root);
         assert_eq!(
@@ -19407,6 +19628,7 @@ mod tests {
                 windows_file_urls: false,
             },
             0,
+            true,
         );
         assert!(disabled["s"].project.is_none());
     }

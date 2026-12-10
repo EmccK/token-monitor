@@ -1543,7 +1543,18 @@ async fn collect_usage_once_with_command(
             &deps,
             &scan_options,
             &run,
-            |_periods, _home| {},
+            |periods, home| {
+                // collector.js:1706/1722: each distro's rows get the same
+                // title/project/turn metadata as host rows, read from that
+                // distro's own home.
+                crate::sessiontitles::decorate_scoped_home_periods(
+                    periods,
+                    Path::new(home),
+                    config.projects_enabled,
+                    data_dir,
+                    collected_ms,
+                );
+            },
             None,
         )
         .await;
