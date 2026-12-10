@@ -6433,9 +6433,9 @@ else: print(_dumps({'entries':[dict(row)]}))
                 .unwrap()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap();
-            crate::archivehelpers::iso_string(
-                (duration.as_secs() * 1000 + u64::from(duration.subsec_millis())) as i64,
-            )
+            // Node's `stat.mtime`: fractional milliseconds through `Math.round`.
+            let ms = duration.as_secs() as f64 * 1000.0 + f64::from(duration.subsec_nanos()) / 1e6;
+            crate::archivehelpers::iso_string((ms + 0.5).floor() as i64)
         };
         let initial_mtime_iso = file_iso(&transcript);
         let mut state = CollectionState::default();

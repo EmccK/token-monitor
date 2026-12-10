@@ -129,6 +129,24 @@ impl HistoryExecutionState {
     }
 }
 
+/// A file time as Node's `stat.mtime.toISOString()` renders it: libuv's
+/// seconds and nanoseconds become fractional milliseconds, and `dateFromMs`
+/// applies `Math.round` (halves toward +infinity) before building the `Date`.
+/// Truncating instead lands a millisecond early on every file whose
+/// sub-millisecond part is half or more.
+pub fn iso_from_file_time(time: std::time::SystemTime) -> String {
+    let ms = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => {
+            duration.as_secs() as f64 * 1000.0 + f64::from(duration.subsec_nanos()) / 1e6
+        }
+        Err(error) => {
+            let duration = error.duration();
+            -(duration.as_secs() as f64 * 1000.0 + f64::from(duration.subsec_nanos()) / 1e6)
+        }
+    };
+    iso_from_ms(limitscore_rs::js::math_round(ms) as i64)
+}
+
 pub fn iso_from_ms(ms: i64) -> String {
     jiff::Timestamp::from_millisecond(ms)
         .map(|timestamp| {
@@ -328,5 +346,28 @@ mod tests {
             )
             .unwrap();
         assert!(!plan.include_history);
+    }
+
+    /// Expected values are what Node's `fs.statSync(file).mtime.toISOString()`
+    /// printed for files stamped with exactly these nanosecond times.
+    #[test]
+    fn file_time_rounds_like_node_stat_mtime() {
+        let at =
+            |secs: u64, nanos: u32| std::time::UNIX_EPOCH + std::time::Duration::new(secs, nanos);
+        for (secs, nanos, want) in [
+            (1_700_000_000, 499_900, "2023-11-14T22:13:20.001Z"),
+            (1_700_000_000, 500_000, "2023-11-14T22:13:20.001Z"),
+            (1_700_000_000, 500_010, "2023-11-14T22:13:20.001Z"),
+            (1_700_000_000, 999_900, "2023-11-14T22:13:20.001Z"),
+            (1_700_000_000, 123_456_700, "2023-11-14T22:13:20.123Z"),
+            (1_700_000_000, 999_600_000, "2023-11-14T22:13:21.000Z"),
+            (1_700_000_000, 835_815_154, "2023-11-14T22:13:20.836Z"),
+        ] {
+            assert_eq!(
+                iso_from_file_time(at(secs, nanos)),
+                want,
+                "{secs}.{nanos:09}"
+            );
+        }
     }
 }

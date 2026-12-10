@@ -38,6 +38,9 @@ struct DshContinuity {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct DshSessionState {
     title: String,
+    context_window: f64,
+    context_tokens: f64,
+    turn_ended: Option<bool>,
     offset: u64,
     size: u64,
     mtime_ms: f64,
@@ -51,6 +54,9 @@ pub struct DshMetadata {
     pub started_at: String,
     pub last_used_at: String,
     pub project_path: Option<String>,
+    pub turn_ended: Option<bool>,
+    pub context_window: f64,
+    pub context_tokens: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -504,8 +510,28 @@ fn split_js_lines(text: &str) -> Vec<&str> {
         .collect()
 }
 
-fn fold_dsh_session_title(text: &str, previous: &str) -> String {
-    let mut title = previous.to_string();
+/// JS `positiveTokenCount`: a finite positive number rounded, anything else 0.
+fn positive_token_count(value: Option<&Value>) -> f64 {
+    let number = value.map(jssemantics::to_number).unwrap_or(f64::NAN);
+    if number.is_finite() && number > 0.0 {
+        number.round()
+    } else {
+        0.0
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct DshFold {
+    title: String,
+    context_window: f64,
+    context_tokens: f64,
+    turn_ended: Option<bool>,
+}
+
+/// JS `foldDshSessionState`: one pass folds the latest title, the context
+/// window and its occupancy, and whether the newest turn boundary is an end.
+fn fold_dsh_session_state(text: &str, previous: DshFold) -> DshFold {
+    let mut state = previous;
     for line in split_js_lines(text) {
         if jssemantics::js_trim(line).is_empty() {
             continue;
@@ -513,19 +539,48 @@ fn fold_dsh_session_title(text: &str, previous: &str) -> String {
         let Ok(event) = serde_json::from_str::<Value>(jssemantics::js_trim(line)) else {
             continue;
         };
-        if event.get("type").and_then(Value::as_str) != Some("session/title") {
+        let data = event.get("data");
+        match event.get("type").and_then(Value::as_str) {
+            Some("session/title") => {
+                if let Some(next) = data
+                    .and_then(|data| data.get("title"))
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    state.title = next.to_string();
+                }
+                continue;
+            }
+            Some("turn/end") => {
+                state.turn_ended = Some(true);
+                continue;
+            }
+            Some("turn/start") => {
+                state.turn_ended = Some(false);
+                continue;
+            }
+            Some("request/context") => {
+                state.context_window =
+                    positive_token_count(data.and_then(|data| data.get("contextWindow")));
+                state.context_tokens = 0.0;
+                continue;
+            }
+            _ => {}
+        }
+        let Some(chunk) = data.and_then(|data| data.get("chunk")) else {
+            continue;
+        };
+        if chunk.get("type").and_then(Value::as_str) != Some("usage") {
             continue;
         }
-        if let Some(next) = event
-            .get("data")
-            .and_then(|data| data.get("title"))
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-        {
-            title = next.to_string();
+        let usage = chunk.get("usage");
+        let occupied = positive_token_count(usage.and_then(|usage| usage.get("inputTokens")))
+            + positive_token_count(usage.and_then(|usage| usage.get("outputTokens")));
+        if occupied != 0.0 {
+            state.context_tokens = occupied;
         }
     }
-    title
+    state
 }
 
 fn parse_dsh_session_header(text: &str) -> Option<DshHeader> {
@@ -732,10 +787,15 @@ fn read_dsh_session_state_inner(
     let append_only = append_candidate
         && dsh_session_continuity_matches(&mut file, &previous, previous.size).ok()?;
     let start = if append_only { previous.offset } else { 0 };
-    let mut title = if append_only {
-        previous.title.clone()
+    let mut fold = if append_only {
+        DshFold {
+            title: previous.title.clone(),
+            context_window: previous.context_window,
+            context_tokens: previous.context_tokens,
+            turn_ended: previous.turn_ended,
+        }
     } else {
-        String::new()
+        DshFold::default()
     };
     let is_zstd = file_path.to_string_lossy().ends_with(".jsonl.zstd");
     let mut position = start;
@@ -752,25 +812,28 @@ fn read_dsh_session_state_inner(
         if is_zstd {
             let frames = scan_zstd_frames(&pending, usize::MAX);
             let (text, decoded_end, stopped) = decode_zstd_buffer(&pending, &frames);
-            title = fold_dsh_session_title(&text, &title);
+            fold = fold_dsh_session_state(&text, fold);
             consumed = consumed.checked_add(decoded_end as u64)?;
             pending.drain(..decoded_end);
             stopped_on_error = stopped;
         } else if let Some(last_newline) = pending.iter().rposition(|byte| *byte == b'\n') {
             let complete = last_newline + 1;
             let text = String::from_utf8_lossy(&pending[..complete]);
-            title = fold_dsh_session_title(&text, &title);
+            fold = fold_dsh_session_state(&text, fold);
             consumed = consumed.checked_add(complete as u64)?;
             pending.drain(..complete);
         }
     }
     if is_zstd && !stopped_on_error && !pending.is_empty() {
         let (text, _) = decode_zstd_text(&pending);
-        title = fold_dsh_session_title(&text, &title);
+        fold = fold_dsh_session_state(&text, fold);
     }
     let continuity = read_dsh_session_continuity(&mut file, size).ok()?;
     Some(DshSessionState {
-        title,
+        title: fold.title,
+        context_window: fold.context_window,
+        context_tokens: fold.context_tokens,
+        turn_ended: fold.turn_ended,
         offset: start + consumed,
         size,
         mtime_ms,
@@ -781,7 +844,12 @@ fn read_dsh_session_state_inner(
 
 fn read_dsh_session_state(file_path: &Path, previous: Option<&DshSessionState>) -> DshSessionState {
     if std::fs::metadata(file_path).is_err() {
-        return DshSessionState::default();
+        // A failed stat is no evidence about the turn: only the boundary
+        // already recorded is carried, never a fresh `false`.
+        return DshSessionState {
+            turn_ended: previous.and_then(|state| state.turn_ended),
+            ..DshSessionState::default()
+        };
     }
     match read_dsh_session_state_inner(file_path, previous) {
         Some(state) => state,
@@ -810,8 +878,10 @@ fn iso_from_header_created_at(value: Option<&Value>) -> String {
 }
 
 fn iso_from_file_mtime(metadata: &std::fs::Metadata) -> String {
-    let ms = metadata.modified().map(system_time_ms).unwrap_or(f64::NAN);
-    iso_from_ms(ms)
+    metadata
+        .modified()
+        .map(crate::runtime::iso_from_file_time)
+        .unwrap_or_default()
 }
 
 pub(crate) fn resolve_dsh_session_metadata(
@@ -962,6 +1032,20 @@ pub(crate) fn resolve_dsh_session_metadata(
                     last_used_at
                 },
                 project_path: entry.cwd.clone(),
+                turn_ended: entry
+                    .session_state
+                    .as_ref()
+                    .and_then(|state| state.turn_ended),
+                context_window: entry
+                    .session_state
+                    .as_ref()
+                    .map(|state| state.context_window)
+                    .unwrap_or(0.0),
+                context_tokens: entry
+                    .session_state
+                    .as_ref()
+                    .map(|state| state.context_tokens)
+                    .unwrap_or(0.0),
             },
         );
     }

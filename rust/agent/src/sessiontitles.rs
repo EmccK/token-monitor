@@ -71,6 +71,7 @@ struct TitleAnswer {
     reasoning_effort: Option<Value>,
     prompt_cache: Option<Value>,
     context: Option<(f64, f64)>,
+    session_kind: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -155,12 +156,14 @@ struct ClaudeTranscriptCacheEntry {
 pub struct ClaudeTitleCache {
     transcripts: HashMap<PathBuf, ClaudeTranscriptCacheEntry>,
     evidence_by_session: HashMap<String, ClaudeTranscriptEvidence>,
+    project_paths: HashMap<PathBuf, CodexFileMetadataCacheEntry>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ClaudeTranscriptEvidence {
     pub(crate) last_used_at: String,
     pub(crate) title: String,
+    project: Option<(String, String)>,
     turn_ended: Option<bool>,
     latest_model: Option<Value>,
     reasoning_effort: Option<Value>,
@@ -1760,6 +1763,7 @@ fn claude_evidence(index: &ClaudeTranscriptIndex) -> ClaudeTranscriptEvidence {
         // property of the file as a whole.
         last_used_at: String::new(),
         title,
+        project: None,
         turn_ended,
         latest_model: index.latest_model.clone(),
         reasoning_effort: index.reasoning_effort.clone(),
@@ -1880,11 +1884,44 @@ fn claude_last_jsonl_timestamp(path: &Path) -> String {
     value
 }
 
+/// JS `projectPathFromJsonl` (sessionMetadata.js): the first 256 KiB of the
+/// transcript name the working directory, cached by size and mtime. This is
+/// what attributes a session whose workspace tokscale could not decode, e.g.
+/// because the directory no longer exists.
+fn claude_project_path_from_jsonl(path: &Path, cache: &mut ClaudeTitleCache) -> String {
+    let Ok(stat) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    let fingerprint = codex_file_fingerprint(&stat);
+    if let Some(cached) = cache.project_paths.get(path)
+        && cached.fingerprint == fingerprint
+    {
+        return cached.value.clone();
+    }
+    let head = read_codex_metadata_range(
+        path,
+        CODEX_FILE_PROJECT_HEAD_BYTES,
+        false,
+        "claude-project-head-bytes",
+    );
+    let value = jsonl_project_path_from_head(&head);
+    cache.project_paths.insert(
+        path.to_path_buf(),
+        CodexFileMetadataCacheEntry {
+            fingerprint,
+            value: value.clone(),
+        },
+    );
+    value
+}
+
 fn claude_transcript_evidence_by_session(
     home: &Path,
     env: &HashMap<String, String>,
     session_ids: &[String],
     cache: &mut ClaudeTitleCache,
+    project_context: CatalogProjectContext<'_>,
+    attributed: &HashSet<String>,
 ) -> HashMap<String, ClaudeTranscriptEvidence> {
     let wanted = session_ids
         .iter()
@@ -1906,6 +1943,14 @@ fn claude_transcript_evidence_by_session(
     for (id, path) in files {
         let mut evidence = scan_claude_transcript_evidence(&path, cache);
         evidence.last_used_at = claude_last_jsonl_timestamp(&path);
+        evidence.project = if project_context.resolve_projects && !attributed.contains(&id) {
+            path_project_identity(
+                &claude_project_path_from_jsonl(&path, cache),
+                project_context.data_dir,
+            )
+        } else {
+            None
+        };
         cache
             .evidence_by_session
             .insert(id.clone(), evidence.clone());
@@ -2733,6 +2778,7 @@ fn finish_claude_answer(
         if !transcript.last_used_at.is_empty() {
             answer.last_used_at = Some(transcript.last_used_at.clone());
         }
+        answer.project = transcript.project.clone();
     }
     answer
 }
@@ -3089,11 +3135,7 @@ fn buddy_tail_timestamp(tail: &[u8]) -> String {
 }
 
 fn system_time_iso(time: std::time::SystemTime) -> String {
-    let ms = match time.duration_since(std::time::UNIX_EPOCH) {
-        Ok(duration) => duration.as_millis() as i64,
-        Err(error) => -(error.duration().as_millis() as i64),
-    };
-    crate::runtime::iso_from_ms(ms)
+    crate::runtime::iso_from_file_time(time)
 }
 
 fn buddy_project_identity(path: &str, data_dir: &Path) -> Option<(String, String)> {
@@ -4347,6 +4389,7 @@ fn resolve_zcode_titles(
 struct OpencodeShape {
     session_table: &'static str,
     message_table: &'static str,
+    role: &'static str,
     content_in_row: bool,
 }
 
@@ -4356,6 +4399,7 @@ fn opencode_shapes(db: &Connection) -> Vec<OpencodeShape> {
         shapes.push(OpencodeShape {
             session_table: "session_v2",
             message_table: "session_message",
+            role: "type",
             content_in_row: true,
         });
     }
@@ -4363,6 +4407,7 @@ fn opencode_shapes(db: &Connection) -> Vec<OpencodeShape> {
         shapes.push(OpencodeShape {
             session_table: "session",
             message_table: "message",
+            role: "json_extract(data,'$.role')",
             content_in_row: false,
         });
     }
@@ -4578,12 +4623,106 @@ fn read_opencode_message_activity(
     Ok(out)
 }
 
+/// JS `readMessageActivity` (second query): each session's newest conversation
+/// boundary decides whether its turn has ended. v2's durable `seq`, not the
+/// clock, orders conversation; only a pause to run tools leaves a turn open.
+fn read_opencode_turn_ended(
+    db: &Connection,
+    shape: &OpencodeShape,
+    ids: &[String],
+) -> Result<HashMap<String, bool>, String> {
+    let mut out = HashMap::new();
+    let columns = table_columns(db, shape.message_table);
+    if !columns.contains("session_id")
+        || !columns.contains("data")
+        || (shape.content_in_row && !columns.contains("type"))
+    {
+        return Ok(out);
+    }
+    let json_created =
+        "CASE WHEN json_valid(data) THEN CAST(json_extract(data,'$.time.created') AS INTEGER) END";
+    let fallback = if columns.contains("time_created") {
+        "time_created"
+    } else {
+        "NULL"
+    };
+    let created_ms = format!("CAST(COALESCE({json_created}, {fallback}) AS INTEGER)");
+    let order_id = if columns.contains("id") {
+        "id"
+    } else {
+        "rowid"
+    };
+    let order = if shape.content_in_row && columns.contains("seq") {
+        String::from("seq DESC")
+    } else {
+        format!("{created_ms} DESC, {order_id} DESC")
+    };
+    let boundary_filter = if shape.content_in_row {
+        "AND (type IN ('user', 'assistant', 'idle') OR (type = 'compaction' AND json_extract(data,'$.status') = 'running'))"
+    } else {
+        ""
+    };
+    let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT sessionId, role, finish FROM ( \
+           SELECT session_id AS sessionId, \
+                  {role} AS role, \
+                  json_extract(data,'$.finish') AS finish, \
+                  ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY {order}) AS rank \
+           FROM {table} \
+           WHERE session_id IN ({placeholders}) \
+             AND json_valid(data) \
+             {boundary_filter} \
+         ) WHERE rank = 1",
+        role = shape.role,
+        table = shape.message_table,
+    );
+    let mut statement = db.prepare(&sql).map_err(|error| error.to_string())?;
+    let params = ids
+        .iter()
+        .map(|id| rusqlite::types::Value::Text(id.clone()))
+        .collect::<Vec<_>>();
+    let mut rows = statement
+        .query(rusqlite::params_from_iter(params))
+        .map_err(|error| error.to_string())?;
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        let session_id = opencode_scalar_string(&opencode_scalar(row, 0)?);
+        let role = opencode_scalar_string_or_empty(&opencode_scalar(row, 1)?);
+        let finish = opencode_scalar_string_or_empty(&opencode_scalar(row, 2)?);
+        match role.as_str() {
+            "assistant" => {
+                // A missing finish is an active v2 assistant; older stores may
+                // never have recorded the field, so their state stays unknown.
+                if finish.is_empty() {
+                    if shape.content_in_row {
+                        out.insert(session_id, false);
+                    }
+                    continue;
+                }
+                out.insert(session_id, finish != "tool-calls");
+            }
+            "user" => {
+                out.insert(session_id, false);
+            }
+            "compaction" if shape.content_in_row => {
+                out.insert(session_id, false);
+            }
+            "idle" => {
+                out.insert(session_id, true);
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Clone, Debug, Default)]
 struct OpencodeSessionMeta {
     started_at: String,
     last_used_at: String,
     title: String,
     project_path: Option<String>,
+    turn_ended: Option<bool>,
 }
 
 fn read_opencode_session_rows(
@@ -4591,6 +4730,7 @@ fn read_opencode_session_rows(
     shape: &OpencodeShape,
     ids: &[String],
     activity: &HashMap<String, OpencodeSqlScalar>,
+    turn_ended: &HashMap<String, bool>,
 ) -> Result<Vec<(String, OpencodeSessionMeta)>, String> {
     let columns = table_columns(db, shape.session_table);
     let title = if columns.contains("title") {
@@ -4643,6 +4783,7 @@ fn read_opencode_session_rows(
             trim_ecma_whitespace(&opencode_scalar_string_or_empty(&title_value)).to_string();
         let project_path = opencode_scalar_truthy(&directory_value)
             .then(|| opencode_scalar_string(&directory_value));
+        let turn_ended_state = turn_ended.get(&id).copied();
         out.push((
             id,
             OpencodeSessionMeta {
@@ -4650,6 +4791,7 @@ fn read_opencode_session_rows(
                 last_used_at,
                 title,
                 project_path,
+                turn_ended: turn_ended_state,
             },
         ));
     }
@@ -4679,7 +4821,8 @@ fn read_opencode_session_meta(
             }
             let rows = (|| {
                 let activity = read_opencode_message_activity(&db, &shape, &missing)?;
-                read_opencode_session_rows(&db, &shape, &missing, &activity)
+                let turn_ended = read_opencode_turn_ended(&db, &shape, &missing)?;
+                read_opencode_session_rows(&db, &shape, &missing, &activity, &turn_ended)
             })();
             let Ok(rows) = rows else {
                 // The JS adapter's db-wide catch abandons the remaining shapes in
@@ -4723,6 +4866,10 @@ fn resolve_opencode_titles_for_paths(
                 project,
                 started_at: (!meta.started_at.is_empty()).then_some(meta.started_at),
                 last_used_at: (!meta.last_used_at.is_empty()).then_some(meta.last_used_at),
+                // Forwarded in both directions: `false` is evidence of an active
+                // turn and clears a `true` from an earlier tick.
+                turn_ended: meta.turn_ended,
+                turn_state_authoritative: true,
                 ..TitleAnswer::default()
             },
         );
@@ -5437,6 +5584,7 @@ fn resolve_dsh_titles(
     env: &HashMap<String, String>,
     dsh_cache: &mut crate::dshsession::DshSessionCache,
     project_context: CatalogProjectContext<'_>,
+    metadata_now_ms: i64,
 ) -> HashMap<String, TitleAnswer> {
     let platform = match std::env::consts::OS {
         "macos" => "darwin",
@@ -5461,6 +5609,18 @@ fn resolve_dsh_titles(
         } else {
             None
         };
+        // JS reads the context pair only while the session is recent; an older
+        // one states nothing, which must leave the row's last reading alone.
+        let live = should_read_claude_context(
+            jssemantics::parse_lenient_date_ms(if metadata.last_used_at.is_empty() {
+                &metadata.started_at
+            } else {
+                &metadata.last_used_at
+            }),
+            metadata_now_ms,
+        );
+        let context = live.then_some((metadata.context_tokens, metadata.context_window));
+        let turn_ended = metadata.turn_ended;
         let title = (!metadata.title.is_empty()).then_some(metadata.title);
         let started_at = (!metadata.started_at.is_empty()).then_some(metadata.started_at);
         let last_used_at = (!metadata.last_used_at.is_empty()).then_some(metadata.last_used_at);
@@ -5475,6 +5635,11 @@ fn resolve_dsh_titles(
                 project,
                 started_at,
                 last_used_at,
+                // The turn boundary is reported for every session the resolver
+                // answers, so an absent one clears an earlier reading.
+                turn_ended,
+                turn_state_authoritative: true,
+                context,
                 ..TitleAnswer::default()
             },
         );
@@ -5488,8 +5653,17 @@ fn resolve_claude_titles(
     env: &HashMap<String, String>,
     state: &SessionTitleState,
     claude_cache: &mut ClaudeTitleCache,
+    project_context: CatalogProjectContext<'_>,
+    attributed: &HashSet<String>,
 ) -> HashMap<String, TitleAnswer> {
-    let transcripts = claude_transcript_evidence_by_session(home, env, session_ids, claude_cache);
+    let transcripts = claude_transcript_evidence_by_session(
+        home,
+        env,
+        session_ids,
+        claude_cache,
+        project_context,
+        attributed,
+    );
     let (desktop_titles, desktop_complete) = claude_desktop_titles(home, env, session_ids);
     let (t3_titles, t3_invalidated) = read_t3_session_meta(session_ids, "claudeAgent", home, env);
     let mut out = HashMap::new();
@@ -5763,6 +5937,25 @@ pub(crate) struct CodexCatalogRow {
     pub(crate) generated: bool,
     pub(crate) latest_model: Option<Value>,
     pub(crate) reasoning_effort: Option<Value>,
+    pub(crate) session_kind: Option<&'static str>,
+}
+
+/// JS `isBackgroundReview`: a thread the user did not open is a guardian
+/// review, named either by `thread_source` or by the serialized `source`.
+fn is_codex_background_review(thread_source: &str, source: &str) -> bool {
+    let thread_source = clean_text(thread_source).to_lowercase();
+    if thread_source == "user" {
+        return false;
+    }
+    if thread_source == "guardian_review" {
+        return true;
+    }
+    static GUARDIAN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    GUARDIAN
+        .get_or_init(|| {
+            regex::Regex::new(r#"(?i)"other"\s*:\s*"guardian""#).expect("guardian source pattern")
+        })
+        .is_match(source)
 }
 
 pub(crate) fn read_codex_catalog(
@@ -5839,17 +6032,19 @@ pub(crate) fn read_codex_catalog(
                 if by_thread.contains_key(&row.0) {
                     continue;
                 }
-                let thread_source = clean_text(&row.3).to_lowercase();
-                let compact_source = row
-                    .4
-                    .chars()
-                    .filter(|character| !character.is_whitespace())
-                    .collect::<String>()
-                    .to_lowercase();
-                let background = thread_source != "user"
-                    && (thread_source == "guardian_review"
-                        || compact_source.contains("\"other\":\"guardian\""));
-                if background {
+                if is_codex_background_review(&row.3, &row.4) {
+                    // A review thread carries no title or model of its own; the
+                    // row only classifies the session (JS `sessionKind`).
+                    by_thread.insert(
+                        row.0,
+                        CodexCatalogRow {
+                            title: String::new(),
+                            generated: false,
+                            latest_model: None,
+                            reasoning_effort: None,
+                            session_kind: Some("background-review"),
+                        },
+                    );
                     continue;
                 }
                 let name = clean_codex_title(&row.1);
@@ -5877,6 +6072,7 @@ pub(crate) fn read_codex_catalog(
                             latest_model: (!latest_model.is_null()).then_some(latest_model),
                             reasoning_effort: (!reasoning_effort.is_null())
                                 .then_some(reasoning_effort),
+                            session_kind: None,
                         },
                     );
                 }
@@ -5987,6 +6183,7 @@ fn resolve_codex_titles(
                 })
                 .cloned()
         };
+        answer.session_kind = catalog_row.and_then(|row| row.session_kind);
         answer.latest_model = transcript_or_retained(|evidence| &evidence.latest_model)
             .or_else(|| catalog_row.and_then(|row| row.latest_model.clone()));
         answer.reasoning_effort = transcript_or_retained(|evidence| &evidence.reasoning_effort)
@@ -6055,6 +6252,7 @@ fn resolve_codex_titles(
             || answer.project.is_some()
             || answer.started_at.is_some()
             || answer.last_used_at.is_some()
+            || answer.session_kind.is_some()
         {
             out.insert(session_id.clone(), answer);
         }
@@ -7785,6 +7983,9 @@ fn insert_transcript_evidence_into_row(
     metadata_now_ms: i64,
     client: &str,
 ) {
+    if let Some(kind) = answer.session_kind {
+        row.insert(String::from("sessionKind"), Value::String(kind.to_string()));
+    }
     if let Some(model) = &answer.latest_model {
         row.insert(
             String::from("latestModel"),
@@ -8121,9 +8322,16 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
         .map(|(_, id)| id.clone())
         .collect::<Vec<_>>();
     let mut answers = HashMap::<String, TitleAnswer>::new();
-    for (key, answer) in
-        resolve_claude_titles(&claude_ids, home, env, state, &mut title_cache.claude)
-    {
+    let claude_attributed = sessions_with_project(periods, "claude");
+    for (key, answer) in resolve_claude_titles(
+        &claude_ids,
+        home,
+        env,
+        state,
+        &mut title_cache.claude,
+        project_context,
+        &claude_attributed,
+    ) {
         answers.insert(format!("claude:{key}"), answer);
     }
     for (key, answer) in resolve_codex_titles(
@@ -8181,9 +8389,14 @@ pub fn apply_session_title_metadata_with_cache_projects_and_now(
     for (key, answer) in resolve_kimi_titles(&kimi_ids, home, env, project_context) {
         answers.insert(format!("kimi:{key}"), answer);
     }
-    for (key, answer) in
-        resolve_dsh_titles(&dsh_ids, home, env, &mut title_cache.dsh, project_context)
-    {
+    for (key, answer) in resolve_dsh_titles(
+        &dsh_ids,
+        home,
+        env,
+        &mut title_cache.dsh,
+        project_context,
+        metadata_now_ms,
+    ) {
         answers.insert(format!("dsh:{key}"), answer);
     }
     for (session_id, context) in crate::catpawcontext::resolve_catpaw_session_contexts(
@@ -8538,6 +8751,277 @@ mod tests {
         );
         apply_session_title_metadata(&mut periods, root, &env, state, true);
         periods["today"]["sessions"][format!("claude:{session_id}")].clone()
+    }
+
+    #[test]
+    fn claude_session_project_comes_from_the_transcript_cwd_when_the_scan_has_none() {
+        let root = temp_root("claude-project-from-cwd");
+        write_claude_transcript(
+            &root,
+            "gone-dir",
+            br#"{"type":"last-prompt","sessionId":"gone-dir"}
+{"type":"user","cwd":"/definitely/missing/MacNativeGames","sessionId":"gone-dir"}
+"#,
+        );
+        let mut state = SessionTitleState::default();
+        let row = apply_claude_row(&root, &mut state, "gone-dir", serde_json::json!({}));
+        let expected =
+            crate::sessionmeta::project_identity("/definitely/missing/MacNativeGames", &root);
+        assert_eq!(row["projectLabel"], "MacNativeGames");
+        assert_eq!(row["projectId"], expected["projectId"]);
+    }
+
+    #[test]
+    fn claude_scan_attributed_session_keeps_its_project_and_skips_the_head_read() {
+        let root = temp_root("claude-project-attributed");
+        write_claude_transcript(
+            &root,
+            "scanned",
+            br#"{"type":"user","cwd":"/definitely/missing/FromTranscript","sessionId":"scanned"}
+"#,
+        );
+        crate::testprobe::clear();
+        let mut state = SessionTitleState::default();
+        let row = apply_claude_row(
+            &root,
+            &mut state,
+            "scanned",
+            serde_json::json!({"projectId":"scan-project","projectLabel":"Scan"}),
+        );
+        assert_eq!(row["projectId"], "scan-project");
+        assert_eq!(row["projectLabel"], "Scan");
+        assert_eq!(
+            crate::testprobe::byte_count("claude-project-head-bytes"),
+            0,
+            "a scan-attributed session never reads the transcript head"
+        );
+    }
+
+    #[test]
+    fn claude_session_project_is_not_resolved_when_projects_are_disabled() {
+        let root = temp_root("claude-project-disabled");
+        write_claude_transcript(
+            &root,
+            "off",
+            br#"{"type":"user","cwd":"/definitely/missing/Hidden","sessionId":"off"}
+"#,
+        );
+        let mut periods = Map::new();
+        periods.insert(
+            String::from("today"),
+            serde_json::json!({"sessions": {"claude:off": {"client": "claude", "sessionId": "off"}}}),
+        );
+        let mut cache = SessionTitleCache::default();
+        apply_session_title_metadata_with_cache_and_projects(
+            &mut periods,
+            &root,
+            &HashMap::new(),
+            &mut SessionTitleState::default(),
+            true,
+            &mut cache,
+            CatalogProjectContext {
+                resolve_projects: false,
+                data_dir: &root,
+                windows_file_urls: false,
+            },
+        );
+        let row = &periods["today"]["sessions"]["claude:off"];
+        assert!(row.get("projectId").is_none() && row.get("projectLabel").is_none());
+    }
+
+    /// Scenarios and expectations come from running the real JS
+    /// `readSessionMeta` over the same `threads` table: `thread_source` decides
+    /// first (`user` beats everything), then the serialized `source`; a review
+    /// thread is classified and carries no title, model or effort.
+    #[test]
+    fn codex_background_review_threads_are_classified_like_the_js_catalog() {
+        #[allow(clippy::type_complexity)]
+        let threads: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
+            (
+                "t-guardian-source",
+                "",
+                "",
+                "guardian_review",
+                "",
+                "gpt-5",
+                "high",
+            ),
+            ("t-guardian-upper", "", "", "GUARDIAN_REVIEW", "", "", ""),
+            (
+                "t-guardian-spaced",
+                "",
+                "",
+                "  guardian_review  ",
+                "",
+                "",
+                "",
+            ),
+            (
+                "t-user-wins",
+                "N",
+                "T",
+                "user",
+                "{\"other\":\"guardian\"}",
+                "gpt-5",
+                "high",
+            ),
+            (
+                "t-user-upper-wins",
+                "N",
+                "T",
+                "USER",
+                "{\"other\":\"guardian\"}",
+                "",
+                "",
+            ),
+            (
+                "t-json-other",
+                "",
+                "",
+                "",
+                "{\"other\":\"guardian\"}",
+                "gpt-5",
+                "high",
+            ),
+            (
+                "t-json-spaced",
+                "",
+                "",
+                "",
+                "{ \"other\" :  \"guardian\" }",
+                "",
+                "",
+            ),
+            (
+                "t-json-tabbed",
+                "",
+                "",
+                "",
+                "{\"other\"\t:\n\"guardian\"}",
+                "",
+                "",
+            ),
+            (
+                "t-json-upper",
+                "",
+                "",
+                "",
+                "{\"OTHER\":\"GUARDIAN\"}",
+                "",
+                "",
+            ),
+            (
+                "t-json-inner-space",
+                "",
+                "Plain",
+                "",
+                "{\"ot her\":\"guard ian\"}",
+                "",
+                "",
+            ),
+            (
+                "t-json-substring",
+                "",
+                "Plain",
+                "",
+                "{\"other\":\"guardian-extra\"}",
+                "",
+                "",
+            ),
+            (
+                "t-normal",
+                "Named",
+                "T",
+                "cli",
+                "{\"subagent\":\"x\"}",
+                "gpt-5",
+                "high",
+            ),
+            ("t-empty", "", "", "", "", "", ""),
+        ];
+        #[allow(clippy::type_complexity)]
+        let expected: &[(
+            &str,
+            Option<(Option<&str>, Option<&str>, Option<&str>, Option<&str>)>,
+        )] = &[
+            (
+                "t-guardian-source",
+                Some((Some("background-review"), None, None, None)),
+            ),
+            (
+                "t-guardian-upper",
+                Some((Some("background-review"), None, None, None)),
+            ),
+            (
+                "t-guardian-spaced",
+                Some((Some("background-review"), None, None, None)),
+            ),
+            (
+                "t-user-wins",
+                Some((None, Some("N"), Some("gpt-5"), Some("high"))),
+            ),
+            ("t-user-upper-wins", Some((None, Some("N"), None, None))),
+            (
+                "t-json-other",
+                Some((Some("background-review"), None, None, None)),
+            ),
+            (
+                "t-json-spaced",
+                Some((Some("background-review"), None, None, None)),
+            ),
+            (
+                "t-json-tabbed",
+                Some((Some("background-review"), None, None, None)),
+            ),
+            (
+                "t-json-upper",
+                Some((Some("background-review"), None, None, None)),
+            ),
+            (
+                "t-json-inner-space",
+                Some((None, Some("Plain"), None, None)),
+            ),
+            ("t-json-substring", Some((None, Some("Plain"), None, None))),
+            (
+                "t-normal",
+                Some((None, Some("Named"), Some("gpt-5"), Some("high"))),
+            ),
+            ("t-empty", None),
+        ];
+        let root = temp_root("codex-background-review");
+        let db_path = root.join(".codex").join("state_5.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads (id, name, title, thread_source, source, model, reasoning_effort)",
+        )
+        .unwrap();
+        for thread in threads {
+            db.execute(
+                "INSERT INTO threads VALUES (?,?,?,?,?,?,?)",
+                rusqlite::params![
+                    thread.0, thread.1, thread.2, thread.3, thread.4, thread.5, thread.6
+                ],
+            )
+            .unwrap();
+        }
+        drop(db);
+        let ids = threads
+            .iter()
+            .map(|thread| thread.0.to_string())
+            .collect::<Vec<_>>();
+        let catalog = read_codex_catalog(&ids, &root, &HashMap::new());
+        for (id, want) in expected {
+            let got = catalog.get(*id).map(|row| {
+                (
+                    row.session_kind,
+                    (!row.title.is_empty()).then_some(row.title.as_str()),
+                    row.latest_model.as_ref().and_then(Value::as_str),
+                    row.reasoning_effort.as_ref().and_then(Value::as_str),
+                )
+            });
+            assert_eq!(&got, want, "{id}");
+        }
     }
 
     #[test]
@@ -17121,6 +17605,321 @@ mod tests {
         assert_eq!(meta["legacy"].last_used_at, "1970-01-01T00:00:03.000Z");
     }
 
+    /// Every scenario and expected value below comes from running the real JS
+    /// `readSessionMeta` over the same databases: the newest conversation
+    /// boundary decides the turn, v2 orders by durable `seq`, a completed
+    /// compaction is no boundary, and a legacy store never guesses.
+    #[test]
+    fn opencode_turn_boundary_follows_the_js_adapter_for_v2_and_legacy_stores() {
+        let v2_sessions: [&str; 11] = [
+            "v2-assistant-stop",
+            "v2-assistant-tools",
+            "v2-assistant-nofinish",
+            "v2-assistant-length",
+            "v2-user-last",
+            "v2-idle-after-tools",
+            "v2-compaction-running",
+            "v2-compaction-done",
+            "v2-setting-ignored",
+            "v2-seq-beats-clock",
+            "v2-no-messages",
+        ];
+        let v2_messages: &[(&str, &str, i64, i64, &str)] = &[
+            (
+                "v2-assistant-stop",
+                "user",
+                0,
+                2001,
+                r#"{"time":{"created":2001}}"#,
+            ),
+            (
+                "v2-assistant-stop",
+                "assistant",
+                1,
+                2002,
+                r#"{"time":{"created":2002},"finish":"stop"}"#,
+            ),
+            (
+                "v2-assistant-tools",
+                "user",
+                0,
+                2003,
+                r#"{"time":{"created":2003}}"#,
+            ),
+            (
+                "v2-assistant-tools",
+                "assistant",
+                1,
+                2004,
+                r#"{"time":{"created":2004},"finish":"tool-calls"}"#,
+            ),
+            (
+                "v2-assistant-nofinish",
+                "user",
+                0,
+                2005,
+                r#"{"time":{"created":2005}}"#,
+            ),
+            (
+                "v2-assistant-nofinish",
+                "assistant",
+                1,
+                2006,
+                r#"{"time":{"created":2006}}"#,
+            ),
+            (
+                "v2-assistant-length",
+                "assistant",
+                0,
+                2007,
+                r#"{"time":{"created":2007},"finish":"length"}"#,
+            ),
+            (
+                "v2-user-last",
+                "assistant",
+                0,
+                2008,
+                r#"{"time":{"created":2008},"finish":"stop"}"#,
+            ),
+            (
+                "v2-user-last",
+                "user",
+                1,
+                2009,
+                r#"{"time":{"created":2009}}"#,
+            ),
+            (
+                "v2-idle-after-tools",
+                "assistant",
+                0,
+                2010,
+                r#"{"time":{"created":2010},"finish":"tool-calls"}"#,
+            ),
+            (
+                "v2-idle-after-tools",
+                "idle",
+                1,
+                2011,
+                r#"{"time":{"created":2011}}"#,
+            ),
+            (
+                "v2-compaction-running",
+                "assistant",
+                0,
+                2012,
+                r#"{"time":{"created":2012},"finish":"stop"}"#,
+            ),
+            (
+                "v2-compaction-running",
+                "compaction",
+                1,
+                2013,
+                r#"{"time":{"created":2013},"status":"running"}"#,
+            ),
+            (
+                "v2-compaction-done",
+                "assistant",
+                0,
+                2014,
+                r#"{"time":{"created":2014},"finish":"stop"}"#,
+            ),
+            (
+                "v2-compaction-done",
+                "compaction",
+                1,
+                2015,
+                r#"{"time":{"created":2015},"status":"completed"}"#,
+            ),
+            (
+                "v2-setting-ignored",
+                "assistant",
+                0,
+                2016,
+                r#"{"time":{"created":2016},"finish":"stop"}"#,
+            ),
+            (
+                "v2-setting-ignored",
+                "model-switched",
+                1,
+                2017,
+                r#"{"time":{"created":2017}}"#,
+            ),
+            (
+                "v2-seq-beats-clock",
+                "assistant",
+                5,
+                2018,
+                r#"{"time":{"created":2018},"finish":"stop"}"#,
+            ),
+            (
+                "v2-seq-beats-clock",
+                "user",
+                2,
+                2019,
+                r#"{"time":{"created":2019}}"#,
+            ),
+        ];
+        let v1_sessions: [&str; 6] = [
+            "v1-assistant-stop",
+            "v1-assistant-tools",
+            "v1-assistant-nofinish",
+            "v1-user-last",
+            "v1-unknown-role",
+            "v1-compaction-role",
+        ];
+        let v1_messages: &[(&str, i64, &str)] = &[
+            (
+                "v1-assistant-stop",
+                1,
+                r#"{"time":{"created":1},"role":"user"}"#,
+            ),
+            (
+                "v1-assistant-stop",
+                2,
+                r#"{"time":{"created":2},"role":"assistant","finish":"stop"}"#,
+            ),
+            (
+                "v1-assistant-tools",
+                1,
+                r#"{"time":{"created":1},"role":"user"}"#,
+            ),
+            (
+                "v1-assistant-tools",
+                2,
+                r#"{"time":{"created":2},"role":"assistant","finish":"tool-calls"}"#,
+            ),
+            (
+                "v1-assistant-nofinish",
+                1,
+                r#"{"time":{"created":1},"role":"user"}"#,
+            ),
+            (
+                "v1-assistant-nofinish",
+                2,
+                r#"{"time":{"created":2},"role":"assistant"}"#,
+            ),
+            (
+                "v1-user-last",
+                1,
+                r#"{"time":{"created":1},"role":"assistant","finish":"stop"}"#,
+            ),
+            ("v1-user-last", 2, r#"{"time":{"created":2},"role":"user"}"#),
+            (
+                "v1-unknown-role",
+                1,
+                r#"{"time":{"created":1},"role":"assistant","finish":"stop"}"#,
+            ),
+            (
+                "v1-unknown-role",
+                2,
+                r#"{"time":{"created":2},"role":"system"}"#,
+            ),
+            (
+                "v1-compaction-role",
+                1,
+                r#"{"time":{"created":1},"role":"assistant","finish":"stop"}"#,
+            ),
+            (
+                "v1-compaction-role",
+                2,
+                r#"{"time":{"created":2},"role":"compaction"}"#,
+            ),
+        ];
+        let v2_expected: &[(&str, Option<bool>)] = &[
+            ("v2-assistant-stop", Some(true)),
+            ("v2-assistant-tools", Some(false)),
+            ("v2-assistant-nofinish", Some(false)),
+            ("v2-assistant-length", Some(true)),
+            ("v2-user-last", Some(false)),
+            ("v2-idle-after-tools", Some(true)),
+            ("v2-compaction-running", Some(false)),
+            ("v2-compaction-done", Some(true)),
+            ("v2-setting-ignored", Some(true)),
+            ("v2-seq-beats-clock", Some(true)),
+            ("v2-no-messages", None),
+        ];
+        let v1_expected: &[(&str, Option<bool>)] = &[
+            ("v1-assistant-stop", Some(true)),
+            ("v1-assistant-tools", Some(false)),
+            ("v1-assistant-nofinish", None),
+            ("v1-user-last", Some(false)),
+            ("v1-unknown-role", None),
+            ("v1-compaction-role", None),
+        ];
+
+        let root = temp_root("opencode-turn-boundary");
+        let session_row = |id: &str| {
+            vec![
+                Value::from(id),
+                Value::from("t"),
+                Value::from(""),
+                Value::from(1000),
+                Value::from(1000),
+            ]
+        };
+        let v2_file = root.join("v2.db");
+        write_opencode_db(
+            &v2_file,
+            true,
+            &v2_sessions
+                .iter()
+                .map(|id| session_row(id))
+                .collect::<Vec<_>>(),
+            &v2_messages
+                .iter()
+                .enumerate()
+                .map(|(index, (session, kind, seq, created, data))| {
+                    vec![
+                        Value::from(format!("m{index}")),
+                        Value::from(*session),
+                        Value::from(*kind),
+                        Value::from(*seq),
+                        Value::from(*created),
+                        Value::from(*created),
+                        Value::from(*data),
+                    ]
+                })
+                .collect::<Vec<_>>(),
+        );
+        let v1_file = root.join("v1.db");
+        write_opencode_db(
+            &v1_file,
+            false,
+            &v1_sessions
+                .iter()
+                .map(|id| session_row(id))
+                .collect::<Vec<_>>(),
+            &v1_messages
+                .iter()
+                .enumerate()
+                .map(|(index, (session, created, data))| {
+                    vec![
+                        Value::from(format!("m{index}")),
+                        Value::from(*session),
+                        Value::from(*created),
+                        Value::from(*created),
+                        Value::from(*data),
+                    ]
+                })
+                .collect::<Vec<_>>(),
+        );
+        for (file, sessions, expected) in [
+            (&v2_file, &v2_sessions[..], v2_expected),
+            (&v1_file, &v1_sessions[..], v1_expected),
+        ] {
+            let meta =
+                read_opencode_session_meta(&opencode_ids(sessions), std::slice::from_ref(file));
+            for (session, want) in expected {
+                assert_eq!(
+                    meta[*session].turn_ended,
+                    *want,
+                    "{session} in {}",
+                    file.display()
+                );
+            }
+        }
+    }
+
     #[test]
     fn opencode_message_activity_json_fallback_settings_exclusion_and_no_messages() {
         let root = temp_root("opencode-activity");
@@ -17433,7 +18232,9 @@ mod tests {
         );
         assert_eq!(row["startedAt"], "1970-01-01T00:00:01.000Z");
         assert_eq!(row["lastUsedAt"], "1970-01-01T00:00:03.000Z");
-        assert_eq!(row["turnEnded"], true);
+        // The newest boundary message is a user prompt, so the turn is open and
+        // replaces the row's stale `true` (JS `readSessionMeta` answers false).
+        assert_eq!(row["turnEnded"], false);
         assert_eq!(row["contextTokens"], 7);
         assert_eq!(row["contextWindow"], 8);
     }
@@ -18299,6 +19100,190 @@ mod tests {
         periods.shift_remove("today").unwrap()
     }
 
+    /// Scenarios and expected values come from running the real JS
+    /// `applySessionMetadata` on the same transcripts (turn boundary and
+    /// context folds of `foldDshSessionState`).
+    #[test]
+    fn dsh_turn_boundary_and_context_folds_match_js() {
+        let title = serde_json::json!({"type":"session/title","data":{"title":"T"}});
+        let start = serde_json::json!({"type":"turn/start"});
+        let end = serde_json::json!({"type":"turn/end"});
+        let request_context = |window: Value| serde_json::json!({"type":"request/context","data":{"contextWindow":window}});
+        let usage = |input: Value, output: Value| serde_json::json!({"type":"x","data":{"chunk":{"type":"usage","usage":{"inputTokens":input,"outputTokens":output}}}});
+        let stale = serde_json::json!({"turnEnded":true,"contextTokens":2,"contextWindow":9});
+        type Case<'a> = (&'a str, Vec<Value>, Value, Option<bool>, (f64, f64));
+        let cases: Vec<Case> = vec![
+            (
+                "no boundary clears a stale true",
+                vec![title.clone()],
+                stale.clone(),
+                None,
+                (0.0, 0.0),
+            ),
+            (
+                "start then end",
+                vec![start.clone(), end.clone()],
+                serde_json::json!({}),
+                Some(true),
+                (0.0, 0.0),
+            ),
+            (
+                "end then start reopens",
+                vec![end.clone(), start.clone()],
+                serde_json::json!({"turnEnded":true}),
+                Some(false),
+                (0.0, 0.0),
+            ),
+            (
+                "only start",
+                vec![start.clone()],
+                serde_json::json!({}),
+                Some(false),
+                (0.0, 0.0),
+            ),
+            (
+                "usage folds to the pair",
+                vec![
+                    request_context(serde_json::json!(1000)),
+                    usage(serde_json::json!(100), serde_json::json!(50)),
+                ],
+                stale.clone(),
+                None,
+                (150.0, 1000.0),
+            ),
+            (
+                "zero usage keeps the reading",
+                vec![
+                    request_context(serde_json::json!(1000)),
+                    usage(serde_json::json!(100), serde_json::json!(50)),
+                    usage(serde_json::json!(0), serde_json::json!(0)),
+                ],
+                serde_json::json!({}),
+                None,
+                (150.0, 1000.0),
+            ),
+            (
+                "request context clears occupancy",
+                vec![
+                    request_context(serde_json::json!(1000)),
+                    usage(serde_json::json!(100), serde_json::json!(50)),
+                    request_context(serde_json::json!(2000)),
+                ],
+                stale.clone(),
+                None,
+                (0.0, 0.0),
+            ),
+            (
+                "no context events zeroes a stale pair",
+                vec![title.clone()],
+                stale.clone(),
+                None,
+                (0.0, 0.0),
+            ),
+            (
+                "string and fractional counts round per term",
+                vec![
+                    request_context(serde_json::json!("1000")),
+                    usage(serde_json::json!("7"), serde_json::json!(3.6)),
+                ],
+                serde_json::json!({}),
+                None,
+                (11.0, 1000.0),
+            ),
+        ];
+        for (label, events, row, turn_ended, (tokens, window)) in cases {
+            let root = temp_root(&format!("dsh-fold-{}", label.replace(' ', "-")));
+            write_dsh_transcript(
+                &root,
+                "s",
+                &dsh_transcript_bytes("s", 1750000000000, None, &events),
+                false,
+            );
+            let mut sessions = serde_json::json!({"client":"dsh","sessionId":"s","totalTokens":3});
+            for (key, value) in row.as_object().unwrap() {
+                sessions[key] = value.clone();
+            }
+            let today = apply_dsh_rows(
+                &root,
+                &mut SessionTitleState::default(),
+                &mut SessionTitleCache::default(),
+                serde_json::json!({"sessions":{"dsh:s":sessions}}),
+                true,
+            );
+            let out = &today["sessions"]["dsh:s"];
+            assert_eq!(
+                out.get("turnEnded").and_then(Value::as_bool),
+                turn_ended,
+                "{label}: turnEnded"
+            );
+            assert_eq!(
+                out["contextTokens"].as_f64(),
+                Some(tokens),
+                "{label}: contextTokens"
+            );
+            assert_eq!(
+                out["contextWindow"].as_f64(),
+                Some(window),
+                "{label}: contextWindow"
+            );
+        }
+    }
+
+    /// A session idle for hours is not read for context (its row keeps what it
+    /// had) but still reports its turn boundary, so a finished session stops
+    /// reading as running. Expected values come from the real JS resolver.
+    #[test]
+    fn dsh_idle_session_keeps_context_but_reports_the_turn_boundary() {
+        let events = vec![
+            serde_json::json!({"type":"request/context","data":{"contextWindow":1000}}),
+            serde_json::json!({"type":"x","data":{"chunk":{"type":"usage","usage":{"inputTokens":100,"outputTokens":50}}}}),
+            serde_json::json!({"type":"turn/end"}),
+        ];
+        for (prior, expected) in [
+            (
+                serde_json::json!({"contextTokens":2,"contextWindow":9}),
+                Some((2.0, 9.0)),
+            ),
+            (serde_json::json!({}), None),
+        ] {
+            let root = temp_root(&format!("dsh-idle-{}", expected.is_some()));
+            let file = write_dsh_transcript(
+                &root,
+                "s",
+                &dsh_transcript_bytes("s", 1750000000000, None, &events),
+                false,
+            );
+            std::fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600),
+                )
+                .unwrap();
+            let mut row = serde_json::json!({"client":"dsh","sessionId":"s","totalTokens":3});
+            for (key, value) in prior.as_object().unwrap() {
+                row[key] = value.clone();
+            }
+            let today = apply_dsh_rows(
+                &root,
+                &mut SessionTitleState::default(),
+                &mut SessionTitleCache::default(),
+                serde_json::json!({"sessions":{"dsh:s":row}}),
+                true,
+            );
+            let out = &today["sessions"]["dsh:s"];
+            assert_eq!(out["turnEnded"], true);
+            assert_eq!(
+                (out["contextTokens"].as_f64(), out["contextWindow"].as_f64()),
+                match expected {
+                    Some((tokens, window)) => (Some(tokens), Some(window)),
+                    None => (None, None),
+                }
+            );
+        }
+    }
+
     #[test]
     fn dsh_application_exact_title_scan_priority_absent_fields_usage_and_privacy() {
         let root = temp_root("dsh-apply");
@@ -18343,9 +19328,13 @@ mod tests {
         assert_eq!(row["lastUsedAt"], "2030-01-01T00:00:00.000Z");
         assert_eq!(row["totalTokens"], 3);
         assert_eq!(row["costUsd"], 0.1);
-        assert_eq!(row["turnEnded"], true);
-        assert_eq!(row["contextTokens"], 2);
-        assert_eq!(row["contextWindow"], 9);
+        // The transcript records no turn boundary and the session is live, so
+        // the resolver answers without `turnEnded` (deleting the row's) and
+        // states an empty context pair (zeroing the row's). Verified against
+        // the JS `applySessionMetadata` on the same transcript.
+        assert!(row.get("turnEnded").is_none());
+        assert_eq!(row["contextTokens"], 0);
+        assert_eq!(row["contextWindow"], 0);
         assert!(row.get("nativeSessions").is_some());
         assert!(row.get("latestModel").is_none());
         assert_eq!(today["sessions"]["dsh:notitle"]["title"], "Existing");
@@ -18393,6 +19382,7 @@ mod tests {
                 data_dir: &root,
                 windows_file_urls: false,
             },
+            0,
         );
         let expected = crate::sessionmeta::project_identity(repo.to_str().unwrap(), &root);
         assert_eq!(
@@ -18416,6 +19406,7 @@ mod tests {
                 data_dir: &root,
                 windows_file_urls: false,
             },
+            0,
         );
         assert!(disabled["s"].project.is_none());
     }
@@ -18457,7 +19448,10 @@ mod tests {
         assert_eq!(second["sessions"]["dsh:s"]["title"], "  Renamed   exact  ");
         assert_eq!(second["sessions"]["dsh:s"]["totalTokens"], 7);
         assert!(second["sessions"]["dsh:s"].get("turnEnded").is_none());
-        assert!(second["sessions"]["dsh:s"].get("contextTokens").is_none());
+        // A live session with no context events states an empty pair (JS
+        // writes zeros rather than leaving the keys absent).
+        assert_eq!(second["sessions"]["dsh:s"]["contextTokens"], 0);
+        assert_eq!(second["sessions"]["dsh:s"]["contextWindow"], 0);
     }
 
     fn write_catpaw_context_db(path: &Path, payloads: &[&str]) {
