@@ -246,6 +246,31 @@ test('a push from the new Hub still supersedes its pending retried read', async 
   assert.equal((await pending).hub, 'B-push');
 });
 
+test('the app does not run its own collector while the Rust core collects for it', () => {
+  for (const [rustCore, expectedRuntimes] of [[null, 1], [{}, 0]]) {
+    const f = mainActivityHarness('client');
+    const source = fs.readFileSync(path.join(__dirname, '../../src/electron/main.js'), 'utf8');
+    let runtimes = 0;
+    Object.assign(f.context, {
+      rustCore,
+      createStatsPublicationBatcher: options => publisher.createStatsPublicationBatcher({ ...options, setTimeout: () => 1, clearTimeout() {} }),
+      createSyncUploadScheduler: () => ({ enqueue: async () => {}, flush() {}, stop() {} }),
+      createDeviceRuntime: () => { runtimes += 1; return {}; },
+      createElectronUsageRuntime() {}, stopSyncCollector() {}, updateDiscordRpcDisplay() {},
+      captureMacWidgetProducerOwner() {}, syncUploadIntervalMs: () => 300_000, postToHub() {},
+      seedInitialLimitProviders() {}, usageTransform: { transform: record => record },
+      electronUsageConfig: () => ({}), electronDeviceEnvelope: () => ({}),
+      electronLimitsConfig: () => ({}), electronLimitsDeps: () => ({}),
+      recordDiagnosticEvent() {}, drainPendingRuntimeActions() {}, usageConfigFingerprint: () => '',
+      usageRuntimeReconciler: { setActiveKey() {} }
+    });
+    vm.runInNewContext(source.slice(source.indexOf('const SYNC_STATS_PUBLISH_WINDOW_MS ='),
+      source.indexOf('// Host mode:', source.indexOf('function startSyncCollector('))), f.context);
+    f.context.startSyncCollector();
+    assert.equal(runtimes, expectedRuntimes, rustCore ? 'core collects: no JS collector' : 'no core: the JS collector starts');
+  }
+});
+
 test('a new Hub local collector batch cannot attribute the old Hub push revision to itself', async () => {
   for (const changeGeneration of [false, true]) {
     const f = mainActivityHarness('client');
@@ -260,6 +285,7 @@ test('a new Hub local collector batch cannot attribute the old Hub push revision
         batch = publisher.createStatsPublicationBatcher({ ...options, setTimeout: () => 1, clearTimeout() {} });
         return batch;
       },
+      rustCore: null,
       createSyncUploadScheduler: () => ({ enqueue: async () => {}, flush() {}, stop() {} }),
       createDeviceRuntime: options => { sink = options.sink; return {}; },
       createElectronUsageRuntime() {}, stopSyncCollector() {}, updateDiscordRpcDisplay() {},

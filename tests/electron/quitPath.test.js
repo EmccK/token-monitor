@@ -69,13 +69,30 @@ test('tray and signal quit flush plugin and quota history state before immediate
     cancelMainWindowHibernate() {}, stopPersistBoundsTimer() {}, stopLocalCollector() {}, stopStatsStream() {}, stopHostStats() {},
     stopSyncCollector() {}, stopIcloudRuntime() {}, terminateUsageHostSubprocesses() {},
     syncStatsPublication: { cancel() {} }, macWidgetSnapshotController: null, macWidgetDemand: null,
-    stopEmbeddedHub() {}, stopDiscordRpc() {}, sessionUsageArchiveStore: { close() {} }, tray: null,
+    stopEmbeddedHub() {}, rustCore: null, stopDiscordRpc() {}, sessionUsageArchiveStore: { close() {} }, tray: null,
     limitsHistoryController: null, limitsHistoryStore: { closeSync() { events.push('quota-close'); } },
     app: { exit() { events.push('exit'); } } };
   vm.runInNewContext(main.slice(main.indexOf('function stopAll()'), main.indexOf('\nlet quitRequested')) + '\n'
     + main.slice(main.indexOf('function performQuit()'), main.indexOf('// Write the export file set')), context);
   context.requestAppQuit();
   assert.deepEqual(events, ['flush', 'quota-close', 'exit']);
+});
+
+test('quitting signals the Rust core before the process exits', () => {
+  const vm = require('node:vm');
+  const events = [];
+  const context = { console, quitRequested: false, quitInProgress: false,
+    pluginRuntime: null,
+    cancelMainWindowHibernate() {}, stopPersistBoundsTimer() {}, stopLocalCollector() {}, stopStatsStream() {}, stopHostStats() {},
+    stopSyncCollector() {}, stopIcloudRuntime() {}, terminateUsageHostSubprocesses() {},
+    syncStatsPublication: { cancel() {} }, macWidgetSnapshotController: null, macWidgetDemand: null,
+    stopEmbeddedHub() {}, rustCore: { stop() { events.push('core-stop'); } }, stopDiscordRpc() {}, sessionUsageArchiveStore: { close() {} }, tray: null,
+    limitsHistoryController: null, limitsHistoryStore: { closeSync() {} },
+    app: { exit() { events.push('exit'); } } };
+  vm.runInNewContext(main.slice(main.indexOf('function stopAll()'), main.indexOf('\nlet quitRequested')) + '\n'
+    + main.slice(main.indexOf('function performQuit()'), main.indexOf('// Write the export file set')), context);
+  context.requestAppQuit();
+  assert.deepEqual(events, ['core-stop', 'exit']);
 });
 
 test('a failing plugin teardown cannot skip the host shutdown that follows it', () => {

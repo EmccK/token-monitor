@@ -178,6 +178,7 @@ const {
   projectModelAliasHistory
 } = require('./modelAliasPresentation');
 const { createHub } = require('../hub/server');
+const { createRustCore } = require('./rustCore');
 const { fetchFixedRange, fixedRangeUploadPages } = require('../shared/fixedRangeClient');
 const { SYNC_WEEK_STARTS_ON } = require('../shared/fixedRangeSync');
 const { createFixedRangeReadCache, resolveSyncedFixedPeriod, resolveSyncedSessionPeriod, historyFallbackForDevices } = require('./syncedFixedPeriod');
@@ -3188,6 +3189,31 @@ async function startEmbeddedHub() {
   }
 }
 
+// Opt-in: hub and headless agent run as one Rust child process instead of the
+// in-process JS hub and the usage worker. Enabled by TOKEN_MONITOR_RUST_CORE=1
+// or, so it survives a launch from the Dock or at login, by a `rust-core.enabled`
+// file in the shared data directory. The core writes agent.pid, which makes this
+// app stand aside as an external agent's client; it takes its settings from the
+// same settings.json and credentials. Requires hubMode "client" pointing at the
+// core's hub.
+let rustCore = null;
+function rustCoreEnabled() {
+  return process.env.TOKEN_MONITOR_RUST_CORE === '1'
+    || fs.existsSync(path.join(sharedDataDir(), 'rust-core.enabled'));
+}
+
+function startRustCore() {
+  if (!rustCoreEnabled()) return;
+  rustCore = createRustCore({
+    tokscaleBin: require.resolve('tokscale/bin.js'),
+    log: (line) => console.log(`[core] ${line}`),
+    onExit: ({ code, signal, expected }) => {
+      if (!expected) console.log(`[core] exited unexpectedly (code=${code} signal=${signal})`);
+    }
+  });
+  rustCore.start();
+}
+
 async function stopEmbeddedHub() {
   if (!embeddedHub) return;
   const handle = embeddedHub;
@@ -4254,6 +4280,10 @@ function publishSyncDisplayStats({ reason, at, generation, widgetProducerOwner }
 function startSyncCollector() {
   stopSyncCollector();
   if (!effectiveHubConfig().url) return;
+  // The Rust core collects and uploads for this device; the app only reads its
+  // hub. Running the JS collector too would scan the same sources twice and
+  // throw the result away, as the agent's pid file already tells the sink to.
+  if (rustCore) return;
   const widgetProducerOwner = captureMacWidgetProducerOwner();
   const syncUploadScheduler = createSyncUploadScheduler({
     intervalMs: syncUploadIntervalMs(),
@@ -6671,6 +6701,7 @@ function stopAll() {
   // hub the power to hold our own exit open. The listening socket closes with
   // the process, and a graceful hub close buys nothing on the way out.
   void stopEmbeddedHub();
+  rustCore?.stop();
   stopDiscordRpc();
   try { sessionUsageArchiveStore.close(); } catch (error) {
     console.log(`[session-archive] close failed: ${error?.message || error}`);
@@ -7883,6 +7914,7 @@ function resumeScreenUi() {
 
 app.whenReady().then(() => {
   ensureSettingsLoaded();
+  startRustCore();
   powerMonitor.on('lock-screen', suspendScreenUi);
   powerMonitor.on('unlock-screen', resumeScreenUi);
   void sessionProxy.apply();
