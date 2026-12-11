@@ -183,9 +183,21 @@ pub fn session_with_activity(
     session: Value,
     now: Option<Value>,
 ) -> Result<Value, String> {
+    session_with_activity_in(&period, key, session, now)
+}
+
+/// `session_with_activity` for a caller that already holds the period. The
+/// period is only read, and a loop over every session of a large period must not
+/// copy it once per row.
+pub fn session_with_activity_in(
+    period: &Value,
+    key: Value,
+    session: Value,
+    now: Option<Value>,
+) -> Result<Value, String> {
     let key_str = jssemantics::string_convert(&key);
     let session_value = if jssemantics::is_undefined(&session) {
-        get(&period, "sessions")
+        get(period, "sessions")
             .and_then(|s| get(s, &key_str))
             .cloned()
             .unwrap_or_else(crate::js::undefined)
@@ -195,7 +207,7 @@ pub fn session_with_activity(
     if !truthy(&session_value) || is_archived(&session_value) {
         return Ok(session_value);
     }
-    let observation_value = get(&period, "sessionActivity")
+    let observation_value = get(period, "sessionActivity")
         .and_then(|a| get(a, &key_str))
         .cloned()
         .unwrap_or(Value::Null);

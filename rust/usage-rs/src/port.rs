@@ -3618,8 +3618,8 @@ fn normalize_period_inner(input: &Value, options: &Value) -> Result<Value, Strin
     let sessions_input = prop(input, "sessions");
     if truthy(&sessions_input) && type_of(&sessions_input) == "object" {
         for (key, value) in object_entries(&sessions_input) {
-            let with_activity = crate::sessionlive_port::session_with_activity(
-                input.clone(),
+            let with_activity = crate::sessionlive_port::session_with_activity_in(
+                input,
                 Value::String(key.clone()),
                 value,
                 dependency_now(&now),

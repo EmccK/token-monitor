@@ -417,4 +417,66 @@ mod tests {
             0.0
         );
     }
+    fn period_with_sessions(count: usize) -> Value {
+        let mut sessions = serde_json::Map::new();
+        for index in 0..count {
+            let id = format!("s{index}");
+            sessions.insert(
+                format!("claude:{id}"),
+                serde_json::json!({
+                    "client": "claude", "sessionId": id, "totalTokens": 10 + index,
+                    "costUsd": 0.5, "messageCount": 1, "model": "m",
+                    "models": {"m": 10}, "modelCosts": {"m": 0.5},
+                    "lastUsedAt": "2026-12-10T00:00:00.000Z"
+                }),
+            );
+        }
+        serde_json::json!({"totalTokens": 0, "sessions": sessions})
+    }
+
+    /// Normalizing a period visits every session; handing each visit its own copy
+    /// of the whole period made that quadratic (a 1.6 MB allTime took ~4.7 s a
+    /// tick). Doubling the sessions must stay near double the time, and the
+    /// result must not depend on how the period was passed.
+    #[test]
+    fn normalizing_a_period_scales_linearly_with_its_sessions() {
+        let time = |count: usize| {
+            let period = period_with_sessions(count);
+            let started = std::time::Instant::now();
+            let normalized = normalize_period_value(&period).unwrap();
+            assert_eq!(normalized["sessions"].as_object().unwrap().len(), count);
+            started.elapsed().as_secs_f64()
+        };
+        // Warm the allocator, then take the best of a few runs: only the ratio matters.
+        time(200);
+        let small = (0..3).map(|_| time(400)).fold(f64::MAX, f64::min);
+        let large = (0..3).map(|_| time(800)).fold(f64::MAX, f64::min);
+        assert!(
+            large < small * 3.2,
+            "800 sessions took {large:.4}s against {small:.4}s for 400: not linear"
+        );
+    }
+
+    #[test]
+    fn session_activity_lookup_reads_the_period_without_taking_it() {
+        let period = serde_json::json!({
+            "sessions": {"claude:a": {"client": "claude", "sessionId": "a", "totalTokens": 1}},
+            "sessionActivity": {"claude:a": {"state": "running", "observedAt": "2026-12-10T00:00:00.000Z"}}
+        });
+        let by_value = usage_rs::sessionlive_port::session_with_activity(
+            period.clone(),
+            Value::String(String::from("claude:a")),
+            period["sessions"]["claude:a"].clone(),
+            None,
+        )
+        .unwrap();
+        let by_reference = usage_rs::sessionlive_port::session_with_activity_in(
+            &period,
+            Value::String(String::from("claude:a")),
+            period["sessions"]["claude:a"].clone(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(by_value, by_reference);
+    }
 }
